@@ -71,7 +71,7 @@ pub fn has_csrf_header(h: &axum::http::HeaderMap) -> bool {
 pub enum Credential {
     Pat(PatAuth),
     Session { session_id: oauthz_zid::SessionId },
-    AccessToken { jti: String, client_id: String },
+    AccessToken { jti: String, client_id: String, auth_time: Option<i64> },
 }
 
 /// An authenticated caller within the request's tenant.
@@ -139,20 +139,10 @@ impl Auth {
     /// Org-scoped tokens reach only objects owned by their org's subtree.
     /// Objects of unknown ownership are denied (fail closed).
     async fn within_org_scope(&self, state: &AppState, scope: OrgId, object: &ObjectRef) -> Result<bool, ApiError> {
-        let owner_sql = match object.object_type.as_str() {
-            "org" => "SELECT id FROM orgs WHERE id = $1 AND tenant_id = $2",
-            "team" => "SELECT org_id FROM teams WHERE id = $1 AND tenant_id = $2",
-            "project" => "SELECT org_id FROM projects WHERE id = $1 AND tenant_id = $2",
-            "app" => "SELECT p.org_id FROM apps a JOIN projects p ON p.id = a.project_id WHERE a.id = $1 AND a.tenant_id = $2",
-            "sa" => "SELECT org_id FROM service_accounts WHERE id = $1 AND tenant_id = $2 AND org_id IS NOT NULL",
-            _ => return Ok(false),
-        };
-        let owner: Option<(String,)> = sqlx::query_as(owner_sql).bind(&object.id).bind(self.tenancy.tenant_id.to_string()).fetch_optional(&state.db).await?;
-        let Some(owner) = owner.and_then(|(o,)| o.parse::<OrgId>().ok()) else { return Ok(false) };
-        if owner == scope {
-            return Ok(true);
+        match crate::confine::owner_org(state, self.tenancy.tenant_id, object).await? {
+            Some(owner) => crate::confine::in_subtree(state, self.tenancy.tenant_id, owner, scope).await,
+            None => Ok(false),
         }
-        Ok(oauthz_store::orgs::get(&state.db, self.tenancy.tenant_id, owner).await.is_ok_and(|o| o.is_descendant_of(scope)))
     }
 
     /// Refuses operations that must be done by the account holder in person
@@ -188,8 +178,11 @@ impl Auth {
     /// `system:platform#super_admin`, calling through the default tenant.
     pub async fn require_super_admin(&self, state: &AppState) -> Result<(), ApiError> {
         let default = oauthz_store::tenants::default_tenant(&state.db).await?;
+        // Not with access tokens: an app holding `oauthz:api` must never
+        // reach platform administration on a super admin's behalf.
         let ok = self.tenancy.tenant_id == default.id
             && self.org_scope.is_none()
+            && !matches!(self.cred, Credential::AccessToken { .. })
             && state.authz(default.id).check(&SYSTEM_OBJECT.parse().expect("valid"), "super_admin", &self.subject()).await?;
         if ok { Ok(()) } else { Err(ApiError::forbidden("super admin required")) }
     }
@@ -253,7 +246,8 @@ impl FromRequestParts<AppState> for Auth {
                 }
                 let jti = claims.get("jti").and_then(serde_json::Value::as_str).unwrap_or_default().to_owned();
                 let client_id = claims.get("client_id").and_then(serde_json::Value::as_str).unwrap_or_default().to_owned();
-                (Principal::User(uid), org, Credential::AccessToken { jti, client_id })
+                let auth_time = claims.get("auth_time").and_then(serde_json::Value::as_i64);
+                (Principal::User(uid), org, Credential::AccessToken { jti, client_id, auth_time })
             }
             Some(_) => return Err(ApiError::unauthorized("unsupported or malformed token")),
             None => {

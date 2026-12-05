@@ -300,7 +300,9 @@ pub async fn needs_consent(s: &AppState, t: &Tenancy, req: &AuthRequest, user_id
         .bind(t.tenant_id.to_string())
         .fetch_one(&s.db)
         .await?;
-    if !required {
+    // `oauthz:api` lets the client administer everything the user can:
+    // always ask, whatever the app's consent setting.
+    if !required && !req.scopes.iter().any(|x| x == crate::auth::API_SCOPE) {
         return Ok(false);
     }
     let granted: Option<(Vec<String>,)> = sqlx::query_as("SELECT scopes FROM consents WHERE user_id = $1 AND app_id = $2")

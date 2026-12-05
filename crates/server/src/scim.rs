@@ -84,6 +84,16 @@ impl From<StoreError> for ScimError {
     }
 }
 
+impl From<crate::error::ApiError> for ScimError {
+    fn from(e: crate::error::ApiError) -> Self {
+        if e.status.is_server_error() {
+            tracing::error!(error = %e.detail, "scim internal error");
+            return Self::new(e.status, None, "internal error");
+        }
+        Self::new(e.status, None, e.detail)
+    }
+}
+
 impl From<sqlx::Error> for ScimError {
     fn from(e: sqlx::Error) -> Self {
         StoreError::from(e).into()
@@ -166,21 +176,16 @@ impl ScimAuth {
         Ok(u)
     }
 
-    /// Org-bound tokens may change a user's account state only if every
-    /// membership of the user lies inside the token's org subtree.
+    /// Org-bound tokens may change a user's account (profile, email, state)
+    /// only if every relationship of the user lies inside the token's org
+    /// subtree. Nobody may change super admins through SCIM.
     async fn may_manage_account(&self, s: &AppState, uid: UserId) -> Result<bool, ScimError> {
-        let Some(scope) = self.org() else { return Ok(true) };
-        for m in members::of_principal(&s.db, self.tenancy.tenant_id, &uid.to_string()).await? {
-            let Ok(oid) = m.org_id.parse::<OrgId>() else { return Ok(false) };
-            if oid == scope {
-                continue;
-            }
-            let o = oauthz_store::orgs::get(&s.db, self.tenancy.tenant_id, oid).await?;
-            if !o.is_descendant_of(scope) {
-                return Ok(false);
-            }
+        let subject = oauthz_authz::ObjectRef::from_zid(uid);
+        if crate::confine::is_platform_principal(s, self.tenancy.tenant_id, &subject).await? {
+            return Ok(false);
         }
-        Ok(true)
+        let Some(scope) = self.org() else { return Ok(true) };
+        Ok(crate::confine::principal_confined_to_org(s, self.tenancy.tenant_id, &subject, scope).await?)
     }
 
     async fn team(&self, s: &AppState, id: &str) -> Result<Team, ScimError> {
@@ -569,11 +574,19 @@ async fn apply_user(s: &AppState, a: &ScimAuth, user: &User, mut attrs: UserAttr
         patch.email_verified = Some(true);
     }
     let changes_account = attrs.active.is_some_and(|act| act != (user.state == UserState::Active));
-    if changes_account && !a.may_manage_account(s, user.id).await? {
+    let changes_profile = patch.display_name.as_ref().is_some_and(|v| *v != user.display_name)
+        || patch.given_name.as_ref().is_some_and(|v| *v != user.given_name)
+        || patch.family_name.as_ref().is_some_and(|v| *v != user.family_name)
+        || patch.locale.as_ref().is_some_and(|v| *v != user.locale)
+        || patch.phone.as_ref().is_some_and(|v| *v != user.phone)
+        || patch.email.as_ref().is_some_and(|v| *v != user.email)
+        || patch.username.as_ref().is_some_and(|v| *v != user.username)
+        || attrs.external_id.is_some();
+    if (changes_account || changes_profile) && !a.may_manage_account(s, user.id).await? {
         return Err(ScimError::new(
             StatusCode::FORBIDDEN,
             None,
-            "this user belongs to organizations outside the token's scope; only membership can be changed",
+            "this user has access outside the token's scope (or is a platform administrator); only membership can be changed",
         ));
     }
     let targets = if attrs.active == Some(false) && changes_account {
@@ -668,6 +681,9 @@ async fn delete_user(State(s): State<AppState>, a: ScimAuth, Path(id): Path<Stri
     let user = a.user(&s, &id).await?;
     match a.org() {
         None => {
+            if !a.may_manage_account(&s, user.id).await? {
+                return Err(ScimError::new(StatusCode::FORBIDDEN, None, "platform administrators cannot be deleted through SCIM"));
+            }
             let targets = crate::oauth::logout_targets(&s, a.tenancy.tenant_id, user.id).await.unwrap_or_default();
             let mut tx = a.begin(&s).await?;
             users::end_all_sessions(&mut tx, user.id).await?;

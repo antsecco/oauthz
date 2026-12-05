@@ -5,6 +5,7 @@ pub mod api;
 pub mod auth;
 pub mod bootstrap;
 pub mod config;
+pub mod confine;
 pub mod credentials;
 pub mod dns;
 pub mod error;

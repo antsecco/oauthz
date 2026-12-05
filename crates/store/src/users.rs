@@ -409,6 +409,16 @@ pub async fn record_success(conn: &mut sqlx::PgConnection, user_id: UserId) -> R
 }
 
 /// Finds a user by login name (username or verified email), without the password.
+/// Does any account of the tenant hold this email, verified or not?
+pub async fn email_in_use(pool: &PgPool, tenant_id: TenantId, email: &str) -> Result<bool> {
+    let r: Option<(i32,)> = sqlx::query_as("SELECT 1 FROM users WHERE tenant_id = $1 AND lower(email) = lower($2) LIMIT 1")
+        .bind(tenant_id.to_string())
+        .bind(email)
+        .fetch_optional(pool)
+        .await?;
+    Ok(r.is_some())
+}
+
 pub async fn find_by_login(pool: &PgPool, tenant_id: TenantId, login: &str) -> Result<Option<User>> {
     Ok(find_for_login(pool, tenant_id, login).await?.map(|(u, _)| u))
 }

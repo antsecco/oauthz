@@ -546,12 +546,19 @@ async fn resolve_user(
     // Not linked yet: the step-up user, a verified-email match, or JIT.
     let target = match flow_user {
         Some(u) => Some(u.clone()),
+        // Only accounts whose own email is verified: an unverified address
+        // may have been registered by someone else (pre-hijacking).
         None if idp.config.link_by_email && ext.email_verified => match &ext.email {
-            Some(e) => oauthz_store::users::find_by_login(&s.db, t.tenant_id, e).await?,
+            Some(e) => oauthz_store::users::find_by_login(&s.db, t.tenant_id, e)
+                .await?
+                .filter(|u| u.email_verified && u.email.as_deref().is_some_and(|x| x.eq_ignore_ascii_case(e))),
             None => None,
         },
         None => None,
     };
+    if let Some(u) = &target {
+        org_idp_may_sign_in(s, t, idp, u).await?;
+    }
     let actor_meta = meta.clone();
     let audit = |uid: Option<oauthz_zid::Zid>| AuditCtx {
         tenant_id: t.tenant_id,
@@ -573,9 +580,11 @@ async fn resolve_user(
                 (None, None) => Some(format!("{}_{}", idp.kind, ext.sub.chars().filter(|c| c.is_ascii_alphanumeric()).take(64).collect::<String>())),
                 _ => username,
             };
+            // Any account holding this address, verified or not, blocks JIT:
+            // the owner must sign in and link the provider themselves.
             let email_taken = match &ext.email {
-                Some(e) if ext.email_verified => oauthz_store::users::find_by_login(&s.db, t.tenant_id, e).await?.is_some(),
-                _ => false,
+                Some(e) => oauthz_store::users::email_in_use(&s.db, t.tenant_id, e).await?,
+                None => false,
             };
             if email_taken {
                 return Err(ApiError::new(
@@ -611,6 +620,24 @@ async fn resolve_user(
     tx.record(Event::new(EventType::IdentityLinked).resource(user.id).data(json!({"idp_id": idp.id, "kind": idp.kind})));
     tx.commit().await?;
     Ok(user)
+}
+
+/// An org's own identity provider is controlled by that org's
+/// administrators, so it may only authenticate accounts confined to the
+/// org's subtree. Accounts with any access elsewhere (tenant roles, other
+/// orgs, platform rights) must sign in another way; otherwise an org admin
+/// could point their IdP at any email address and take such accounts over.
+async fn org_idp_may_sign_in(s: &AppState, t: &Tenancy, idp: &Idp, user: &User) -> Result<(), ApiError> {
+    let Some(org) = idp.org_id else { return Ok(()) };
+    let subject = oauthz_authz::ObjectRef::from_zid(user.id);
+    if crate::confine::is_platform_principal(s, t.tenant_id, &subject).await?
+        || !crate::confine::principal_confined_to_org(s, t.tenant_id, &subject, org).await?
+    {
+        return Err(ApiError::forbidden(
+            "this account has access outside the organization of this identity provider; sign in with your password, a passkey or a tenant-wide provider",
+        ));
+    }
+    Ok(())
 }
 
 /// JIT membership: an org whose policy enables it gains users who sign in
@@ -691,6 +718,7 @@ pub async fn callback(State(s): State<AppState>, t: Tenancy, Meta(meta): Meta, h
         if let Some(org) = ctx.target.org_id() {
             jit_membership(&s, &t, &idp, org, &user, &meta).await?;
         }
+        org_idp_may_sign_in(&s, &t, &idp, &user).await?;
         step_done(&s, &ctx, &user, AuthMethod::Federated, Some(idp.id)).await?;
         Ok::<_, ApiError>(())
     }

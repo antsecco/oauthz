@@ -81,6 +81,16 @@ struct CreateApp {
     description: Option<String>,
 }
 
+/// Only tenant administrators may let an app request `oauthz:api`: tokens
+/// with it act as the signed-in user on the whole management API.
+async fn check_privileged_scopes(s: &AppState, auth: &Auth, scopes: &[String], before: &[String]) -> Result<(), ApiError> {
+    let adds_api = scopes.iter().any(|x| x == crate::auth::API_SCOPE) && !before.iter().any(|x| x == crate::auth::API_SCOPE);
+    if adds_api && !auth.can_tenant(s, "can_manage").await? {
+        return Err(ApiError::forbidden(format!("only tenant administrators may allow the {} scope", crate::auth::API_SCOPE)));
+    }
+    Ok(())
+}
+
 /// Plain-http `localhost` redirects are allowed only when the deployment
 /// itself runs on plain http (development).
 fn dev_mode(s: &AppState) -> bool {
@@ -97,9 +107,11 @@ async fn create_app(
     for uri in req.redirect_uris.iter().chain(&req.post_logout_redirect_uris) {
         oauthz_oidc::redirect::validate_registration(uri, dev_mode(&s)).map_err(ApiError::bad_request)?;
     }
+    auth.forbid_impersonation("creating apps")?;
     for scope in &req.allowed_scopes {
         oauthz_oidc::scope::parse(scope).map_err(ApiError::bad_request)?;
     }
+    check_privileged_scopes(&s, &auth, &req.allowed_scopes, &[]).await?;
     if let Some(u) = &req.backchannel_logout_uri {
         check_logout_uri(&s, u)?;
     }
@@ -213,8 +225,11 @@ async fn delete_project(State(s): State<AppState>, auth: Auth, Path(id): Path<Pr
 }
 
 async fn update_app(State(s): State<AppState>, auth: Auth, Path(id): Path<AppId>, Json(req): Json<AppPatch>) -> Result<Json<Value>, ApiError> {
-    apps::get(&s.db, auth.tenancy.tenant_id, id).await?;
+    let current = apps::get(&s.db, auth.tenancy.tenant_id, id).await?;
     auth.require(&s, &ObjectRef::from_zid(id), "admin").await?;
+    if let Some(scopes) = &req.allowed_scopes {
+        check_privileged_scopes(&s, &auth, scopes, &current.app.allowed_scopes).await?;
+    }
     for uri in req.redirect_uris.iter().flatten().chain(req.post_logout_redirect_uris.iter().flatten()) {
         oauthz_oidc::redirect::validate_registration(uri, dev_mode(&s)).map_err(ApiError::bad_request)?;
     }

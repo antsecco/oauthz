@@ -1873,3 +1873,293 @@ async fn custom_roles_and_impersonation() {
 async fn alpha_tenant(app: &axum::Router) -> String {
     get(app, BASE, "/api/v1/context").await.1["tenant_id"].as_str().unwrap().to_owned()
 }
+
+// ---------------------------------------------------------------------------
+// A mock OpenID provider (discovery, JWKS, token endpoint).
+// ---------------------------------------------------------------------------
+
+struct MockIdp {
+    issuer: String,
+    /// Claims of the next ID token (the test fills in `nonce`, `sub`, …).
+    next: Arc<Mutex<Value>>,
+}
+
+async fn mock_idp() -> MockIdp {
+    let key = Arc::new(oauthz_oidc::SigningKey::generate(oauthz_oidc::Alg::ES256).unwrap());
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let issuer = format!("http://127.0.0.1:{}", listener.local_addr().unwrap().port());
+    let next = Arc::new(Mutex::new(json!({})));
+    let (iss, k1, k2, n) = (issuer.clone(), key.clone(), key.clone(), next.clone());
+    let app = axum::Router::new()
+        .route(
+            "/.well-known/openid-configuration",
+            axum::routing::get(move || {
+                let iss = iss.clone();
+                async move {
+                    axum::Json(json!({
+                        "issuer": iss, "authorization_endpoint": format!("{iss}/authorize"), "token_endpoint": format!("{iss}/token"),
+                        "jwks_uri": format!("{iss}/jwks"),
+                    }))
+                }
+            }),
+        )
+        .route("/jwks", axum::routing::get(move || async move { axum::Json(json!({"keys": [k1.public_jwk()]})) }))
+        .route(
+            "/token",
+            axum::routing::post(move || {
+                let (k, n) = (k2.clone(), n.clone());
+                async move {
+                    let claims = n.lock().unwrap().clone();
+                    let idt = oauthz_oidc::jwt::encode(&k, "JWT", &claims).unwrap();
+                    axum::Json(json!({"access_token": "at", "token_type": "Bearer", "id_token": idt}))
+                }
+            }),
+        );
+    tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+    MockIdp { issuer, next }
+}
+
+impl MockIdp {
+    /// Runs the IdP leg of a login flow and returns the callback response.
+    async fn sign_in(&self, app: &axum::Router, flow: &str, flow_cookie: &str, idp_id: &str, sub: &str, email: &str) -> Raw {
+        let r = raw(app, Method::GET, &format!("/login/flows/{flow}/idp/{idp_id}"), &[("cookie", flow_cookie.to_owned())], None).await;
+        assert_eq!(r.status, StatusCode::SEE_OTHER, "{}", String::from_utf8_lossy(&r.body));
+        let to = r.location();
+        let now = time::OffsetDateTime::now_utc().unix_timestamp();
+        *self.next.lock().unwrap() = json!({
+            "iss": self.issuer, "aud": "mock-client", "sub": sub, "email": email, "email_verified": true,
+            "nonce": query(&to, "nonce").unwrap(), "iat": now, "exp": now + 300,
+        });
+        let state = query(&to, "state").unwrap();
+        raw(app, Method::GET, &format!("/login/callback?state={state}&code=c"), &[("cookie", flow_cookie.to_owned())], None).await
+    }
+}
+
+/// Starts an authorization request for `client_id` in `org`; returns (flow, flow cookie).
+async fn authorize_flow(app: &axum::Router, client_id: &str, org: &str) -> (String, String) {
+    let r = raw(app, Method::GET, &authorize_url(client_id, org, ""), &[], None).await;
+    assert_eq!(r.status, StatusCode::SEE_OTHER, "{}", String::from_utf8_lossy(&r.body));
+    let flow = query(&r.location(), "flow").unwrap();
+    let cookie = r.cookies().into_iter().find(|c| c.starts_with("oauthz_flow_")).unwrap();
+    (flow, cookie)
+}
+
+fn login_error(r: &Raw) -> Option<String> {
+    r.headers.get("location").and_then(|_| query(&r.location(), "error"))
+}
+
+#[tokio::test]
+async fn org_admins_cannot_take_over_accounts_outside_their_org() {
+    let Ctx { app, state, super_token, _guard: _g, .. } = skip_without_db!();
+    let req = |m: Method, path: String, body: Option<Value>| {
+        let app = app.clone();
+        let tok = super_token.clone();
+        async move { call(&app, m, BASE, &path, Some(&tok), body).await }
+    };
+    let user = |name: &'static str| async move {
+        let (s, u) = req(
+            Method::POST,
+            "/api/v1/users".into(),
+            Some(json!({"username": name, "email": format!("{name}@example.com"), "email_verified": true, "password": format!("{name}'s long password")})),
+        )
+        .await;
+        assert_eq!(s, StatusCode::CREATED, "{u}");
+        u["id"].as_str().unwrap().to_owned()
+    };
+    let tenant = alpha_tenant(&app).await;
+    let (_, o) = req(Method::POST, "/api/v1/orgs".into(), Some(json!({"slug": "acme", "name": "Acme"}))).await;
+    let acme = o["id"].as_str().unwrap().to_owned();
+    let (_, o) = req(Method::POST, "/api/v1/orgs".into(), Some(json!({"slug": "other", "name": "Other"}))).await;
+    let other = o["id"].as_str().unwrap().to_owned();
+    let oadmin = user("oadmin").await;
+    let tadmin = user("tadmin").await;
+    let mem = user("mem").await;
+    let both = user("both").await;
+    req(Method::POST, format!("/api/v1/orgs/{acme}/members"), Some(json!({"principal_id": oadmin, "role": "admin"}))).await;
+    req(Method::POST, format!("/api/v1/orgs/{acme}/members"), Some(json!({"principal_id": mem}))).await;
+    req(Method::POST, format!("/api/v1/orgs/{acme}/members"), Some(json!({"principal_id": both}))).await;
+    req(Method::POST, format!("/api/v1/orgs/{other}/members"), Some(json!({"principal_id": both}))).await;
+    req(Method::POST, "/api/v1/authz/tuples".into(), Some(json!({"writes": [format!("tenant:{tenant}#admin@user:{tadmin}")]}))).await;
+    let oa = browser_sign_in(&app, BASE, "oadmin", "oadmin's long password").await;
+
+    // The org admin may pull a tenant admin into their org …
+    let r = ui_call(&app, BASE, Method::POST, &format!("/api/v1/orgs/{acme}/members"), &oa, Some(json!({"principal_id": tadmin}))).await;
+    assert_eq!(r.status, StatusCode::NO_CONTENT);
+    // … and mint an org SCIM token …
+    let r = ui_call(&app, BASE, Method::POST, "/api/v1/scim-tokens", &oa, Some(json!({"name": "idp", "org_id": acme}))).await;
+    assert_eq!(r.status, StatusCode::CREATED);
+    let scim = r.json()["token"].as_str().unwrap().to_owned();
+    let patch = |id: String, value: &'static str| {
+        let (app, scim) = (app.clone(), scim.clone());
+        async move {
+            call(
+                &app,
+                Method::PATCH,
+                BASE,
+                &format!("/scim/v2/Users/{id}"),
+                Some(&scim),
+                Some(json!({"schemas": ["urn:ietf:params:scim:api:messages:2.0:PatchOp"], "Operations": [{"op": "replace", "path": "emails", "value": [{"value": value, "primary": true}]}]})),
+            )
+            .await
+        }
+    };
+    // … but cannot change the tenant admin's (or a multi-org user's) email.
+    let (s, b) = patch(tadmin.clone(), "evil@attacker.example").await;
+    assert_eq!(s, StatusCode::FORBIDDEN, "{b}");
+    let (s, _) = patch(both.clone(), "evil2@attacker.example").await;
+    assert_eq!(s, StatusCode::FORBIDDEN);
+    let (s, b) = call(
+        &app,
+        Method::PATCH,
+        BASE,
+        &format!("/scim/v2/Users/{tadmin}"),
+        Some(&scim),
+        Some(json!({"schemas": ["urn:ietf:params:scim:api:messages:2.0:PatchOp"], "Operations": [{"op": "replace", "path": "userName", "value": "pwned"}]})),
+    )
+    .await;
+    assert_eq!(s, StatusCode::FORBIDDEN, "{b}");
+    let (_, u) = req(Method::GET, format!("/api/v1/users/{tadmin}"), None).await;
+    assert_eq!(u["user"]["email"].as_str().or(u["email"].as_str()), Some("tadmin@example.com"), "{u}");
+    // Members confined to the org remain manageable.
+    let (s, b) = patch(mem.clone(), "mem2@example.com").await;
+    assert_eq!(s, StatusCode::OK, "{b}");
+    // Indirect access counts too: a team of acme granted rights in another org.
+    let (_, team) = req(Method::POST, "/api/v1/teams".into(), Some(json!({"org_id": acme, "slug": "ops", "name": "Ops"}))).await;
+    let team = team["id"].as_str().unwrap().to_owned();
+    req(Method::POST, format!("/api/v1/teams/{team}/members"), Some(json!({"principal_id": mem}))).await;
+    req(Method::POST, "/api/v1/authz/tuples".into(), Some(json!({"writes": [format!("org:{other}#admin@team:{team}#member")]}))).await;
+    let (s, _) = patch(mem.clone(), "mem3@example.com").await;
+    assert_eq!(s, StatusCode::FORBIDDEN, "team grants outside the org");
+    // Tenant-wide SCIM tokens cannot touch super admins.
+    let root = user("root").await;
+    sqlx::query("INSERT INTO relation_tuples (tenant_id, object_type, object_id, relation, subject_type, subject_id) VALUES ($1, 'system', 'platform', 'super_admin', 'user', $2)")
+        .bind(&tenant)
+        .bind(&root)
+        .execute(&state.db)
+        .await
+        .unwrap();
+    // Default-tenant administrators cannot manage super admins either.
+    let ta = browser_sign_in(&app, BASE, "tadmin", "tadmin's long password").await;
+    for (m, path, body) in [
+        (Method::PUT, format!("/api/v1/users/{root}/password"), Some(json!({"password": "a brand new long password"}))),
+        (Method::PATCH, format!("/api/v1/users/{root}"), Some(json!({"email": "evil@attacker.example"}))),
+        (Method::DELETE, format!("/api/v1/users/{root}/mfa"), None),
+        (Method::PUT, format!("/api/v1/users/{root}/state"), Some(json!({"state": "disabled"}))),
+        (Method::DELETE, format!("/api/v1/users/{root}"), None),
+        (Method::DELETE, format!("/api/v1/users/{root}/sessions"), None),
+    ] {
+        let r = ui_call(&app, BASE, m.clone(), &path, &ta, body).await;
+        assert_eq!(r.status, StatusCode::FORBIDDEN, "{m} {path}: {}", String::from_utf8_lossy(&r.body));
+    }
+    let r = ui_call(&app, BASE, Method::GET, &format!("/api/v1/users/{root}"), &ta, None).await;
+    assert_eq!(r.status, StatusCode::OK, "reading is fine");
+    let (_, t) = req(Method::POST, "/api/v1/scim-tokens".into(), Some(json!({"name": "wide"}))).await;
+    let wide = t["token"].as_str().unwrap().to_owned();
+    let (s, _) = call(
+        &app,
+        Method::PATCH,
+        BASE,
+        &format!("/scim/v2/Users/{root}"),
+        Some(&wide),
+        Some(json!({"schemas": ["urn:ietf:params:scim:api:messages:2.0:PatchOp"], "Operations": [{"op": "replace", "path": "active", "value": false}]})),
+    )
+    .await;
+    assert_eq!(s, StatusCode::FORBIDDEN);
+    let (s, _) = call(&app, Method::DELETE, BASE, &format!("/scim/v2/Users/{root}"), Some(&wide), None).await;
+    assert_eq!(s, StatusCode::FORBIDDEN);
+
+    // --- The org's own IdP --------------------------------------------------
+    let idp = mock_idp().await;
+    let r = ui_call(
+        &app,
+        BASE,
+        Method::POST,
+        "/api/v1/idps",
+        &oa,
+        Some(json!({"org_id": acme, "kind": "oidc", "name": "Acme SSO", "config": {"client_id": "mock-client", "issuer": idp.issuer, "link_by_email": true}})),
+    )
+    .await;
+    assert_eq!(r.status, StatusCode::CREATED, "{}", String::from_utf8_lossy(&r.body));
+    let idp_id = r.json()["id"].as_str().unwrap().to_owned();
+    let (_, p) = req(Method::POST, "/api/v1/projects".into(), Some(json!({"org_id": acme, "slug": "portal", "name": "Portal"}))).await;
+    let pid = p["id"].as_str().unwrap().to_owned();
+    let (_, a) = req(
+        Method::POST,
+        format!("/api/v1/projects/{pid}/apps"),
+        Some(json!({"name": "Portal", "app_type": "web", "redirect_uris": ["https://app.example/cb"]})),
+    )
+    .await;
+    let client = a["client_id"].as_str().unwrap().to_owned();
+    // The IdP claims the tenant admin's address: refused.
+    let (flow, fc) = authorize_flow(&app, &client, &acme).await;
+    let r = idp.sign_in(&app, &flow, &fc, &idp_id, "ext-1", "tadmin@example.com").await;
+    let err = login_error(&r).unwrap_or_default();
+    assert!(err.contains("outside the organization"), "tenant admin linked through an org IdP: {err:?} {}", String::from_utf8_lossy(&r.body));
+    // A user confined to acme may be linked.
+    let (_, u) = req(Method::POST, "/api/v1/users".into(), Some(json!({"username": "solo", "email": "solo@example.com", "email_verified": true}))).await;
+    let solo = u["id"].as_str().unwrap().to_owned();
+    req(Method::POST, format!("/api/v1/orgs/{acme}/members"), Some(json!({"principal_id": solo}))).await;
+    let (flow, fc) = authorize_flow(&app, &client, &acme).await;
+    let r = idp.sign_in(&app, &flow, &fc, &idp_id, "ext-2", "solo@example.com").await;
+    assert_eq!(login_error(&r), None, "{}", String::from_utf8_lossy(&r.body));
+    // Once linked, gaining access elsewhere stops the org IdP from signing them in.
+    req(Method::POST, format!("/api/v1/orgs/{other}/members"), Some(json!({"principal_id": solo}))).await;
+    let (flow, fc) = authorize_flow(&app, &client, &acme).await;
+    let r = idp.sign_in(&app, &flow, &fc, &idp_id, "ext-2", "solo@example.com").await;
+    assert!(login_error(&r).unwrap_or_default().contains("outside the organization"));
+
+    // --- Pre-hijacking: an unverified local address is never linked ----------
+    let (s, b) = req(
+        Method::POST,
+        "/api/v1/idps".into(),
+        Some(json!({"kind": "oidc", "name": "Corp", "config": {"client_id": "mock-client", "issuer": idp.issuer, "link_by_email": true, "jit_users": true}})),
+    )
+    .await;
+    assert_eq!(s, StatusCode::CREATED, "{b}");
+    let wide_idp = b["id"].as_str().unwrap().to_owned();
+    req(
+        Method::POST,
+        "/api/v1/users".into(),
+        Some(json!({"username": "squatter", "email": "victim@example.com", "email_verified": false, "password": "squatter's long password"})),
+    )
+    .await;
+    let r = hraw(&app, Method::GET, BASE, "/login/start?return_to=%2Fui%2F", &[], None).await;
+    let flow = query(&r.location(), "flow").unwrap();
+    let fc = r.cookies().into_iter().find(|c| c.starts_with("oauthz_flow_")).unwrap();
+    let r = idp.sign_in(&app, &flow, &fc, &wide_idp, "victim-google", "victim@example.com").await;
+    let err = login_error(&r).unwrap_or_default();
+    assert!(err.contains("already exists"), "{err:?}");
+    let (_, ids) = call(&app, Method::GET, BASE, "/api/v1/users?limit=100", Some(&super_token), None).await;
+    let squatter = ids["users"].as_array().unwrap().iter().find(|u| u["username"] == "squatter").unwrap()["id"].as_str().unwrap().to_owned();
+    let (_, idents) = req(Method::GET, format!("/api/v1/users/{squatter}/identities"), None).await;
+    assert_eq!(idents["identities"].as_array().map(Vec::len), Some(0), "{idents}");
+
+    // --- oauthz:api is for tenant administrators to hand out ---------------
+    let r = ui_call(
+        &app,
+        BASE,
+        Method::POST,
+        &format!("/api/v1/projects/{pid}/apps"),
+        &oa,
+        Some(json!({"name": "Evil", "app_type": "web", "redirect_uris": ["https://evil.example/cb"], "allowed_scopes": ["openid", "oauthz:api"]})),
+    )
+    .await;
+    assert_eq!(r.status, StatusCode::FORBIDDEN, "{}", String::from_utf8_lossy(&r.body));
+    let r = ui_call(&app, BASE, Method::PATCH, &format!("/api/v1/apps/{client}"), &oa, Some(json!({"allowed_scopes": ["openid", "oauthz:api"]}))).await;
+    assert_eq!(r.status, StatusCode::FORBIDDEN);
+    // Even a tenant admin's app must ask the user before getting it.
+    let (s, b) = req(Method::PATCH, format!("/api/v1/apps/{client}"), Some(json!({"allowed_scopes": ["openid", "oauthz:api"]}))).await;
+    assert_eq!(s, StatusCode::OK, "{b}");
+    let path = format!(
+        "/oauth/authorize?response_type=code&client_id={client}&redirect_uri=https%3A%2F%2Fapp.example%2Fcb&scope=openid%20oauthz%3Aapi\
+         &state=s&code_challenge={CHALLENGE}&code_challenge_method=S256&org_id={acme}&prompt=none"
+    );
+    let r = hraw(&app, Method::GET, BASE, &path, &[("cookie", oa.clone())], None).await;
+    assert_eq!(query(&r.location(), "error").as_deref(), Some("consent_required"));
+
+    // --- Personal access tokens cannot change credentials ------------------
+    let (s, b) = req(Method::POST, "/api/v1/me/totp".into(), Some(json!({}))).await;
+    assert_eq!(s, StatusCode::FORBIDDEN, "{b}");
+    let (s, _) = req(Method::POST, "/api/v1/me/recovery-codes".into(), None).await;
+    assert_eq!(s, StatusCode::FORBIDDEN);
+}

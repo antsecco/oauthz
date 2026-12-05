@@ -4,6 +4,7 @@ use axum::extract::{Path, Query, State};
 use axum::http::StatusCode;
 use axum::routing::{delete, get, post, put};
 use axum::{Json, Router};
+use oauthz_authz::ObjectRef;
 use oauthz_domain::{Principal, User, UserState};
 use oauthz_store::credentials;
 use oauthz_store::users::{self, NewUser, UserPatch};
@@ -45,9 +46,30 @@ pub(crate) async fn hash_password(password: String) -> Result<String, ApiError> 
     tokio::task::spawn_blocking(move || oauthz_authn::password::hash(&password)).await.map_err(|e| ApiError::internal(e.to_string()))
 }
 
-async fn admin(s: &AppState, auth: &Auth, id: UserId) -> Result<User, ApiError> {
+/// Read access to another user's account details.
+async fn admin_read(s: &AppState, auth: &Auth, id: UserId) -> Result<User, ApiError> {
     auth.require_tenant(s, "can_manage").await?;
     Ok(users::get(&s.db, auth.tenancy.tenant_id, id).await?)
+}
+
+/// Changes to another user's account. Super admins and platform
+/// impersonators (default tenant) can only be changed by super admins:
+/// otherwise a default-tenant administrator could reset a super admin's
+/// password or MFA and take over the platform.
+async fn admin(s: &AppState, auth: &Auth, id: UserId) -> Result<User, ApiError> {
+    let u = admin_read(s, auth, id).await?;
+    protect_platform_principal(s, auth, id).await?;
+    Ok(u)
+}
+
+async fn protect_platform_principal(s: &AppState, auth: &Auth, id: UserId) -> Result<(), ApiError> {
+    if auth.principal_zid() != id.untyped()
+        && crate::confine::is_platform_principal(s, auth.tenancy.tenant_id, &ObjectRef::from_zid(id)).await?
+        && auth.require_super_admin(s).await.is_err()
+    {
+        return Err(ApiError::forbidden("only super admins can change the accounts of platform administrators"));
+    }
+    Ok(())
 }
 
 async fn create(State(s): State<AppState>, auth: Auth, Json(req): Json<CreateUser>) -> Result<(StatusCode, Json<User>), ApiError> {
@@ -156,7 +178,7 @@ async fn unlock(State(s): State<AppState>, auth: Auth, Path(id): Path<UserId>) -
 }
 
 async fn sessions(State(s): State<AppState>, auth: Auth, Path(id): Path<UserId>) -> Result<Json<Value>, ApiError> {
-    admin(&s, &auth, id).await?;
+    admin_read(&s, &auth, id).await?;
     Ok(Json(json!({"sessions": oauthz_store::oauth::user_sessions(&s.db, auth.tenancy.tenant_id, id).await?})))
 }
 
@@ -186,7 +208,7 @@ async fn end_session(State(s): State<AppState>, auth: Auth, Path((id, sid)): Pat
 }
 
 async fn list_credentials(State(s): State<AppState>, auth: Auth, Path(id): Path<UserId>) -> Result<Json<Value>, ApiError> {
-    admin(&s, &auth, id).await?;
+    admin_read(&s, &auth, id).await?;
     let has_password = users::password_hash(&s.db, id).await?.is_some();
     Ok(Json(json!({
         "password": has_password,
@@ -215,12 +237,12 @@ async fn reset_mfa(State(s): State<AppState>, auth: Auth, Path(id): Path<UserId>
 }
 
 async fn memberships(State(s): State<AppState>, auth: Auth, Path(id): Path<UserId>) -> Result<Json<Value>, ApiError> {
-    admin(&s, &auth, id).await?;
+    admin_read(&s, &auth, id).await?;
     Ok(Json(json!({"memberships": oauthz_store::members::of_principal(&s.db, auth.tenancy.tenant_id, &id.to_string()).await?})))
 }
 
 async fn identities(State(s): State<AppState>, auth: Auth, Path(id): Path<UserId>) -> Result<Json<Value>, ApiError> {
-    admin(&s, &auth, id).await?;
+    admin_read(&s, &auth, id).await?;
     let rows: Vec<(String, String, String, time::OffsetDateTime)> = sqlx::query_as(
         "SELECT ui.idp_id, i.name, ui.external_sub, ui.created_at FROM user_identities ui
            JOIN identity_providers i ON i.id = ui.idp_id WHERE ui.user_id = $1 AND ui.tenant_id = $2",
@@ -246,6 +268,7 @@ async fn tokens(State(s): State<AppState>, auth: Auth, Path(id): Path<UserId>) -
 async fn revoke_token(State(s): State<AppState>, auth: Auth, Path((id, tid)): Path<(UserId, oauthz_zid::PatId)>) -> Result<StatusCode, ApiError> {
     if auth.principal_zid() != id.untyped() {
         auth.require_tenant(&s, "can_manage").await?;
+        protect_platform_principal(&s, &auth, id).await?;
     }
     let mut tx = auth.begin(&s).await?;
     oauthz_store::principals::revoke_pat(&mut tx, Principal::User(id), tid).await?;
