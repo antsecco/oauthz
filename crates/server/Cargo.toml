@@ -10,10 +10,15 @@ name = "oauthz"
 path = "src/main.rs"
 
 [dependencies]
+oauthz-logic = { workspace = true }
 oauthz-zid = { workspace = true }
 oauthz-authz = { workspace = true }
 oauthz-domain = { workspace = true }
 oauthz-store = { workspace = true }
+oauthz-oidc = { workspace = true }
+oauthz-authn = { workspace = true }
+base64 = { workspace = true }
+sha2 = { workspace = true }
 reqwest = { workspace = true }
 hickory-resolver = "0.25"
 uuid = { workspace = true, features = ["v4"] }
@@ -32,6 +37,7 @@ url = "2"
 tower-http = { version = "0.6", features = ["trace", "cors"] }
 anyhow = "1"
 rand = "0.9"
+serde_urlencoded = "0.7"
 
 [dev-dependencies]
 tower = { version = "0.5", features = ["util"] }

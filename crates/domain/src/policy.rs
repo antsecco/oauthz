@@ -119,20 +119,8 @@ impl Unmet {
     }
 }
 
-fn intersect<T: Clone>(
-    a: &Option<Vec<T>>,
-    b: &Option<Vec<T>>,
-    eq: impl Fn(&T, &T) -> bool,
-) -> Option<Vec<T>> {
-    match (a, b) {
-        (None, x) | (x, None) => x.clone(),
-        (Some(a), Some(b)) => Some(
-            a.iter()
-                .filter(|x| b.iter().any(|y| eq(x, y)))
-                .cloned()
-                .collect(),
-        ),
-    }
+fn intersect<T: Clone>(a: &Option<Vec<T>>, b: &Option<Vec<T>>, eq: impl Fn(&T, &T) -> bool) -> Option<Vec<T>> {
+    oauthz_logic::allow_list::tighten(a.as_deref(), b.as_deref(), eq)
 }
 
 /// CIDR blocks either nest or are disjoint, so the intersection of two
@@ -168,10 +156,7 @@ impl MembershipPolicy {
         MembershipPolicy {
             sso_required: self.sso_required || child.sso_required,
             sso_idps: intersect(&self.sso_idps, &child.sso_idps, |a, b| a == b),
-            max_auth_age_secs: match (self.max_auth_age_secs, child.max_auth_age_secs) {
-                (Some(a), Some(b)) => Some(a.min(b)),
-                (a, b) => a.or(b),
-            },
+            max_auth_age_secs: oauthz_logic::allow_list::min_bound(self.max_auth_age_secs, child.max_auth_age_secs),
             mfa_required: self.mfa_required || child.mfa_required,
             allowed_methods: intersect(&self.allowed_methods, &child.allowed_methods, |a, b| {
                 a == b

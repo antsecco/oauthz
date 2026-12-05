@@ -771,3 +771,291 @@ async fn mutations_without_audit_events_are_refused() {
         "Default"
     );
 }
+
+// ---------------------------------------------------------------------------
+// OAuth 2.1 / OIDC end to end
+// ---------------------------------------------------------------------------
+
+struct Raw {
+    status: StatusCode,
+    headers: axum::http::HeaderMap,
+    body: Vec<u8>,
+}
+
+impl Raw {
+    fn json(&self) -> Value {
+        serde_json::from_slice(&self.body).unwrap_or(Value::Null)
+    }
+    fn location(&self) -> url::Url {
+        let l = self.headers.get("location").expect("location header").to_str().unwrap();
+        url::Url::parse(l).unwrap_or_else(|_| url::Url::parse(&format!("https://{BASE}{l}")).unwrap())
+    }
+    /// `name=value` pairs from Set-Cookie headers.
+    fn cookies(&self) -> Vec<String> {
+        self.headers
+            .get_all("set-cookie")
+            .iter()
+            .map(|v| v.to_str().unwrap().split(';').next().unwrap().to_owned())
+            .collect()
+    }
+}
+
+async fn raw(app: &axum::Router, method: Method, path: &str, headers: &[(&str, String)], body: Option<String>) -> Raw {
+    let mut req = Request::builder().method(method).uri(path).header("host", BASE).header("x-forwarded-for", "203.0.113.7");
+    for (k, v) in headers {
+        req = req.header(*k, v);
+    }
+    let res = app.clone().oneshot(req.body(body.map(Body::from).unwrap_or_else(Body::empty)).unwrap()).await.unwrap();
+    let status = res.status();
+    let headers = res.headers().clone();
+    let body = res.into_body().collect().await.unwrap().to_bytes().to_vec();
+    Raw { status, headers, body }
+}
+
+fn query(u: &url::Url, k: &str) -> Option<String> {
+    u.query_pairs().find(|(a, _)| a == k).map(|(_, v)| v.into_owned())
+}
+
+fn basic(id: &str, secret: &str) -> (&'static str, String) {
+    use base64::Engine as _;
+    ("authorization", format!("Basic {}", base64::engine::general_purpose::STANDARD.encode(format!("{id}:{secret}"))))
+}
+
+const FORM: &str = "application/x-www-form-urlencoded";
+
+fn enc(pairs: &[(&str, &str)]) -> String {
+    url::form_urlencoded::Serializer::new(String::new()).extend_pairs(pairs).finish()
+}
+
+async fn token_req(app: &axum::Router, auth: (&'static str, String), pairs: &[(&str, &str)]) -> Raw {
+    raw(app, Method::POST, "/oauth/token", &[("content-type", FORM.into()), auth], Some(enc(pairs))).await
+}
+
+const VERIFIER: &str = "dBjftJeZ4CVP-mB92K27uhbUJU1p1r_wW1gFWFOEjXk";
+const CHALLENGE: &str = "E9Melhoa2OwvFrEMTJguCHaoeK1t8URWbuGJSstw-cM";
+
+fn authorize_url(client_id: &str, org: &str, extra: &str) -> String {
+    format!(
+        "/oauth/authorize?response_type=code&client_id={client_id}&redirect_uri=https%3A%2F%2Fapp.example%2Fcb\
+         &scope=openid%20profile%20email%20offline_access&state=xyz&nonce=n-0S6&code_challenge={CHALLENGE}\
+         &code_challenge_method=S256&org_id={org}{extra}"
+    )
+}
+
+/// Runs authorize → login (if no session cookie) and returns
+/// (code, session cookie).
+async fn sign_in(app: &axum::Router, client_id: &str, org: &str, user: &str, password: &str) -> (Raw, Option<String>) {
+    let r = raw(app, Method::GET, &authorize_url(client_id, org, ""), &[], None).await;
+    assert_eq!(r.status, StatusCode::SEE_OTHER, "{}", String::from_utf8_lossy(&r.body));
+    let loc = r.location();
+    assert_eq!(loc.path(), "/login");
+    let flow = query(&loc, "flow").unwrap();
+    let flow_cookie = r.cookies().into_iter().find(|c| c.starts_with("oauthz_flow_")).unwrap();
+    let res = raw(
+        app,
+        Method::POST,
+        &format!("/login/flows/{flow}/password"),
+        &[("content-type", "application/json".into()), ("cookie", flow_cookie)],
+        Some(json!({"username": user, "password": password}).to_string()),
+    )
+    .await;
+    let session = res.cookies().into_iter().find(|c| c.starts_with("oauthz_session=") && c.len() > "oauthz_session=".len());
+    (res, session)
+}
+
+fn code_from(res: &Raw) -> String {
+    let to = url::Url::parse(res.json()["redirect_to"].as_str().expect("redirect_to")).unwrap();
+    assert_eq!(query(&to, "state").as_deref(), Some("xyz"));
+    assert_eq!(query(&to, "iss").as_deref(), Some(format!("https://{BASE}").as_str()));
+    query(&to, "code").expect("code in redirect")
+}
+
+#[tokio::test]
+async fn oauth_authorization_code_flow_end_to_end() {
+    let Ctx { app, state, super_token, _guard: _g, .. } = skip_without_db!();
+    let su = Some(super_token.as_str());
+    let post = |path: &'static str, body: Value| {
+        let app = app.clone();
+        let tok = super_token.clone();
+        async move { call(&app, Method::POST, BASE, path, Some(&tok), Some(body)).await }
+    };
+
+    // Setup: org, project, confidential web app, service app, users.
+    let (s, org) = post("/api/v1/orgs", json!({"slug": "acme", "name": "Acme"})).await;
+    assert_eq!(s, StatusCode::CREATED, "{org}");
+    let org_id = org["id"].as_str().unwrap().to_owned();
+    let (s, proj) = post("/api/v1/projects", json!({"org_id": org_id, "slug": "web", "name": "Web"})).await;
+    assert_eq!(s, StatusCode::CREATED, "{proj}");
+    let pid = proj["id"].as_str().unwrap().to_owned();
+    let (s, web) = call(&app, Method::POST, BASE, &format!("/api/v1/projects/{pid}/apps"), su, Some(json!({
+        "name": "Web", "app_type": "web",
+        "redirect_uris": ["https://app.example/cb"], "post_logout_redirect_uris": ["https://app.example/bye"],
+    }))).await;
+    assert_eq!(s, StatusCode::CREATED, "{web}");
+    let client_id = web["client_id"].as_str().unwrap().to_owned();
+    let secret = web["client_secret"].as_str().unwrap().to_owned();
+    assert!(secret.starts_with("oaz_cs_"));
+    // Registration rules: http redirect URIs (non-loopback) are refused.
+    let (s, _) = call(&app, Method::POST, BASE, &format!("/api/v1/projects/{pid}/apps"), su, Some(json!({
+        "name": "Bad", "app_type": "spa", "redirect_uris": ["http://evil.example/cb"],
+    }))).await;
+    assert_eq!(s, StatusCode::BAD_REQUEST);
+
+    let (s, alice) = post("/api/v1/users", json!({"username": "alice", "email": "alice@acme.test", "email_verified": true, "given_name": "Alice", "password": "correct horse battery"})).await;
+    assert_eq!(s, StatusCode::CREATED, "{alice}");
+    let alice_id = alice["id"].as_str().unwrap().to_owned();
+    let (s, _) = post("/api/v1/users", json!({"username": "bob", "password": "bob's long password"})).await;
+    assert_eq!(s, StatusCode::CREATED);
+    let (s, _) = post("/api/v1/users", json!({"username": "weak", "password": "short"})).await;
+    assert_eq!(s, StatusCode::BAD_REQUEST, "password policy");
+    let (s, b) = call(&app, Method::POST, BASE, &format!("/api/v1/orgs/{org_id}/members"), su, Some(json!({"principal_id": alice_id}))).await;
+    assert_eq!(s, StatusCode::NO_CONTENT, "{b}");
+
+    // Untrusted redirect URI: error page, never a redirect.
+    let r = raw(&app, Method::GET, &authorize_url(&client_id, &org_id, "").replace("app.example%2Fcb", "evil.example%2Fcb"), &[], None).await;
+    assert_eq!(r.status, StatusCode::BAD_REQUEST);
+    assert!(r.headers.get("location").is_none());
+    // Missing PKCE: error redirect to the (valid) client.
+    let r = raw(&app, Method::GET, &authorize_url(&client_id, &org_id, "").replace("&code_challenge_method=S256", ""), &[], None).await;
+    assert_eq!(query(&r.location(), "error").as_deref(), Some("invalid_request"));
+    // prompt=none without a session.
+    let r = raw(&app, Method::GET, &authorize_url(&client_id, &org_id, "&prompt=none"), &[], None).await;
+    assert_eq!(query(&r.location(), "error").as_deref(), Some("login_required"));
+
+    // A flow cannot be driven from another browser (no binding cookie).
+    let r = raw(&app, Method::GET, &authorize_url(&client_id, &org_id, ""), &[], None).await;
+    let flow = query(&r.location(), "flow").unwrap();
+    let stolen = raw(&app, Method::POST, &format!("/login/flows/{flow}/password"), &[("content-type", "application/json".into())],
+        Some(json!({"username": "alice", "password": "correct horse battery"}).to_string())).await;
+    assert_eq!(stolen.status, StatusCode::FORBIDDEN);
+
+    // Wrong password, then bob (valid credentials, not a member).
+    let (res, _) = sign_in(&app, &client_id, &org_id, "alice", "wrong password").await;
+    assert_eq!(res.status, StatusCode::UNAUTHORIZED);
+    let (res, _) = sign_in(&app, &client_id, &org_id, "bob", "bob's long password").await;
+    let to = url::Url::parse(res.json()["redirect_to"].as_str().unwrap()).unwrap();
+    assert_eq!(query(&to, "error").as_deref(), Some("access_denied"));
+
+    // Alice signs in.
+    let (res, session) = sign_in(&app, &client_id, &org_id, "alice", "correct horse battery").await;
+    assert_eq!(res.status, StatusCode::OK, "{}", String::from_utf8_lossy(&res.body));
+    let session = session.expect("session cookie");
+    let code = code_from(&res);
+
+    // Wrong verifier and wrong secret are refused (the code stays usable).
+    let bad = token_req(&app, basic(&client_id, &secret), &[("grant_type", "authorization_code"), ("code", &code),
+        ("redirect_uri", "https://app.example/cb"), ("code_verifier", &VERIFIER.replace('d', "e"))]).await;
+    assert_eq!(bad.json()["error"], "invalid_grant");
+    let bad = token_req(&app, basic(&client_id, "oaz_cs_AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"), &[("grant_type", "authorization_code"),
+        ("code", &code), ("redirect_uri", "https://app.example/cb"), ("code_verifier", VERIFIER)]).await;
+    assert_eq!(bad.status, StatusCode::UNAUTHORIZED);
+    assert_eq!(bad.json()["error"], "invalid_client");
+
+    let t1 = token_req(&app, basic(&client_id, &secret), &[("grant_type", "authorization_code"), ("code", &code),
+        ("redirect_uri", "https://app.example/cb"), ("code_verifier", VERIFIER)]).await;
+    assert_eq!(t1.status, StatusCode::OK, "{}", String::from_utf8_lossy(&t1.body));
+    assert_eq!(t1.headers["cache-control"], "no-store");
+    let t1 = t1.json();
+    let (access1, rt1) = (t1["access_token"].as_str().unwrap().to_owned(), t1["refresh_token"].as_str().unwrap().to_owned());
+
+    // ID token verifies against the published JWKS and carries the request's context.
+    let jwks = raw(&app, Method::GET, "/oauth/jwks", &[], None).await.json();
+    let keys = jwks["keys"].as_array().unwrap().clone();
+    assert!(!keys.is_empty() && keys.iter().all(|k| k.get("d").is_none()), "no private parts");
+    let now = time::OffsetDateTime::now_utc().unix_timestamp();
+    let idt = oauthz_oidc::jwt::verify(t1["id_token"].as_str().unwrap(), &keys,
+        &oauthz_oidc::jwt::Validation { issuer: &format!("https://{BASE}"), typ: None, now, leeway: 0 }).unwrap();
+    assert_eq!(idt["sub"], alice_id);
+    assert_eq!(idt["aud"], client_id);
+    assert_eq!(idt["nonce"], "n-0S6");
+    assert_eq!(idt["org_id"], org_id);
+    assert_eq!(idt["email"], "alice@acme.test");
+    assert_eq!(idt["amr"], json!(["pwd"]));
+    assert_eq!(idt["at_hash"], oauthz_oidc::jwt::half_hash(oauthz_oidc::Alg::RS256, &access1));
+
+    // UserInfo.
+    let ui = raw(&app, Method::GET, "/oauth/userinfo", &[("authorization", format!("Bearer {access1}"))], None).await;
+    assert_eq!(ui.status, StatusCode::OK);
+    assert_eq!(ui.json()["given_name"], "Alice");
+
+    // Code replay is refused and revokes what the code produced.
+    let replay = token_req(&app, basic(&client_id, &secret), &[("grant_type", "authorization_code"), ("code", &code),
+        ("redirect_uri", "https://app.example/cb"), ("code_verifier", VERIFIER)]).await;
+    assert_eq!(replay.json()["error"], "invalid_grant");
+    let ui = raw(&app, Method::GET, "/oauth/userinfo", &[("authorization", format!("Bearer {access1}"))], None).await;
+    assert_eq!(ui.status, StatusCode::UNAUTHORIZED, "access token from replayed code revoked");
+    let r = token_req(&app, basic(&client_id, &secret), &[("grant_type", "refresh_token"), ("refresh_token", &rt1)]).await;
+    assert_eq!(r.json()["error"], "invalid_grant", "refresh family from replayed code revoked");
+
+    // SSO: the session cookie skips the login page.
+    let r = raw(&app, Method::GET, &authorize_url(&client_id, &org_id, ""), &[("cookie", session.clone())], None).await;
+    let to = r.location();
+    assert_eq!(to.host_str(), Some("app.example"), "redirected straight back");
+    let code2 = query(&to, "code").unwrap();
+    let t2 = token_req(&app, basic(&client_id, &secret), &[("grant_type", "authorization_code"), ("code", &code2),
+        ("redirect_uri", "https://app.example/cb"), ("code_verifier", VERIFIER)]).await.json();
+    let rt2 = t2["refresh_token"].as_str().unwrap().to_owned();
+
+    // Rotation, then reuse detection revokes the whole family.
+    let t3 = token_req(&app, basic(&client_id, &secret), &[("grant_type", "refresh_token"), ("refresh_token", &rt2)]).await;
+    assert_eq!(t3.status, StatusCode::OK, "{}", String::from_utf8_lossy(&t3.body));
+    let rt3 = t3.json()["refresh_token"].as_str().unwrap().to_owned();
+    assert_ne!(rt2, rt3);
+    let wider = token_req(&app, basic(&client_id, &secret), &[("grant_type", "refresh_token"), ("refresh_token", &rt3), ("scope", "openid admin")]).await;
+    assert_eq!(wider.json()["error"], "invalid_scope");
+    let reuse = token_req(&app, basic(&client_id, &secret), &[("grant_type", "refresh_token"), ("refresh_token", &rt2)]).await;
+    assert_eq!(reuse.json()["error"], "invalid_grant");
+    let after = token_req(&app, basic(&client_id, &secret), &[("grant_type", "refresh_token"), ("refresh_token", &rt3)]).await;
+    assert_eq!(after.json()["error"], "invalid_grant", "successor revoked with the family");
+
+    // Introspection and revocation of an access token.
+    let access2 = t2["access_token"].as_str().unwrap();
+    let intro = |tok: String| {
+        let app = app.clone();
+        let (cid, sec) = (client_id.clone(), secret.clone());
+        async move {
+            raw(&app, Method::POST, "/oauth/introspect", &[("content-type", FORM.into()), basic(&cid, &sec)], Some(enc(&[("token", &tok)]))).await.json()
+        }
+    };
+    assert_eq!(intro(access2.to_owned()).await["active"], true);
+    let rv = raw(&app, Method::POST, "/oauth/revoke", &[("content-type", FORM.into()), basic(&client_id, &secret)], Some(enc(&[("token", access2)]))).await;
+    assert_eq!(rv.status, StatusCode::OK);
+    assert_eq!(intro(access2.to_owned()).await["active"], false);
+    assert_eq!(intro("garbage".into()).await["active"], false);
+
+    // Logout ends the session: refresh tokens die and SSO stops working.
+    let code4 = query(&raw(&app, Method::GET, &authorize_url(&client_id, &org_id, ""), &[("cookie", session.clone())], None).await.location(), "code").unwrap();
+    let t4 = token_req(&app, basic(&client_id, &secret), &[("grant_type", "authorization_code"), ("code", &code4),
+        ("redirect_uri", "https://app.example/cb"), ("code_verifier", VERIFIER)]).await.json();
+    let lo = raw(&app, Method::GET, &format!("/oauth/logout?client_id={client_id}&post_logout_redirect_uri=https%3A%2F%2Fapp.example%2Fbye&state=s1"),
+        &[("cookie", session.clone())], None).await;
+    assert_eq!(lo.location().as_str(), "https://app.example/bye?state=s1");
+    let r = token_req(&app, basic(&client_id, &secret), &[("grant_type", "refresh_token"), ("refresh_token", t4["refresh_token"].as_str().unwrap())]).await;
+    assert_eq!(r.json()["error"], "invalid_grant");
+    let ui = raw(&app, Method::GET, "/oauth/userinfo", &[("authorization", format!("Bearer {}", t4["access_token"].as_str().unwrap()))], None).await;
+    assert_eq!(ui.status, StatusCode::UNAUTHORIZED, "session-bound access token dies with the session");
+    let r = raw(&app, Method::GET, &authorize_url(&client_id, &org_id, "&prompt=none"), &[("cookie", session)], None).await;
+    assert_eq!(query(&r.location(), "error").as_deref(), Some("login_required"));
+    let bad_logout = raw(&app, Method::GET, &format!("/oauth/logout?client_id={client_id}&post_logout_redirect_uri=https%3A%2F%2Fevil.example"), &[], None).await;
+    assert_eq!(bad_logout.status, StatusCode::BAD_REQUEST);
+
+    // Client credentials for a service app.
+    let (_, svc) = call(&app, Method::POST, BASE, &format!("/api/v1/projects/{pid}/apps"), su, Some(json!({
+        "name": "Svc", "app_type": "service", "allowed_scopes": ["reports:read"],
+    }))).await;
+    let cc = raw(&app, Method::POST, "/oauth/token", &[("content-type", FORM.into())], Some(enc(&[
+        ("grant_type", "client_credentials"), ("client_id", svc["client_id"].as_str().unwrap()),
+        ("client_secret", svc["client_secret"].as_str().unwrap()), ("scope", "reports:read openid admin"),
+    ]))).await.json();
+    assert_eq!(cc["scope"], "reports:read");
+    assert!(cc.get("refresh_token").is_none() && cc.get("id_token").is_none());
+
+    // Everything above is audited.
+    let (_, audit) = call(&app, Method::GET, BASE, "/api/v1/audit?limit=500", su, None).await;
+    let types: Vec<&str> = audit["events"].as_array().unwrap().iter().filter_map(|e| e["event_type"].as_str()).collect();
+    for t in ["session.login_succeeded", "session.login_failed", "token.issued", "token.code_replay_detected",
+              "token.refresh_reuse_detected", "token.revoked", "session.logged_out", "key.created", "app.created", "member.added"] {
+        assert!(types.contains(&t), "missing audit event {t}: {types:?}");
+    }
+    drop(state);
+}

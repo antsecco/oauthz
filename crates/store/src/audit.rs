@@ -77,6 +77,14 @@ event_types! {
     TargetDeleted          => "action.target_deleted",     "An action target was deleted";
     ExecutionSet           => "action.execution_set",      "An action execution was set or removed";
     ScimProvisioned        => "scim.provisioned",          "A SCIM client created or changed a resource";
+    AppCreated             => "app.created",               "An OAuth client application was created";
+    AppSecretRotated       => "app.secret_rotated",        "An application's client secret was rotated";
+    KeyCreated             => "key.created",               "A token signing key was generated";
+    KeyRotated             => "key.rotated",               "Token signing keys were rotated";
+    TokenIssued            => "token.issued",              "Tokens were issued by the token endpoint";
+    TokenRevoked           => "token.revoked",             "A token was revoked";
+    RefreshReuseDetected   => "token.refresh_reuse_detected", "A used refresh token was replayed; its family was revoked";
+    CodeReplayDetected     => "token.code_replay_detected", "An authorization code was replayed; tokens issued from it were revoked";
 }
 
 impl std::fmt::Display for EventType {
@@ -90,6 +98,8 @@ impl std::fmt::Display for EventType {
 pub enum ActorKind {
     User,
     Sa,
+    /// An OAuth client authenticating as itself.
+    App,
     System,
     Anonymous,
 }
@@ -99,6 +109,7 @@ impl ActorKind {
         match self {
             Self::User => "user",
             Self::Sa => "sa",
+            Self::App => "app",
             Self::System => "system",
             Self::Anonymous => "anonymous",
         }

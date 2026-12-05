@@ -51,6 +51,17 @@ pub fn request_meta(parts: &Parts, state: &AppState) -> RequestMeta {
     }
 }
 
+/// Request metadata as an extractor (for unauthenticated endpoints).
+pub struct Meta(pub RequestMeta);
+
+impl FromRequestParts<AppState> for Meta {
+    type Rejection = std::convert::Infallible;
+
+    async fn from_request_parts(parts: &mut Parts, state: &AppState) -> Result<Self, Self::Rejection> {
+        Ok(Meta(request_meta(parts, state)))
+    }
+}
+
 /// An authenticated caller within the request's tenant.
 #[derive(Debug, Clone)]
 pub struct Auth {
@@ -85,29 +96,38 @@ impl Auth {
         object: &ObjectRef,
         relation: &str,
     ) -> Result<bool, ApiError> {
-        if let Some(scope) = self.pat.org_id {
-            let allowed = match object.object_type.as_str() {
-                "tenant" | "system" => false,
-                "org" => {
-                    let target: OrgId = object
-                        .id
-                        .parse()
-                        .map_err(|_| ApiError::bad_request("bad org id"))?;
-                    target == scope
-                        || oauthz_store::orgs::get(&state.db, self.tenancy.tenant_id, target)
-                            .await
-                            .is_ok_and(|o| o.is_descendant_of(scope))
-                }
-                _ => true,
-            };
-            if !allowed {
-                return Ok(false);
-            }
+        if let Some(scope) = self.pat.org_id
+            && !self.within_org_scope(state, scope, object).await?
+        {
+            return Ok(false);
         }
         Ok(state
             .authz(self.tenancy.tenant_id)
             .check(object, relation, &self.subject())
             .await?)
+    }
+
+    /// Org-scoped tokens reach only objects owned by their org's subtree.
+    /// Objects of unknown ownership are denied (fail closed).
+    async fn within_org_scope(&self, state: &AppState, scope: OrgId, object: &ObjectRef) -> Result<bool, ApiError> {
+        let owner_sql = match object.object_type.as_str() {
+            "org" => "SELECT id FROM orgs WHERE id = $1 AND tenant_id = $2",
+            "team" => "SELECT org_id FROM teams WHERE id = $1 AND tenant_id = $2",
+            "project" => "SELECT org_id FROM projects WHERE id = $1 AND tenant_id = $2",
+            "app" => "SELECT p.org_id FROM apps a JOIN projects p ON p.id = a.project_id WHERE a.id = $1 AND a.tenant_id = $2",
+            "sa" => "SELECT org_id FROM service_accounts WHERE id = $1 AND tenant_id = $2 AND org_id IS NOT NULL",
+            _ => return Ok(false),
+        };
+        let owner: Option<(String,)> = sqlx::query_as(owner_sql)
+            .bind(&object.id)
+            .bind(self.tenancy.tenant_id.to_string())
+            .fetch_optional(&state.db)
+            .await?;
+        let Some(owner) = owner.and_then(|(o,)| o.parse::<OrgId>().ok()) else { return Ok(false) };
+        if owner == scope {
+            return Ok(true);
+        }
+        Ok(oauthz_store::orgs::get(&state.db, self.tenancy.tenant_id, owner).await.is_ok_and(|o| o.is_descendant_of(scope)))
     }
 
     pub async fn require(

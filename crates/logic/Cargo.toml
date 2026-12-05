@@ -1,0 +1,11 @@
+[package]
+name = "oauthz-logic"
+description = "Dependency-free security decision procedures for oauthz, verified with Kani"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+
+[lints.rust]
+unexpected_cfgs = { level = "warn", check-cfg = ['cfg(kani)'] }

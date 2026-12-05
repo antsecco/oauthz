@@ -17,6 +17,7 @@ pub fn router(state: AppState) -> Router {
         .route("/api/v1/context", get(context))
         .route("/api/v1/branding", get(branding))
         .nest("/api/v1", crate::api::router())
+        .merge(crate::oauth::router())
         .with_state(state)
 }
 
@@ -25,7 +26,8 @@ async fn readyz(State(s): State<AppState>) -> Result<&'static str, ApiError> {
     Ok("ok")
 }
 
-/// OpenID Provider metadata for the issuer serving this host.
+/// OpenID Provider metadata for the issuer serving this host. Advertises
+/// only what is implemented.
 async fn discovery(t: Tenancy) -> Json<Value> {
     let i = &t.issuer;
     Json(json!({
@@ -36,38 +38,27 @@ async fn discovery(t: Tenancy) -> Json<Value> {
         "jwks_uri": format!("{i}/oauth/jwks"),
         "revocation_endpoint": format!("{i}/oauth/revoke"),
         "introspection_endpoint": format!("{i}/oauth/introspect"),
-        "device_authorization_endpoint": format!("{i}/oauth/device_authorization"),
-        "pushed_authorization_request_endpoint": format!("{i}/oauth/par"),
         "end_session_endpoint": format!("{i}/oauth/logout"),
-        "registration_endpoint": format!("{i}/oauth/register"),
-        "scopes_supported": ["openid", "profile", "email", "phone", "address", "offline_access"],
+        "scopes_supported": ["openid", "profile", "email", "phone", "offline_access"],
         "response_types_supported": ["code"],
-        "response_modes_supported": ["query", "fragment", "form_post"],
-        "grant_types_supported": [
-            "authorization_code",
-            "refresh_token",
-            "client_credentials",
-            "urn:ietf:params:oauth:grant-type:device_code",
-            "urn:ietf:params:oauth:grant-type:token-exchange",
-            "urn:ietf:params:oauth:grant-type:jwt-bearer"
-        ],
+        "response_modes_supported": ["query"],
+        "grant_types_supported": ["authorization_code", "refresh_token", "client_credentials"],
         "subject_types_supported": ["public"],
-        "id_token_signing_alg_values_supported": ["EdDSA", "ES256", "RS256"],
-        "token_endpoint_auth_methods_supported": [
-            "client_secret_basic", "client_secret_post", "private_key_jwt", "none"
-        ],
+        "id_token_signing_alg_values_supported": [crate::signing::DEFAULT_ALG.as_str()],
+        "token_endpoint_auth_methods_supported": ["client_secret_basic", "client_secret_post", "none"],
+        "revocation_endpoint_auth_methods_supported": ["client_secret_basic", "client_secret_post", "none"],
+        "introspection_endpoint_auth_methods_supported": ["client_secret_basic", "client_secret_post", "none"],
         "code_challenge_methods_supported": ["S256"],
+        "prompt_values_supported": ["none", "login"],
+        "authorization_response_iss_parameter_supported": true,
         "claims_supported": [
-            "sub", "iss", "aud", "exp", "iat", "auth_time", "nonce", "acr", "amr", "azp",
+            "sub", "iss", "aud", "exp", "iat", "auth_time", "nonce", "amr", "azp", "sid", "at_hash",
             "name", "given_name", "family_name", "preferred_username", "picture", "locale",
             "email", "email_verified", "phone_number", "phone_number_verified",
             "tenant_id", "org_id"
         ],
-        "request_parameter_supported": true,
-        "require_pushed_authorization_requests": false,
-        "dpop_signing_alg_values_supported": ["EdDSA", "ES256"],
-        "backchannel_logout_supported": true,
-        "frontchannel_logout_supported": true,
+        "request_parameter_supported": false,
+        "request_uri_parameter_supported": false,
         "claims_parameter_supported": false
     }))
 }

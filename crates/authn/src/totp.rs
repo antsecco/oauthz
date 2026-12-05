@@ -103,20 +103,10 @@ impl Totp {
         if code.len() != self.digits as usize || !code.bytes().all(|b| b.is_ascii_digit()) {
             return None;
         }
-        let now = self.step(unix_time);
-        let mut matched = None;
-        // Check every candidate (no early exit) to keep timing uniform.
-        for step in now.saturating_sub(self.skew)..=now + self.skew {
-            let ok: bool = self
-                .code_at_step(step)
-                .as_bytes()
-                .ct_eq(code.as_bytes())
-                .into();
-            if ok && last_used_step.is_none_or(|last| step > last) {
-                matched = Some(step);
-            }
-        }
-        matched
+        // Window and replay rules are proven in `oauthz_logic::totp`.
+        oauthz_logic::totp::select_step(self.step(unix_time), self.skew, last_used_step, |step| {
+            self.code_at_step(step).as_bytes().ct_eq(code.as_bytes()).into()
+        })
     }
 }
 

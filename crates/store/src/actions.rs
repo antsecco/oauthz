@@ -456,7 +456,7 @@ pub const MAX_ATTEMPTS: i32 = 10;
 
 /// Backoff before attempt `n + 1`: 5s, 10s, 20s … capped at 1h.
 pub fn backoff_secs(attempts: i32) -> i64 {
-    (5i64 << attempts.clamp(0, 20).saturating_sub(1)).min(3600)
+    oauthz_logic::backoff::backoff_secs(attempts)
 }
 
 pub async fn complete_delivery(pool: &PgPool, id: i64, status: Option<u16>) -> Result<()> {

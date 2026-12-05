@@ -65,16 +65,9 @@ pub fn hash_secret(plaintext: &str) -> [u8; 32] {
 
 /// Returns the kind if `s` is syntactically a secret of a known kind.
 pub fn parse_secret_kind(s: &str) -> Option<SecretKind> {
-    [SecretKind::Pat, SecretKind::Rt, SecretKind::Cs]
-        .into_iter()
-        .find(|k| {
-            s.strip_prefix(k.prefix()).is_some_and(|rest| {
-                rest.len() == 43
-                    && rest
-                        .bytes()
-                        .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
-            })
-        })
+    const KINDS: [SecretKind; 3] = [SecretKind::Pat, SecretKind::Rt, SecretKind::Cs];
+    let prefixes = KINDS.map(|k| k.prefix().as_bytes());
+    oauthz_logic::secret::classify(s.as_bytes(), &prefixes).map(|i| KINDS[i])
 }
 
 /// Constant-time comparison of a presented secret against a stored hash.

@@ -6,6 +6,7 @@ edition.workspace = true
 license.workspace = true
 
 [dependencies]
+oauthz-logic = { workspace = true }
 oauthz-zid = { workspace = true }
 oauthz-domain = { workspace = true }
 oauthz-authz = { workspace = true }

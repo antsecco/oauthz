@@ -1,0 +1,96 @@
+//! Projects group applications under an org.
+
+use oauthz_authz::{ObjectRef, Tuple};
+use oauthz_zid::{OrgId, ProjectId, TenantId};
+use serde::Serialize;
+use serde_json::json;
+use sqlx::PgPool;
+use time::OffsetDateTime;
+
+use crate::audit::{AuditedTx, Event, EventType};
+use crate::error::{Result, StoreError, id};
+use crate::tenants::validate_slug;
+use crate::tuples::write_tuples;
+
+#[derive(Debug, Clone, Serialize)]
+pub struct Project {
+    pub id: ProjectId,
+    pub tenant_id: TenantId,
+    pub org_id: OrgId,
+    pub slug: String,
+    pub name: String,
+    #[serde(with = "time::serde::rfc3339")]
+    pub created_at: OffsetDateTime,
+}
+
+#[derive(sqlx::FromRow)]
+struct Row {
+    id: String,
+    tenant_id: String,
+    org_id: String,
+    slug: String,
+    name: String,
+    created_at: OffsetDateTime,
+}
+
+impl TryFrom<Row> for Project {
+    type Error = StoreError;
+    fn try_from(r: Row) -> Result<Self> {
+        Ok(Project {
+            id: id(&r.id)?,
+            tenant_id: id(&r.tenant_id)?,
+            org_id: id(&r.org_id)?,
+            slug: r.slug,
+            name: r.name,
+            created_at: r.created_at,
+        })
+    }
+}
+
+const COLS: &str = "id, tenant_id, org_id, slug, name, created_at";
+
+pub async fn create(tx: &mut AuditedTx, org_id: OrgId, slug: &str, name: &str) -> Result<Project> {
+    validate_slug(slug)?;
+    let tenant_id = tx.ctx().tenant_id;
+    let pid = ProjectId::generate();
+    let row: Row = sqlx::query_as(&format!(
+        "INSERT INTO projects (id, tenant_id, org_id, slug, name)
+         SELECT $1, $2, o.id, $4, $5 FROM orgs o WHERE o.id = $3 AND o.tenant_id = $2
+         RETURNING {COLS}"
+    ))
+    .bind(pid.to_string())
+    .bind(tenant_id.to_string())
+    .bind(org_id.to_string())
+    .bind(slug)
+    .bind(name)
+    .fetch_optional(tx.conn())
+    .await?
+    .ok_or(StoreError::NotFound)?;
+    let p = Project::try_from(row)?;
+    let link = Tuple::new(ObjectRef::from_zid(p.id), "org", ObjectRef::from_zid(org_id));
+    write_tuples(tx.conn(), &tenant_id.to_string(), &[link], &[]).await?;
+    tx.record(Event::new(EventType::ProjectCreated).resource(p.id).org(org_id).data(json!({"slug": slug, "name": name})));
+    Ok(p)
+}
+
+pub async fn get(pool: &PgPool, tenant_id: TenantId, project_id: ProjectId) -> Result<Project> {
+    sqlx::query_as::<_, Row>(&format!("SELECT {COLS} FROM projects WHERE id = $1 AND tenant_id = $2"))
+        .bind(project_id.to_string())
+        .bind(tenant_id.to_string())
+        .fetch_one(pool)
+        .await?
+        .try_into()
+}
+
+pub async fn list(pool: &PgPool, tenant_id: TenantId, org_id: Option<OrgId>) -> Result<Vec<Project>> {
+    sqlx::query_as::<_, Row>(&format!(
+        "SELECT {COLS} FROM projects WHERE tenant_id = $1 AND ($2::text IS NULL OR org_id = $2) ORDER BY created_at"
+    ))
+    .bind(tenant_id.to_string())
+    .bind(org_id.map(|o| o.to_string()))
+    .fetch_all(pool)
+    .await?
+    .into_iter()
+    .map(Project::try_from)
+    .collect()
+}

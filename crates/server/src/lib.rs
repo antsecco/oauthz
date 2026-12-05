@@ -7,7 +7,9 @@ pub mod bootstrap;
 pub mod config;
 pub mod dns;
 pub mod error;
+pub mod oauth;
 pub mod routes;
+pub mod signing;
 pub mod state;
 pub mod tenancy;
 

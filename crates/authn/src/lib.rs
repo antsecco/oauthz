@@ -9,5 +9,6 @@
 pub mod captcha;
 pub mod otp;
 pub mod passkey;
+pub mod password;
 pub mod sender;
 pub mod totp;

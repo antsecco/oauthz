@@ -1,0 +1,17 @@
+[package]
+name = "oauthz-oidc"
+description = "OAuth 2.1 / OpenID Connect protocol logic: keys, JWKs, PKCE, redirect matching, scopes, claims"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+oauthz-logic = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+thiserror = { workspace = true }
+sha2 = { workspace = true }
+base64 = { workspace = true }
+rand = { workspace = true }
+url = "2"
+aws-lc-rs = "1.19.0"

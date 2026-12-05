@@ -35,23 +35,14 @@ pub enum HostPattern {
 }
 
 /// Classifies `host` (already normalized, no port) relative to `base`.
+/// Proven in `oauthz_logic::host`.
 pub fn classify_host(host: &str, base: &str) -> HostPattern {
-    if host == base {
-        return HostPattern::Base;
-    }
-    let Some(prefix) = host.strip_suffix(base).and_then(|p| p.strip_suffix('.')) else {
-        return HostPattern::Other;
-    };
-    let labels: Vec<&str> = prefix.split('.').collect();
-    match labels.as_slice() {
-        [tenant] => HostPattern::Tenant {
-            tenant: (*tenant).to_owned(),
-        },
-        [org, tenant] => HostPattern::Org {
-            tenant: (*tenant).to_owned(),
-            org: (*org).to_owned(),
-        },
-        _ => HostPattern::Other,
+    use oauthz_logic::host::{HostClass, classify};
+    match classify(host, base) {
+        HostClass::Base => HostPattern::Base,
+        HostClass::Tenant { tenant } => HostPattern::Tenant { tenant: tenant.to_owned() },
+        HostClass::Org { org, tenant } => HostPattern::Org { tenant: tenant.to_owned(), org: org.to_owned() },
+        HostClass::Other => HostPattern::Other,
     }
 }
 

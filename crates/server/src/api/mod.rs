@@ -4,9 +4,13 @@ mod actions;
 mod audit;
 mod authz;
 mod domains;
+mod keys;
+mod members;
 mod orgs;
 mod principals;
+mod projects;
 mod system;
+mod users;
 
 use axum::Router;
 
@@ -21,4 +25,8 @@ pub fn router() -> Router<AppState> {
         .merge(authz::router())
         .merge(audit::router())
         .merge(actions::router())
+        .merge(users::router())
+        .merge(projects::router())
+        .merge(members::router())
+        .merge(keys::router())
 }

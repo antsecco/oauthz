@@ -1,0 +1,231 @@
+//! Token minting: access tokens (RFC 9068 JWT), ID tokens, refresh tokens,
+//! with the `pre_access_token` / `pre_id_token` Actions hooks.
+
+use oauthz_domain::token::{SecretKind, generate_secret};
+use oauthz_domain::{App, AuthEvent, AuthMethod, User};
+use oauthz_oidc::jwt;
+use oauthz_oidc::{OAuthError, scope};
+use oauthz_store::AuditedTx;
+use oauthz_store::oauth::{self as store, Refresh};
+use serde_json::{Map, Value, json};
+use time::OffsetDateTime;
+
+use super::{ACCESS_TTL_SECS, ID_TOKEN_TTL_SECS, REFRESH_TTL_SECS, now};
+use crate::signing::{DEFAULT_ALG, signing_key};
+use crate::state::AppState;
+use crate::tenancy::Tenancy;
+
+/// Claims Actions may never add, change or remove.
+pub const PROTECTED_CLAIMS: &[&str] = &[
+    "iss", "sub", "aud", "exp", "iat", "nbf", "jti", "client_id", "scope", "tenant_id", "org_id", "sid",
+    "auth_time", "amr", "acr", "azp", "nonce", "at_hash", "c_hash", "cnf",
+];
+
+/// RFC 8176 authentication method references.
+pub fn amr(events: &[AuthEvent]) -> Vec<String> {
+    let mut out: Vec<String> = Vec::new();
+    for e in events {
+        let v = match e.method {
+            AuthMethod::Password => "pwd",
+            AuthMethod::Passkey => "hwk",
+            AuthMethod::Totp | AuthMethod::EmailOtp | AuthMethod::MagicLink | AuthMethod::RecoveryCode => "otp",
+            AuthMethod::SmsOtp => "sms",
+            AuthMethod::Federated => "fed",
+        };
+        if !out.iter().any(|o| o == v) {
+            out.push(v.into());
+        }
+    }
+    if events.iter().any(|e| e.method.is_second_factor()) && events.len() > 1 && !out.iter().any(|o| o == "mfa") {
+        out.push("mfa".into());
+    }
+    out
+}
+
+pub struct Grant<'a> {
+    pub app: &'a App,
+    pub grant_type: &'static str,
+    /// `None` for client_credentials (the client is the subject).
+    pub user: Option<&'a User>,
+    pub scopes: Vec<String>,
+    pub session_id: Option<String>,
+    pub org_id: Option<String>,
+    pub auth_time: Option<OffsetDateTime>,
+    pub amr: Vec<String>,
+    pub nonce: Option<String>,
+    /// Issue a refresh token in this rotation family.
+    pub refresh_family: Option<String>,
+}
+
+pub struct Issued {
+    pub body: Value,
+    pub access_jti: String,
+}
+
+fn server_error(e: impl std::fmt::Display) -> OAuthError {
+    tracing::error!(error = %e, "token issuance failed");
+    OAuthError::server_error("internal error")
+}
+
+/// Runs a `function:*` Actions hook and merges the returned `claims`
+/// (non-protected only) into `claims`.
+async fn run_hook(s: &AppState, t: &Tenancy, function: &str, claims: &mut Map<String, Value>, context: Value) -> Result<(), OAuthError> {
+    let payload = json!({"function": function, "claims": claims, "context": context});
+    let out = crate::actions_runtime::invoke_sync(s, t.tenant_id, &[format!("function:{function}")], payload.clone())
+        .await
+        .map_err(|e| OAuthError::server_error(format!("action failed: {e}")))?;
+    if out == payload {
+        return Ok(());
+    }
+    if let Some(Value::Object(new)) = out.get("claims") {
+        // Removal of non-protected claims is allowed; protected ones are kept.
+        claims.retain(|k, _| PROTECTED_CLAIMS.contains(&k.as_str()) || new.contains_key(k));
+        for (k, v) in new {
+            if !PROTECTED_CLAIMS.contains(&k.as_str()) {
+                claims.insert(k.clone(), v.clone());
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Standard claims for a user, filtered by scope.
+pub fn user_claims(user: &User, scopes: &[String]) -> Map<String, Value> {
+    let mut c = Map::new();
+    let mut put = |k: &str, v: Value| {
+        if !v.is_null() {
+            c.insert(k.into(), v);
+        }
+    };
+    if scope::contains(scopes, "profile") {
+        put("name", json!(user.display_name));
+        put("given_name", json!(user.given_name));
+        put("family_name", json!(user.family_name));
+        put("preferred_username", json!(user.username));
+        put("picture", json!(user.picture));
+        put("locale", json!(user.locale));
+    }
+    if scope::contains(scopes, "email") && user.email.is_some() {
+        put("email", json!(user.email));
+        put("email_verified", json!(user.email_verified));
+    }
+    if scope::contains(scopes, "phone") && user.phone.is_some() {
+        put("phone_number", json!(user.phone));
+        put("phone_number_verified", json!(user.phone_verified));
+    }
+    c
+}
+
+pub async fn issue(s: &AppState, t: &Tenancy, tx: &mut AuditedTx, g: Grant<'_>) -> Result<Issued, OAuthError> {
+    let key = signing_key(s, t.tenant_id, DEFAULT_ALG).await.map_err(|e| server_error(e.detail))?;
+    let iat = now();
+    let client_id = g.app.id.to_string();
+    let sub = g.user.map_or_else(|| client_id.clone(), |u| u.id.to_string());
+    let jti = uuid::Uuid::new_v4().to_string();
+    let access_exp = iat + time::Duration::seconds(ACCESS_TTL_SECS);
+    let context = json!({
+        "client_id": client_id, "grant_type": g.grant_type, "tenant_id": t.tenant_id, "org_id": g.org_id,
+        "user": g.user,
+    });
+
+    // Access token.
+    let mut at = Map::new();
+    at.insert("iss".into(), json!(t.issuer));
+    at.insert("sub".into(), json!(sub));
+    at.insert("aud".into(), json!(client_id));
+    at.insert("client_id".into(), json!(client_id));
+    at.insert("iat".into(), json!(iat.unix_timestamp()));
+    at.insert("exp".into(), json!(access_exp.unix_timestamp()));
+    at.insert("jti".into(), json!(jti));
+    at.insert("scope".into(), json!(scope::join(&g.scopes)));
+    at.insert("tenant_id".into(), json!(t.tenant_id));
+    if let Some(o) = &g.org_id {
+        at.insert("org_id".into(), json!(o));
+    }
+    if let Some(sid) = &g.session_id {
+        at.insert("sid".into(), json!(sid));
+    }
+    if let Some(a) = g.auth_time {
+        at.insert("auth_time".into(), json!(a.unix_timestamp()));
+    }
+    run_hook(s, t, "pre_access_token", &mut at, context.clone()).await?;
+    let access_token = jwt::encode(&key, "at+jwt", &Value::Object(at)).map_err(server_error)?;
+
+    let mut body = json!({
+        "access_token": access_token,
+        "token_type": "Bearer",
+        "expires_in": ACCESS_TTL_SECS,
+        "scope": scope::join(&g.scopes),
+    });
+
+    // ID token (OIDC) for users when `openid` was granted.
+    if let Some(user) = g.user
+        && scope::contains(&g.scopes, "openid")
+    {
+        let mut it = user_claims(user, &g.scopes);
+        it.insert("iss".into(), json!(t.issuer));
+        it.insert("sub".into(), json!(sub));
+        it.insert("aud".into(), json!(client_id));
+        it.insert("azp".into(), json!(client_id));
+        it.insert("iat".into(), json!(iat.unix_timestamp()));
+        it.insert("exp".into(), json!((iat + time::Duration::seconds(ID_TOKEN_TTL_SECS)).unix_timestamp()));
+        it.insert("at_hash".into(), json!(jwt::half_hash(key.alg, &access_token)));
+        it.insert("tenant_id".into(), json!(t.tenant_id));
+        if let Some(n) = &g.nonce {
+            it.insert("nonce".into(), json!(n));
+        }
+        if let Some(a) = g.auth_time {
+            it.insert("auth_time".into(), json!(a.unix_timestamp()));
+        }
+        if !g.amr.is_empty() {
+            it.insert("amr".into(), json!(g.amr));
+        }
+        if let Some(sid) = &g.session_id {
+            it.insert("sid".into(), json!(sid));
+        }
+        if let Some(o) = &g.org_id {
+            it.insert("org_id".into(), json!(o));
+        }
+        run_hook(s, t, "pre_id_token", &mut it, context).await?;
+        body["id_token"] = json!(jwt::encode(&key, "JWT", &Value::Object(it)).map_err(server_error)?);
+    }
+
+    // Refresh token (rotating).
+    if let (Some(family), Some(user)) = (&g.refresh_family, g.user)
+        && g.app.grant_types.iter().any(|x| x == "refresh_token")
+    {
+        let rt = generate_secret(SecretKind::Rt);
+        store::insert_refresh(
+            tx.conn(),
+            t.tenant_id,
+            &rt.hash,
+            &Refresh {
+                family_id: family.clone(),
+                app_id: client_id.clone(),
+                subject_type: "user".into(),
+                subject_id: user.id.to_string(),
+                session_id: g.session_id.clone(),
+                org_id: g.org_id.clone(),
+                scopes: g.scopes.clone(),
+                auth_time: g.auth_time,
+                amr: g.amr.clone(),
+                used_at: None,
+                revoked_at: None,
+                expires_at: iat + time::Duration::seconds(REFRESH_TTL_SECS),
+            },
+        )
+        .await
+        .map_err(server_error)?;
+        body["refresh_token"] = json!(rt.plaintext);
+    }
+
+    tx.record(
+        oauthz_store::Event::new(oauthz_store::EventType::TokenIssued)
+            .org_opt(g.org_id.as_deref().and_then(|o| o.parse().ok()))
+            .data(json!({
+                "client_id": client_id, "grant_type": g.grant_type, "subject": sub, "scopes": g.scopes,
+                "jti": jti, "refresh_family": g.refresh_family, "session_id": g.session_id,
+            })),
+    );
+    Ok(Issued { body, access_jti: jti })
+}

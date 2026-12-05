@@ -86,18 +86,7 @@ pub struct OtpChallenge {
     pub consumed: bool,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum Verdict {
-    /// Correct: mark the challenge consumed.
-    Accepted,
-    /// Wrong code: persist the incremented attempt counter.
-    Rejected {
-        remaining: u32,
-    },
-    Expired,
-    Exhausted,
-    AlreadyUsed,
-}
+pub use oauthz_logic::otp::Verdict;
 
 impl OtpChallenge {
     /// Creates a challenge and returns it with the plaintext code to send.
@@ -127,31 +116,18 @@ impl OtpChallenge {
     }
 
     /// Checks a submitted code and updates `attempts` / `consumed`.
+    /// The state transitions are proven in `oauthz_logic::otp`.
     pub fn verify(&mut self, code: &str, hasher: &CodeHasher, now: OffsetDateTime) -> Verdict {
-        if self.consumed {
-            return Verdict::AlreadyUsed;
-        }
-        if now >= self.expires_at {
-            return Verdict::Expired;
-        }
-        if self.attempts >= self.max_attempts {
-            return Verdict::Exhausted;
-        }
-        self.attempts += 1;
-        let ok: bool = hasher
-            .hash(&self.id, code.trim())
-            .ct_eq(&self.code_hash)
-            .into();
-        if ok {
-            self.consumed = true;
-            Verdict::Accepted
-        } else if self.attempts >= self.max_attempts {
-            Verdict::Exhausted
-        } else {
-            Verdict::Rejected {
-                remaining: self.max_attempts - self.attempts,
-            }
-        }
+        let ok: bool = hasher.hash(&self.id, code.trim()).ct_eq(&self.code_hash).into();
+        let state = oauthz_logic::otp::State {
+            attempts: self.attempts,
+            max_attempts: self.max_attempts,
+            consumed: self.consumed,
+        };
+        let (verdict, next) = oauthz_logic::otp::submit(state, now >= self.expires_at, ok);
+        self.attempts = next.attempts;
+        self.consumed = next.consumed;
+        verdict
     }
 }
 
