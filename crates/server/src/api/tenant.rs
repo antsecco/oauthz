@@ -42,6 +42,7 @@ async fn update_tenant(State(s): State<AppState>, auth: Auth, Json(p): Json<Tena
     let mut tx = auth.begin(&s).await?;
     let t = oauthz_store::tenants::update(&mut tx, auth.tenancy.tenant_id, p.name.as_deref(), p.branding.as_ref()).await?;
     tx.commit().await?;
+    s.caches.tenancy.clear();
     Ok(Json(json!({"tenant": t})))
 }
 
@@ -55,6 +56,7 @@ async fn put_settings(State(s): State<AppState>, auth: Auth, Json(settings): Jso
     let mut tx = auth.begin(&s).await?;
     oauthz_store::tenants::set_settings(&mut tx, auth.tenancy.tenant_id, &settings).await?;
     tx.commit().await?;
+    s.caches.tenancy.clear();
     Ok(Json(settings))
 }
 
@@ -98,6 +100,7 @@ async fn put_provider(State(s): State<AppState>, auth: Auth, Path(kind): Path<St
     let mut tx = auth.begin(&s).await?;
     providers::put(&mut tx, &kind, &sealed, &provider).await?;
     tx.commit().await?;
+    s.caches.tenancy.clear();
     Ok(Json(json!({"config": crate::providers::redact(&config)})))
 }
 
@@ -108,6 +111,7 @@ async fn delete_provider(State(s): State<AppState>, auth: Auth, Path(kind): Path
         return Err(ApiError::not_found("no such provider configured"));
     }
     tx.commit().await?;
+    s.caches.tenancy.clear();
     Ok(StatusCode::NO_CONTENT)
 }
 

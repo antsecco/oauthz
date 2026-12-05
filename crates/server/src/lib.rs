@@ -4,6 +4,7 @@ pub mod actions_runtime;
 pub mod api;
 pub mod auth;
 pub mod bootstrap;
+pub mod cache;
 pub mod config;
 pub mod confine;
 pub mod credentials;
@@ -69,6 +70,7 @@ pub async fn init(config: Config, dns: Option<Arc<dyn dns::TxtResolver>>) -> any
         http = http.dns_resolver(Arc::new(outbound::PublicResolver));
     }
     let http = http.build()?;
+    let config_cache_ttl = config.cache_ttl_secs;
     Ok(AppState {
         config: Arc::new(config),
         db,
@@ -79,6 +81,8 @@ pub async fn init(config: Config, dns: Option<Arc<dyn dns::TxtResolver>>) -> any
         outbox: Default::default(),
         limiter: Arc::new(limiter),
         metrics: Arc::new(metrics),
+        caches: Arc::new(cache::Caches::new(config_cache_ttl)),
+        hash_permits: Arc::new(tokio::sync::Semaphore::new(std::thread::available_parallelism().map(|n| n.get()).unwrap_or(2).max(2))),
     })
 }
 

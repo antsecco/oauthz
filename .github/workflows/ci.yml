@@ -34,6 +34,11 @@ jobs:
       - run: cargo test --workspace --locked
         env:
           OAUTHZ_TEST_DATABASE_URL: postgres://postgres:postgres@localhost:5432/postgres
+      - name: HTTP tests with in-process caches on
+        run: cargo test -p oauthz-server --test http --locked
+        env:
+          OAUTHZ_TEST_DATABASE_URL: postgres://postgres:postgres@localhost:5432/postgres
+          OAUTHZ_TEST_CACHE_TTL_SECS: "10"
 
   ui:
     runs-on: ubuntu-latest

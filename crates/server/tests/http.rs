@@ -70,6 +70,10 @@ async fn setup_with(tweak: impl FnOnce(&mut oauthz_server::Config)) -> Option<Ct
     config.trust_proxy_headers = true;
     config.email_provider = Some(oauthz_authn::sender::EmailProvider::Log);
     config.sms_provider = Some(oauthz_authn::sender::SmsProvider::Log);
+    // CI also runs the suite with in-process caches on.
+    if let Some(ttl) = std::env::var("OAUTHZ_TEST_CACHE_TTL_SECS").ok().and_then(|v| v.parse().ok()) {
+        config.cache_ttl_secs = ttl;
+    }
     tweak(&mut config);
     let pat_file = config.bootstrap_pat_file.clone();
     let dns = Arc::new(StaticResolver::default());

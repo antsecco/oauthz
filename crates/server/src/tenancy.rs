@@ -78,6 +78,16 @@ where
 
 impl Tenancy {
     pub async fn resolve(state: &AppState, raw_host: Option<&str>) -> Result<Self, ApiError> {
+        let key = raw_host.unwrap_or_default().to_ascii_lowercase();
+        if let Some(t) = state.caches.tenancy.get(&key) {
+            return Ok(t);
+        }
+        let t = Self::resolve_uncached(state, raw_host).await?;
+        state.caches.tenancy.insert(key, t.clone());
+        Ok(t)
+    }
+
+    async fn resolve_uncached(state: &AppState, raw_host: Option<&str>) -> Result<Self, ApiError> {
         let cfg = &state.config;
         let base = cfg.base_domain();
         let scheme = cfg.public_url.scheme();

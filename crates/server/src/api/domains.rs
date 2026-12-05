@@ -49,6 +49,7 @@ async fn create(State(s): State<AppState>, auth: Auth, Json(req): Json<CreateDom
     let mut tx = auth.begin(&s).await?;
     let d = domains::add(&mut tx, req.org_id, &req.hostname, &s.config.base_domain()).await?;
     tx.commit().await?;
+    s.caches.tenancy.clear();
     Ok((StatusCode::CREATED, Json(render(&d))))
 }
 
@@ -84,6 +85,7 @@ async fn verify(State(s): State<AppState>, auth: Auth, Path(id): Path<DomainId>)
     let mut tx = auth.begin(&s).await?;
     let d = domains::set_verification(&mut tx, &d, ok, &detail).await?;
     tx.commit().await?;
+    s.caches.tenancy.clear();
     let mut v = render(&d);
     v["detail"] = json!(detail);
     Ok(Json(v))
@@ -94,5 +96,6 @@ async fn delete(State(s): State<AppState>, auth: Auth, Path(id): Path<DomainId>)
     let mut tx = auth.begin(&s).await?;
     domains::delete(&mut tx, &d).await?;
     tx.commit().await?;
+    s.caches.tenancy.clear();
     Ok(StatusCode::NO_CONTENT)
 }

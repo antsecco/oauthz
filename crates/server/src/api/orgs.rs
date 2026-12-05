@@ -56,6 +56,7 @@ async fn create(State(s): State<AppState>, auth: Auth, Json(req): Json<CreateOrg
     let mut tx = auth.begin(&s).await?;
     let org = orgs::create(&mut tx, NewOrg { parent_id: req.parent_id, slug: &req.slug, name: &req.name, branding: req.branding, policy: req.policy }).await?;
     tx.commit().await?;
+    s.caches.tenancy.clear();
     Ok((StatusCode::CREATED, Json(render(&s, &auth, &org).await?)))
 }
 
@@ -90,6 +91,7 @@ async fn update(State(s): State<AppState>, auth: Auth, Path(id): Path<OrgId>, Js
     let mut tx = auth.begin(&s).await?;
     let org = orgs::update(&mut tx, id, &req).await?;
     tx.commit().await?;
+    s.caches.tenancy.clear();
     Ok(Json(render(&s, &auth, &org).await?))
 }
 
@@ -104,5 +106,6 @@ async fn remove(State(s): State<AppState>, auth: Auth, Path(id): Path<OrgId>) ->
     let mut tx = auth.begin(&s).await?;
     orgs::delete(&mut tx, id).await?;
     tx.commit().await?;
+    s.caches.tenancy.clear();
     Ok(StatusCode::NO_CONTENT)
 }

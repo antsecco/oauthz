@@ -102,7 +102,7 @@ pub async fn password(State(s): State<AppState>, t: Tenancy, Meta(meta): Meta, h
     let pw = step.password.clone();
     let phc2 = phc.clone();
     // Always hash (dummy hash for unknown users) so timing does not reveal accounts.
-    let ok = tokio::task::spawn_blocking(move || oauthz_authn::password::verify(&pw, phc2.as_deref())).await.unwrap_or(false);
+    let ok = s.verify_password(pw, phc2).await;
     let user = match user {
         Some(u) if ok && u.state == UserState::Active => u,
         other => {

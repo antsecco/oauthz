@@ -45,10 +45,23 @@ pub async fn rotate(state: &AppState, tx: &mut AuditedTx, alg: Alg) -> Result<ke
 }
 
 /// Verifies an access token (RFC 9068 `at+jwt`) issued for this tenant.
-pub async fn verify_access_token(state: &AppState, tenant_id: TenantId, issuer: &str, token: &str) -> Result<Value, JwtError> {
+async fn fresh_jwks(state: &AppState, tenant_id: TenantId) -> Result<Vec<Value>, JwtError> {
     let jwks = keys::published_jwks(&state.db, tenant_id).await.map_err(|_| JwtError::UnknownKey)?;
+    state.caches.jwks.insert(tenant_id, jwks.clone());
+    Ok(jwks)
+}
+
+pub async fn verify_access_token(state: &AppState, tenant_id: TenantId, issuer: &str, token: &str) -> Result<Value, JwtError> {
     let now = time::OffsetDateTime::now_utc().unix_timestamp();
-    let claims = jwt::verify(token, &jwks, &Validation { issuer, typ: Some("at+jwt"), now, leeway: 30 })?;
+    let validation = Validation { issuer, typ: Some("at+jwt"), now, leeway: 30 };
+    let claims = match state.caches.jwks.get(&tenant_id) {
+        // A key rotated in on another instance: reload once.
+        Some(jwks) => match jwt::verify(token, &jwks, &validation) {
+            Err(JwtError::UnknownKey) => jwt::verify(token, &fresh_jwks(state, tenant_id).await?, &validation)?,
+            other => other?,
+        },
+        None => jwt::verify(token, &fresh_jwks(state, tenant_id).await?, &validation)?,
+    };
     // Tokens are tenant-bound: a token minted for another tenant (even with
     // a key of this one, which cannot happen) is rejected.
     if claims.get("tenant_id").and_then(Value::as_str) != Some(tenant_id.to_string().as_str()) {

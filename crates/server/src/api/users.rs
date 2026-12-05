@@ -41,9 +41,9 @@ struct CreateUser {
     password: Option<String>,
 }
 
-pub(crate) async fn hash_password(password: String) -> Result<String, ApiError> {
+pub(crate) async fn hash_password(s: &AppState, password: String) -> Result<String, ApiError> {
     oauthz_authn::password::check_policy(&password).map_err(|e| ApiError::bad_request(e.to_string()))?;
-    tokio::task::spawn_blocking(move || oauthz_authn::password::hash(&password)).await.map_err(|e| ApiError::internal(e.to_string()))
+    s.hash_password(password).await
 }
 
 /// Read access to another user's account details.
@@ -75,7 +75,7 @@ async fn protect_platform_principal(s: &AppState, auth: &Auth, id: UserId) -> Re
 async fn create(State(s): State<AppState>, auth: Auth, Json(req): Json<CreateUser>) -> Result<(StatusCode, Json<User>), ApiError> {
     auth.require_tenant(&s, "can_manage").await?;
     let phc = match req.password {
-        Some(p) => Some(hash_password(p).await?),
+        Some(p) => Some(hash_password(&s, p).await?),
         None => None,
     };
     let mut tx = auth.begin(&s).await?;
@@ -99,7 +99,7 @@ fn yes() -> bool {
 async fn set_password(State(s): State<AppState>, auth: Auth, Path(id): Path<UserId>, Json(req): Json<SetPassword>) -> Result<StatusCode, ApiError> {
     auth.forbid_impersonation("setting passwords")?;
     admin(&s, &auth, id).await?;
-    let phc = hash_password(req.password).await?;
+    let phc = hash_password(&s, req.password).await?;
     let targets = if req.end_sessions { crate::oauth::logout_targets(&s, auth.tenancy.tenant_id, id).await? } else { vec![] };
     let mut tx = auth.begin(&s).await?;
     users::set_password(&mut tx, id, &phc).await?;

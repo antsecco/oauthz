@@ -22,6 +22,10 @@ pub struct AppState {
     pub outbox: Arc<std::sync::Mutex<std::collections::VecDeque<Outgoing>>>,
     pub limiter: Arc<crate::hardening::Limiter>,
     pub metrics: Arc<crate::hardening::Metrics>,
+    pub caches: Arc<crate::cache::Caches>,
+    /// Bounds concurrent password hashing (Argon2 is CPU- and memory-heavy;
+    /// unbounded, a burst of sign-ins could exhaust the blocking pool).
+    pub hash_permits: Arc<tokio::sync::Semaphore>,
 }
 
 /// A message delivered by the `log` provider.
@@ -33,6 +37,19 @@ pub struct Outgoing {
 }
 
 impl AppState {
+    /// Hashes a password on the blocking pool, within the hashing budget.
+    pub async fn hash_password(&self, password: String) -> Result<String, crate::error::ApiError> {
+        let _permit = self.hash_permits.acquire().await.map_err(|e| crate::error::ApiError::internal(e.to_string()))?;
+        tokio::task::spawn_blocking(move || oauthz_authn::password::hash(&password)).await.map_err(|e| crate::error::ApiError::internal(e.to_string()))
+    }
+
+    /// Verifies a password (or does the same work against a dummy hash when
+    /// `phc` is `None`), within the hashing budget.
+    pub async fn verify_password(&self, password: String, phc: Option<String>) -> bool {
+        let Ok(_permit) = self.hash_permits.acquire().await else { return false };
+        tokio::task::spawn_blocking(move || oauthz_authn::password::verify(&password, phc.as_deref())).await.unwrap_or(false)
+    }
+
     /// Authorization engine over a tenant's tuples.
     pub fn authz(&self, tenant_id: TenantId) -> Engine<PgTupleStore> {
         Engine::new(self.schema.clone(), PgTupleStore::new(self.db.clone(), tenant_id))

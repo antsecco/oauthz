@@ -209,6 +209,16 @@ async fn fetch_json(s: &AppState, url: &str) -> Result<Value, ApiError> {
     r.json().await.map_err(|e| ApiError::new(axum::http::StatusCode::BAD_GATEWAY, "idp_unavailable", e.to_string()))
 }
 
+/// `fetch_json` through the IdP metadata cache (discovery and JWKS).
+async fn fetch_json_cached(s: &AppState, url: &str, reload: bool) -> Result<Value, ApiError> {
+    if !reload && let Some(v) = s.caches.idp.get(&url.to_owned()) {
+        return Ok(v);
+    }
+    let v = fetch_json(s, url).await?;
+    s.caches.idp.insert(url.to_owned(), v.clone());
+    Ok(v)
+}
+
 async fn endpoints(s: &AppState, idp: &Idp) -> Result<Endpoints, ApiError> {
     let cfg = &idp.config;
     let (issuer, default_scopes) = preset(&idp.kind, cfg)?;
@@ -230,7 +240,7 @@ async fn endpoints(s: &AppState, idp: &Idp) -> Result<Endpoints, ApiError> {
     }
     match issuer {
         Some(iss) => {
-            let d = fetch_json(s, &format!("{}/.well-known/openid-configuration", iss.trim_end_matches('/'))).await?;
+            let d = fetch_json_cached(s, &format!("{}/.well-known/openid-configuration", iss.trim_end_matches('/')), false).await?;
             let get = |k: &str, o: &Option<String>| o.clone().or_else(|| d.get(k).and_then(Value::as_str).map(str::to_owned));
             Ok(Endpoints {
                 issuer: d.get("issuer").and_then(Value::as_str).map(str::to_owned).or(Some(iss)),
@@ -426,8 +436,8 @@ async fn exchange(s: &AppState, idp: &Idp, ep: &Endpoints, code: &str, verifier:
     let mut ext = if ep.oidc {
         let idt = tok.get("id_token").and_then(Value::as_str).ok_or_else(|| gateway("no id_token in response".into()))?;
         let jwks_uri = ep.jwks.clone().ok_or_else(|| gateway("IdP publishes no jwks_uri".into()))?;
-        let jwks = fetch_json(s, &jwks_uri).await?;
-        let keys = jwks.get("keys").and_then(Value::as_array).cloned().unwrap_or_default();
+        let jwks = fetch_json_cached(s, &jwks_uri, false).await?;
+        let mut keys = jwks.get("keys").and_then(Value::as_array).cloned().unwrap_or_default();
         let mut issuer = ep.issuer.clone().unwrap_or_default();
         if issuer.contains("{tenantid}") {
             // Microsoft multi-tenant: the issuer names the user's directory.
@@ -440,9 +450,16 @@ async fn exchange(s: &AppState, idp: &Idp, ep: &Endpoints, code: &str, verifier:
                 .ok_or_else(|| gateway("id_token without tid".into()))?;
             issuer = issuer.replace("{tenantid}", &tid);
         }
-        let claims =
-            oauthz_oidc::jwt::verify(idt, &keys, &oauthz_oidc::jwt::Validation { issuer: &issuer, typ: None, now: now().unix_timestamp(), leeway: 60 })
-                .map_err(|e| gateway(format!("id_token: {e}")))?;
+        let validation = oauthz_oidc::jwt::Validation { issuer: &issuer, typ: None, now: now().unix_timestamp(), leeway: 60 };
+        let claims = match oauthz_oidc::jwt::verify(idt, &keys, &validation) {
+            // The provider rotated its keys since they were cached.
+            Err(oauthz_oidc::jwt::JwtError::UnknownKey) => {
+                keys = fetch_json_cached(s, &jwks_uri, true).await?.get("keys").and_then(Value::as_array).cloned().unwrap_or_default();
+                oauthz_oidc::jwt::verify(idt, &keys, &validation)
+            }
+            other => other,
+        }
+        .map_err(|e| gateway(format!("id_token: {e}")))?;
         let aud_ok = match claims.get("aud") {
             Some(Value::String(a)) => *a == idp.config.client_id,
             Some(Value::Array(a)) => {

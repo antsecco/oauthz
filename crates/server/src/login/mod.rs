@@ -858,7 +858,7 @@ pub async fn begin_attempt(s: &AppState, t: &Tenancy, ctx: &FlowCtx, meta: &Requ
         let (_, locked_until) = oauthz_store::users::lockout_state(&s.db, u.id).await?;
         if !oauthz_logic::lockout::may_attempt(now().unix_timestamp(), locked_until.map(|l| l.unix_timestamp())) {
             if method == "password" {
-                let _ = tokio::task::spawn_blocking(|| oauthz_authn::password::verify("locked", None)).await;
+                let _ = s.verify_password("locked".into(), None).await;
             }
             let audit = AuditCtx { tenant_id: t.tenant_id, actor: Actor::anonymous(), meta: meta.clone() };
             let ev = Event::new(EventType::LoginFailed).resource(u.id).data(json!({"reason": "account_locked", "flow_id": ctx.flow.id, "method": method}));

@@ -34,5 +34,6 @@ async fn rotate(State(s): State<AppState>, auth: Auth, Json(req): Json<Rotate>) 
     let mut tx = auth.begin(&s).await?;
     let info = crate::signing::rotate(&s, &mut tx, alg).await?;
     tx.commit().await?;
+    s.caches.jwks.invalidate(&auth.tenancy.tenant_id);
     Ok(Json(json!(info)))
 }

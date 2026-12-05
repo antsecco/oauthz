@@ -163,14 +163,14 @@ async fn change_password(State(s): State<AppState>, auth: Auth, Json(req): Json<
     require_recent_auth(&s, &auth).await?;
     if let Some(phc) = users::password_hash(&s.db, uid).await? {
         let cur = req.current_password.clone().unwrap_or_default();
-        let ok = tokio::task::spawn_blocking(move || oauthz_authn::password::verify(&cur, Some(&phc))).await.unwrap_or(false);
+        let ok = s.verify_password(cur, Some(phc)).await;
         if !ok {
             return Err(ApiError::new(StatusCode::UNAUTHORIZED, "bad_password", "the current password is wrong"));
         }
     }
     oauthz_authn::password::check_policy(&req.new_password).map_err(|e| ApiError::bad_request(e.to_string()))?;
     let pw = req.new_password.clone();
-    let phc = tokio::task::spawn_blocking(move || oauthz_authn::password::hash(&pw)).await.map_err(|e| ApiError::internal(e.to_string()))?;
+    let phc = s.hash_password(pw).await?;
     let mut tx = auth.begin(&s).await?;
     users::set_password(&mut tx, uid, &phc).await?;
     // Other sessions end; the current one stays.

@@ -112,6 +112,16 @@ Logs: `OAUTHZ_LOG_FORMAT=json`, one event per line with `request_id`. Secrets an
 tokens are never logged; one-time codes appear only with the `log` provider, which
 is for development.
 
+## Caching
+
+Each instance caches host → tenant routing for `OAUTHZ_CACHE_TTL_SECS` (default
+10 s), each tenant's verification keys for 60 s and identity provider metadata for an
+hour. Changes made on the same instance take effect at once. Other instances see
+them within the TTL: a newly verified domain, a renamed tenant or a suspended
+tenant can take up to 10 s to show everywhere. Unknown signing keys trigger an
+immediate reload, so key rotation never fails verification. Password hashing runs
+at most one Argon2 computation per CPU core at a time; excess sign-ins wait.
+
 ## Audit log integrity and personal data
 
 * The `audit_events` table is append-only (a trigger refuses updates and deletes

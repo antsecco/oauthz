@@ -51,6 +51,7 @@ async fn create(State(s): State<AppState>, auth: Auth, Json(req): Json<CreateTen
         admin = json!({"service_account_id": sa.id, "token_id": pat.id, "token": secret.plaintext});
     }
     tx.commit().await?;
+    s.caches.tenancy.clear();
     Ok((StatusCode::CREATED, Json(json!({"tenant": with_urls(&s, &tenant), "admin": admin}))))
 }
 
@@ -93,6 +94,7 @@ async fn update(State(s): State<AppState>, auth: Auth, Path(id): Path<TenantId>,
     let mut tx = auth.begin(&s).await?;
     let t = tenants::update(&mut tx, id, req.name.as_deref(), req.branding.as_ref()).await?;
     tx.commit().await?;
+    s.caches.tenancy.clear();
     Ok(Json(with_urls(&s, &t)))
 }
 
@@ -117,5 +119,6 @@ async fn remove(
     let mut tx = auth.begin(&s).await?;
     tenants::delete(&mut tx, id).await?;
     tx.commit().await?;
+    s.caches.tenancy.clear();
     Ok(StatusCode::NO_CONTENT)
 }

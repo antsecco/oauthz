@@ -36,6 +36,9 @@ pub struct Config {
     /// entry this many places from the right; entries further left are
     /// client-supplied and ignored.
     pub trusted_proxy_hops: usize,
+    /// `OAUTHZ_CACHE_TTL_SECS` (default 10): how long each instance caches
+    /// host → tenant routing; 0 disables in-process caches.
+    pub cache_ttl_secs: u64,
     /// `OAUTHZ_RUN_WORKERS` (default true): run background workers (webhook
     /// deliveries, purge, audit retention) in this process.
     pub run_workers: bool,
@@ -88,6 +91,7 @@ impl Config {
             bootstrap_pat_file: var("OAUTHZ_BOOTSTRAP_PAT_FILE").unwrap_or_else(|| "./bootstrap-admin.pat".into()).into(),
             trust_proxy_headers: var("OAUTHZ_TRUST_PROXY_HEADERS").is_some_and(|v| v == "true" || v == "1"),
             trusted_proxy_hops: num(var("OAUTHZ_TRUSTED_PROXY_HOPS"), 1, "OAUTHZ_TRUSTED_PROXY_HOPS")?,
+            cache_ttl_secs: num(var("OAUTHZ_CACHE_TTL_SECS"), 10, "OAUTHZ_CACHE_TTL_SECS")?,
             run_workers: var("OAUTHZ_RUN_WORKERS").is_none_or(|v| v == "true" || v == "1"),
             email_provider: var("OAUTHZ_EMAIL_PROVIDER")
                 .map(|v| serde_json::from_str(&v))
@@ -127,6 +131,7 @@ impl Config {
             bootstrap_pat_file: std::env::temp_dir().join(format!("oauthz-test-{}.pat", uuid::Uuid::new_v4())),
             trust_proxy_headers: false,
             trusted_proxy_hops: 1,
+            cache_ttl_secs: 0,
             run_workers: false,
             email_provider: None,
             sms_provider: None,
