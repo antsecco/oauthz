@@ -1,0 +1,152 @@
+//! Per-tenant / per-org UI customization with inheritance down the org tree.
+//!
+//! Every field is optional. The effective branding for a request is computed
+//! by layering: built-in defaults ← tenant ← root org ← … ← leaf org.
+
+use std::collections::BTreeMap;
+
+use serde::{Deserialize, Serialize};
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Theme {
+    pub primary_color: Option<String>,
+    pub background_color: Option<String>,
+    pub text_color: Option<String>,
+    pub error_color: Option<String>,
+    pub font_family: Option<String>,
+    pub border_radius: Option<String>,
+    /// Theme overrides when the user prefers a dark color scheme.
+    pub dark: Option<Box<Theme>>,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Branding {
+    pub display_name: Option<String>,
+    pub logo_url: Option<String>,
+    pub logo_dark_url: Option<String>,
+    pub favicon_url: Option<String>,
+    pub theme: Theme,
+    /// Extra CSS appended after the built-in stylesheet.
+    pub custom_css: Option<String>,
+    /// i18n overrides: locale → message key → text, e.g. `en` → `login.title`.
+    pub texts: BTreeMap<String, BTreeMap<String, String>>,
+    /// Per-page template overrides (`login`, `register`, `mfa`, …).
+    pub templates: BTreeMap<String, String>,
+    /// Use a fully custom login UI hosted elsewhere (it drives the flow API).
+    pub custom_login_url: Option<String>,
+    pub terms_url: Option<String>,
+    pub privacy_url: Option<String>,
+    pub support_email: Option<String>,
+    pub hide_powered_by: Option<bool>,
+}
+
+fn over<T: Clone>(base: &Option<T>, top: &Option<T>) -> Option<T> {
+    top.clone().or_else(|| base.clone())
+}
+
+impl Theme {
+    pub fn layer(&self, top: &Theme) -> Theme {
+        Theme {
+            primary_color: over(&self.primary_color, &top.primary_color),
+            background_color: over(&self.background_color, &top.background_color),
+            text_color: over(&self.text_color, &top.text_color),
+            error_color: over(&self.error_color, &top.error_color),
+            font_family: over(&self.font_family, &top.font_family),
+            border_radius: over(&self.border_radius, &top.border_radius),
+            dark: match (&self.dark, &top.dark) {
+                (Some(b), Some(t)) => Some(Box::new(b.layer(t))),
+                (b, t) => over(b, t),
+            },
+        }
+    }
+}
+
+impl Branding {
+    /// Returns `self` overridden by every field set in `top`.
+    pub fn layer(&self, top: &Branding) -> Branding {
+        let mut texts = self.texts.clone();
+        for (locale, msgs) in &top.texts {
+            texts
+                .entry(locale.clone())
+                .or_default()
+                .extend(msgs.iter().map(|(k, v)| (k.clone(), v.clone())));
+        }
+        let mut templates = self.templates.clone();
+        templates.extend(top.templates.iter().map(|(k, v)| (k.clone(), v.clone())));
+        // Custom CSS accumulates so that a child can add rules on top of its parent's.
+        let custom_css = match (&self.custom_css, &top.custom_css) {
+            (Some(a), Some(b)) => Some(format!("{a}\n{b}")),
+            (a, b) => over(a, b),
+        };
+        Branding {
+            display_name: over(&self.display_name, &top.display_name),
+            logo_url: over(&self.logo_url, &top.logo_url),
+            logo_dark_url: over(&self.logo_dark_url, &top.logo_dark_url),
+            favicon_url: over(&self.favicon_url, &top.favicon_url),
+            theme: self.theme.layer(&top.theme),
+            custom_css,
+            texts,
+            templates,
+            custom_login_url: over(&self.custom_login_url, &top.custom_login_url),
+            terms_url: over(&self.terms_url, &top.terms_url),
+            privacy_url: over(&self.privacy_url, &top.privacy_url),
+            support_email: over(&self.support_email, &top.support_email),
+            hide_powered_by: over(&self.hide_powered_by, &top.hide_powered_by),
+        }
+    }
+
+    /// Effective branding for a tenant → root org → … → leaf org chain.
+    pub fn resolve<'a>(chain: impl IntoIterator<Item = &'a Branding>) -> Branding {
+        chain
+            .into_iter()
+            .fold(Branding::default(), |acc, b| acc.layer(b))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn layering() {
+        let mut tenant = Branding {
+            display_name: Some("Acme Cloud".into()),
+            custom_css: Some("a{}".into()),
+            ..Default::default()
+        };
+        tenant.theme.primary_color = Some("#111".into());
+        tenant.theme.font_family = Some("Inter".into());
+        tenant
+            .texts
+            .entry("en".into())
+            .or_default()
+            .insert("login.title".into(), "Sign in".into());
+        tenant
+            .texts
+            .entry("en".into())
+            .or_default()
+            .insert("login.subtitle".into(), "Welcome".into());
+
+        let mut org = Branding {
+            logo_url: Some("https://x/logo.svg".into()),
+            custom_css: Some("b{}".into()),
+            ..Default::default()
+        };
+        org.theme.primary_color = Some("#e00".into());
+        org.texts
+            .entry("en".into())
+            .or_default()
+            .insert("login.title".into(), "Sign in to EMEA".into());
+
+        let eff = Branding::resolve([&tenant, &org]);
+        assert_eq!(eff.display_name.as_deref(), Some("Acme Cloud"));
+        assert_eq!(eff.logo_url.as_deref(), Some("https://x/logo.svg"));
+        assert_eq!(eff.theme.primary_color.as_deref(), Some("#e00"));
+        assert_eq!(eff.theme.font_family.as_deref(), Some("Inter"));
+        assert_eq!(eff.custom_css.as_deref(), Some("a{}\nb{}"));
+        assert_eq!(eff.texts["en"]["login.title"], "Sign in to EMEA");
+        assert_eq!(eff.texts["en"]["login.subtitle"], "Welcome");
+    }
+}

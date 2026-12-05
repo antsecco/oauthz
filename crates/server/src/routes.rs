@@ -1,0 +1,130 @@
+use axum::extract::State;
+use axum::routing::get;
+use axum::{Json, Router};
+use oauthz_domain::Branding;
+use serde::Serialize;
+use serde_json::{Value, json};
+
+use crate::error::ApiError;
+use crate::state::AppState;
+use crate::tenancy::Tenancy;
+
+pub fn router(state: AppState) -> Router {
+    Router::new()
+        .route("/healthz", get(|| async { "ok" }))
+        .route("/readyz", get(readyz))
+        .route("/.well-known/openid-configuration", get(discovery))
+        .route("/api/v1/context", get(context))
+        .route("/api/v1/branding", get(branding))
+        .with_state(state)
+}
+
+async fn readyz(State(s): State<AppState>) -> Result<&'static str, ApiError> {
+    sqlx::query("SELECT 1").execute(&s.db).await?;
+    Ok("ok")
+}
+
+/// OpenID Provider metadata for the issuer serving this host.
+async fn discovery(t: Tenancy) -> Json<Value> {
+    let i = &t.issuer;
+    Json(json!({
+        "issuer": i,
+        "authorization_endpoint": format!("{i}/oauth/authorize"),
+        "token_endpoint": format!("{i}/oauth/token"),
+        "userinfo_endpoint": format!("{i}/oauth/userinfo"),
+        "jwks_uri": format!("{i}/oauth/jwks"),
+        "revocation_endpoint": format!("{i}/oauth/revoke"),
+        "introspection_endpoint": format!("{i}/oauth/introspect"),
+        "device_authorization_endpoint": format!("{i}/oauth/device_authorization"),
+        "pushed_authorization_request_endpoint": format!("{i}/oauth/par"),
+        "end_session_endpoint": format!("{i}/oauth/logout"),
+        "registration_endpoint": format!("{i}/oauth/register"),
+        "scopes_supported": ["openid", "profile", "email", "phone", "address", "offline_access"],
+        "response_types_supported": ["code"],
+        "response_modes_supported": ["query", "fragment", "form_post"],
+        "grant_types_supported": [
+            "authorization_code",
+            "refresh_token",
+            "client_credentials",
+            "urn:ietf:params:oauth:grant-type:device_code",
+            "urn:ietf:params:oauth:grant-type:token-exchange",
+            "urn:ietf:params:oauth:grant-type:jwt-bearer"
+        ],
+        "subject_types_supported": ["public"],
+        "id_token_signing_alg_values_supported": ["EdDSA", "ES256", "RS256"],
+        "token_endpoint_auth_methods_supported": [
+            "client_secret_basic", "client_secret_post", "private_key_jwt", "none"
+        ],
+        "code_challenge_methods_supported": ["S256"],
+        "claims_supported": [
+            "sub", "iss", "aud", "exp", "iat", "auth_time", "nonce", "acr", "amr", "azp",
+            "name", "given_name", "family_name", "preferred_username", "picture", "locale",
+            "email", "email_verified", "phone_number", "phone_number_verified",
+            "tenant_id", "org_id"
+        ],
+        "request_parameter_supported": true,
+        "require_pushed_authorization_requests": false,
+        "dpop_signing_alg_values_supported": ["EdDSA", "ES256"],
+        "backchannel_logout_supported": true,
+        "frontchannel_logout_supported": true,
+        "claims_parameter_supported": false
+    }))
+}
+
+#[derive(Serialize)]
+struct ContextResponse {
+    tenant_id: String,
+    tenant_slug: String,
+    org_id: Option<String>,
+    issuer: String,
+}
+
+/// What the UI needs to know about the host it was loaded from.
+async fn context(t: Tenancy) -> Json<ContextResponse> {
+    Json(ContextResponse {
+        tenant_id: t.tenant_id.to_string(),
+        tenant_slug: t.tenant_slug,
+        org_id: t.org_id.map(|o| o.to_string()),
+        issuer: t.issuer,
+    })
+}
+
+#[derive(sqlx::FromRow)]
+struct OrgBrandingRow {
+    branding: sqlx::types::Json<Branding>,
+}
+
+/// Branding of every org from the root down to `org_id`.
+async fn org_branding_chain(
+    db: &sqlx::PgPool,
+    tenant_id: &str,
+    org_id: &str,
+) -> Result<Vec<OrgBrandingRow>, ApiError> {
+    Ok(sqlx::query_as(
+        "SELECT o.branding
+           FROM orgs leaf
+           JOIN orgs o ON o.id = ANY(leaf.ancestors || leaf.id)
+          WHERE leaf.id = $1 AND leaf.tenant_id = $2 AND o.tenant_id = $2
+          ORDER BY cardinality(o.ancestors)",
+    )
+    .bind(org_id)
+    .bind(tenant_id)
+    .fetch_all(db)
+    .await?)
+}
+
+/// Effective branding for this host: defaults ← tenant ← org chain.
+async fn branding(State(s): State<AppState>, t: Tenancy) -> Result<Json<Branding>, ApiError> {
+    let tenant_id = t.tenant_id.to_string();
+    let (tenant_branding,): (sqlx::types::Json<Branding>,) =
+        sqlx::query_as("SELECT branding FROM tenants WHERE id = $1")
+            .bind(&tenant_id)
+            .fetch_one(&s.db)
+            .await?;
+    let chain = match t.org_id {
+        Some(org) => org_branding_chain(&s.db, &tenant_id, &org.to_string()).await?,
+        None => Vec::new(),
+    };
+    let layers = std::iter::once(&tenant_branding.0).chain(chain.iter().map(|r| &r.branding.0));
+    Ok(Json(Branding::resolve(layers)))
+}

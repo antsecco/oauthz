@@ -1,0 +1,18 @@
+[package]
+name = "oauthz-domain"
+description = "Core entities and storage-agnostic domain logic for oauthz"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+oauthz-zid = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+thiserror = { workspace = true }
+time = { workspace = true }
+ipnet = { version = "2", features = ["serde"] }
+sha2 = "0.10"
+rand = "0.9"
+base64 = "0.22"
+subtle = "2"
