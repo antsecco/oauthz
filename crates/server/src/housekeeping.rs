@@ -40,7 +40,7 @@ pub async fn run_once(state: &AppState) {
         Ok(_) => {}
         Err(e) => tracing::warn!(error = %e, "purge failed"),
     }
-    let tenants = match oauthz_store::tenants::list(&state.db).await {
+    let tenants = match oauthz_store::tenants::list(&state.db, oauthz_store::Keyset::ALL).await {
         Ok(t) => t,
         Err(e) => return tracing::warn!(error = %e, "listing tenants for retention failed"),
     };

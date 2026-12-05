@@ -94,9 +94,43 @@ pub fn new_recovery_codes(s: &AppState, user_id: UserId) -> (Vec<String>, Value)
 /// The relying party for the host the user is on (its issuer origin).
 pub async fn passkey_service(s: &AppState, t: &Tenancy) -> Result<PasskeyService, ApiError> {
     let origin = url::Url::parse(&t.issuer).map_err(|e| ApiError::internal(e.to_string()))?;
-    let rp_id = origin.host_str().unwrap_or_default().to_owned();
+    let host = origin.host_str().unwrap_or_default().to_owned();
     let name = oauthz_store::tenants::get(&s.db, t.tenant_id).await.map(|t| t.name).unwrap_or_else(|_| "oauthz".into());
-    PasskeyService::new(&rp_id, &t.issuer, &name).map_err(|e| ApiError::internal(e.to_string()))
+    let shared = oauthz_store::tenants::settings(&s.db, t.tenant_id).await?.passkey_rp_id;
+    match shared {
+        // One RP ID across the tenant's hosts (related origins).
+        Some(rp) if rp != host => PasskeyService::with_related_origin(&rp, &t.issuer, &name),
+        _ => PasskeyService::new(&host, &t.issuer, &name),
+    }
+    .map_err(|e| ApiError::internal(e.to_string()))
+}
+
+/// Every origin a tenant is served on: its own host, its root orgs' hosts
+/// and its verified custom domains, as `(host, origin)`.
+pub async fn tenant_origins(s: &AppState, tenant_id: TenantId, tenant_slug: &str) -> Result<Vec<(String, String)>, ApiError> {
+    let u = &s.config.public_url;
+    let port = u.port().map(|p| format!(":{p}")).unwrap_or_default();
+    let base = s.config.base_domain();
+    let host = format!("{tenant_slug}.{base}");
+    let mut out = vec![(host.clone(), format!("{}://{host}{port}", u.scheme()))];
+    // The default tenant is also served on the public URL's own host.
+    if tenant_slug == s.config.default_tenant_slug
+        && let Some(h) = u.host_str()
+    {
+        out.insert(0, (h.to_owned(), format!("{}://{h}{port}", u.scheme())));
+    }
+    for o in oauthz_store::orgs::list(&s.db, tenant_id, None, oauthz_store::Keyset::ALL).await? {
+        if o.parent_id.is_none() {
+            let h = format!("{}.{host}", o.slug);
+            out.push((h.clone(), format!("{}://{h}{port}", u.scheme())));
+        }
+    }
+    for d in oauthz_store::domains::list(&s.db, tenant_id, None).await? {
+        if d.status == oauthz_domain::DomainStatus::Verified {
+            out.push((d.hostname.clone(), format!("https://{}", d.hostname)));
+        }
+    }
+    Ok(out)
 }
 
 pub fn passkey_of(c: &Credential) -> Result<Passkey, ApiError> {
@@ -141,6 +175,11 @@ fn purpose_str(p: Purpose) -> &'static str {
 
 /// Maximum codes sent to one destination per 10 minutes.
 pub const MAX_CODES_PER_WINDOW: i64 = 5;
+/// Per-destination send limits: a 30 s cooldown, 5 codes per 10 minutes
+/// per tenant and 20 per hour across tenants (one address used to bomb
+/// someone through many tenants).
+pub const SEND_LIMITS: oauthz_store::otp::SendLimits =
+    oauthz_store::otp::SendLimits { cooldown_secs: 30, per_window: MAX_CODES_PER_WINDOW, window_secs: 600, global_per_hour: 20 };
 
 /// Issues a challenge and sends the code. With `user = None` (unknown
 /// login) the challenge is recorded but nothing is sent, so responses do
@@ -154,9 +193,6 @@ pub async fn send_code(
     destination: &str,
     flow: Option<FlowId>,
 ) -> Result<OtpId, ApiError> {
-    if oauthz_store::otp::recent_count(&s.db, t.tenant_id, destination, 600).await? >= MAX_CODES_PER_WINDOW {
-        return Err(ApiError::new(axum::http::StatusCode::TOO_MANY_REQUESTS, "too_many_codes", "too many codes requested; wait a few minutes"));
-    }
     let oid = OtpId::generate();
     let policy = OtpPolicy::default();
     let now = time::OffsetDateTime::now_utc();
@@ -165,7 +201,7 @@ pub async fn send_code(
         Channel::Sms => "sms",
     };
     let (challenge, code) = OtpChallenge::issue(oid.to_string(), channel, purpose, destination.to_owned(), &policy, &code_hasher(s), now);
-    oauthz_store::otp::insert(
+    let throttled = oauthz_store::otp::insert_throttled(
         &s.db,
         NewChallenge {
             id: oid,
@@ -179,8 +215,22 @@ pub async fn send_code(
             expires_at: challenge.expires_at,
             flow_id: flow,
         },
+        SEND_LIMITS,
     )
     .await?;
+    match throttled {
+        Ok(()) => {}
+        Err(oauthz_store::otp::Throttled::Cooldown) => {
+            return Err(ApiError::new(
+                axum::http::StatusCode::TOO_MANY_REQUESTS,
+                "too_many_codes",
+                "a code was just sent; wait a moment before asking for another",
+            ));
+        }
+        Err(oauthz_store::otp::Throttled::Window) => {
+            return Err(ApiError::new(axum::http::StatusCode::TOO_MANY_REQUESTS, "too_many_codes", "too many codes requested; wait a few minutes"));
+        }
+    }
     if user.is_none() {
         return Ok(oid);
     }

@@ -1,6 +1,6 @@
 //! System API: tenant management, restricted to super admins.
 
-use axum::extract::{Path, State};
+use axum::extract::{Path, Query, State};
 use axum::http::StatusCode;
 use axum::routing::get;
 use axum::{Json, Router};
@@ -51,6 +51,7 @@ async fn create(State(s): State<AppState>, auth: Auth, Json(req): Json<CreateTen
         admin = json!({"service_account_id": sa.id, "token_id": pat.id, "token": secret.plaintext});
     }
     tx.commit().await?;
+    s.caches.tenancy.clear();
     Ok((StatusCode::CREATED, Json(json!({"tenant": with_urls(&s, &tenant), "admin": admin}))))
 }
 
@@ -63,13 +64,13 @@ fn with_urls(s: &AppState, t: &Tenant) -> Value {
     v
 }
 
-async fn list(State(s): State<AppState>, auth: Auth) -> Result<Json<Value>, ApiError> {
+async fn list(State(s): State<AppState>, auth: Auth, Query(page): Query<super::Page>) -> Result<Json<Value>, ApiError> {
     // Platform support (impersonators) need the list to pick a tenant.
     if !crate::impersonation::platform_impersonator(&s, &auth).await? {
         auth.require_super_admin(&s).await?;
     }
-    let ts = tenants::list(&s.db).await?;
-    Ok(Json(json!({"tenants": ts.iter().map(|t| with_urls(&s, t)).collect::<Vec<_>>()})))
+    let (ts, next) = page.plain(tenants::list(&s.db, page.keyset()).await?, |t| t.id.to_string());
+    Ok(Json(json!({"tenants": ts.iter().map(|t| with_urls(&s, t)).collect::<Vec<_>>(), "next": next})))
 }
 
 async fn get_one(State(s): State<AppState>, auth: Auth, Path(id): Path<TenantId>) -> Result<Json<Value>, ApiError> {
@@ -93,6 +94,7 @@ async fn update(State(s): State<AppState>, auth: Auth, Path(id): Path<TenantId>,
     let mut tx = auth.begin(&s).await?;
     let t = tenants::update(&mut tx, id, req.name.as_deref(), req.branding.as_ref()).await?;
     tx.commit().await?;
+    s.caches.tenancy.clear();
     Ok(Json(with_urls(&s, &t)))
 }
 
@@ -117,5 +119,6 @@ async fn remove(
     let mut tx = auth.begin(&s).await?;
     tenants::delete(&mut tx, id).await?;
     tx.commit().await?;
+    s.caches.tenancy.clear();
     Ok(StatusCode::NO_CONTENT)
 }

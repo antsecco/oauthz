@@ -1,6 +1,6 @@
 //! Org membership.
 
-use axum::extract::{Path, State};
+use axum::extract::{Path, Query, State};
 use axum::http::StatusCode;
 use axum::routing::{delete, get};
 use axum::{Json, Router};
@@ -58,9 +58,10 @@ async fn remove(State(s): State<AppState>, auth: Auth, Path((org_id, pid)): Path
     Ok(StatusCode::NO_CONTENT)
 }
 
-async fn list(State(s): State<AppState>, auth: Auth, Path(org_id): Path<OrgId>) -> Result<Json<Value>, ApiError> {
+async fn list(State(s): State<AppState>, auth: Auth, Path(org_id): Path<OrgId>, Query(page): Query<super::Page>) -> Result<Json<Value>, ApiError> {
     auth.require(&s, &ObjectRef::from_zid(org_id), "can_view").await?;
-    Ok(Json(json!({"members": members::list(&s.db, auth.tenancy.tenant_id, org_id).await?})))
+    let (members, next) = page.plain(members::list(&s.db, auth.tenancy.tenant_id, org_id, page.keyset()).await?, |m| m.principal_id.clone());
+    Ok(Json(json!({"members": members, "next": next})))
 }
 
 #[derive(Deserialize)]

@@ -174,7 +174,7 @@ Implemented in `crates/authz`. Zanzibar-style:
    single-use ticket (120 s) for the target tenant's host.
 2. `GET /login/impersonate?ticket=` creates a session for the target with
    `sessions.impersonation_id` set, moves the impersonator's cookie to
-   `oauthz_session_prev`, and records `impersonation.started`.
+   `__Host-oauthz_session_prev` (no prefix on http), and records `impersonation.started`.
 3. While it runs, `Auth` carries the impersonation: audit actors get
    `impersonator`, tokens get `act` {sub, impersonation_id, name, email,
    tenant_id}, and `forbid_impersonation()` blocks credential, MFA, consent,
@@ -210,7 +210,10 @@ Implemented in `crates/authz`. Zanzibar-style:
 - **Sessions**: server-side, stored in Postgres, cached in Redis when it is
   configured. Each session records an auth event log (method, IdP, time) used
   for `auth_time`, `amr`, `acr` and requirement checks.
-- **Passwords**: argon2id, breached-password check (optional, k-anonymity).
+- **Passwords**: argon2id; a per-tenant policy (minimum length, optional
+  breached-password check by k-anonymity range query, failing open).
+  Forgotten passwords are reset with an emailed recovery code; administrators
+  can instead send a single-use invitation link (only its hash is stored).
 
 ## 8. Machine identities
 
@@ -242,6 +245,28 @@ Implemented in `crates/authz`. Zanzibar-style:
   produced.
 - Login flows are bound to the browser by a random `SameSite=Lax` cookie
   scoped to `/login`. Only its hash is stored.
+- Client authentication: `client_secret_basic`, `client_secret_post`,
+  `private_key_jwt` (assertions verified against the app's registered JWK
+  set, single-use `jti`) or `none`; an app may pin one method.
+- DPoP (RFC 9449): a proof at the token endpoint binds the access token
+  (`cnf.jkt`, `token_type: DPoP`) and a public client's refresh token to the
+  proof key. UserInfo and the management API then require the `DPoP` scheme
+  with a fresh proof (`ath`, matching key) on every request. Proof and
+  assertion `jti`s are recorded in `used_jtis` until they could no longer be
+  accepted.
+- PAR (`/oauth/par`) stores the authorization parameters for 60 s behind a
+  single-use `request_uri` bound to the client; `/oauth/authorize` then runs
+  its normal checks on them.
+- Device grant: `/oauth/device_authorization` issues a device code and a
+  short user code; the user approves at `/ui/device` under the same rules as
+  an authorization request (account, org restriction, membership, policy).
+- Token exchange (RFC 8693) lets a confidential client trade a user access
+  token issued to or for it for one with fewer scopes or another app of the
+  tenant as audience. The result keeps `sub`, `sid`, `org_id` and `act`,
+  never outlives the original, and has no refresh or ID token.
+- Front-channel logout: `/oauth/logout` renders hidden iframes to the
+  session's apps' `frontchannel_logout_uri` (with `iss` and `sid`) before
+  redirecting; back-channel logout tokens are sent for every session end.
 - Actions `function:pre_access_token` / `pre_id_token` / `pre_userinfo`
   may add claims. Protected claims (`iss`, `sub`, `aud`, `exp`, …) cannot
   be changed.
@@ -250,10 +275,14 @@ Implemented in `crates/authz`. Zanzibar-style:
 
 - REST + JSON, resource-oriented, under `/api/v1`. Every resource is
   addressed by its zid: `GET /api/v1/orgs/zid:eu1:org:…`.
-- Consistent list pagination (`?page_size=&page_token=`), filtering, and
-  errors in RFC 9457 `application/problem+json` format.
-- An OpenAPI 3.1 spec generated from code (`utoipa`), with an interactive
-  reference served at `/docs`.
+- Keyset list pagination (`?after=<id>&limit=<n>`, responses carry `next`;
+  permission-filtered lists page over what the caller can see), filtering,
+  and errors in RFC 9457 `application/problem+json` format.
+- An OpenAPI 3.1 document at `/api/v1/openapi.json`, generated from the
+  router and the handlers' request types by `scripts/gen-openapi.py`. A test
+  fails if a routed operation is missing from it (or a documented one is no
+  longer routed), and CI checks the committed file is current. There is no
+  bundled interactive viewer; any OpenAPI tool can load the URL.
 - Admin APIs authenticate with OAuth2 bearer tokens (the platform's own
   tokens), so the admin console is just another OIDC client.
 
@@ -290,6 +319,11 @@ Implemented in `crates/authz`. Zanzibar-style:
   replaced here by ReBAC and audited transactions, and the hot paths
   (`SKIP LOCKED` outbox, partial unique indexes, GIN ancestry, tuple graph
   queries) are clearer in SQL.
+- Secrets at rest are sealed with AES-256-GCM under a master keyring
+  (`OAUTHZ_MASTER_KEYS`, newest first). Each ciphertext names its key, so
+  keys rotate without downtime: `oauthz rekey` re-seals everything under the
+  newest key. Hash keys (OTP codes, recovery codes) derive from a secret kept
+  sealed in `deployment_secrets`, so they do not change on rotation.
 - Redis is optional. Today it shares rate-limit windows across replicas
   (falling back to per-process windows if it is unreachable). The Actions
   worker is woken through Postgres `LISTEN/NOTIFY`.
@@ -305,7 +339,7 @@ Implemented in `crates/authz`. Zanzibar-style:
 | `oauthz-store`   | Postgres repositories, audited transactions, outbox   |
 | `oauthz-authn`   | TOTP, OTP, CAPTCHA, passkeys, email/SMS delivery      |
 | `oauthz-logic`   | dependency-free security decisions, Kani-verified     |
-| `oauthz-oidc`    | keys/JWKS (aws-lc-rs), JWS/JWT, PKCE, redirect/scope  |
+| `oauthz-oidc`    | keys/JWKS (aws-lc-rs), JWS/JWT, PKCE, redirect/scope, client assertions and DPoP proofs |
 | `oauthz-server`  | axum HTTP server, OIDC endpoints, API, config         |
 | *(planned)* `oauthz-scim`, `oauthz-cli` |
 
@@ -326,6 +360,12 @@ Implemented in `crates/authz`. Zanzibar-style:
   say who is acting with RFC 8693 `act`.
 - Requirements are written in EARS in `docs/SPECIFICATION.md`, per flow
   and per flow combination.
+- Observability: Prometheus metrics, JSON logs, and OpenTelemetry traces
+  configured only by the standard `OTEL_*` variables (OTLP/HTTP, W3C trace
+  context in and out). Spans never record query strings.
+- Token exchange is limited to downscoping and audience changes of a token
+  the client already holds; delegation (`actor_token`) and impersonation by
+  exchange are deliberately not offered.
 
 ## 15. Auditing
 

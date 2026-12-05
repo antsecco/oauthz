@@ -162,6 +162,9 @@ function UserSecurity({ user, reload }: { user: any; reload: () => void }) {
         <div className="row">
           <Badge tone={STATE_TONE[user.state]}>{user.state}</Badge>
           <div className="spacer" />
+          {user.state === "active" && user.email ? (
+            <Confirm label="Send invitation" question={`Email ${user.email} a link (valid 7 days) to set their password? Earlier invitations stop working.`} onConfirm={async () => { await api.post(`/api/v1/users/${enc(user.id)}/invite`); }} />
+          ) : null}
           {user.state === "locked" ? <Confirm kind="primary" label="Unlock" question="Unlock this account and reset its failed attempts?" onConfirm={async () => { await api.post(`/api/v1/users/${enc(user.id)}/unlock`); reload(); }} /> : null}
           {user.state !== "disabled" ? (
             <Confirm label="Disable" question="Disable this account? The user is signed out everywhere and cannot sign in." onConfirm={async () => { await api.put(`/api/v1/users/${enc(user.id)}/state`, { state: "disabled" }); reload(); }} />
@@ -175,7 +178,7 @@ function UserSecurity({ user, reload }: { user: any; reload: () => void }) {
           <FormModal small label="Set password" title="Set password" submit={async () => { await api.put(`/api/v1/users/${enc(user.id)}/password`, pw); setPw({ password: "", end_sessions: true }); creds.reload(); }}>
             {() => (
               <>
-                <Field label="New password" hint="At least 12 characters."><input type="password" autoComplete="new-password" minLength={12} required value={pw.password} onChange={(e) => setPw({ ...pw, password: e.target.value })} autoFocus /></Field>
+                <Field label="New password" hint="Must meet the tenant's password policy."><input type="password" autoComplete="new-password" required value={pw.password} onChange={(e) => setPw({ ...pw, password: e.target.value })} autoFocus /></Field>
                 <Check label="Sign the user out everywhere" checked={pw.end_sessions} onChange={(v) => setPw({ ...pw, end_sessions: v })} />
               </>
             )}
@@ -227,7 +230,7 @@ function UserSessions({ id }: { id: string }) {
 
 function UserAccess({ id }: { id: string }) {
   const m = useLoad(() => api.get(`/api/v1/users/${enc(id)}/memberships`).then((d) => items<any>(d, "memberships")), [id]);
-  const orgs = useLoad(() => api.get("/api/v1/orgs").then((d) => items<any>(d, "orgs")));
+  const orgs = useLoad(() => api.list<any>("/api/v1/orgs", "orgs"));
   return (
     <Card title="Organization memberships" flush>
       <Table rows={m.data} rowKey={(x) => x.org_id} empty="Not a member of any organization." cols={[

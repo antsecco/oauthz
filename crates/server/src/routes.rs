@@ -17,8 +17,10 @@ pub fn router(state: AppState) -> Router {
         .route("/readyz", get(readyz))
         .route("/tls/ask", get(tls_ask))
         .route("/.well-known/openid-configuration", get(discovery))
+        .route("/.well-known/webauthn", get(webauthn_origins))
         .route("/api/v1/context", get(context))
         .route("/api/v1/branding", get(branding))
+        .route("/api/v1/openapi.json", get(openapi))
         .nest("/api/v1", crate::api::router())
         .merge(crate::oauth::router())
         .merge(crate::login::router())
@@ -45,10 +47,20 @@ async fn readyz(State(s): State<AppState>) -> Result<&'static str, ApiError> {
     Ok("ok")
 }
 
+/// The management API's OpenAPI document (generated from the router by
+/// `scripts/gen-openapi.py`; the test below keeps the two in step).
+pub const OPENAPI: &str = include_str!("../openapi.json");
+
+async fn openapi() -> impl axum::response::IntoResponse {
+    ([(axum::http::header::CONTENT_TYPE, "application/json"), (axum::http::header::CACHE_CONTROL, "public, max-age=3600")], OPENAPI)
+}
+
 /// OpenID Provider metadata for the issuer serving this host. Advertises
 /// only what is implemented.
 async fn discovery(t: Tenancy) -> Json<Value> {
     let i = &t.issuer;
+    let methods = ["client_secret_basic", "client_secret_post", "private_key_jwt", "none"];
+    let algs: Vec<&str> = oauthz_oidc::keys::Alg::ALL.iter().map(|a| a.as_str()).collect();
     Json(json!({
         "issuer": i,
         "authorization_endpoint": format!("{i}/oauth/authorize"),
@@ -58,17 +70,25 @@ async fn discovery(t: Tenancy) -> Json<Value> {
         "revocation_endpoint": format!("{i}/oauth/revoke"),
         "introspection_endpoint": format!("{i}/oauth/introspect"),
         "end_session_endpoint": format!("{i}/oauth/logout"),
+        "pushed_authorization_request_endpoint": format!("{i}/oauth/par"),
+        "device_authorization_endpoint": format!("{i}/oauth/device_authorization"),
         "scopes_supported": ["openid", "profile", "email", "phone", "offline_access", crate::auth::API_SCOPE],
         "backchannel_logout_supported": true,
         "backchannel_logout_session_supported": true,
+        "frontchannel_logout_supported": true,
+        "frontchannel_logout_session_supported": true,
         "response_types_supported": ["code"],
         "response_modes_supported": ["query"],
-        "grant_types_supported": ["authorization_code", "refresh_token", "client_credentials"],
+        "grant_types_supported": oauthz_store::apps::GRANT_TYPES,
         "subject_types_supported": ["public"],
         "id_token_signing_alg_values_supported": [crate::signing::DEFAULT_ALG.as_str()],
-        "token_endpoint_auth_methods_supported": ["client_secret_basic", "client_secret_post", "none"],
-        "revocation_endpoint_auth_methods_supported": ["client_secret_basic", "client_secret_post", "none"],
-        "introspection_endpoint_auth_methods_supported": ["client_secret_basic", "client_secret_post", "none"],
+        "token_endpoint_auth_methods_supported": methods,
+        "token_endpoint_auth_signing_alg_values_supported": algs,
+        "revocation_endpoint_auth_methods_supported": methods,
+        "revocation_endpoint_auth_signing_alg_values_supported": algs,
+        "introspection_endpoint_auth_methods_supported": methods,
+        "introspection_endpoint_auth_signing_alg_values_supported": algs,
+        "dpop_signing_alg_values_supported": algs,
         "code_challenge_methods_supported": ["S256"],
         "prompt_values_supported": ["none", "login"],
         "authorization_response_iss_parameter_supported": true,
@@ -76,7 +96,7 @@ async fn discovery(t: Tenancy) -> Json<Value> {
             "sub", "iss", "aud", "exp", "iat", "auth_time", "nonce", "amr", "azp", "sid", "at_hash",
             "name", "given_name", "family_name", "preferred_username", "picture", "locale",
             "email", "email_verified", "phone_number", "phone_number_verified",
-            "tenant_id", "org_id"
+            "tenant_id", "org_id", "cnf", "act"
         ],
         "request_parameter_supported": false,
         "request_uri_parameter_supported": false,
@@ -127,9 +147,111 @@ pub async fn effective_branding(s: &AppState, t: &Tenancy) -> Result<Branding, A
         None => Vec::new(),
     };
     let layers = std::iter::once(&tenant_branding.0).chain(chain.iter().map(|r| &r.branding.0));
-    Ok(Branding::resolve(layers))
+    let mut b = Branding::resolve(layers);
+    // Stored before the current rules: serve none rather than unsafe CSS.
+    if b.custom_css.is_some() && (Branding { custom_css: b.custom_css.clone(), ..Default::default() }).validate().is_err() {
+        b.custom_css = None;
+    }
+    Ok(b)
+}
+
+/// WebAuthn Related Origin Requests: on the tenant's shared passkey RP
+/// host, the other origins that may use its passkeys.
+async fn webauthn_origins(State(s): State<AppState>, t: Tenancy) -> Result<axum::response::Response, ApiError> {
+    use axum::response::IntoResponse;
+    let rp = oauthz_store::tenants::settings(&s.db, t.tenant_id).await?.passkey_rp_id;
+    let host = url::Url::parse(&t.issuer).ok().and_then(|u| u.host_str().map(str::to_owned));
+    if rp.is_none() || rp != host {
+        return Err(ApiError::not_found("no related origins on this host"));
+    }
+    let origins: Vec<String> = crate::credentials::tenant_origins(&s, t.tenant_id, &t.tenant_slug).await?.into_iter().map(|(_, o)| o).collect();
+    Ok(([(axum::http::header::CACHE_CONTROL, "public, max-age=300")], Json(serde_json::json!({"origins": origins}))).into_response())
 }
 
 async fn branding(State(s): State<AppState>, t: Tenancy) -> Result<Json<Branding>, ApiError> {
     Ok(Json(effective_branding(&s, &t).await?))
+}
+
+#[cfg(test)]
+mod tests {
+    use std::collections::BTreeSet;
+
+    /// The router sources the document is generated from.
+    const SOURCES: &[(&str, &str)] = &[
+        ("", include_str!("api/actions.rs")),
+        ("", include_str!("api/audit.rs")),
+        ("", include_str!("api/authz.rs")),
+        ("", include_str!("api/domains.rs")),
+        ("", include_str!("api/idps.rs")),
+        ("", include_str!("api/keys.rs")),
+        ("", include_str!("api/me.rs")),
+        ("", include_str!("api/members.rs")),
+        ("", include_str!("api/orgs.rs")),
+        ("", include_str!("api/principals.rs")),
+        ("", include_str!("api/projects.rs")),
+        ("", include_str!("api/roles.rs")),
+        ("", include_str!("api/scim_tokens.rs")),
+        ("/system", include_str!("api/system.rs")),
+        ("", include_str!("api/teams.rs")),
+        ("", include_str!("api/tenant.rs")),
+        ("", include_str!("api/users.rs")),
+    ];
+
+    /// (path, method) of every `.route("path", get(h).post(h2))` in `src`.
+    fn routes(prefix: &str, src: &str, out: &mut BTreeSet<(String, String)>) {
+        let mut rest = src;
+        while let Some(i) = rest.find(".route(") {
+            let body = &rest[i + ".route(".len()..];
+            let mut depth = 1;
+            let end = body
+                .char_indices()
+                .find(|(_, c)| {
+                    depth += match c {
+                        '(' => 1,
+                        ')' => -1,
+                        _ => 0,
+                    };
+                    depth == 0
+                })
+                .map(|(j, _)| j)
+                .expect("balanced");
+            let seg = &body[..end];
+            let path = seg.split('"').nth(1).expect("route path");
+            for m in ["get", "post", "put", "patch", "delete"] {
+                let needle = format!("{m}(");
+                let found = seg.match_indices(&needle).any(|(k, _)| k > 0 && matches!(seg.as_bytes()[k - 1], b' ' | b'.' | b':' | b'(' | b'\n'));
+                if found {
+                    out.insert((format!("/api/v1{prefix}{path}"), m.to_owned()));
+                }
+            }
+            rest = &body[end..];
+        }
+    }
+
+    #[test]
+    fn openapi_documents_every_route_and_nothing_else() {
+        let mut routed = BTreeSet::new();
+        for (prefix, src) in SOURCES {
+            routes(prefix, src, &mut routed);
+        }
+        let imp = include_str!("impersonation.rs");
+        let start = imp.find("pub fn api_router").expect("impersonation api router");
+        let end = start + imp[start..].find("\n}\n").expect("end of router");
+        routes("", &imp[start..end], &mut routed);
+        for p in ["/api/v1/context", "/api/v1/branding", "/api/v1/openapi.json"] {
+            routed.insert((p.to_owned(), "get".to_owned()));
+        }
+        let doc: serde_json::Value = serde_json::from_str(super::OPENAPI).expect("valid JSON");
+        let mut documented = BTreeSet::new();
+        for (path, ops) in doc["paths"].as_object().expect("paths") {
+            for (method, op) in ops.as_object().expect("operations") {
+                assert!(op["summary"].as_str().is_some_and(|s| !s.is_empty()), "{method} {path} has no summary");
+                documented.insert((path.clone(), method.clone()));
+            }
+        }
+        let missing: Vec<_> = routed.difference(&documented).collect();
+        let stale: Vec<_> = documented.difference(&routed).collect();
+        assert!(missing.is_empty() && stale.is_empty(), "run scripts/gen-openapi.py: undocumented {missing:?}, stale {stale:?}");
+        assert!(routed.len() > 100);
+    }
 }

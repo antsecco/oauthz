@@ -50,16 +50,25 @@ async fn get_project(State(s): State<AppState>, auth: Auth, Path(id): Path<Proje
 #[derive(Deserialize)]
 struct ListProjects {
     org_id: Option<OrgId>,
+    #[serde(flatten)]
+    page: super::Page,
 }
 
 async fn list_projects(State(s): State<AppState>, auth: Auth, Query(q): Query<ListProjects>) -> Result<Json<Value>, ApiError> {
-    let mut out = Vec::new();
-    for p in projects::list(&s.db, auth.tenancy.tenant_id, q.org_id).await? {
-        if auth.can(&s, &ObjectRef::from_zid(p.id), "can_view").await? {
-            out.push(p);
+    let mut pager = q.page.pager();
+    while pager.more() {
+        let rows = projects::list(&s.db, auth.tenancy.tenant_id, q.org_id, pager.keyset()).await?;
+        let n = rows.len();
+        for p in rows {
+            let visible = auth.can(&s, &ObjectRef::from_zid(p.id), "can_view").await?;
+            if !pager.push(p.id.to_string(), p, visible) {
+                break;
+            }
         }
+        pager.fetched(n);
     }
-    Ok(Json(json!({"projects": out})))
+    let (out, next) = pager.finish();
+    Ok(Json(json!({"projects": out, "next": next})))
 }
 
 #[derive(Deserialize)]
@@ -78,7 +87,22 @@ struct CreateApp {
     #[serde(default)]
     require_consent: bool,
     backchannel_logout_uri: Option<String>,
+    frontchannel_logout_uri: Option<String>,
+    jwks: Option<Value>,
+    token_endpoint_auth_method: Option<String>,
+    #[serde(default)]
+    require_dpop: bool,
     description: Option<String>,
+}
+
+/// Only tenant administrators may let an app request `oauthz:api`: tokens
+/// with it act as the signed-in user on the whole management API.
+async fn check_privileged_scopes(s: &AppState, auth: &Auth, scopes: &[String], before: &[String]) -> Result<(), ApiError> {
+    let adds_api = scopes.iter().any(|x| x == crate::auth::API_SCOPE) && !before.iter().any(|x| x == crate::auth::API_SCOPE);
+    if adds_api && !auth.can_tenant(s, "can_manage").await? {
+        return Err(ApiError::forbidden(format!("only tenant administrators may allow the {} scope", crate::auth::API_SCOPE)));
+    }
+    Ok(())
 }
 
 /// Plain-http `localhost` redirects are allowed only when the deployment
@@ -97,11 +121,16 @@ async fn create_app(
     for uri in req.redirect_uris.iter().chain(&req.post_logout_redirect_uris) {
         oauthz_oidc::redirect::validate_registration(uri, dev_mode(&s)).map_err(ApiError::bad_request)?;
     }
+    auth.forbid_impersonation("creating apps")?;
     for scope in &req.allowed_scopes {
         oauthz_oidc::scope::parse(scope).map_err(ApiError::bad_request)?;
     }
+    check_privileged_scopes(&s, &auth, &req.allowed_scopes, &[]).await?;
     if let Some(u) = &req.backchannel_logout_uri {
-        check_logout_uri(&s, u)?;
+        check_logout_uri(&s, "backchannel_logout_uri", u)?;
+    }
+    if let Some(u) = &req.frontchannel_logout_uri {
+        check_logout_uri(&s, "frontchannel_logout_uri", u)?;
     }
     let mut tx = auth.begin(&s).await?;
     let (app, secret) = apps::create(
@@ -115,16 +144,25 @@ async fn create_app(
             allowed_scopes: req.allowed_scopes,
             grant_types: req.grant_types,
             allowed_orgs: req.allowed_orgs,
+            jwks: req.jwks,
+            token_endpoint_auth_method: req.token_endpoint_auth_method,
         },
     )
     .await?;
-    let app = if req.require_consent || req.backchannel_logout_uri.is_some() || req.description.is_some() {
+    let app = if req.require_consent
+        || req.require_dpop
+        || req.backchannel_logout_uri.is_some()
+        || req.frontchannel_logout_uri.is_some()
+        || req.description.is_some()
+    {
         apps::update(
             &mut tx,
             app.id,
             AppPatch {
                 require_consent: Some(req.require_consent),
                 backchannel_logout_uri: Some(req.backchannel_logout_uri),
+                frontchannel_logout_uri: Some(req.frontchannel_logout_uri),
+                require_dpop: Some(req.require_dpop),
                 description: Some(req.description),
                 ..Default::default()
             },
@@ -149,10 +187,10 @@ fn render(app: &oauthz_domain::App) -> Value {
     v
 }
 
-async fn list_apps(State(s): State<AppState>, auth: Auth, Path(project_id): Path<ProjectId>) -> Result<Json<Value>, ApiError> {
+async fn list_apps(State(s): State<AppState>, auth: Auth, Path(project_id): Path<ProjectId>, Query(page): Query<super::Page>) -> Result<Json<Value>, ApiError> {
     auth.require(&s, &ObjectRef::from_zid(project_id), "can_view").await?;
-    let apps = apps::list(&s.db, auth.tenancy.tenant_id, Some(project_id)).await?;
-    Ok(Json(json!({"apps": apps.iter().map(render).collect::<Vec<_>>()})))
+    let (apps, next) = page.plain(apps::list(&s.db, auth.tenancy.tenant_id, Some(project_id), page.keyset()).await?, |a| a.id.to_string());
+    Ok(Json(json!({"apps": apps.iter().map(render).collect::<Vec<_>>(), "next": next})))
 }
 
 async fn get_app(State(s): State<AppState>, auth: Auth, Path(id): Path<AppId>) -> Result<Json<Value>, ApiError> {
@@ -171,14 +209,14 @@ async fn rotate_secret(State(s): State<AppState>, auth: Auth, Path(id): Path<App
     Ok(Json(json!({"client_id": id.to_string(), "client_secret": secret})))
 }
 
-/// Back-channel logout endpoints receive signed tokens from the server, so
-/// they must be absolute https URLs (plain http only in development) without
+/// Logout endpoints (back-channel: signed tokens from the server;
+/// front-channel: loaded in the user's browser) must be absolute https URLs (plain http only in development) without
 /// a fragment.
-fn check_logout_uri(s: &AppState, u: &str) -> Result<(), ApiError> {
-    let url = url::Url::parse(u).map_err(|_| ApiError::bad_request("backchannel_logout_uri must be an absolute URL"))?;
+fn check_logout_uri(s: &AppState, field: &str, u: &str) -> Result<(), ApiError> {
+    let url = url::Url::parse(u).map_err(|_| ApiError::bad_request(format!("{field} must be an absolute URL")))?;
     let ok_scheme = url.scheme() == "https" || (url.scheme() == "http" && dev_mode(s));
     if !ok_scheme || url.fragment().is_some() || url.host_str().is_none() {
-        return Err(ApiError::bad_request("backchannel_logout_uri must be an https URL without a fragment"));
+        return Err(ApiError::bad_request(format!("{field} must be an https URL without a fragment")));
     }
     Ok(())
 }
@@ -213,8 +251,11 @@ async fn delete_project(State(s): State<AppState>, auth: Auth, Path(id): Path<Pr
 }
 
 async fn update_app(State(s): State<AppState>, auth: Auth, Path(id): Path<AppId>, Json(req): Json<AppPatch>) -> Result<Json<Value>, ApiError> {
-    apps::get(&s.db, auth.tenancy.tenant_id, id).await?;
+    let current = apps::get(&s.db, auth.tenancy.tenant_id, id).await?;
     auth.require(&s, &ObjectRef::from_zid(id), "admin").await?;
+    if let Some(scopes) = &req.allowed_scopes {
+        check_privileged_scopes(&s, &auth, scopes, &current.app.allowed_scopes).await?;
+    }
     for uri in req.redirect_uris.iter().flatten().chain(req.post_logout_redirect_uris.iter().flatten()) {
         oauthz_oidc::redirect::validate_registration(uri, dev_mode(&s)).map_err(ApiError::bad_request)?;
     }
@@ -222,7 +263,10 @@ async fn update_app(State(s): State<AppState>, auth: Auth, Path(id): Path<AppId>
         oauthz_oidc::scope::parse(scope).map_err(ApiError::bad_request)?;
     }
     if let Some(Some(u)) = &req.backchannel_logout_uri {
-        check_logout_uri(&s, u)?;
+        check_logout_uri(&s, "backchannel_logout_uri", u)?;
+    }
+    if let Some(Some(u)) = &req.frontchannel_logout_uri {
+        check_logout_uri(&s, "frontchannel_logout_uri", u)?;
     }
     let mut tx = auth.begin(&s).await?;
     let app = apps::update(&mut tx, id, req).await?;
@@ -240,12 +284,19 @@ async fn delete_app(State(s): State<AppState>, auth: Auth, Path(id): Path<AppId>
 }
 
 /// Every app the caller can view, across projects (console overview).
-async fn list_all_apps(State(s): State<AppState>, auth: Auth) -> Result<Json<Value>, ApiError> {
-    let mut out = Vec::new();
-    for a in apps::list(&s.db, auth.tenancy.tenant_id, None).await? {
-        if auth.can(&s, &ObjectRef::from_zid(a.id), "viewer").await? {
-            out.push(render(&a));
+async fn list_all_apps(State(s): State<AppState>, auth: Auth, Query(page): Query<super::Page>) -> Result<Json<Value>, ApiError> {
+    let mut p = page.pager();
+    while p.more() {
+        let rows = apps::list(&s.db, auth.tenancy.tenant_id, None, p.keyset()).await?;
+        let n = rows.len();
+        for a in rows {
+            let visible = auth.can(&s, &ObjectRef::from_zid(a.id), "viewer").await?;
+            if !p.push(a.id.to_string(), a, visible) {
+                break;
+            }
         }
+        p.fetched(n);
     }
-    Ok(Json(json!({"apps": out})))
+    let (apps, next) = p.finish();
+    Ok(Json(json!({"apps": apps.iter().map(render).collect::<Vec<_>>(), "next": next})))
 }

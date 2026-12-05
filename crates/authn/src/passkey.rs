@@ -57,6 +57,21 @@ impl PasskeyService {
         Ok(Self { webauthn })
     }
 
+    /// One RP ID for several origins (WebAuthn Related Origin Requests):
+    /// `rp_id` is a host the passkeys bind to, `origin` the page's origin,
+    /// which may be on another domain listed in `https://{rp_id}/.well-known/webauthn`.
+    pub fn with_related_origin(rp_id: &str, origin: &str, rp_name: &str) -> Result<Self, PasskeyError> {
+        let rp_origin = Url::parse(&format!("https://{rp_id}")).map_err(|e| PasskeyError::Config(e.to_string()))?;
+        let origin = Url::parse(origin).map_err(|e| PasskeyError::Config(e.to_string()))?;
+        let webauthn = WebauthnBuilder::new(rp_id, &rp_origin)
+            .map_err(|e| PasskeyError::Config(e.to_string()))?
+            .append_allowed_origin(&origin)
+            .rp_name(rp_name)
+            .build()
+            .map_err(|e| PasskeyError::Config(e.to_string()))?;
+        Ok(Self { webauthn })
+    }
+
     pub fn start_registration(
         &self,
         user_handle: Uuid,

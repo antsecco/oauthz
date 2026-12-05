@@ -6,6 +6,7 @@ edition.workspace = true
 license.workspace = true
 
 [dependencies]
+base64 = "0.22"
 oauthz-logic = { workspace = true }
 oauthz-zid = { workspace = true }
 oauthz-domain = { workspace = true }
@@ -16,4 +17,5 @@ sqlx = { workspace = true }
 thiserror = { workspace = true }
 time = { workspace = true }
 tracing = { workspace = true }
+uuid = { workspace = true }
 ipnet = { version = "2", features = ["serde"] }

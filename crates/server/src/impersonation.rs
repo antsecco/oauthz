@@ -71,7 +71,7 @@ pub fn login_router() -> Router<AppState> {
 /// a session: `{"impersonation": null}` unless this browser is impersonating.
 async fn login_banner(State(s): State<AppState>, t: Tenancy, headers: HeaderMap) -> Json<Value> {
     let none = || Json(json!({"impersonation": null}));
-    let Some(raw) = cookie(&headers, SESSION_COOKIE) else { return none() };
+    let Some(raw) = cookie(&s, &headers, SESSION_COOKIE, "/") else { return none() };
     let Ok(Some(sess)) = oauth_store::session_by_token(&s.db, t.tenant_id, &hash(raw)).await else { return none() };
     if sess.impersonation_id.is_none() {
         return none();
@@ -88,7 +88,7 @@ async fn restore(State(s): State<AppState>, t: Tenancy, headers: HeaderMap) -> R
     if !crate::auth::has_csrf_header(&headers) {
         return ApiError::forbidden("missing CSRF header").into_response();
     }
-    if let Some(cur) = cookie(&headers, SESSION_COOKIE)
+    if let Some(cur) = cookie(&s, &headers, SESSION_COOKIE, "/")
         && let Ok(Some(sess)) = oauth_store::session_by_token(&s.db, t.tenant_id, &hash(cur)).await
         && sess.impersonation_id.is_some()
         && store::active_for_session(&s.db, &sess.id.to_string()).await.ok().flatten().is_some()
@@ -97,7 +97,7 @@ async fn restore(State(s): State<AppState>, t: Tenancy, headers: HeaderMap) -> R
     }
     let mut cookies = vec![set_cookie(&s, PREVIOUS_SESSION_COOKIE, "", "/", 0)];
     let mut restored = false;
-    if let Some(prev) = cookie(&headers, PREVIOUS_SESSION_COOKIE)
+    if let Some(prev) = cookie(&s, &headers, PREVIOUS_SESSION_COOKIE, "/")
         && let Ok(Some(sess)) = oauth_store::session_by_token(&s.db, t.tenant_id, &hash(prev)).await
         && sess.impersonation_id.is_none()
     {
@@ -554,7 +554,7 @@ async fn stop(State(s): State<AppState>, auth: Auth, headers: HeaderMap) -> Resu
 /// this host and is still valid) or clear the session.
 pub async fn restore_cookies(s: &AppState, t: &Tenancy, headers: &HeaderMap, i: &Impersonation) -> Vec<String> {
     let clear_prev = set_cookie(s, PREVIOUS_SESSION_COOKIE, "", "/", 0);
-    if let Some(prev) = cookie(headers, PREVIOUS_SESSION_COOKIE)
+    if let Some(prev) = cookie(s, headers, PREVIOUS_SESSION_COOKIE, "/")
         && let Ok(Some(sess)) = oauth_store::session_by_token(&s.db, t.tenant_id, &hash(prev)).await
         && sess.user_id.to_string() == i.actor_id
         && sess.impersonation_id.is_none()
@@ -633,6 +633,7 @@ async fn redeem_inner(s: &AppState, t: &Tenancy, meta: &RequestMeta, headers: &H
             ip: meta.ip,
             user_agent: meta.user_agent.as_deref(),
             expires_at: i.expires_at,
+            idle_timeout_secs: oauthz_store::tenants::settings(&s.db, t.tenant_id).await?.session_idle_timeout_secs,
         },
     )
     .await?;
@@ -644,7 +645,7 @@ async fn redeem_inner(s: &AppState, t: &Tenancy, meta: &RequestMeta, headers: &H
     let ttl = (i.expires_at - now()).whole_seconds().max(1);
     let mut cookies = vec![set_cookie(s, SESSION_COOKIE, &token, "/", ttl)];
     // Keep the impersonator's own session on this host aside, to restore it.
-    if let Some(prev) = cookie(headers, SESSION_COOKIE)
+    if let Some(prev) = cookie(s, headers, SESSION_COOKIE, "/")
         && let Ok(Some(sess)) = oauth_store::session_by_token(&s.db, t.tenant_id, &hash(prev)).await
         && sess.user_id.to_string() == i.actor_id
         && sess.impersonation_id.is_none()

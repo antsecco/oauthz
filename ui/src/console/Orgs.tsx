@@ -24,7 +24,7 @@ export interface Org {
 }
 
 export function useOrgs() {
-  return useLoad(() => api.get("/api/v1/orgs").then((d) => items<Org>(d, "orgs")));
+  return useLoad(() => api.list<Org>("/api/v1/orgs", "orgs"));
 }
 
 /** Orgs in tree order with their depth. */
@@ -151,7 +151,7 @@ function OrgOverview({ org, reload }: { org: Org; reload: () => void }) {
   const nav = useNavigate();
   const [name, setName] = useState(org.name);
   const a = useAction();
-  const children = useLoad(() => api.get("/api/v1/orgs" + qs({ parent_id: org.id })).then((d) => items<Org>(d, "orgs")), [org.id]);
+  const children = useLoad(() => api.list<Org>("/api/v1/orgs" + qs({ parent_id: org.id }), "orgs"), [org.id]);
   return (
     <>
       <Card title="Details">
@@ -206,7 +206,7 @@ const ROLES = ["member", "admin", "owner"];
 function Members({ orgId }: { orgId: string }) {
   const { me } = useMe();
   const canImpersonate = !!me.permissions.impersonate;
-  const m = useLoad(() => api.get(`/api/v1/orgs/${enc(orgId)}/members`).then((d) => items<any>(d, "members")), [orgId]);
+  const m = useLoad(() => api.list<any>(`/api/v1/orgs/${enc(orgId)}/members`, "members"), [orgId]);
   const [pid, setPid] = useState("");
   const [role, setRole] = useState("member");
   const [edit, setEdit] = useState<{ id: string; roles: string[] } | null>(null);

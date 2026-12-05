@@ -17,6 +17,7 @@ x-oauthz: &oauthz
   env_file: oauthz.env
   environment:
     OAUTHZ_TRUST_PROXY_HEADERS: "true"
+    OAUTHZ_TRUSTED_PROXY_HOPS: "1"
   depends_on:
     postgres: { condition: service_healthy }
     redis: { condition: service_healthy }

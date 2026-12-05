@@ -42,6 +42,7 @@ async fn update_tenant(State(s): State<AppState>, auth: Auth, Json(p): Json<Tena
     let mut tx = auth.begin(&s).await?;
     let t = oauthz_store::tenants::update(&mut tx, auth.tenancy.tenant_id, p.name.as_deref(), p.branding.as_ref()).await?;
     tx.commit().await?;
+    s.caches.tenancy.clear();
     Ok(Json(json!({"tenant": t})))
 }
 
@@ -52,9 +53,16 @@ async fn get_settings(State(s): State<AppState>, auth: Auth) -> Result<Json<Tena
 
 async fn put_settings(State(s): State<AppState>, auth: Auth, Json(settings): Json<TenantSettings>) -> Result<Json<TenantSettings>, ApiError> {
     auth.require_tenant(&s, "can_manage").await?;
+    if let Some(rp) = &settings.passkey_rp_id {
+        let hosts = crate::credentials::tenant_origins(&s, auth.tenancy.tenant_id, &auth.tenancy.tenant_slug).await?;
+        if !hosts.iter().any(|(h, _)| h == rp) {
+            return Err(ApiError::bad_request("passkey_rp_id must be this tenant's host or one of its verified domains"));
+        }
+    }
     let mut tx = auth.begin(&s).await?;
     oauthz_store::tenants::set_settings(&mut tx, auth.tenancy.tenant_id, &settings).await?;
     tx.commit().await?;
+    s.caches.tenancy.clear();
     Ok(Json(settings))
 }
 
@@ -92,12 +100,16 @@ async fn put_provider(State(s): State<AppState>, auth: Auth, Path(kind): Path<St
             }
         }
     }
+    if config.get("provider").and_then(Value::as_str) == Some("log") && !s.config.log_provider_allowed() {
+        return Err(ApiError::bad_request("the log provider writes codes to the server log and is disabled on this deployment"));
+    }
     let provider = crate::providers::validate(&kind, &config)?;
     let plain = serde_json::to_vec(&config).map_err(|e| ApiError::internal(e.to_string()))?;
     let sealed = s.sealer.seal(&providers::seal_context(auth.tenancy.tenant_id, &kind), &plain);
     let mut tx = auth.begin(&s).await?;
     providers::put(&mut tx, &kind, &sealed, &provider).await?;
     tx.commit().await?;
+    s.caches.tenancy.clear();
     Ok(Json(json!({"config": crate::providers::redact(&config)})))
 }
 
@@ -108,6 +120,7 @@ async fn delete_provider(State(s): State<AppState>, auth: Auth, Path(kind): Path
         return Err(ApiError::not_found("no such provider configured"));
     }
     tx.commit().await?;
+    s.caches.tenancy.clear();
     Ok(StatusCode::NO_CONTENT)
 }
 

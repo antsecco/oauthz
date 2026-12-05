@@ -4,6 +4,7 @@ use axum::extract::{Path, Query, State};
 use axum::http::StatusCode;
 use axum::routing::{delete, get, post, put};
 use axum::{Json, Router};
+use oauthz_authz::ObjectRef;
 use oauthz_domain::{Principal, User, UserState};
 use oauthz_store::credentials;
 use oauthz_store::users::{self, NewUser, UserPatch};
@@ -20,6 +21,7 @@ pub fn router() -> Router<AppState> {
         .route("/users", get(list).post(create))
         .route("/users/{id}", get(get_one).patch(update).delete(remove))
         .route("/users/{id}/password", put(set_password))
+        .route("/users/{id}/invite", post(invite))
         .route("/users/{id}/state", put(set_state))
         .route("/users/{id}/sessions", get(sessions).delete(end_sessions))
         .route("/users/{id}/sessions/{sid}", delete(end_session))
@@ -40,20 +42,41 @@ struct CreateUser {
     password: Option<String>,
 }
 
-pub(crate) async fn hash_password(password: String) -> Result<String, ApiError> {
-    oauthz_authn::password::check_policy(&password).map_err(|e| ApiError::bad_request(e.to_string()))?;
-    tokio::task::spawn_blocking(move || oauthz_authn::password::hash(&password)).await.map_err(|e| ApiError::internal(e.to_string()))
+pub(crate) async fn hash_password(s: &AppState, tenant_id: oauthz_zid::TenantId, password: String) -> Result<String, ApiError> {
+    crate::passwords::check(s, tenant_id, &password).await?;
+    s.hash_password(password).await
 }
 
-async fn admin(s: &AppState, auth: &Auth, id: UserId) -> Result<User, ApiError> {
+/// Read access to another user's account details.
+async fn admin_read(s: &AppState, auth: &Auth, id: UserId) -> Result<User, ApiError> {
     auth.require_tenant(s, "can_manage").await?;
     Ok(users::get(&s.db, auth.tenancy.tenant_id, id).await?)
+}
+
+/// Changes to another user's account. Super admins and platform
+/// impersonators (default tenant) can only be changed by super admins:
+/// otherwise a default-tenant administrator could reset a super admin's
+/// password or MFA and take over the platform.
+async fn admin(s: &AppState, auth: &Auth, id: UserId) -> Result<User, ApiError> {
+    let u = admin_read(s, auth, id).await?;
+    protect_platform_principal(s, auth, id).await?;
+    Ok(u)
+}
+
+async fn protect_platform_principal(s: &AppState, auth: &Auth, id: UserId) -> Result<(), ApiError> {
+    if auth.principal_zid() != id.untyped()
+        && crate::confine::is_platform_principal(s, auth.tenancy.tenant_id, &ObjectRef::from_zid(id)).await?
+        && auth.require_super_admin(s).await.is_err()
+    {
+        return Err(ApiError::forbidden("only super admins can change the accounts of platform administrators"));
+    }
+    Ok(())
 }
 
 async fn create(State(s): State<AppState>, auth: Auth, Json(req): Json<CreateUser>) -> Result<(StatusCode, Json<User>), ApiError> {
     auth.require_tenant(&s, "can_manage").await?;
     let phc = match req.password {
-        Some(p) => Some(hash_password(p).await?),
+        Some(p) => Some(hash_password(&s, auth.tenancy.tenant_id, p).await?),
         None => None,
     };
     let mut tx = auth.begin(&s).await?;
@@ -77,7 +100,7 @@ fn yes() -> bool {
 async fn set_password(State(s): State<AppState>, auth: Auth, Path(id): Path<UserId>, Json(req): Json<SetPassword>) -> Result<StatusCode, ApiError> {
     auth.forbid_impersonation("setting passwords")?;
     admin(&s, &auth, id).await?;
-    let phc = hash_password(req.password).await?;
+    let phc = hash_password(&s, auth.tenancy.tenant_id, req.password).await?;
     let targets = if req.end_sessions { crate::oauth::logout_targets(&s, auth.tenancy.tenant_id, id).await? } else { vec![] };
     let mut tx = auth.begin(&s).await?;
     users::set_password(&mut tx, id, &phc).await?;
@@ -87,6 +110,42 @@ async fn set_password(State(s): State<AppState>, auth: Auth, Path(id): Path<User
     tx.commit().await?;
     crate::oauth::notify_logouts(&s, &auth.tenancy, id, targets).await;
     Ok(StatusCode::NO_CONTENT)
+}
+
+/// How long an invitation link stays valid.
+const INVITE_TTL: time::Duration = time::Duration::days(7);
+
+/// Emails the user a single-use link to set their password. A new invitation
+/// revokes earlier pending ones.
+async fn invite(State(s): State<AppState>, auth: Auth, Path(id): Path<UserId>) -> Result<Json<Value>, ApiError> {
+    auth.forbid_impersonation("inviting users")?;
+    let user = admin(&s, &auth, id).await?;
+    if user.state != UserState::Active {
+        return Err(ApiError::bad_request("only active users can be invited"));
+    }
+    let Some(email) = user.email.clone() else {
+        return Err(ApiError::bad_request("the user has no email address"));
+    };
+    let token = crate::oauth::random_token();
+    let expires_at = time::OffsetDateTime::now_utc() + INVITE_TTL;
+    let mut tx = auth.begin(&s).await?;
+    let iid = oauthz_store::invitations::create(&mut tx, id, &crate::oauth::hash(&token), expires_at).await?;
+    let link = format!("{}/ui/invite?token={token}", auth.tenancy.issuer.trim_end_matches('/'));
+    let tenant = oauthz_store::tenants::get(&s.db, auth.tenancy.tenant_id).await?;
+    // Send before committing: if delivery fails, no invitation is left behind.
+    crate::providers::send_email(
+        &s,
+        auth.tenancy.tenant_id,
+        &oauthz_authn::sender::EmailMessage {
+            to: email,
+            subject: format!("You're invited to {}", tenant.name),
+            text: format!("You have been invited to {}. Set your password here (the link expires in 7 days):\n\n{link}\n", tenant.name),
+            html: None,
+        },
+    )
+    .await?;
+    tx.commit().await?;
+    Ok(Json(json!({"invitation_id": iid, "expires_at": expires_at.format(&time::format_description::well_known::Rfc3339).ok()})))
 }
 
 async fn get_one(State(s): State<AppState>, auth: Auth, Path(id): Path<UserId>) -> Result<Json<Value>, ApiError> {
@@ -156,7 +215,7 @@ async fn unlock(State(s): State<AppState>, auth: Auth, Path(id): Path<UserId>) -
 }
 
 async fn sessions(State(s): State<AppState>, auth: Auth, Path(id): Path<UserId>) -> Result<Json<Value>, ApiError> {
-    admin(&s, &auth, id).await?;
+    admin_read(&s, &auth, id).await?;
     Ok(Json(json!({"sessions": oauthz_store::oauth::user_sessions(&s.db, auth.tenancy.tenant_id, id).await?})))
 }
 
@@ -186,7 +245,7 @@ async fn end_session(State(s): State<AppState>, auth: Auth, Path((id, sid)): Pat
 }
 
 async fn list_credentials(State(s): State<AppState>, auth: Auth, Path(id): Path<UserId>) -> Result<Json<Value>, ApiError> {
-    admin(&s, &auth, id).await?;
+    admin_read(&s, &auth, id).await?;
     let has_password = users::password_hash(&s.db, id).await?.is_some();
     Ok(Json(json!({
         "password": has_password,
@@ -215,12 +274,12 @@ async fn reset_mfa(State(s): State<AppState>, auth: Auth, Path(id): Path<UserId>
 }
 
 async fn memberships(State(s): State<AppState>, auth: Auth, Path(id): Path<UserId>) -> Result<Json<Value>, ApiError> {
-    admin(&s, &auth, id).await?;
+    admin_read(&s, &auth, id).await?;
     Ok(Json(json!({"memberships": oauthz_store::members::of_principal(&s.db, auth.tenancy.tenant_id, &id.to_string()).await?})))
 }
 
 async fn identities(State(s): State<AppState>, auth: Auth, Path(id): Path<UserId>) -> Result<Json<Value>, ApiError> {
-    admin(&s, &auth, id).await?;
+    admin_read(&s, &auth, id).await?;
     let rows: Vec<(String, String, String, time::OffsetDateTime)> = sqlx::query_as(
         "SELECT ui.idp_id, i.name, ui.external_sub, ui.created_at FROM user_identities ui
            JOIN identity_providers i ON i.id = ui.idp_id WHERE ui.user_id = $1 AND ui.tenant_id = $2",
@@ -246,6 +305,7 @@ async fn tokens(State(s): State<AppState>, auth: Auth, Path(id): Path<UserId>) -
 async fn revoke_token(State(s): State<AppState>, auth: Auth, Path((id, tid)): Path<(UserId, oauthz_zid::PatId)>) -> Result<StatusCode, ApiError> {
     if auth.principal_zid() != id.untyped() {
         auth.require_tenant(&s, "can_manage").await?;
+        protect_platform_principal(&s, &auth, id).await?;
     }
     let mut tx = auth.begin(&s).await?;
     oauthz_store::principals::revoke_pat(&mut tx, Principal::User(id), tid).await?;

@@ -7,6 +7,7 @@ data:
   OAUTHZ_REGION: eu1
   OAUTHZ_PUBLIC_URL: https://auth.example.com
   OAUTHZ_TRUST_PROXY_HEADERS: "true"
+  OAUTHZ_TRUSTED_PROXY_HOPS: "1" # an ingress controller behind a cloud LB would be 2
   REDIS_URL: redis://redis.oauthz.svc:6379/0
   OAUTHZ_RATE_LIMIT_PER_MINUTE: "300"
   OAUTHZ_DB_MAX_CONNECTIONS: "15"

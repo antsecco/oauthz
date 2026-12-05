@@ -292,7 +292,8 @@ function useCaptcha(cfg: Flow["captcha"]) {
 // ---------------------------------------------------------------------------
 
 function Identify({ flow, busy, step, setError }: { flow: Flow; busy: boolean; step: StepFn; setError: (e: string | null) => void }) {
-  const [mode, setMode] = useState<"password" | "code" | "register">("password");
+  const [mode, setMode] = useState<"password" | "code" | "register" | "forgot">("password");
+  const [resetDone, setResetDone] = useState(false);
   const [login, setLogin] = useState(flow.login_hint ?? "");
   const [password, setPassword] = useState("");
   const [code, setCode] = useState("");
@@ -311,6 +312,21 @@ function Identify({ flow, busy, step, setError }: { flow: Flow; busy: boolean; s
   };
 
   if (mode === "register") return <Register flow={flow} busy={busy} step={step} onBack={() => setMode("password")} captcha={captcha} />;
+  if (mode === "forgot")
+    return (
+      <ForgotPassword
+        busy={busy}
+        step={step}
+        login={login}
+        captcha={captcha}
+        onDone={() => {
+          setResetDone(true);
+          setPassword("");
+          setMode("password");
+        }}
+        onBack={() => setMode("password")}
+      />
+    );
 
   return (
     <div className="stack">
@@ -330,8 +346,12 @@ function Identify({ flow, busy, step, setError }: { flow: Flow; busy: boolean; s
             <input type="password" autoComplete="current-password" value={password} onChange={(e) => setPassword(e.target.value)} required />
           </Field>
           {captcha.el}
+          {resetDone ? <Alert kind="info">{t("reset.done", "Your password was changed. Sign in with the new one.")}</Alert> : null}
           <Button type="submit" kind="primary" block busy={busy}>
             {t("login.submit", "Sign in")}
+          </Button>
+          <Button kind="link" onClick={() => setMode("forgot")}>
+            {t("login.forgot", "Forgot your password?")}
           </Button>
         </form>
       ) : null}
@@ -402,6 +422,64 @@ function Identify({ flow, busy, step, setError }: { flow: Flow; busy: boolean; s
   );
 }
 
+function ForgotPassword({
+  busy,
+  step,
+  login: initial,
+  captcha,
+  onDone,
+  onBack,
+}: {
+  busy: boolean;
+  step: StepFn;
+  login: string;
+  captcha: ReturnType<typeof useCaptcha>;
+  onDone: () => void;
+  onBack: () => void;
+}) {
+  const [login, setLogin] = useState(initial);
+  const [sent, setSent] = useState(false);
+  const [code, setCode] = useState("");
+  const [password, setPassword] = useState("");
+  return (
+    <form
+      className="stack"
+      onSubmit={async (e) => {
+        e.preventDefault();
+        if (!sent) {
+          if (await step("password/forgot", { login, captcha_token: await captcha.get() })) setSent(true);
+        } else if (await step("password/reset", { code: code.trim(), password })) {
+          onDone();
+        }
+      }}
+    >
+      <h2>{t("reset.title", "Reset your password")}</h2>
+      <Field label={t("login.username", "Email or username")}>
+        <input autoFocus autoComplete="username" value={login} onChange={(e) => setLogin(e.target.value)} required disabled={sent} />
+      </Field>
+      {sent ? (
+        <>
+          <Alert kind="info">{t("reset.sent", "If the account has a verified email address, we sent it a code.")}</Alert>
+          <Field label={t("login.code", "Code")}>
+            <input className="code" inputMode="numeric" autoComplete="one-time-code" value={code} onChange={(e) => setCode(e.target.value)} maxLength={10} required />
+          </Field>
+          <Field label={t("reset.new_password", "New password")} hint={t("reset.hint", "Use a long password you don't use anywhere else.")}>
+            <input type="password" autoComplete="new-password" value={password} onChange={(e) => setPassword(e.target.value)} required minLength={8} />
+          </Field>
+        </>
+      ) : (
+        captcha.el
+      )}
+      <Button type="submit" kind="primary" block busy={busy}>
+        {sent ? t("reset.submit", "Set new password") : t("reset.send", "Email me a code")}
+      </Button>
+      <Button kind="link" onClick={onBack}>
+        {t("reset.back", "Back to sign in")}
+      </Button>
+    </form>
+  );
+}
+
 function Register({ flow, busy, step, onBack, captcha }: { flow: Flow; busy: boolean; step: StepFn; onBack: () => void; captcha: ReturnType<typeof useCaptcha> }) {
   const [f, setF] = useState({ email: flow.login_hint ?? "", password: "", given_name: "", family_name: "" });
   const set = (k: keyof typeof f) => (e: React.ChangeEvent<HTMLInputElement>) => setF({ ...f, [k]: e.target.value });
@@ -425,7 +503,7 @@ function Register({ flow, busy, step, onBack, captcha }: { flow: Flow; busy: boo
       <Field label={t("register.email", "Email")}>
         <input type="email" autoComplete="email" value={f.email} onChange={set("email")} required />
       </Field>
-      <Field label={t("register.password", "Password")} hint={t("register.password_hint", "At least 12 characters.")}>
+      <Field label={t("register.password", "Password")} hint={t("register.password_hint", "Use a long password you don't use anywhere else.")}>
         <input type="password" autoComplete="new-password" value={f.password} onChange={set("password")} minLength={12} required />
       </Field>
       {captcha.el}

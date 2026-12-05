@@ -4,3 +4,5 @@ dist/
 .env
 bootstrap-admin.pat
 *.pat
+test-results/
+e2e-report/

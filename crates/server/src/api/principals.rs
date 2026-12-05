@@ -59,6 +59,20 @@ struct CreateToken {
     expires_in_days: Option<i64>,
 }
 
+/// Scopes must come from the PAT vocabulary (de-duplicated).
+fn validated_scopes(scopes: Vec<String>) -> Result<Vec<String>, ApiError> {
+    let mut out: Vec<String> = Vec::new();
+    for sc in scopes {
+        if !crate::auth::PAT_SCOPES.contains(&sc.as_str()) {
+            return Err(ApiError::bad_request(format!("unknown scope {sc:?}; use {} (empty: full access)", crate::auth::PAT_SCOPES.join(" or "))));
+        }
+        if !out.contains(&sc) {
+            out.push(sc);
+        }
+    }
+    Ok(out)
+}
+
 async fn create_token(
     State(s): State<AppState>,
     auth: Auth,
@@ -66,6 +80,7 @@ async fn create_token(
     Json(req): Json<CreateToken>,
 ) -> Result<(StatusCode, Json<Value>), ApiError> {
     auth.forbid_impersonation("creating tokens")?;
+    let scopes = validated_scopes(req.scopes)?;
     let sa = principals::get_service_account(&s.db, auth.tenancy.tenant_id, id).await?;
     require_scope(&s, &auth, sa.org_id).await?;
     // An org-owned service account's tokens are confined to that org's subtree.
@@ -89,7 +104,7 @@ async fn create_token(
     };
     let mut tx = auth.begin(&s).await?;
     let (pat, secret) =
-        principals::create_pat(&mut tx, NewPat { owner: Principal::ServiceAccount(sa.id), name: &req.name, scopes: req.scopes, org_id, expires_at }).await?;
+        principals::create_pat(&mut tx, NewPat { owner: Principal::ServiceAccount(sa.id), name: &req.name, scopes, org_id, expires_at }).await?;
     tx.commit().await?;
     let mut v = serde_json::to_value(pat).unwrap_or_default();
     v["token"] = json!(secret.plaintext);
@@ -99,23 +114,38 @@ async fn create_token(
 #[derive(Deserialize)]
 struct ListSa {
     org_id: Option<OrgId>,
+    #[serde(flatten)]
+    page: super::Page,
 }
 
 async fn list_sa(State(s): State<AppState>, auth: Auth, Query(q): Query<ListSa>) -> Result<Json<Value>, ApiError> {
-    let all = principals::list_service_accounts(&s.db, auth.tenancy.tenant_id, q.org_id.map(Some)).await?;
     let tenant_admin = auth.can_tenant(&s, "can_manage").await?;
-    let mut out = Vec::new();
-    for sa in all {
-        let ok = match sa.org_id {
-            _ if tenant_admin => true,
-            Some(o) => auth.can(&s, &ObjectRef::from_zid(o), "can_manage").await?,
-            None => false,
-        };
-        if ok {
-            out.push(sa);
+    let mut seen = std::collections::HashMap::new();
+    let mut p = q.page.pager();
+    while p.more() {
+        let rows = principals::list_service_accounts(&s.db, auth.tenancy.tenant_id, q.org_id.map(Some), p.keyset()).await?;
+        let n = rows.len();
+        for sa in rows {
+            let visible = match sa.org_id {
+                _ if tenant_admin => true,
+                Some(o) => match seen.get(&o) {
+                    Some(v) => *v,
+                    None => {
+                        let v = auth.can(&s, &ObjectRef::from_zid(o), "can_manage").await?;
+                        seen.insert(o, v);
+                        v
+                    }
+                },
+                None => false,
+            };
+            if !p.push(sa.id.to_string(), sa, visible) {
+                break;
+            }
         }
+        p.fetched(n);
     }
-    Ok(Json(json!({"service_accounts": out})))
+    let (out, next) = p.finish();
+    Ok(Json(json!({"service_accounts": out, "next": next})))
 }
 
 async fn get_sa(State(s): State<AppState>, auth: Auth, Path(id): Path<ServiceAccountId>) -> Result<Json<Value>, ApiError> {
@@ -171,12 +201,15 @@ async fn my_tokens(State(s): State<AppState>, auth: Auth) -> Result<Json<Value>,
 /// create another PAT, and creation needs a recent sign-in.
 async fn create_my_token(State(s): State<AppState>, auth: Auth, Json(req): Json<CreateToken>) -> Result<(StatusCode, Json<Value>), ApiError> {
     auth.forbid_impersonation("creating tokens")?;
+    let scopes = validated_scopes(req.scopes)?;
     let uid = auth.user_id()?;
     if matches!(auth.cred, crate::auth::Credential::Pat(_)) {
         return Err(ApiError::forbidden("a personal access token cannot create tokens"));
     }
     super::me::require_recent_auth(&s, &auth).await?;
     if let Some(o) = req.org_id {
+        // `require` also checks the org's sign-in policy against this
+        // session: an org-scoped token is how a PAT meets SSO/MFA rules.
         auth.require(&s, &ObjectRef::from_zid(o), "can_view").await?;
     }
     let expires_at = match req.expires_in_days.unwrap_or(90) {
@@ -185,7 +218,7 @@ async fn create_my_token(State(s): State<AppState>, auth: Auth, Json(req): Json<
     };
     let mut tx = auth.begin(&s).await?;
     let (pat, secret) =
-        principals::create_pat(&mut tx, NewPat { owner: Principal::User(uid), name: &req.name, scopes: req.scopes, org_id: req.org_id, expires_at }).await?;
+        principals::create_pat(&mut tx, NewPat { owner: Principal::User(uid), name: &req.name, scopes, org_id: req.org_id, expires_at }).await?;
     tx.commit().await?;
     let mut v = serde_json::to_value(pat).unwrap_or_default();
     v["token"] = json!(secret.plaintext);

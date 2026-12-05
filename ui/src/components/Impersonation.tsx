@@ -1,5 +1,6 @@
-import { type ReactNode, useEffect, useMemo, useState } from "react";
+import { type ReactNode, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { api, CSRF_HEADER, request } from "../lib/api";
+import { suppressCustomCss } from "../lib/branding";
 import { Alert, Button, ErrorText, Field, Modal, useAction, useLoad } from "./ui";
 import type { Impersonation } from "../lib/me";
 
@@ -54,11 +55,26 @@ export function ImpersonationBanner({ imp }: { imp: Impersonation }) {
     const t = window.setInterval(() => setNow(Math.floor(Date.now() / 1000)), 1000);
     return () => window.clearInterval(t);
   }, []);
+  const bannerRef = useRef<HTMLDivElement>(null);
+  const markRef = useRef<HTMLDivElement>(null);
+  // Inline !important styles win over any stylesheet, so nothing on the
+  // page can hide, shrink or move the banner and watermark.
+  useLayoutEffect(() => {
+    const pin = (el: HTMLElement | null, props: Record<string, string>) => {
+      if (!el) return;
+      for (const [k, v] of Object.entries(props)) el.style.setProperty(k, v, "important");
+    };
+    const common = { position: "fixed", visibility: "visible", opacity: "1", transform: "none", filter: "none", "clip-path": "none", "pointer-events": "auto" };
+    pin(bannerRef.current, { ...common, display: "flex", top: "0", left: "0", right: "0", "z-index": "2147483647" });
+    pin(markRef.current, { ...common, display: "block", inset: "0", "z-index": "2147483646", "pointer-events": "none" });
+  });
   useEffect(() => {
+    suppressCustomCss(true);
     document.body.classList.add("impersonating");
     const title = document.title;
     document.title = `[Impersonating ${imp.target.name || imp.target.email || ""}] ${title}`;
     return () => {
+      suppressCustomCss(false);
       document.body.classList.remove("impersonating");
       document.title = title;
     };
@@ -72,8 +88,8 @@ export function ImpersonationBanner({ imp }: { imp: Impersonation }) {
   const scope = imp.via === "platform" ? "platform support" : imp.via === "org" ? "organization impersonator" : "tenant impersonator";
   return (
     <>
-      <div className="imp-watermark" style={{ backgroundImage: bg }} aria-hidden="true" />
-      <div className="imp-banner" role="alert" aria-live="polite">
+      <div ref={markRef} className="imp-watermark" style={{ backgroundImage: bg }} aria-hidden="true" />
+      <div ref={bannerRef} className="imp-banner" role="alert" aria-live="polite">
         <span className="imp-icon" aria-hidden="true">⚠</span>
         <div className="imp-text">
           <strong>{actor}</strong> is impersonating <strong>{target}</strong>

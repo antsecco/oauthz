@@ -62,6 +62,11 @@ pub async fn check_url(config: &Config, url: &str) -> Result<(), ApiError> {
     if config.allow_private_outbound {
         return Ok(());
     }
+    // Secrets (client secrets, webhook signatures, tokens) travel in these
+    // calls: plain http is for development deployments only.
+    if u.scheme() != "https" {
+        return Err(ApiError::bad_request("outbound calls must use https (OAUTHZ_ALLOW_PRIVATE_OUTBOUND=true also allows http, for development)"));
+    }
     let host = u.host_str().ok_or_else(|| ApiError::bad_request("URL without host"))?;
     let port = u.port_or_known_default().unwrap_or(443);
     let host = host.trim_start_matches('[').trim_end_matches(']');

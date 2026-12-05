@@ -98,7 +98,7 @@ pub async fn remove(tx: &mut AuditedTx, org_id: OrgId, principal: Principal) -> 
     Ok(())
 }
 
-pub async fn list(pool: &PgPool, tenant_id: TenantId, org_id: OrgId) -> Result<Vec<Membership>> {
+pub async fn list(pool: &PgPool, tenant_id: TenantId, org_id: OrgId, page: crate::Keyset<'_>) -> Result<Vec<Membership>> {
     let rows: Vec<(String, String, String, OffsetDateTime, Vec<String>)> = sqlx::query_as(
         "SELECT m.principal_type, m.principal_id, m.source, m.created_at,
                 COALESCE(array_agg(t.relation ORDER BY t.relation) FILTER (WHERE t.relation IS NOT NULL), '{}')
@@ -106,12 +106,14 @@ pub async fn list(pool: &PgPool, tenant_id: TenantId, org_id: OrgId) -> Result<V
            LEFT JOIN relation_tuples t
              ON t.tenant_id = m.tenant_id AND t.object_type = 'org' AND t.object_id = m.org_id
             AND t.subject_type = m.principal_type AND t.subject_id = m.principal_id AND t.subject_relation = ''
-          WHERE m.tenant_id = $1 AND m.org_id = $2
+          WHERE m.tenant_id = $1 AND m.org_id = $2 AND ($3::text IS NULL OR m.principal_id COLLATE \"C\" > $3)
           GROUP BY m.principal_type, m.principal_id, m.source, m.created_at
-          ORDER BY m.created_at",
+          ORDER BY m.principal_id COLLATE \"C\" LIMIT $4",
     )
     .bind(tenant_id.to_string())
     .bind(org_id.to_string())
+    .bind(page.after)
+    .bind(page.limit)
     .fetch_all(pool)
     .await?;
     Ok(rows

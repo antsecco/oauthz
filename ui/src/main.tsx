@@ -9,6 +9,8 @@ import { canAdmin, type Me, MeContext, useMe } from "./lib/me";
 import { Alert, Loading } from "./components/ui";
 import { ImpersonationBanner, ImpersonationBannerLoader } from "./components/Impersonation";
 import Login from "./login/Login";
+import Invite from "./login/Invite";
+import Device from "./login/Device";
 import { accountRoutes, AccountShell } from "./account/Account";
 import { consoleRoutes, ConsoleShell } from "./console/Console";
 
@@ -62,6 +64,8 @@ const router = createBrowserRouter(
         </>
       ),
     },
+    { path: "/invite", element: <Invite /> },
+    { path: "/device", element: <Device /> },
     {
       element: <Authed />,
       children: [

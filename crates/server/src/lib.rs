@@ -4,9 +4,12 @@ pub mod actions_runtime;
 pub mod api;
 pub mod auth;
 pub mod bootstrap;
+pub mod cache;
 pub mod config;
+pub mod confine;
 pub mod credentials;
 pub mod dns;
+pub mod dpop;
 pub mod error;
 pub mod hardening;
 pub mod housekeeping;
@@ -14,11 +17,13 @@ pub mod impersonation;
 pub mod login;
 pub mod oauth;
 pub mod outbound;
+pub mod passwords;
 pub mod providers;
 pub mod routes;
 pub mod scim;
 pub mod signing;
 pub mod state;
+pub mod telemetry;
 pub mod tenancy;
 
 use std::sync::Arc;
@@ -35,19 +40,24 @@ pub static MIGRATOR: sqlx::migrate::Migrator = sqlx::migrate!("../../migrations"
 /// `dns` overrides the TXT resolver (tests); defaults to the system resolver.
 pub async fn init(config: Config, dns: Option<Arc<dyn dns::TxtResolver>>) -> anyhow::Result<AppState> {
     oauthz_zid::init_region(&config.region)?;
-    if config.public_url.scheme() == "https" {
+    {
         use oauthz_authn::sender::{EmailProvider, SmsProvider};
         if matches!(config.email_provider, Some(EmailProvider::Log)) || matches!(config.sms_provider, Some(SmsProvider::Log)) {
+            anyhow::ensure!(
+                config.log_provider_allowed(),
+                "the `log` email/SMS provider writes one-time codes to the log; configure a real provider, or set OAUTHZ_ALLOW_LOG_PROVIDER=true for a test deployment"
+            );
             tracing::warn!("the `log` email/SMS provider writes one-time codes to the log: development only");
         }
     }
-    let sealer = Sealer::from_base64(&config.master_key)?;
+    let mut sealer = Sealer::from_base64(&config.master_key)?;
     let db = PgPoolOptions::new()
         .max_connections(config.db_max_connections)
         .acquire_timeout(std::time::Duration::from_secs(10))
         .connect(&config.database_url)
         .await?;
     MIGRATOR.run(&db).await?;
+    oauthz_store::deployment::load_kdf(&db, &mut sealer).await?;
     let default_tenant = bootstrap::ensure_default_tenant(&db, &config).await?;
     bootstrap::ensure_super_admin(&db, &config, default_tenant).await?;
     let limiter = hardening::Limiter::new(config.redis_url.as_deref()).await?;
@@ -68,6 +78,7 @@ pub async fn init(config: Config, dns: Option<Arc<dyn dns::TxtResolver>>) -> any
         http = http.dns_resolver(Arc::new(outbound::PublicResolver));
     }
     let http = http.build()?;
+    let config_cache_ttl = config.cache_ttl_secs;
     Ok(AppState {
         config: Arc::new(config),
         db,
@@ -78,7 +89,21 @@ pub async fn init(config: Config, dns: Option<Arc<dyn dns::TxtResolver>>) -> any
         outbox: Default::default(),
         limiter: Arc::new(limiter),
         metrics: Arc::new(metrics),
+        caches: Arc::new(cache::Caches::new(config_cache_ttl)),
+        hash_permits: Arc::new(tokio::sync::Semaphore::new(std::thread::available_parallelism().map(|n| n.get()).unwrap_or(2).max(2))),
     })
+}
+
+/// `oauthz rekey`: re-seals every secret at rest under the primary master
+/// key, so older keys can then be removed from `OAUTHZ_MASTER_KEYS`.
+pub async fn rekey(config: &Config) -> anyhow::Result<oauthz_store::deployment::RekeyReport> {
+    let mut sealer = Sealer::from_base64(&config.master_key)?;
+    let db = PgPoolOptions::new().max_connections(2).connect(&config.database_url).await?;
+    MIGRATOR.run(&db).await?;
+    oauthz_store::deployment::load_kdf(&db, &mut sealer).await?;
+    let report = oauthz_store::deployment::rekey(&db, &sealer).await?;
+    db.close().await;
+    Ok(report)
 }
 
 pub fn app(state: AppState) -> axum::Router {
@@ -95,5 +120,5 @@ pub fn app(state: AppState) -> axum::Router {
         ))
         .layer(from_fn_with_state(state.clone(), hardening::security_headers))
         .layer(from_fn_with_state(state, hardening::track))
-        .layer(tower_http::trace::TraceLayer::new_for_http())
+        .layer(tower_http::trace::TraceLayer::new_for_http().make_span_with(telemetry::request_span))
 }

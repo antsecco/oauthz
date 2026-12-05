@@ -75,12 +75,15 @@ pub async fn get(pool: &PgPool, tenant_id: TenantId, project_id: ProjectId) -> R
         .try_into()
 }
 
-pub async fn list(pool: &PgPool, tenant_id: TenantId, org_id: Option<OrgId>) -> Result<Vec<Project>> {
+pub async fn list(pool: &PgPool, tenant_id: TenantId, org_id: Option<OrgId>, page: crate::Keyset<'_>) -> Result<Vec<Project>> {
     sqlx::query_as::<_, Row>(sqlx::AssertSqlSafe(format!(
-        "SELECT {COLS} FROM projects WHERE tenant_id = $1 AND ($2::text IS NULL OR org_id = $2) ORDER BY created_at"
+        "SELECT {COLS} FROM projects WHERE tenant_id = $1 AND ($2::text IS NULL OR org_id = $2) AND ($3::text IS NULL OR id COLLATE \"C\" > $3)
+          ORDER BY id COLLATE \"C\" LIMIT $4"
     )))
     .bind(tenant_id.to_string())
     .bind(org_id.map(|o| o.to_string()))
+    .bind(page.after)
+    .bind(page.limit)
     .fetch_all(pool)
     .await?
     .into_iter()

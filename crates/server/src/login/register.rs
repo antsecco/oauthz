@@ -50,13 +50,13 @@ pub async fn register(State(s): State<AppState>, t: Tenancy, Meta(meta): Meta, h
             Expectation { remote_ip: meta.ip, hostname: host.as_deref(), action: Some("register") },
         )
         .await?;
-        oauthz_authn::password::check_policy(&reg.password).map_err(|e| ApiError::bad_request(e.to_string()))?;
+        crate::passwords::check(&s, t.tenant_id, &reg.password).await?;
         let email = reg.email.trim().to_ascii_lowercase();
         if oauthz_store::users::find_by_login(&s.db, t.tenant_id, &email).await?.is_some() {
             return Err(ApiError::new(StatusCode::CONFLICT, "account_exists", "an account with this email already exists; sign in instead"));
         }
         let pw = reg.password.clone();
-        let phc = tokio::task::spawn_blocking(move || oauthz_authn::password::hash(&pw)).await.map_err(|e| ApiError::internal(e.to_string()))?;
+        let phc = s.hash_password(pw).await?;
         let audit = AuditCtx { tenant_id: t.tenant_id, actor: Actor::anonymous(), meta: meta.clone() };
         let mut tx = AuditedTx::begin(&s.db, audit).await?;
         let user = oauthz_store::users::create(

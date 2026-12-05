@@ -35,7 +35,55 @@ pub struct NewChallenge<'a> {
     pub flow_id: Option<FlowId>,
 }
 
-pub async fn insert(pool: &PgPool, c: NewChallenge<'_>) -> Result<()> {
+/// Limits on codes sent to one destination.
+#[derive(Debug, Clone, Copy)]
+pub struct SendLimits {
+    /// Minimum seconds between two codes to the same destination.
+    pub cooldown_secs: i64,
+    /// At most `per_window` codes per `window_secs` within a tenant.
+    pub per_window: i64,
+    pub window_secs: i64,
+    /// At most `global_per_hour` codes per hour across all tenants.
+    pub global_per_hour: i64,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Throttled {
+    Cooldown,
+    Window,
+}
+
+/// Records a challenge unless the destination is over its limits. Requests
+/// for the same destination serialize on an advisory lock, so concurrent
+/// requests cannot all slip under the limit.
+pub async fn insert_throttled(pool: &PgPool, c: NewChallenge<'_>, limits: SendLimits) -> Result<std::result::Result<(), Throttled>> {
+    let mut tx = pool.begin().await?;
+    let dest = c.destination.to_lowercase();
+    sqlx::query("SELECT pg_advisory_xact_lock(hashtextextended('otp:' || $1, 0))").bind(&dest).execute(&mut *tx).await?;
+    let (last, window, global): (Option<f64>, i64, i64) = sqlx::query_as(
+        "SELECT
+            EXTRACT(EPOCH FROM now() - max(created_at) FILTER (WHERE tenant_id = $1))::float8,
+            count(*) FILTER (WHERE tenant_id = $1 AND created_at > now() - make_interval(secs => $3)),
+            count(*) FILTER (WHERE created_at > now() - interval '1 hour')
+           FROM otp_challenges WHERE lower(destination) = $2 AND created_at > now() - interval '1 hour'",
+    )
+    .bind(c.tenant_id.to_string())
+    .bind(&dest)
+    .bind(limits.window_secs as f64)
+    .fetch_one(&mut *tx)
+    .await?;
+    if last.is_some_and(|l| l < limits.cooldown_secs as f64) {
+        return Ok(Err(Throttled::Cooldown));
+    }
+    if window >= limits.per_window || global >= limits.global_per_hour {
+        return Ok(Err(Throttled::Window));
+    }
+    insert_conn(&mut tx, c).await?;
+    tx.commit().await?;
+    Ok(Ok(()))
+}
+
+async fn insert_conn(conn: &mut PgConnection, c: NewChallenge<'_>) -> Result<()> {
     sqlx::query(
         "INSERT INTO otp_challenges (id, tenant_id, user_id, channel, purpose, destination, code_hash, max_attempts, expires_at, flow_id)
          VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10)",
@@ -50,7 +98,7 @@ pub async fn insert(pool: &PgPool, c: NewChallenge<'_>) -> Result<()> {
     .bind(c.max_attempts)
     .bind(c.expires_at)
     .bind(c.flow_id.map(|f| f.to_string()))
-    .execute(pool)
+    .execute(conn)
     .await?;
     Ok(())
 }
@@ -94,18 +142,4 @@ pub async fn save_state(conn: &mut PgConnection, oid: OtpId, attempts: i32, cons
         .execute(conn)
         .await?;
     Ok(())
-}
-
-/// Codes sent to a destination recently (send-rate limiting).
-pub async fn recent_count(pool: &PgPool, tenant_id: TenantId, destination: &str, secs: i64) -> Result<i64> {
-    let (n,): (i64,) = sqlx::query_as(
-        "SELECT count(*) FROM otp_challenges WHERE tenant_id = $1 AND destination = $2
-            AND created_at > now() - make_interval(secs => $3)",
-    )
-    .bind(tenant_id.to_string())
-    .bind(destination)
-    .bind(secs as f64)
-    .fetch_one(pool)
-    .await?;
-    Ok(n)
 }

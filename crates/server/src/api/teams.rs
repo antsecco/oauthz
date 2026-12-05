@@ -45,16 +45,34 @@ async fn create(State(s): State<AppState>, auth: Auth, Json(req): Json<CreateTea
 struct ListQuery {
     org_id: Option<OrgId>,
     q: Option<String>,
+    #[serde(flatten)]
+    page: super::Page,
 }
 
 async fn list(State(s): State<AppState>, auth: Auth, Query(q): Query<ListQuery>) -> Result<Json<Value>, ApiError> {
-    let mut out = Vec::new();
-    for t in teams::list(&s.db, auth.tenancy.tenant_id, q.org_id, q.q.as_deref()).await? {
-        if auth.can(&s, &ObjectRef::from_zid(t.org_id), "can_view").await? {
-            out.push(t);
+    // Visibility follows the team's org: decide once per org.
+    let mut seen = std::collections::HashMap::new();
+    let mut p = q.page.pager();
+    while p.more() {
+        let rows = teams::list(&s.db, auth.tenancy.tenant_id, q.org_id, q.q.as_deref(), p.keyset()).await?;
+        let n = rows.len();
+        for t in rows {
+            let visible = match seen.get(&t.org_id) {
+                Some(v) => *v,
+                None => {
+                    let v = auth.can(&s, &ObjectRef::from_zid(t.org_id), "can_view").await?;
+                    seen.insert(t.org_id, v);
+                    v
+                }
+            };
+            if !p.push(t.id.to_string(), t, visible) {
+                break;
+            }
         }
+        p.fetched(n);
     }
-    Ok(Json(json!({"teams": out})))
+    let (out, next) = p.finish();
+    Ok(Json(json!({"teams": out, "next": next})))
 }
 
 async fn get_one(State(s): State<AppState>, auth: Auth, Path(id): Path<TeamId>) -> Result<Json<teams::Team>, ApiError> {

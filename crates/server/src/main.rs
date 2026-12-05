@@ -1,22 +1,36 @@
 use tracing_subscriber::EnvFilter;
+use tracing_subscriber::Layer as _;
+use tracing_subscriber::layer::SubscriberExt as _;
+use tracing_subscriber::util::SubscriberInitExt as _;
 
 #[tokio::main]
 async fn main() -> anyhow::Result<()> {
     match std::env::args().nth(1).as_deref() {
         None | Some("serve") => {}
         Some("healthcheck") => return healthcheck().await,
+        Some("rekey") => {
+            tracing_subscriber::fmt().with_env_filter(EnvFilter::new("warn")).init();
+            let report = oauthz_server::rekey(&oauthz_server::Config::from_env()?).await?;
+            println!("{}", serde_json::to_string_pretty(&report)?);
+            return Ok(());
+        }
         Some("version" | "--version" | "-V") => {
             println!("oauthz {}", env!("CARGO_PKG_VERSION"));
             return Ok(());
         }
-        Some(other) => anyhow::bail!("unknown command {other:?} (expected: serve, healthcheck, version)"),
+        Some(other) => anyhow::bail!("unknown command {other:?} (expected: serve, healthcheck, rekey, version)"),
     }
     let config = oauthz_server::Config::from_env()?;
     let filter = EnvFilter::try_from_default_env().unwrap_or_else(|_| "info,sqlx=warn,tower_http=info".into());
-    if config.log_json {
-        tracing_subscriber::fmt().json().flatten_event(true).with_current_span(false).with_env_filter(filter).init();
+    let otel = oauthz_server::telemetry::provider()?;
+    let fmt = if config.log_json {
+        tracing_subscriber::fmt::layer().json().flatten_event(true).with_current_span(false).boxed()
     } else {
-        tracing_subscriber::fmt().with_env_filter(filter).init();
+        tracing_subscriber::fmt::layer().boxed()
+    };
+    tracing_subscriber::registry().with(filter).with(fmt).with(otel.as_ref().map(oauthz_server::telemetry::layer)).init();
+    if otel.is_some() {
+        tracing::info!("exporting traces over OTLP");
     }
 
     let listen = config.listen;
@@ -42,6 +56,11 @@ async fn main() -> anyhow::Result<()> {
     tracing::info!("draining database connections");
     if tokio::time::timeout(drain, db.close()).await.is_err() {
         tracing::warn!("database pool did not close in time");
+    }
+    if let Some(p) = otel
+        && let Err(e) = p.shutdown()
+    {
+        tracing::warn!(error = %e, "flushing traces failed");
     }
     tracing::info!("stopped");
     Ok(())

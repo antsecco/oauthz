@@ -6,6 +6,7 @@ pub mod error;
 pub mod jwt;
 pub mod keys;
 pub mod pkce;
+pub mod proof;
 pub mod redirect;
 pub mod scope;
 

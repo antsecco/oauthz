@@ -191,6 +191,16 @@ impl MembershipPolicy {
         iter.fold(first.clone(), |acc, p| acc.tighten(p))
     }
 
+    /// No requirement at all (the default).
+    pub fn is_unrestricted(&self) -> bool {
+        !self.sso_required
+            && self.max_auth_age_secs.is_none()
+            && !self.mfa_required
+            && self.allowed_methods.is_none()
+            && self.email_domains.is_none()
+            && self.ip_allowlist.is_none()
+    }
+
     /// Evaluates the policy. Returns every unmet requirement (empty = allowed).
     pub fn evaluate(&self, ctx: &SessionContext<'_>) -> Vec<Unmet> {
         let mut unmet = Vec::new();

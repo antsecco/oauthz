@@ -18,7 +18,7 @@ use crate::error::ApiError;
 use crate::state::AppState;
 use crate::tenancy::Tenancy;
 
-#[derive(Debug, Deserialize)]
+#[derive(Debug, Clone, Deserialize)]
 pub struct AuthorizeParams {
     response_type: Option<String>,
     client_id: Option<String>,
@@ -81,7 +81,17 @@ pub fn error_redirect(req_redirect: &str, state: Option<&str>, issuer: &str, err
     Redirect::to(&client_redirect(req_redirect, &[("error", &code), ("error_description", &err.error_description)], state, issuer)).into_response()
 }
 
-pub async fn authorize(State(s): State<AppState>, t: Tenancy, Meta(meta): Meta, headers: HeaderMap, Query(p): Query<AuthorizeParams>) -> Response {
+pub async fn authorize(State(s): State<AppState>, t: Tenancy, Meta(meta): Meta, headers: HeaderMap, Query(mut p): Query<AuthorizeParams>) -> Response {
+    // 0. Pushed request (RFC 9126): the stored parameters replace the query.
+    if let (Some(uri), None) = (p.request_uri.as_deref(), p.request.as_deref()) {
+        let Some(client_id) = p.client_id.as_deref() else {
+            return error_page(StatusCode::BAD_REQUEST, &OAuthError::invalid_request("client_id is required with request_uri"));
+        };
+        match super::par::take(&s, &t, client_id, uri).await {
+            Some(pushed) => p = pushed,
+            None => return error_page(StatusCode::BAD_REQUEST, &OAuthError::invalid_request("request_uri is invalid, expired or already used")),
+        }
+    }
     // 1. Client and redirect URI: until both are verified, errors are shown
     //    to the user instead of redirecting (open-redirect protection).
     let Some(app) = load_client(&s, &t, p.client_id.as_deref()).await else {
@@ -145,6 +155,7 @@ pub async fn authorize(State(s): State<AppState>, t: Tenancy, Meta(meta): Meta, 
         org_id: org_id.map(|o| o.to_string()),
         max_age,
         login_hint: p.login_hint.clone(),
+        force_consent: prompts.contains(&"consent"),
     };
 
     // 4. Existing session (SSO), unless re-authentication is forced.
@@ -200,7 +211,7 @@ pub async fn check_allowed_org(s: &AppState, t: &Tenancy, app: &AppRecord, org: 
 }
 
 pub async fn current_session(s: &AppState, t: &Tenancy, headers: &HeaderMap) -> Option<Session> {
-    let token = cookie(headers, SESSION_COOKIE)?;
+    let token = cookie(s, headers, SESSION_COOKIE, "/")?;
     store::session_by_token(&s.db, t.tenant_id, &hash(token)).await.ok().flatten()
 }
 
@@ -295,12 +306,17 @@ pub async fn finish(s: &AppState, t: &Tenancy, req: &AuthRequest, session: &Sess
 
 /// Does the client require consent for scopes the user has not granted?
 pub async fn needs_consent(s: &AppState, t: &Tenancy, req: &AuthRequest, user_id: oauthz_zid::UserId) -> Result<bool, ApiError> {
+    if req.force_consent {
+        return Ok(true);
+    }
     let (required,): (bool,) = sqlx::query_as("SELECT require_consent FROM apps WHERE id = $1 AND tenant_id = $2")
         .bind(&req.client_id)
         .bind(t.tenant_id.to_string())
         .fetch_one(&s.db)
         .await?;
-    if !required {
+    // `oauthz:api` lets the client administer everything the user can:
+    // always ask, whatever the app's consent setting.
+    if !required && !req.scopes.iter().any(|x| x == crate::auth::API_SCOPE) {
         return Ok(false);
     }
     let granted: Option<(Vec<String>,)> = sqlx::query_as("SELECT scopes FROM consents WHERE user_id = $1 AND app_id = $2")

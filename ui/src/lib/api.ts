@@ -73,6 +73,18 @@ export const api = {
   put: <T = any>(p: string, b?: unknown) => request<T>("PUT", p, b ?? {}),
   patch: <T = any>(p: string, b?: unknown) => request<T>("PATCH", p, b ?? {}),
   del: <T = any>(p: string) => request<T>("DELETE", p),
+  /** Every row of a paginated list (`next` cursors), up to `max` rows. */
+  list: async <T = any>(p: string, key: string, max = 5000): Promise<T[]> => {
+    const out: T[] = [];
+    let after: string | null = null;
+    do {
+      const sep = p.includes("?") ? "&" : "?";
+      const page: any = await request("GET", p + sep + "limit=500" + (after ? `&after=${encodeURIComponent(after)}` : ""));
+      out.push(...((page?.[key] ?? []) as T[]));
+      after = page?.next ?? null;
+    } while (after && out.length < max);
+    return out;
+  },
 };
 
 function here(): string {

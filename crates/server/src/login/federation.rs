@@ -209,6 +209,16 @@ async fn fetch_json(s: &AppState, url: &str) -> Result<Value, ApiError> {
     r.json().await.map_err(|e| ApiError::new(axum::http::StatusCode::BAD_GATEWAY, "idp_unavailable", e.to_string()))
 }
 
+/// `fetch_json` through the IdP metadata cache (discovery and JWKS).
+async fn fetch_json_cached(s: &AppState, url: &str, reload: bool) -> Result<Value, ApiError> {
+    if !reload && let Some(v) = s.caches.idp.get(&url.to_owned()) {
+        return Ok(v);
+    }
+    let v = fetch_json(s, url).await?;
+    s.caches.idp.insert(url.to_owned(), v.clone());
+    Ok(v)
+}
+
 async fn endpoints(s: &AppState, idp: &Idp) -> Result<Endpoints, ApiError> {
     let cfg = &idp.config;
     let (issuer, default_scopes) = preset(&idp.kind, cfg)?;
@@ -230,7 +240,7 @@ async fn endpoints(s: &AppState, idp: &Idp) -> Result<Endpoints, ApiError> {
     }
     match issuer {
         Some(iss) => {
-            let d = fetch_json(s, &format!("{}/.well-known/openid-configuration", iss.trim_end_matches('/'))).await?;
+            let d = fetch_json_cached(s, &format!("{}/.well-known/openid-configuration", iss.trim_end_matches('/')), false).await?;
             let get = |k: &str, o: &Option<String>| o.clone().or_else(|| d.get(k).and_then(Value::as_str).map(str::to_owned));
             Ok(Endpoints {
                 issuer: d.get("issuer").and_then(Value::as_str).map(str::to_owned).or(Some(iss)),
@@ -426,8 +436,8 @@ async fn exchange(s: &AppState, idp: &Idp, ep: &Endpoints, code: &str, verifier:
     let mut ext = if ep.oidc {
         let idt = tok.get("id_token").and_then(Value::as_str).ok_or_else(|| gateway("no id_token in response".into()))?;
         let jwks_uri = ep.jwks.clone().ok_or_else(|| gateway("IdP publishes no jwks_uri".into()))?;
-        let jwks = fetch_json(s, &jwks_uri).await?;
-        let keys = jwks.get("keys").and_then(Value::as_array).cloned().unwrap_or_default();
+        let jwks = fetch_json_cached(s, &jwks_uri, false).await?;
+        let mut keys = jwks.get("keys").and_then(Value::as_array).cloned().unwrap_or_default();
         let mut issuer = ep.issuer.clone().unwrap_or_default();
         if issuer.contains("{tenantid}") {
             // Microsoft multi-tenant: the issuer names the user's directory.
@@ -440,9 +450,16 @@ async fn exchange(s: &AppState, idp: &Idp, ep: &Endpoints, code: &str, verifier:
                 .ok_or_else(|| gateway("id_token without tid".into()))?;
             issuer = issuer.replace("{tenantid}", &tid);
         }
-        let claims =
-            oauthz_oidc::jwt::verify(idt, &keys, &oauthz_oidc::jwt::Validation { issuer: &issuer, typ: None, now: now().unix_timestamp(), leeway: 60 })
-                .map_err(|e| gateway(format!("id_token: {e}")))?;
+        let validation = oauthz_oidc::jwt::Validation { issuer: &issuer, typ: None, now: now().unix_timestamp(), leeway: 60 };
+        let claims = match oauthz_oidc::jwt::verify(idt, &keys, &validation) {
+            // The provider rotated its keys since they were cached.
+            Err(oauthz_oidc::jwt::JwtError::UnknownKey) => {
+                keys = fetch_json_cached(s, &jwks_uri, true).await?.get("keys").and_then(Value::as_array).cloned().unwrap_or_default();
+                oauthz_oidc::jwt::verify(idt, &keys, &validation)
+            }
+            other => other,
+        }
+        .map_err(|e| gateway(format!("id_token: {e}")))?;
         let aud_ok = match claims.get("aud") {
             Some(Value::String(a)) => *a == idp.config.client_id,
             Some(Value::Array(a)) => {
@@ -546,12 +563,19 @@ async fn resolve_user(
     // Not linked yet: the step-up user, a verified-email match, or JIT.
     let target = match flow_user {
         Some(u) => Some(u.clone()),
+        // Only accounts whose own email is verified: an unverified address
+        // may have been registered by someone else (pre-hijacking).
         None if idp.config.link_by_email && ext.email_verified => match &ext.email {
-            Some(e) => oauthz_store::users::find_by_login(&s.db, t.tenant_id, e).await?,
+            Some(e) => oauthz_store::users::find_by_login(&s.db, t.tenant_id, e)
+                .await?
+                .filter(|u| u.email_verified && u.email.as_deref().is_some_and(|x| x.eq_ignore_ascii_case(e))),
             None => None,
         },
         None => None,
     };
+    if let Some(u) = &target {
+        org_idp_may_sign_in(s, t, idp, u).await?;
+    }
     let actor_meta = meta.clone();
     let audit = |uid: Option<oauthz_zid::Zid>| AuditCtx {
         tenant_id: t.tenant_id,
@@ -573,9 +597,11 @@ async fn resolve_user(
                 (None, None) => Some(format!("{}_{}", idp.kind, ext.sub.chars().filter(|c| c.is_ascii_alphanumeric()).take(64).collect::<String>())),
                 _ => username,
             };
+            // Any account holding this address, verified or not, blocks JIT:
+            // the owner must sign in and link the provider themselves.
             let email_taken = match &ext.email {
-                Some(e) if ext.email_verified => oauthz_store::users::find_by_login(&s.db, t.tenant_id, e).await?.is_some(),
-                _ => false,
+                Some(e) => oauthz_store::users::email_in_use(&s.db, t.tenant_id, e).await?,
+                None => false,
             };
             if email_taken {
                 return Err(ApiError::new(
@@ -611,6 +637,24 @@ async fn resolve_user(
     tx.record(Event::new(EventType::IdentityLinked).resource(user.id).data(json!({"idp_id": idp.id, "kind": idp.kind})));
     tx.commit().await?;
     Ok(user)
+}
+
+/// An org's own identity provider is controlled by that org's
+/// administrators, so it may only authenticate accounts confined to the
+/// org's subtree. Accounts with any access elsewhere (tenant roles, other
+/// orgs, platform rights) must sign in another way; otherwise an org admin
+/// could point their IdP at any email address and take such accounts over.
+async fn org_idp_may_sign_in(s: &AppState, t: &Tenancy, idp: &Idp, user: &User) -> Result<(), ApiError> {
+    let Some(org) = idp.org_id else { return Ok(()) };
+    let subject = oauthz_authz::ObjectRef::from_zid(user.id);
+    if crate::confine::is_platform_principal(s, t.tenant_id, &subject).await?
+        || !crate::confine::principal_confined_to_org(s, t.tenant_id, &subject, org).await?
+    {
+        return Err(ApiError::forbidden(
+            "this account has access outside the organization of this identity provider; sign in with your password, a passkey or a tenant-wide provider",
+        ));
+    }
+    Ok(())
 }
 
 /// JIT membership: an org whose policy enables it gains users who sign in
@@ -691,6 +735,7 @@ pub async fn callback(State(s): State<AppState>, t: Tenancy, Meta(meta): Meta, h
         if let Some(org) = ctx.target.org_id() {
             jit_membership(&s, &t, &idp, org, &user, &meta).await?;
         }
+        org_idp_may_sign_in(&s, &t, &idp, &user).await?;
         step_done(&s, &ctx, &user, AuthMethod::Federated, Some(idp.id)).await?;
         Ok::<_, ApiError>(())
     }

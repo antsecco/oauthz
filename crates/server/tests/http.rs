@@ -70,6 +70,10 @@ async fn setup_with(tweak: impl FnOnce(&mut oauthz_server::Config)) -> Option<Ct
     config.trust_proxy_headers = true;
     config.email_provider = Some(oauthz_authn::sender::EmailProvider::Log);
     config.sms_provider = Some(oauthz_authn::sender::SmsProvider::Log);
+    // CI also runs the suite with in-process caches on.
+    if let Some(ttl) = std::env::var("OAUTHZ_TEST_CACHE_TTL_SECS").ok().and_then(|v| v.parse().ok()) {
+        config.cache_ttl_secs = ttl;
+    }
     tweak(&mut config);
     let pat_file = config.bootstrap_pat_file.clone();
     let dns = Arc::new(StaticResolver::default());
@@ -482,7 +486,7 @@ async fn sign_in(app: &axum::Router, client_id: &str, org: &str, user: &str, pas
     let loc = r.location();
     assert_eq!(loc.path(), "/login");
     let flow = query(&loc, "flow").unwrap();
-    let flow_cookie = r.cookies().into_iter().find(|c| c.starts_with("oauthz_flow_")).unwrap();
+    let flow_cookie = r.cookies().into_iter().find(|c| c.starts_with("__Secure-oauthz_flow_")).unwrap();
     let res = raw(
         app,
         Method::POST,
@@ -491,7 +495,7 @@ async fn sign_in(app: &axum::Router, client_id: &str, org: &str, user: &str, pas
         Some(json!({"username": user, "password": password}).to_string()),
     )
     .await;
-    let session = res.cookies().into_iter().find(|c| c.starts_with("oauthz_session=") && c.len() > "oauthz_session=".len());
+    let session = res.cookies().into_iter().find(|c| c.starts_with("__Host-oauthz_session=") && c.len() > "__Host-oauthz_session=".len());
     (res, session)
 }
 
@@ -698,7 +702,22 @@ async fn oauth_authorization_code_flow_end_to_end() {
         let (cid, sec) = (client_id.clone(), secret.clone());
         async move { raw(&app, Method::POST, "/oauth/introspect", &[("content-type", FORM.into()), basic(&cid, &sec)], Some(enc(&[("token", &tok)]))).await.json() }
     };
-    assert_eq!(intro(access2.to_owned()).await["active"], true);
+    let info = intro(access2.to_owned()).await;
+    assert_eq!(info["active"], true);
+    assert!(info.get("email").is_none() && info.get("name").is_none(), "no profile data: {info}");
+    // Public clients cannot introspect.
+    let (_, spa) = call(
+        &app,
+        Method::POST,
+        BASE,
+        &format!("/api/v1/projects/{pid}/apps"),
+        su,
+        Some(json!({"name": "SPA", "app_type": "spa", "redirect_uris": ["https://spa.example/cb"]})),
+    )
+    .await;
+    let spa_id = spa["client_id"].as_str().unwrap().to_owned();
+    let r = raw(&app, Method::POST, "/oauth/introspect", &[("content-type", FORM.into())], Some(enc(&[("token", access2), ("client_id", &spa_id)]))).await;
+    assert_eq!(r.json()["error"], "unauthorized_client", "{}", r.json());
     let rv = raw(&app, Method::POST, "/oauth/revoke", &[("content-type", FORM.into()), basic(&client_id, &secret)], Some(enc(&[("token", access2)]))).await;
     assert_eq!(rv.status, StatusCode::OK);
     assert_eq!(intro(access2.to_owned()).await["active"], false);
@@ -790,7 +809,7 @@ async fn local_flow(app: &axum::Router, extra: &[(&str, String)]) -> (String, St
     let r = raw(app, Method::GET, "/login/start?return_to=%2Fui%2Faccount", extra, None).await;
     assert_eq!(r.status, StatusCode::SEE_OTHER, "{}", String::from_utf8_lossy(&r.body));
     let flow = query(&r.location(), "flow").expect("flow id");
-    let cookie = r.cookies().into_iter().find(|c| c.starts_with("oauthz_flow_")).expect("flow cookie");
+    let cookie = r.cookies().into_iter().find(|c| c.starts_with("__Secure-oauthz_flow_")).expect("flow cookie");
     (flow, cookie)
 }
 
@@ -806,7 +825,7 @@ async fn step(app: &axum::Router, flow: &str, cookie: &str, path: &str, body: Va
 }
 
 fn session_cookie(r: &Raw) -> String {
-    r.cookies().into_iter().find(|c| c.starts_with("oauthz_session=") && c.len() > "oauthz_session=".len()).expect("session cookie")
+    r.cookies().into_iter().find(|c| c.starts_with("__Host-oauthz_session=") && c.len() > "__Host-oauthz_session=".len()).expect("session cookie")
 }
 
 /// The newest 6-digit code sent to `to` through the log provider.
@@ -966,8 +985,13 @@ async fn mfa_otp_recovery_lockout_and_session_api() {
     }
     let (flow, fc) = local_flow(&app, &[]).await;
     let r = step(&app, &flow, &fc, "password", json!({"username": "dave", "password": "dave's long password"})).await;
-    assert_eq!(r.status, StatusCode::TOO_MANY_REQUESTS, "{}", String::from_utf8_lossy(&r.body));
-    assert!(r.json()["type"].as_str().is_some_and(|t| t.ends_with("account_locked")), "{}", r.json());
+    // Locked: the right password is refused, with the same answer as a wrong
+    // one (no account enumeration).
+    assert_eq!(r.status, StatusCode::UNAUTHORIZED, "{}", String::from_utf8_lossy(&r.body));
+    assert!(r.json()["detail"].as_str().is_some_and(|d| d.starts_with("invalid username or password")), "{}", r.json());
+    let (flow, fc) = local_flow(&app, &[]).await;
+    let r = step(&app, &flow, &fc, "password", json!({"username": "nobody-at-all", "password": "dave's long password"})).await;
+    assert_eq!(r.status, StatusCode::UNAUTHORIZED);
     let (s, u) = call(&app, Method::GET, BASE, &format!("/api/v1/users/{dave_id}"), su, None).await;
     assert_eq!(s, StatusCode::OK);
     assert!(u["locked_until"].is_string(), "{u}");
@@ -1038,8 +1062,9 @@ async fn consent_and_self_registration() {
     assert_eq!(r.status, StatusCode::OK, "{}", String::from_utf8_lossy(&r.body));
     let mut r = r;
     if r.json()["flow"]["stage"] == "verify_email" {
+        // Registration already sent the code; an immediate resend is throttled.
         let s2 = step(&app, &flow, &fc, "otp/send", json!({"channel": "email"})).await;
-        assert_eq!(s2.status, StatusCode::OK, "{}", String::from_utf8_lossy(&s2.body));
+        assert_eq!(s2.status, StatusCode::TOO_MANY_REQUESTS, "{}", String::from_utf8_lossy(&s2.body));
         r = step(&app, &flow, &fc, "otp/verify", json!({"code": last_code(&state, "erin@acme.test")})).await;
     }
     assert_eq!(r.json()["status"], "complete", "{}", r.json());
@@ -1057,7 +1082,7 @@ async fn consent_and_self_registration() {
     let r = raw(&app, Method::GET, &authorize_url(&client_id, &org_id, ""), &[("cookie", session.clone())], None).await;
     assert_eq!(r.status, StatusCode::SEE_OTHER);
     let flow = query(&r.location(), "flow").expect("consent flow");
-    let fc = r.cookies().into_iter().find(|c| c.starts_with("oauthz_flow_")).unwrap();
+    let fc = r.cookies().into_iter().find(|c| c.starts_with("__Secure-oauthz_flow_")).unwrap();
     let f = raw(&app, Method::GET, &format!("/login/flows/{flow}"), &[("cookie", fc.clone())], None).await.json();
     assert_eq!(f["stage"], "consent", "{f}");
     assert!(f["scopes"].as_array().is_some_and(|s| s.iter().any(|x| x == "email")));
@@ -1070,6 +1095,14 @@ async fn consent_and_self_registration() {
     let r = raw(&app, Method::GET, &authorize_url(&client_id, &org_id, ""), &[("cookie", session.clone())], None).await;
     assert_eq!(r.location().host_str(), Some("app.example"));
     assert!(query(&r.location(), "code").is_some());
+    // prompt=consent asks again; approving completes without looping.
+    let r = raw(&app, Method::GET, &authorize_url(&client_id, &org_id, "&prompt=consent"), &[("cookie", session.clone())], None).await;
+    let flow = query(&r.location(), "flow").expect("consent asked again");
+    let fc = r.cookies().into_iter().find(|c| c.starts_with("__Secure-oauthz_flow_")).unwrap();
+    let f = raw(&app, Method::GET, &format!("/login/flows/{flow}"), &[("cookie", fc.clone())], None).await.json();
+    assert_eq!(f["stage"], "consent", "{f}");
+    let r = step(&app, &flow, &fc, "consent", json!({"approve": true})).await;
+    assert_eq!(r.json()["status"], "complete", "{}", r.json());
     // Revoking consent brings it back; prompt=none then fails with consent_required.
     let consents = raw(&app, Method::GET, "/api/v1/me/consents", &[("cookie", session.clone()), ("x-oauthz-csrf", "1".into())], None).await.json();
     assert_eq!(consents["consents"].as_array().map(Vec::len), Some(1), "{consents}");
@@ -1500,7 +1533,7 @@ async fn browser_sign_in(app: &axum::Router, host: &str, user: &str, password: &
     let r = hraw(app, Method::GET, host, "/login/start?return_to=%2Fui%2F", &[], None).await;
     assert_eq!(r.status, StatusCode::SEE_OTHER, "{}", String::from_utf8_lossy(&r.body));
     let flow = query(&r.location(), "flow").unwrap();
-    let flow_cookie = r.cookies().into_iter().find(|c| c.starts_with("oauthz_flow_")).unwrap();
+    let flow_cookie = r.cookies().into_iter().find(|c| c.starts_with("__Secure-oauthz_flow_")).unwrap();
     let res = hraw(
         app,
         Method::POST,
@@ -1659,8 +1692,8 @@ async fn custom_roles_and_impersonation() {
     let path = format!("{}?{}", url.path(), url.query().unwrap());
     let r = hraw(&app, Method::GET, BASE, &path, &[("cookie", sup_cookie.clone())], None).await;
     assert_eq!(r.status, StatusCode::SEE_OTHER, "{}", String::from_utf8_lossy(&r.body));
-    let imp_cookie = named_cookie(&r, "oauthz_session").unwrap();
-    let prev = named_cookie(&r, "oauthz_session_prev").expect("own session kept aside");
+    let imp_cookie = named_cookie(&r, "__Host-oauthz_session").unwrap();
+    let prev = named_cookie(&r, "__Host-oauthz_session_prev").expect("own session kept aside");
     assert_eq!(prev.split_once('=').unwrap().1, sup_cookie.split_once('=').unwrap().1);
     // The ticket is single-use.
     let again = hraw(&app, Method::GET, BASE, &path, &[], None).await;
@@ -1743,7 +1776,7 @@ async fn custom_roles_and_impersonation() {
     let r = ui_call(&app, BASE, Method::DELETE, "/api/v1/me/impersonation", &both, None).await;
     assert_eq!(r.status, StatusCode::OK, "{}", String::from_utf8_lossy(&r.body));
     assert_eq!(r.json()["redirect"], format!("https://{BASE}/ui/console/users/{alice}"));
-    let restored = named_cookie(&r, "oauthz_session").unwrap();
+    let restored = named_cookie(&r, "__Host-oauthz_session").unwrap();
     assert_eq!(restored, sup_cookie, "own session restored");
     let r = ui_call(&app, BASE, Method::GET, "/api/v1/me", &imp_cookie, None).await;
     assert_eq!(r.status, StatusCode::UNAUTHORIZED, "impersonation session is gone");
@@ -1763,7 +1796,7 @@ async fn custom_roles_and_impersonation() {
     let url = url::Url::parse(r.json()["url"].as_str().unwrap()).unwrap();
     let imp_id = r.json()["impersonation"]["id"].as_str().unwrap().to_owned();
     let r = hraw(&app, Method::GET, BASE, &format!("{}?{}", url.path(), url.query().unwrap()), &[("cookie", sup_cookie.clone())], None).await;
-    let both = format!("{}; {}", named_cookie(&r, "oauthz_session").unwrap(), named_cookie(&r, "oauthz_session_prev").unwrap());
+    let both = format!("{}; {}", named_cookie(&r, "__Host-oauthz_session").unwrap(), named_cookie(&r, "__Host-oauthz_session_prev").unwrap());
     let banner = hraw(&app, Method::GET, BASE, "/login/impersonation", &[("cookie", both.clone())], None).await.json();
     assert_eq!(banner["impersonation"]["actor"]["id"], support.as_str(), "{banner}");
     let restore = hraw(&app, Method::POST, BASE, "/login/impersonate/restore", &[("cookie", both.clone()), ("x-oauthz-csrf", "1".into())], None).await;
@@ -1776,7 +1809,7 @@ async fn custom_roles_and_impersonation() {
     let restore = hraw(&app, Method::POST, BASE, "/login/impersonate/restore", &[("cookie", both), ("x-oauthz-csrf", "1".into())], None).await;
     assert_eq!(restore.status, StatusCode::OK);
     assert_eq!(restore.json()["restored"], true);
-    assert_eq!(named_cookie(&restore, "oauthz_session").unwrap(), sup_cookie);
+    assert_eq!(named_cookie(&restore, "__Host-oauthz_session").unwrap(), sup_cookie);
 
     // --- Org level ---------------------------------------------------------
     let os_cookie = browser_sign_in(&app, BASE, "orgsup", "orgsup's long password").await;
@@ -1795,8 +1828,8 @@ async fn custom_roles_and_impersonation() {
     let start = r.json();
     let url = url::Url::parse(start["url"].as_str().unwrap()).unwrap();
     let r = hraw(&app, Method::GET, BASE, &format!("{}?{}", url.path(), url.query().unwrap()), &[], None).await;
-    let org_imp = named_cookie(&r, "oauthz_session").unwrap();
-    assert!(named_cookie(&r, "oauthz_session_prev").is_none(), "no own session on this request to keep");
+    let org_imp = named_cookie(&r, "__Host-oauthz_session").unwrap();
+    assert!(named_cookie(&r, "__Host-oauthz_session_prev").is_none(), "no own session on this request to keep");
     let (s, _) = req(Method::DELETE, format!("/api/v1/impersonations/{}", start["impersonation"]["id"].as_str().unwrap()), None).await;
     assert_eq!(s, StatusCode::NO_CONTENT);
     let r = ui_call(&app, BASE, Method::GET, "/api/v1/me", &org_imp, None).await;
@@ -1850,7 +1883,7 @@ async fn custom_roles_and_impersonation() {
     assert_eq!(wrong.status, StatusCode::GONE);
     let r = hraw(&app, Method::GET, acme, &format!("{}?{}", url.path(), url.query().unwrap()), &[], None).await;
     assert_eq!(r.status, StatusCode::SEE_OTHER, "{}", String::from_utf8_lossy(&r.body));
-    let erin_cookie = named_cookie(&r, "oauthz_session").unwrap();
+    let erin_cookie = named_cookie(&r, "__Host-oauthz_session").unwrap();
     let me = ui_call(&app, acme, Method::GET, "/api/v1/me", &erin_cookie, None).await.json();
     assert_eq!(me["user"]["id"], erin.as_str());
     assert_eq!(me["impersonation"]["via"], "platform");
@@ -1872,4 +1905,1316 @@ async fn custom_roles_and_impersonation() {
 /// The default tenant's id.
 async fn alpha_tenant(app: &axum::Router) -> String {
     get(app, BASE, "/api/v1/context").await.1["tenant_id"].as_str().unwrap().to_owned()
+}
+
+// ---------------------------------------------------------------------------
+// A mock OpenID provider (discovery, JWKS, token endpoint).
+// ---------------------------------------------------------------------------
+
+struct MockIdp {
+    issuer: String,
+    /// Claims of the next ID token (the test fills in `nonce`, `sub`, …).
+    next: Arc<Mutex<Value>>,
+}
+
+async fn mock_idp() -> MockIdp {
+    let key = Arc::new(oauthz_oidc::SigningKey::generate(oauthz_oidc::Alg::ES256).unwrap());
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let issuer = format!("http://127.0.0.1:{}", listener.local_addr().unwrap().port());
+    let next = Arc::new(Mutex::new(json!({})));
+    let (iss, k1, k2, n) = (issuer.clone(), key.clone(), key.clone(), next.clone());
+    let app = axum::Router::new()
+        .route(
+            "/.well-known/openid-configuration",
+            axum::routing::get(move || {
+                let iss = iss.clone();
+                async move {
+                    axum::Json(json!({
+                        "issuer": iss, "authorization_endpoint": format!("{iss}/authorize"), "token_endpoint": format!("{iss}/token"),
+                        "jwks_uri": format!("{iss}/jwks"),
+                    }))
+                }
+            }),
+        )
+        .route("/jwks", axum::routing::get(move || async move { axum::Json(json!({"keys": [k1.public_jwk()]})) }))
+        .route(
+            "/token",
+            axum::routing::post(move || {
+                let (k, n) = (k2.clone(), n.clone());
+                async move {
+                    let claims = n.lock().unwrap().clone();
+                    let idt = oauthz_oidc::jwt::encode(&k, "JWT", &claims).unwrap();
+                    axum::Json(json!({"access_token": "at", "token_type": "Bearer", "id_token": idt}))
+                }
+            }),
+        );
+    tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+    MockIdp { issuer, next }
+}
+
+impl MockIdp {
+    /// Runs the IdP leg of a login flow and returns the callback response.
+    async fn sign_in(&self, app: &axum::Router, flow: &str, flow_cookie: &str, idp_id: &str, sub: &str, email: &str) -> Raw {
+        let r = raw(app, Method::GET, &format!("/login/flows/{flow}/idp/{idp_id}"), &[("cookie", flow_cookie.to_owned())], None).await;
+        assert_eq!(r.status, StatusCode::SEE_OTHER, "{}", String::from_utf8_lossy(&r.body));
+        let to = r.location();
+        let now = time::OffsetDateTime::now_utc().unix_timestamp();
+        *self.next.lock().unwrap() = json!({
+            "iss": self.issuer, "aud": "mock-client", "sub": sub, "email": email, "email_verified": true,
+            "nonce": query(&to, "nonce").unwrap(), "iat": now, "exp": now + 300,
+        });
+        let state = query(&to, "state").unwrap();
+        raw(app, Method::GET, &format!("/login/callback?state={state}&code=c"), &[("cookie", flow_cookie.to_owned())], None).await
+    }
+}
+
+/// Starts an authorization request for `client_id` in `org`; returns (flow, flow cookie).
+async fn authorize_flow(app: &axum::Router, client_id: &str, org: &str) -> (String, String) {
+    let r = raw(app, Method::GET, &authorize_url(client_id, org, ""), &[], None).await;
+    assert_eq!(r.status, StatusCode::SEE_OTHER, "{}", String::from_utf8_lossy(&r.body));
+    let flow = query(&r.location(), "flow").unwrap();
+    let cookie = r.cookies().into_iter().find(|c| c.starts_with("__Secure-oauthz_flow_")).unwrap();
+    (flow, cookie)
+}
+
+fn login_error(r: &Raw) -> Option<String> {
+    r.headers.get("location").and_then(|_| query(&r.location(), "error"))
+}
+
+#[tokio::test]
+async fn org_admins_cannot_take_over_accounts_outside_their_org() {
+    let Ctx { app, state, super_token, _guard: _g, .. } = skip_without_db!();
+    let req = |m: Method, path: String, body: Option<Value>| {
+        let app = app.clone();
+        let tok = super_token.clone();
+        async move { call(&app, m, BASE, &path, Some(&tok), body).await }
+    };
+    let user = |name: &'static str| async move {
+        let (s, u) = req(
+            Method::POST,
+            "/api/v1/users".into(),
+            Some(json!({"username": name, "email": format!("{name}@example.com"), "email_verified": true, "password": format!("{name}'s long password")})),
+        )
+        .await;
+        assert_eq!(s, StatusCode::CREATED, "{u}");
+        u["id"].as_str().unwrap().to_owned()
+    };
+    let tenant = alpha_tenant(&app).await;
+    let (_, o) = req(Method::POST, "/api/v1/orgs".into(), Some(json!({"slug": "acme", "name": "Acme"}))).await;
+    let acme = o["id"].as_str().unwrap().to_owned();
+    let (_, o) = req(Method::POST, "/api/v1/orgs".into(), Some(json!({"slug": "other", "name": "Other"}))).await;
+    let other = o["id"].as_str().unwrap().to_owned();
+    let oadmin = user("oadmin").await;
+    let tadmin = user("tadmin").await;
+    let mem = user("mem").await;
+    let both = user("both").await;
+    req(Method::POST, format!("/api/v1/orgs/{acme}/members"), Some(json!({"principal_id": oadmin, "role": "admin"}))).await;
+    req(Method::POST, format!("/api/v1/orgs/{acme}/members"), Some(json!({"principal_id": mem}))).await;
+    req(Method::POST, format!("/api/v1/orgs/{acme}/members"), Some(json!({"principal_id": both}))).await;
+    req(Method::POST, format!("/api/v1/orgs/{other}/members"), Some(json!({"principal_id": both}))).await;
+    req(Method::POST, "/api/v1/authz/tuples".into(), Some(json!({"writes": [format!("tenant:{tenant}#admin@user:{tadmin}")]}))).await;
+    let oa = browser_sign_in(&app, BASE, "oadmin", "oadmin's long password").await;
+
+    // The org admin may pull a tenant admin into their org …
+    let r = ui_call(&app, BASE, Method::POST, &format!("/api/v1/orgs/{acme}/members"), &oa, Some(json!({"principal_id": tadmin}))).await;
+    assert_eq!(r.status, StatusCode::NO_CONTENT);
+    // … and mint an org SCIM token …
+    let r = ui_call(&app, BASE, Method::POST, "/api/v1/scim-tokens", &oa, Some(json!({"name": "idp", "org_id": acme}))).await;
+    assert_eq!(r.status, StatusCode::CREATED);
+    let scim = r.json()["token"].as_str().unwrap().to_owned();
+    let patch = |id: String, value: &'static str| {
+        let (app, scim) = (app.clone(), scim.clone());
+        async move {
+            call(
+                &app,
+                Method::PATCH,
+                BASE,
+                &format!("/scim/v2/Users/{id}"),
+                Some(&scim),
+                Some(json!({"schemas": ["urn:ietf:params:scim:api:messages:2.0:PatchOp"], "Operations": [{"op": "replace", "path": "emails", "value": [{"value": value, "primary": true}]}]})),
+            )
+            .await
+        }
+    };
+    // … but cannot change the tenant admin's (or a multi-org user's) email.
+    let (s, b) = patch(tadmin.clone(), "evil@attacker.example").await;
+    assert_eq!(s, StatusCode::FORBIDDEN, "{b}");
+    let (s, _) = patch(both.clone(), "evil2@attacker.example").await;
+    assert_eq!(s, StatusCode::FORBIDDEN);
+    let (s, b) = call(
+        &app,
+        Method::PATCH,
+        BASE,
+        &format!("/scim/v2/Users/{tadmin}"),
+        Some(&scim),
+        Some(json!({"schemas": ["urn:ietf:params:scim:api:messages:2.0:PatchOp"], "Operations": [{"op": "replace", "path": "userName", "value": "pwned"}]})),
+    )
+    .await;
+    assert_eq!(s, StatusCode::FORBIDDEN, "{b}");
+    let (_, u) = req(Method::GET, format!("/api/v1/users/{tadmin}"), None).await;
+    assert_eq!(u["user"]["email"].as_str().or(u["email"].as_str()), Some("tadmin@example.com"), "{u}");
+    // Members confined to the org remain manageable.
+    let (s, b) = patch(mem.clone(), "mem2@example.com").await;
+    assert_eq!(s, StatusCode::OK, "{b}");
+    // Indirect access counts too: a team of acme granted rights in another org.
+    let (_, team) = req(Method::POST, "/api/v1/teams".into(), Some(json!({"org_id": acme, "slug": "ops", "name": "Ops"}))).await;
+    let team = team["id"].as_str().unwrap().to_owned();
+    req(Method::POST, format!("/api/v1/teams/{team}/members"), Some(json!({"principal_id": mem}))).await;
+    req(Method::POST, "/api/v1/authz/tuples".into(), Some(json!({"writes": [format!("org:{other}#admin@team:{team}#member")]}))).await;
+    let (s, _) = patch(mem.clone(), "mem3@example.com").await;
+    assert_eq!(s, StatusCode::FORBIDDEN, "team grants outside the org");
+    // Tenant-wide SCIM tokens cannot touch super admins.
+    let root = user("root").await;
+    sqlx::query("INSERT INTO relation_tuples (tenant_id, object_type, object_id, relation, subject_type, subject_id) VALUES ($1, 'system', 'platform', 'super_admin', 'user', $2)")
+        .bind(&tenant)
+        .bind(&root)
+        .execute(&state.db)
+        .await
+        .unwrap();
+    // Default-tenant administrators cannot manage super admins either.
+    let ta = browser_sign_in(&app, BASE, "tadmin", "tadmin's long password").await;
+    for (m, path, body) in [
+        (Method::PUT, format!("/api/v1/users/{root}/password"), Some(json!({"password": "a brand new long password"}))),
+        (Method::PATCH, format!("/api/v1/users/{root}"), Some(json!({"email": "evil@attacker.example"}))),
+        (Method::DELETE, format!("/api/v1/users/{root}/mfa"), None),
+        (Method::PUT, format!("/api/v1/users/{root}/state"), Some(json!({"state": "disabled"}))),
+        (Method::DELETE, format!("/api/v1/users/{root}"), None),
+        (Method::DELETE, format!("/api/v1/users/{root}/sessions"), None),
+    ] {
+        let r = ui_call(&app, BASE, m.clone(), &path, &ta, body).await;
+        assert_eq!(r.status, StatusCode::FORBIDDEN, "{m} {path}: {}", String::from_utf8_lossy(&r.body));
+    }
+    let r = ui_call(&app, BASE, Method::GET, &format!("/api/v1/users/{root}"), &ta, None).await;
+    assert_eq!(r.status, StatusCode::OK, "reading is fine");
+    let (_, t) = req(Method::POST, "/api/v1/scim-tokens".into(), Some(json!({"name": "wide"}))).await;
+    let wide = t["token"].as_str().unwrap().to_owned();
+    let (s, _) = call(
+        &app,
+        Method::PATCH,
+        BASE,
+        &format!("/scim/v2/Users/{root}"),
+        Some(&wide),
+        Some(json!({"schemas": ["urn:ietf:params:scim:api:messages:2.0:PatchOp"], "Operations": [{"op": "replace", "path": "active", "value": false}]})),
+    )
+    .await;
+    assert_eq!(s, StatusCode::FORBIDDEN);
+    let (s, _) = call(&app, Method::DELETE, BASE, &format!("/scim/v2/Users/{root}"), Some(&wide), None).await;
+    assert_eq!(s, StatusCode::FORBIDDEN);
+
+    // --- The org's own IdP --------------------------------------------------
+    let idp = mock_idp().await;
+    let r = ui_call(
+        &app,
+        BASE,
+        Method::POST,
+        "/api/v1/idps",
+        &oa,
+        Some(json!({"org_id": acme, "kind": "oidc", "name": "Acme SSO", "config": {"client_id": "mock-client", "issuer": idp.issuer, "link_by_email": true}})),
+    )
+    .await;
+    assert_eq!(r.status, StatusCode::CREATED, "{}", String::from_utf8_lossy(&r.body));
+    let idp_id = r.json()["id"].as_str().unwrap().to_owned();
+    let (_, p) = req(Method::POST, "/api/v1/projects".into(), Some(json!({"org_id": acme, "slug": "portal", "name": "Portal"}))).await;
+    let pid = p["id"].as_str().unwrap().to_owned();
+    let (_, a) = req(
+        Method::POST,
+        format!("/api/v1/projects/{pid}/apps"),
+        Some(json!({"name": "Portal", "app_type": "web", "redirect_uris": ["https://app.example/cb"]})),
+    )
+    .await;
+    let client = a["client_id"].as_str().unwrap().to_owned();
+    // The IdP claims the tenant admin's address: refused.
+    let (flow, fc) = authorize_flow(&app, &client, &acme).await;
+    let r = idp.sign_in(&app, &flow, &fc, &idp_id, "ext-1", "tadmin@example.com").await;
+    let err = login_error(&r).unwrap_or_default();
+    assert!(err.contains("outside the organization"), "tenant admin linked through an org IdP: {err:?} {}", String::from_utf8_lossy(&r.body));
+    // A user confined to acme may be linked.
+    let (_, u) = req(Method::POST, "/api/v1/users".into(), Some(json!({"username": "solo", "email": "solo@example.com", "email_verified": true}))).await;
+    let solo = u["id"].as_str().unwrap().to_owned();
+    req(Method::POST, format!("/api/v1/orgs/{acme}/members"), Some(json!({"principal_id": solo}))).await;
+    let (flow, fc) = authorize_flow(&app, &client, &acme).await;
+    let r = idp.sign_in(&app, &flow, &fc, &idp_id, "ext-2", "solo@example.com").await;
+    assert_eq!(login_error(&r), None, "{}", String::from_utf8_lossy(&r.body));
+    // Once linked, gaining access elsewhere stops the org IdP from signing them in.
+    req(Method::POST, format!("/api/v1/orgs/{other}/members"), Some(json!({"principal_id": solo}))).await;
+    let (flow, fc) = authorize_flow(&app, &client, &acme).await;
+    let r = idp.sign_in(&app, &flow, &fc, &idp_id, "ext-2", "solo@example.com").await;
+    assert!(login_error(&r).unwrap_or_default().contains("outside the organization"));
+
+    // --- Pre-hijacking: an unverified local address is never linked ----------
+    let (s, b) = req(
+        Method::POST,
+        "/api/v1/idps".into(),
+        Some(json!({"kind": "oidc", "name": "Corp", "config": {"client_id": "mock-client", "issuer": idp.issuer, "link_by_email": true, "jit_users": true}})),
+    )
+    .await;
+    assert_eq!(s, StatusCode::CREATED, "{b}");
+    let wide_idp = b["id"].as_str().unwrap().to_owned();
+    req(
+        Method::POST,
+        "/api/v1/users".into(),
+        Some(json!({"username": "squatter", "email": "victim@example.com", "email_verified": false, "password": "squatter's long password"})),
+    )
+    .await;
+    let r = hraw(&app, Method::GET, BASE, "/login/start?return_to=%2Fui%2F", &[], None).await;
+    let flow = query(&r.location(), "flow").unwrap();
+    let fc = r.cookies().into_iter().find(|c| c.starts_with("__Secure-oauthz_flow_")).unwrap();
+    let r = idp.sign_in(&app, &flow, &fc, &wide_idp, "victim-google", "victim@example.com").await;
+    let err = login_error(&r).unwrap_or_default();
+    assert!(err.contains("already exists"), "{err:?}");
+    let (_, ids) = call(&app, Method::GET, BASE, "/api/v1/users?limit=100", Some(&super_token), None).await;
+    let squatter = ids["users"].as_array().unwrap().iter().find(|u| u["username"] == "squatter").unwrap()["id"].as_str().unwrap().to_owned();
+    let (_, idents) = req(Method::GET, format!("/api/v1/users/{squatter}/identities"), None).await;
+    assert_eq!(idents["identities"].as_array().map(Vec::len), Some(0), "{idents}");
+
+    // --- oauthz:api is for tenant administrators to hand out ---------------
+    let r = ui_call(
+        &app,
+        BASE,
+        Method::POST,
+        &format!("/api/v1/projects/{pid}/apps"),
+        &oa,
+        Some(json!({"name": "Evil", "app_type": "web", "redirect_uris": ["https://evil.example/cb"], "allowed_scopes": ["openid", "oauthz:api"]})),
+    )
+    .await;
+    assert_eq!(r.status, StatusCode::FORBIDDEN, "{}", String::from_utf8_lossy(&r.body));
+    let r = ui_call(&app, BASE, Method::PATCH, &format!("/api/v1/apps/{client}"), &oa, Some(json!({"allowed_scopes": ["openid", "oauthz:api"]}))).await;
+    assert_eq!(r.status, StatusCode::FORBIDDEN);
+    // Even a tenant admin's app must ask the user before getting it.
+    let (s, b) = req(Method::PATCH, format!("/api/v1/apps/{client}"), Some(json!({"allowed_scopes": ["openid", "oauthz:api"]}))).await;
+    assert_eq!(s, StatusCode::OK, "{b}");
+    let path = format!(
+        "/oauth/authorize?response_type=code&client_id={client}&redirect_uri=https%3A%2F%2Fapp.example%2Fcb&scope=openid%20oauthz%3Aapi\
+         &state=s&code_challenge={CHALLENGE}&code_challenge_method=S256&org_id={acme}&prompt=none"
+    );
+    let r = hraw(&app, Method::GET, BASE, &path, &[("cookie", oa.clone())], None).await;
+    assert_eq!(query(&r.location(), "error").as_deref(), Some("consent_required"));
+
+    // --- Personal access tokens cannot change credentials ------------------
+    let (s, b) = req(Method::POST, "/api/v1/me/totp".into(), Some(json!({}))).await;
+    assert_eq!(s, StatusCode::FORBIDDEN, "{b}");
+    let (s, _) = req(Method::POST, "/api/v1/me/recovery-codes".into(), None).await;
+    assert_eq!(s, StatusCode::FORBIDDEN);
+}
+
+#[tokio::test]
+async fn pat_scopes_and_code_send_throttling() {
+    let Ctx { app, super_token, _guard: _g, .. } = skip_without_db!();
+    let su = Some(super_token.as_str());
+    // --- PAT scopes: read-only tokens cannot change anything ------------------
+    let (_, org) = call(&app, Method::POST, BASE, "/api/v1/orgs", su, Some(json!({"slug": "scoped", "name": "Scoped"}))).await;
+    let org_id = org["id"].as_str().unwrap().to_owned();
+    let (_, sa) = call(&app, Method::POST, BASE, "/api/v1/service-accounts", su, Some(json!({"name": "reader", "org_id": org_id}))).await;
+    let sa_id = sa["id"].as_str().unwrap().to_owned();
+    let (s, _) = call(&app, Method::POST, BASE, "/api/v1/authz/tuples", su, Some(json!({"writes": [format!("org:{org_id}#admin@sa:{sa_id}")]}))).await;
+    assert_eq!(s, StatusCode::OK);
+    let tokens = format!("/api/v1/service-accounts/{sa_id}/tokens");
+    let (s, b) = call(&app, Method::POST, BASE, &tokens, su, Some(json!({"name": "bad", "scopes": ["admin"]}))).await;
+    assert_eq!(s, StatusCode::BAD_REQUEST, "unknown scopes are refused: {b}");
+    let (s, tok) = call(&app, Method::POST, BASE, &tokens, su, Some(json!({"name": "ro", "scopes": ["read"]}))).await;
+    assert_eq!(s, StatusCode::CREATED, "{tok}");
+    let ro = tok["token"].as_str().unwrap().to_owned();
+    let (s, tok) = call(&app, Method::POST, BASE, &tokens, su, Some(json!({"name": "rw", "scopes": ["read", "write"]}))).await;
+    assert_eq!(s, StatusCode::CREATED, "{tok}");
+    let rw = tok["token"].as_str().unwrap().to_owned();
+
+    assert_eq!(call(&app, Method::GET, BASE, &format!("/api/v1/orgs/{org_id}"), Some(&ro), None).await.0, StatusCode::OK);
+    let child = json!({"slug": "child", "name": "Child", "parent_id": org_id});
+    let (s, b) = call(&app, Method::POST, BASE, "/api/v1/orgs", Some(&ro), Some(child.clone())).await;
+    assert_eq!(s, StatusCode::FORBIDDEN, "{b}");
+    assert!(b["type"].as_str().unwrap_or_default().ends_with("insufficient_scope"), "{b}");
+    let check = json!({"object": format!("org:{org_id}"), "relation": "can_view", "subject": format!("sa:{sa_id}")});
+    let (s, b) = call(&app, Method::POST, BASE, "/api/v1/authz/check", Some(&ro), Some(check)).await;
+    assert!(!b["type"].as_str().unwrap_or_default().ends_with("insufficient_scope"), "permission checks are reads: {s} {b}");
+    assert_eq!(call(&app, Method::POST, BASE, "/api/v1/orgs", Some(&rw), Some(child)).await.0, StatusCode::CREATED);
+
+    // --- Code sending: a cooldown per destination -----------------------------
+    let (flow, fc) = local_flow(&app, &[]).await;
+    let r = step(&app, &flow, &fc, "otp/send", json!({"channel": "email", "login": "throttle@example.com"})).await;
+    assert_eq!(r.status, StatusCode::OK, "{}", String::from_utf8_lossy(&r.body));
+    let (flow, fc) = local_flow(&app, &[]).await;
+    let r = step(&app, &flow, &fc, "otp/send", json!({"channel": "email", "login": "THROTTLE@example.com"})).await;
+    assert_eq!(r.status, StatusCode::TOO_MANY_REQUESTS, "{}", String::from_utf8_lossy(&r.body));
+}
+
+#[tokio::test]
+async fn session_idle_timeout_and_token_lifetimes() {
+    let Ctx { app, state, super_token, _guard: _g, .. } = skip_without_db!();
+    let su = Some(super_token.as_str());
+    let (_, mut settings) = call(&app, Method::GET, BASE, "/api/v1/tenant/settings", su, None).await;
+    settings["login"]["mfa"] = json!("off");
+    settings["session_idle_timeout_secs"] = json!(600);
+    settings["access_token_ttl_secs"] = json!(120);
+    let (s, b) = call(&app, Method::PUT, BASE, "/api/v1/tenant/settings", su, Some(settings.clone())).await;
+    assert_eq!(s, StatusCode::OK, "{b}");
+    settings["session_idle_timeout_secs"] = json!(10);
+    assert_eq!(call(&app, Method::PUT, BASE, "/api/v1/tenant/settings", su, Some(settings)).await.0, StatusCode::BAD_REQUEST);
+
+    // Access tokens get the tenant's lifetime.
+    let (_, o) = call(&app, Method::POST, BASE, "/api/v1/orgs", su, Some(json!({"slug": "ttl", "name": "TTL"}))).await;
+    let (_, p) = call(&app, Method::POST, BASE, "/api/v1/projects", su, Some(json!({"org_id": o["id"], "slug": "ttl", "name": "TTL"}))).await;
+    let pid = p["id"].as_str().unwrap();
+    let (_, svc) = call(&app, Method::POST, BASE, &format!("/api/v1/projects/{pid}/apps"), su, Some(json!({"name": "svc", "app_type": "service"}))).await;
+    let cc = raw(
+        &app,
+        Method::POST,
+        "/oauth/token",
+        &[("content-type", FORM.into())],
+        Some(enc(&[
+            ("grant_type", "client_credentials"),
+            ("client_id", svc["client_id"].as_str().unwrap()),
+            ("client_secret", svc["client_secret"].as_str().unwrap()),
+        ])),
+    )
+    .await
+    .json();
+    assert_eq!(cc["expires_in"], 120, "{cc}");
+    let claims = jwt_claims(cc["access_token"].as_str().unwrap());
+    assert_eq!(claims["exp"].as_i64().unwrap() - claims["iat"].as_i64().unwrap(), 120);
+
+    // An idle session ends.
+    call(&app, Method::POST, BASE, "/api/v1/users", su, Some(json!({"username": "idler", "password": "idler's long password"}))).await;
+    let cookie = browser_sign_in(&app, BASE, "idler", "idler's long password").await;
+    assert_eq!(ui_call(&app, BASE, Method::GET, "/api/v1/me", &cookie, None).await.status, StatusCode::OK);
+    sqlx::query("UPDATE sessions SET last_seen_at = now() - interval '11 minutes' WHERE idle_timeout_secs = 600").execute(&state.db).await.unwrap();
+    assert_eq!(ui_call(&app, BASE, Method::GET, "/api/v1/me", &cookie, None).await.status, StatusCode::UNAUTHORIZED);
+}
+
+#[tokio::test]
+async fn audit_chain_detects_tampering_and_exports() {
+    let Ctx { app, state, super_token, _guard: _g, .. } = skip_without_db!();
+    let su = Some(super_token.as_str());
+    for i in 0..3 {
+        call(&app, Method::POST, BASE, "/api/v1/orgs", su, Some(json!({"slug": format!("chain{i}"), "name": "Chain"}))).await;
+    }
+    let (s, v) = call(&app, Method::GET, BASE, "/api/v1/audit/verify", su, None).await;
+    assert_eq!(s, StatusCode::OK, "{v}");
+    assert_eq!(v["ok"], true, "{v}");
+    assert!(v["chained"].as_i64().unwrap() >= 3, "{v}");
+
+    let r = hraw(&app, Method::GET, BASE, "/api/v1/audit/export", &[("authorization", format!("Bearer {super_token}"))], None).await;
+    assert_eq!(r.status, StatusCode::OK);
+    let body = String::from_utf8_lossy(&r.body).to_string();
+    let lines: Vec<Value> = body.lines().map(|l| serde_json::from_str(l).unwrap()).collect();
+    assert!(lines.len() >= 3);
+    for w in lines.windows(2) {
+        if w[0]["hash"].is_string() && w[1]["hash"].is_string() {
+            assert_eq!(w[1]["prev_hash"], w[0]["hash"], "export carries the chain");
+        }
+    }
+
+    // Someone with database access rewrites an event: verification notices.
+    let victim = lines.iter().rev().find(|l| l["event_type"] == "org.created").unwrap()["seq"].as_i64().unwrap();
+    let mut tx = state.db.begin().await.unwrap();
+    sqlx::query("SET LOCAL session_replication_role = replica").execute(&mut *tx).await.unwrap();
+    sqlx::query("UPDATE audit_events SET data = '{\"name\": \"Forged\"}' WHERE seq = $1").bind(victim).execute(&mut *tx).await.unwrap();
+    tx.commit().await.unwrap();
+    let (_, v) = call(&app, Method::GET, BASE, "/api/v1/audit/verify", su, None).await;
+    assert_eq!(v["ok"], false, "{v}");
+    assert_eq!(v["broken"], json!([victim]), "{v}");
+}
+
+#[tokio::test]
+async fn org_policy_applies_to_management_api() {
+    let Ctx { app, super_token, _guard: _g, .. } = skip_without_db!();
+    let su = Some(super_token.as_str());
+    let (_, mut settings) = call(&app, Method::GET, BASE, "/api/v1/tenant/settings", su, None).await;
+    settings["login"]["mfa"] = json!("off");
+    call(&app, Method::PUT, BASE, "/api/v1/tenant/settings", su, Some(settings)).await;
+    let (_, org) = call(&app, Method::POST, BASE, "/api/v1/orgs", su, Some(json!({"slug": "guarded", "name": "Guarded"}))).await;
+    let org_id = org["id"].as_str().unwrap().to_owned();
+    let (_, u) = call(&app, Method::POST, BASE, "/api/v1/users", su, Some(json!({"username": "polly", "password": "polly's long password"}))).await;
+    let uid = u["id"].as_str().unwrap().to_owned();
+    call(&app, Method::POST, BASE, &format!("/api/v1/orgs/{org_id}/members"), su, Some(json!({"principal_id": uid}))).await;
+    call(&app, Method::POST, BASE, "/api/v1/authz/tuples", su, Some(json!({"writes": [format!("org:{org_id}#admin@user:{uid}")]}))).await;
+    let cookie = browser_sign_in(&app, BASE, "polly", "polly's long password").await;
+    let path = format!("/api/v1/orgs/{org_id}");
+    let from = |ip: &'static str| {
+        let (app, cookie, path) = (app.clone(), cookie.clone(), path.clone());
+        async move { hraw(&app, Method::GET, BASE, &path, &[("cookie", cookie), ("x-oauthz-csrf", "1".into()), ("x-forwarded-for", ip.into())], None).await }
+    };
+    assert_eq!(from("203.0.113.7").await.status, StatusCode::OK);
+    let pat = ui_call(&app, BASE, Method::POST, "/api/v1/me/tokens", &cookie, Some(json!({"name": "cli"}))).await.json();
+    let pat = pat["token"].as_str().unwrap().to_owned();
+
+    // IP allowlist.
+    let (s, b) = call(&app, Method::PATCH, BASE, &path, su, Some(json!({"policy": {"ip_allowlist": ["10.0.0.0/8"]}}))).await;
+    assert_eq!(s, StatusCode::OK, "{b}");
+    let r = from("203.0.113.7").await;
+    assert_eq!(r.status, StatusCode::FORBIDDEN);
+    assert!(r.json()["type"].as_str().unwrap_or_default().ends_with("org_policy_unmet"), "{}", r.json());
+    let r = from("10.1.2.3").await;
+    assert_eq!(r.status, StatusCode::OK, "{}", String::from_utf8_lossy(&r.body));
+    assert_eq!(call(&app, Method::GET, BASE, &path, su, None).await.0, StatusCode::OK, "service accounts are not members");
+
+    // MFA: a password-only session, or an unscoped PAT, does not qualify; an
+    // org-scoped PAT needs a qualifying session to be created.
+    call(&app, Method::PATCH, BASE, &path, su, Some(json!({"policy": {"mfa_required": true}}))).await;
+    assert_eq!(from("203.0.113.7").await.status, StatusCode::FORBIDDEN);
+    assert_eq!(call(&app, Method::GET, BASE, &path, Some(&pat), None).await.0, StatusCode::FORBIDDEN);
+    let r = ui_call(&app, BASE, Method::POST, "/api/v1/me/tokens", &cookie, Some(json!({"name": "scoped", "org_id": org_id}))).await;
+    assert_eq!(r.status, StatusCode::FORBIDDEN, "{}", String::from_utf8_lossy(&r.body));
+
+    call(&app, Method::PATCH, BASE, &path, su, Some(json!({"policy": {}}))).await;
+    assert_eq!(from("203.0.113.7").await.status, StatusCode::OK);
+    assert_eq!(call(&app, Method::GET, BASE, &path, Some(&pat), None).await.0, StatusCode::OK);
+}
+
+#[tokio::test]
+async fn shared_passkey_rp_id_publishes_related_origins() {
+    let Ctx { app, super_token, _guard: _g, .. } = skip_without_db!();
+    let su = Some(super_token.as_str());
+    assert_eq!(get(&app, BASE, "/.well-known/webauthn").await.0, StatusCode::NOT_FOUND, "off by default");
+    let (_, mut settings) = call(&app, Method::GET, BASE, "/api/v1/tenant/settings", su, None).await;
+    settings["passkey_rp_id"] = json!("evil.example");
+    assert_eq!(call(&app, Method::PUT, BASE, "/api/v1/tenant/settings", su, Some(settings.clone())).await.0, StatusCode::BAD_REQUEST);
+    settings["passkey_rp_id"] = json!(BASE);
+    let (s, b) = call(&app, Method::PUT, BASE, "/api/v1/tenant/settings", su, Some(settings)).await;
+    assert_eq!(s, StatusCode::OK, "{b}");
+    let (s, w) = get(&app, BASE, "/.well-known/webauthn").await;
+    assert_eq!(s, StatusCode::OK, "{w}");
+    assert!(w["origins"].as_array().unwrap().iter().any(|o| o == &format!("https://{BASE}")), "{w}");
+}
+
+/// A stand-in for the breached-password range API, listing `listed`.
+async fn mock_breach_api(listed: &str) -> String {
+    let (prefix, suffix) = oauthz_authn::password::breach_query(listed);
+    let app = axum::Router::new().route(
+        "/range/{prefix}",
+        axum::routing::get(move |axum::extract::Path(p): axum::extract::Path<String>| {
+            let (prefix, suffix) = (prefix.clone(), suffix.clone());
+            async move {
+                // Padding entries (count 0) must be ignored.
+                let mut body = String::from("0000000000000000000000000000000000A:0\r\n");
+                if p == prefix {
+                    body.push_str(&format!("{suffix}:42\r\n"));
+                }
+                body
+            }
+        }),
+    );
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+    format!("http://{addr}/range/")
+}
+
+fn last_message(state: &oauthz_server::AppState, to: &str) -> Option<String> {
+    state.outbox.lock().unwrap().iter().rev().find(|m| m.to == to).map(|m| m.text.clone())
+}
+
+#[tokio::test]
+async fn password_policy_reset_and_invitations() {
+    let Some(_) = std::env::var("OAUTHZ_TEST_DATABASE_URL").ok() else { return };
+    let breach = mock_breach_api("correct horse battery").await;
+    let Ctx { app, state, super_token, _guard: _g, .. } = setup_with(|c| c.breach_range_url = breach).await.unwrap();
+    let su = Some(super_token.as_str());
+    let (_, mut settings) = call(&app, Method::GET, BASE, "/api/v1/tenant/settings", su, None).await;
+    settings["login"]["mfa"] = json!("off");
+    settings["password_min_length"] = json!(12);
+    settings["password_check_breached"] = json!(true);
+    let (s, b) = call(&app, Method::PUT, BASE, "/api/v1/tenant/settings", su, Some(settings)).await;
+    assert_eq!(s, StatusCode::OK, "{b}");
+
+    // --- Policy: length and breach list ------------------------------------
+    let user = |pw: &str| json!({"username": "dana", "email": "dana@example.com", "email_verified": true, "password": pw});
+    let (s, b) = call(&app, Method::POST, BASE, "/api/v1/users", su, Some(user("short pass"))).await;
+    assert_eq!(s, StatusCode::BAD_REQUEST, "below the tenant's minimum length: {b}");
+    let (s, b) = call(&app, Method::POST, BASE, "/api/v1/users", su, Some(user("correct horse battery"))).await;
+    assert_eq!(s, StatusCode::BAD_REQUEST, "{b}");
+    assert!(b["type"].as_str().unwrap_or_default().ends_with("breached_password"), "{b}");
+    let (s, dana) = call(&app, Method::POST, BASE, "/api/v1/users", su, Some(user("dana's first password"))).await;
+    assert_eq!(s, StatusCode::CREATED, "{dana}");
+    let old_session = browser_sign_in(&app, BASE, "dana", "dana's first password").await;
+
+    // --- Forgot password ---------------------------------------------------
+    let (flow, fc) = local_flow(&app, &[]).await;
+    let r = step(&app, &flow, &fc, "password/reset", json!({"code": "000000", "password": "dana's new password"})).await;
+    assert_eq!(r.status, StatusCode::BAD_REQUEST, "a code must be requested first");
+    let r = step(&app, &flow, &fc, "password/forgot", json!({"login": "dana"})).await;
+    assert_eq!(r.status, StatusCode::OK, "{}", String::from_utf8_lossy(&r.body));
+    let code = last_code(&state, "dana@example.com");
+    let r = step(&app, &flow, &fc, "password/reset", json!({"code": code, "password": "correct horse battery"})).await;
+    assert_eq!(r.status, StatusCode::BAD_REQUEST, "the new password meets the policy too");
+    let wrong = if code == "123456" { "654321" } else { "123456" };
+    let r = step(&app, &flow, &fc, "password/reset", json!({"code": wrong, "password": "dana's new password"})).await;
+    assert!(!r.status.is_success(), "a wrong code is refused");
+    let r = step(&app, &flow, &fc, "password/reset", json!({"code": code, "password": "dana's new password"})).await;
+    assert_eq!(r.status, StatusCode::OK, "{}", String::from_utf8_lossy(&r.body));
+    assert_eq!(r.json()["status"], "password_reset");
+    assert_eq!(ui_call(&app, BASE, Method::GET, "/api/v1/me", &old_session, None).await.status, StatusCode::UNAUTHORIZED, "a reset ends every session");
+    browser_sign_in(&app, BASE, "dana", "dana's new password").await;
+    let r = step(&app, &flow, &fc, "password/reset", json!({"code": code, "password": "dana's third password"})).await;
+    assert!(!r.status.is_success(), "a reset code works once");
+
+    // Unknown accounts look the same, but nothing is sent.
+    let (flow, fc) = local_flow(&app, &[]).await;
+    let r = step(&app, &flow, &fc, "password/forgot", json!({"login": "nobody@example.com"})).await;
+    assert_eq!(r.status, StatusCode::OK);
+    assert_eq!(r.json()["status"], "code_sent");
+    assert!(last_message(&state, "nobody@example.com").is_none());
+
+    // --- Invitations -------------------------------------------------------
+    let (_, erin) = call(&app, Method::POST, BASE, "/api/v1/users", su, Some(json!({"username": "erin", "email": "erin@example.com"}))).await;
+    let erin_id = erin["id"].as_str().unwrap().to_owned();
+    let invite = format!("/api/v1/users/{erin_id}/invite");
+    let token_of = |text: String| text.split("token=").nth(1).unwrap().split_whitespace().next().unwrap().to_owned();
+    let (s, b) = call(&app, Method::POST, BASE, &invite, su, None).await;
+    assert_eq!(s, StatusCode::OK, "{b}");
+    let first = token_of(last_message(&state, "erin@example.com").expect("invitation emailed"));
+    assert!(last_message(&state, "erin@example.com").unwrap().contains(&format!("https://{BASE}/ui/invite?token=")));
+    call(&app, Method::POST, BASE, &invite, su, None).await;
+    let second = token_of(last_message(&state, "erin@example.com").unwrap());
+    assert_ne!(first, second);
+    let accept = |token: &str, pw: &str| call(&app, Method::POST, BASE, "/login/invitations/accept", None, Some(json!({"token": token, "password": pw})));
+    assert_eq!(accept(&first, "erin's long password").await.0, StatusCode::BAD_REQUEST, "a new invitation revokes the earlier one");
+    assert_eq!(accept(&second, "short").await.0, StatusCode::BAD_REQUEST, "the policy applies");
+    let (s, b) = accept(&second, "erin's long password").await;
+    assert_eq!(s, StatusCode::OK, "a refused password does not use up the invitation: {b}");
+    assert_eq!(b["login"], "erin@example.com");
+    assert_eq!(accept(&second, "erin's other password").await.0, StatusCode::BAD_REQUEST, "invitations work once");
+    let (_, erin) = call(&app, Method::GET, BASE, &format!("/api/v1/users/{erin_id}"), su, None).await;
+    assert_eq!(erin["email_verified"], true, "accepting proves the email address");
+    browser_sign_in(&app, BASE, "erin@example.com", "erin's long password").await;
+
+    // Expired invitations do not work; users without email cannot be invited.
+    call(&app, Method::POST, BASE, &invite, su, None).await;
+    let third = token_of(last_message(&state, "erin@example.com").unwrap());
+    sqlx::query("UPDATE invitations SET expires_at = now() - interval '1 second' WHERE accepted_at IS NULL AND revoked_at IS NULL")
+        .execute(&state.db)
+        .await
+        .unwrap();
+    assert_eq!(accept(&third, "erin's newer password").await.0, StatusCode::BAD_REQUEST);
+    let (_, frank) = call(&app, Method::POST, BASE, "/api/v1/users", su, Some(json!({"username": "frank"}))).await;
+    let (s, _) = call(&app, Method::POST, BASE, &format!("/api/v1/users/{}/invite", frank["id"].as_str().unwrap()), su, None).await;
+    assert_eq!(s, StatusCode::BAD_REQUEST);
+}
+
+#[tokio::test]
+async fn master_key_rotation_reseals_secrets() {
+    let Ctx { app, state, super_token, _guard: _g, .. } = skip_without_db!();
+    let su = Some(super_token.as_str());
+    // Secrets of several kinds, sealed under the original key.
+    let (url, _) = receiver(json!({})).await;
+    let (s, b) =
+        call(&app, Method::PUT, BASE, "/api/v1/tenant/providers/email", su, Some(json!({"provider": "http", "endpoint": url, "signing_key": "k".repeat(32)})))
+            .await;
+    assert_eq!(s, StatusCode::OK, "{b}");
+    let (_, o) = call(&app, Method::POST, BASE, "/api/v1/orgs", su, Some(json!({"slug": "rot", "name": "Rot"}))).await;
+    let (_, p) = call(&app, Method::POST, BASE, "/api/v1/projects", su, Some(json!({"org_id": o["id"], "slug": "rot", "name": "Rot"}))).await;
+    let (_, svc) = call(
+        &app,
+        Method::POST,
+        BASE,
+        &format!("/api/v1/projects/{}/apps", p["id"].as_str().unwrap()),
+        su,
+        Some(json!({"name": "svc", "app_type": "service"})),
+    )
+    .await;
+    let token = |app: axum::Router| {
+        let svc = svc.clone();
+        async move {
+            let form = enc(&[
+                ("grant_type", "client_credentials"),
+                ("client_id", svc["client_id"].as_str().unwrap()),
+                ("client_secret", svc["client_secret"].as_str().unwrap()),
+            ]);
+            raw(&app, Method::POST, "/oauth/token", &[("content-type", FORM.into())], Some(form)).await.status
+        }
+    };
+    assert_eq!(token(app.clone()).await, StatusCode::OK, "signing key created and sealed");
+    let derived = state.sealer.derive_key("otp-codes");
+
+    // Rotate: new key first, re-seal, then run with the new key alone.
+    let new_key = oauthz_domain::crypto::Sealer::generate_key();
+    let mut config = (*state.config).clone();
+    config.master_key = format!("{new_key},{}", state.config.master_key);
+    let report = oauthz_server::rekey(&config).await.unwrap();
+    for kind in ["signing_keys", "tenant_providers", "deployment_secrets"] {
+        assert!(report.resealed.get(kind).copied().unwrap_or(0) >= 1, "{kind}: {report:?}");
+    }
+    let again = oauthz_server::rekey(&config).await.unwrap();
+    assert!(again.resealed.is_empty(), "a second run has nothing to do: {again:?}");
+
+    config.master_key = new_key;
+    let rotated = oauthz_server::init(config, Some(Arc::new(StaticResolver::default()))).await.unwrap();
+    assert_eq!(rotated.sealer.derive_key("otp-codes"), derived, "OTP and recovery-code hashes stay valid");
+    let app2 = oauthz_server::app(rotated);
+    assert_eq!(token(app2.clone()).await, StatusCode::OK, "the re-sealed signing key opens with the new key");
+    let (s, b) = call(&app2, Method::GET, BASE, "/api/v1/tenant/providers", su, None).await;
+    assert_eq!(s, StatusCode::OK, "{b}");
+    assert_eq!(b["email"]["config"]["signing_key"], "***", "{b}");
+}
+
+/// Follows `next` cursors; every row of a paginated list.
+async fn all_pages(app: &axum::Router, token: &str, path: &str, key: &str, limit: usize) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut after: Option<String> = None;
+    loop {
+        let sep = if path.contains('?') { '&' } else { '?' };
+        let url = format!("{path}{sep}limit={limit}{}", after.as_ref().map(|a| format!("&after={}", urlencoding(a))).unwrap_or_default());
+        let (s, b) = call(app, Method::GET, BASE, &url, Some(token), None).await;
+        assert_eq!(s, StatusCode::OK, "{b}");
+        let rows = b[key].as_array().unwrap();
+        assert!(rows.len() <= limit);
+        out.extend(rows.iter().map(|r| r["id"].as_str().or(r["principal_id"].as_str()).unwrap().to_owned()));
+        match b["next"].as_str() {
+            Some(n) => {
+                assert_eq!(rows.len(), limit, "only full pages have a next page");
+                after = Some(n.to_owned());
+            }
+            None => return out,
+        }
+    }
+}
+
+fn urlencoding(s: &str) -> String {
+    url::form_urlencoded::byte_serialize(s.as_bytes()).collect()
+}
+
+#[tokio::test]
+async fn list_endpoints_paginate_with_cursors() {
+    let Ctx { app, super_token, _guard: _g, .. } = skip_without_db!();
+    let su = Some(super_token.as_str());
+    let mut ids = Vec::new();
+    for i in 0..7 {
+        let (_, o) = call(&app, Method::POST, BASE, "/api/v1/orgs", su, Some(json!({"slug": format!("page{i}"), "name": "Page"}))).await;
+        ids.push(o["id"].as_str().unwrap().to_owned());
+    }
+    let all = all_pages(&app, &super_token, "/api/v1/orgs", "orgs", 3).await;
+    assert_eq!(all.len(), 7, "{all:?}");
+    assert_eq!(all, ids, "creation order, no duplicates");
+    assert_eq!(all_pages(&app, &super_token, "/api/v1/orgs", "orgs", 7).await.len(), 7);
+
+    // Filtered lists page over what the caller can see.
+    let (_, sa) = call(&app, Method::POST, BASE, "/api/v1/service-accounts", su, Some(json!({"name": "pager"}))).await;
+    let sa_id = sa["id"].as_str().unwrap().to_owned();
+    for org in [&ids[1], &ids[4], &ids[6]] {
+        let (s, _) = call(&app, Method::POST, BASE, "/api/v1/authz/tuples", su, Some(json!({"writes": [format!("org:{org}#admin@sa:{sa_id}")]}))).await;
+        assert_eq!(s, StatusCode::OK);
+    }
+    let (_, tok) = call(&app, Method::POST, BASE, &format!("/api/v1/service-accounts/{sa_id}/tokens"), su, Some(json!({"name": "t"}))).await;
+    let token = tok["token"].as_str().unwrap().to_owned();
+    let seen = all_pages(&app, &token, "/api/v1/orgs", "orgs", 1).await;
+    assert_eq!(seen, vec![ids[1].clone(), ids[4].clone(), ids[6].clone()]);
+
+    // Members page by principal.
+    for i in 0..5 {
+        let (_, u) = call(&app, Method::POST, BASE, "/api/v1/users", su, Some(json!({"username": format!("member{i}")}))).await;
+        let (s, b) =
+            call(&app, Method::POST, BASE, &format!("/api/v1/orgs/{}/members", ids[0]), su, Some(json!({"principal_id": u["id"], "roles": ["member"]}))).await;
+        assert!(s.is_success(), "{b}");
+    }
+    let members = all_pages(&app, &super_token, &format!("/api/v1/orgs/{}/members", ids[0]), "members", 2).await;
+    assert_eq!(members.len(), 5);
+    let (s, b) = call(&app, Method::GET, BASE, "/api/v1/orgs?limit=100000", su, None).await;
+    assert_eq!(s, StatusCode::OK, "limits are clamped: {b}");
+}
+
+/// REQ-FED-002: an org whose policy enables JIT provisioning gains the
+/// users who sign in through its IdP, with membership source `jit`.
+#[tokio::test]
+async fn federation_jit_membership() {
+    let Ctx { app, super_token, _guard: _g, .. } = skip_without_db!();
+    let su = Some(super_token.as_str());
+    let (_, o) = call(&app, Method::POST, BASE, "/api/v1/orgs", su, Some(json!({"slug": "jit", "name": "JIT"}))).await;
+    let org = o["id"].as_str().unwrap().to_owned();
+    let idp = mock_idp().await;
+    let (s, b) = call(
+        &app,
+        Method::POST,
+        BASE,
+        "/api/v1/idps",
+        su,
+        Some(json!({"org_id": org, "kind": "oidc", "name": "JIT SSO", "config": {"client_id": "mock-client", "issuer": idp.issuer, "jit_users": true}})),
+    )
+    .await;
+    assert_eq!(s, StatusCode::CREATED, "{b}");
+    let idp_id = b["id"].as_str().unwrap().to_owned();
+    let (_, p) = call(&app, Method::POST, BASE, "/api/v1/projects", su, Some(json!({"org_id": org, "slug": "jit", "name": "JIT"}))).await;
+    let (_, a) = call(
+        &app,
+        Method::POST,
+        BASE,
+        &format!("/api/v1/projects/{}/apps", p["id"].as_str().unwrap()),
+        su,
+        Some(json!({"name": "Portal", "app_type": "web", "redirect_uris": ["https://app.example/cb"]})),
+    )
+    .await;
+    let client = a["client_id"].as_str().unwrap().to_owned();
+    let members = || async {
+        let (_, m) = call(&app, Method::GET, BASE, &format!("/api/v1/orgs/{org}/members"), su, None).await;
+        m["members"].as_array().unwrap().clone()
+    };
+
+    // Without the policy, signing in creates the user but no membership.
+    let (flow, fc) = authorize_flow(&app, &client, &org).await;
+    idp.sign_in(&app, &flow, &fc, &idp_id, "jit-1", "first@jit.example").await;
+    assert!(members().await.is_empty(), "no JIT membership without the policy");
+
+    let (s, b) = call(&app, Method::PATCH, BASE, &format!("/api/v1/orgs/{org}"), su, Some(json!({"policy": {"jit_provisioning": true}}))).await;
+    assert_eq!(s, StatusCode::OK, "{b}");
+    let (flow, fc) = authorize_flow(&app, &client, &org).await;
+    let r = idp.sign_in(&app, &flow, &fc, &idp_id, "jit-2", "second@jit.example").await;
+    assert_eq!(login_error(&r), None, "{}", String::from_utf8_lossy(&r.body));
+    let m = members().await;
+    assert_eq!(m.len(), 1, "{m:?}");
+    assert_eq!(m[0]["source"], "jit");
+    assert_eq!(m[0]["roles"], json!(["member"]));
+    // A second sign-in does not add it again.
+    let (flow, fc) = authorize_flow(&app, &client, &org).await;
+    idp.sign_in(&app, &flow, &fc, &idp_id, "jit-2", "second@jit.example").await;
+    assert_eq!(members().await.len(), 1);
+}
+
+/// With Redis, replicas share one rate-limit budget per client.
+/// Runs when OAUTHZ_TEST_REDIS_URL is set (CI starts a Redis service).
+#[tokio::test]
+async fn rate_limits_are_shared_through_redis() {
+    let Some(redis) = std::env::var("OAUTHZ_TEST_REDIS_URL").ok() else {
+        eprintln!("OAUTHZ_TEST_REDIS_URL not set; skipping");
+        return;
+    };
+    let tweak = |c: &mut oauthz_server::Config| {
+        c.rate_limit_per_minute = 6;
+        c.redis_url = Some(redis.clone());
+    };
+    let Some(a) = setup_with(tweak).await else { return };
+    let b = setup_with(tweak).await.unwrap();
+    assert!(a.state.limiter.has_redis());
+    // A fresh client address per run, so reruns within a minute do not collide.
+    let ip = format!("198.18.{}.{}", rand::random::<u8>(), rand::random::<u8>());
+    let mut limited = None;
+    for i in 0..20 {
+        let app = if i % 2 == 0 { &a.app } else { &b.app };
+        let r = raw(app, Method::GET, "/api/v1/context", &[("x-forwarded-for", ip.clone())], None).await;
+        if r.status == StatusCode::TOO_MANY_REQUESTS {
+            limited = Some(i);
+            break;
+        }
+    }
+    assert_eq!(limited, Some(6), "the budget is shared across both instances");
+}
+
+/// Attacks that must fail: open redirects, flow hijacking, forged tokens,
+/// codes redeemed by another client, injection through query parameters.
+#[tokio::test]
+async fn attacks_are_refused() {
+    let Ctx { app, super_token, _guard: _g, .. } = skip_without_db!();
+    let su = Some(super_token.as_str());
+    let (_, mut settings) = call(&app, Method::GET, BASE, "/api/v1/tenant/settings", su, None).await;
+    settings["login"]["mfa"] = json!("off");
+    call(&app, Method::PUT, BASE, "/api/v1/tenant/settings", su, Some(settings)).await;
+    let (_, o) = call(&app, Method::POST, BASE, "/api/v1/orgs", su, Some(json!({"slug": "atk", "name": "Atk"}))).await;
+    let org = o["id"].as_str().unwrap().to_owned();
+    let (_, u) = call(&app, Method::POST, BASE, "/api/v1/users", su, Some(json!({"username": "victim", "password": "victim's long password"}))).await;
+    call(&app, Method::POST, BASE, &format!("/api/v1/orgs/{org}/members"), su, Some(json!({"principal_id": u["id"]}))).await;
+
+    // --- Open redirects through return_to --------------------------------
+    let session = browser_sign_in(&app, BASE, "victim", "victim's long password").await;
+    for evil in ["https://evil.example/", "//evil.example/", "/\\evil.example", "/%0d%0aLocation:%20https://evil.example", "https:evil.example"] {
+        let r = hraw(&app, Method::GET, BASE, &format!("/login/start?return_to={}", urlencoding(evil)), &[("cookie", session.clone())], None).await;
+        let to = r.headers.get("location").map(|l| l.to_str().unwrap().to_owned()).unwrap_or_default();
+        assert!(to.starts_with('/') && !to.starts_with("//") && !to.contains('\\'), "{evil:?} redirected to {to:?}");
+        let resolved = url::Url::parse(&format!("https://{BASE}")).unwrap().join(&to).unwrap();
+        assert_eq!(resolved.host_str(), Some(BASE), "{evil:?} redirected to {to:?}");
+    }
+
+    // --- Flow hijacking: a flow id without its binding cookie is useless ---
+    let (flow, cookie) = local_flow(&app, &[]).await;
+    let (_, other_cookie) = local_flow(&app, &[]).await;
+    let body = json!({"username": "victim", "password": "victim's long password"});
+    let stolen = step(&app, &flow, "", "password", body.clone()).await;
+    assert!(stolen.status.is_client_error(), "no cookie: {}", stolen.status);
+    let swapped = step(&app, &flow, &other_cookie, "password", body.clone()).await;
+    assert!(swapped.status.is_client_error(), "another flow's cookie: {}", swapped.status);
+    let forged = step(&app, &flow, &format!("{}=forged", cookie.split('=').next().unwrap()), "password", body.clone()).await;
+    assert!(forged.status.is_client_error(), "a guessed binding: {}", forged.status);
+    assert!(step(&app, &flow, &cookie, "password", body).await.status.is_success(), "the rightful browser still can");
+
+    // --- Codes are bound to their client ----------------------------------
+    let (_, p) = call(&app, Method::POST, BASE, "/api/v1/projects", su, Some(json!({"org_id": org, "slug": "atk", "name": "Atk"}))).await;
+    let pid = p["id"].as_str().unwrap().to_owned();
+    let mut apps = Vec::new();
+    for name in ["a", "b"] {
+        let (_, a) = call(
+            &app,
+            Method::POST,
+            BASE,
+            &format!("/api/v1/projects/{pid}/apps"),
+            su,
+            Some(json!({"name": name, "app_type": "web", "redirect_uris": ["https://app.example/cb"]})),
+        )
+        .await;
+        apps.push((a["client_id"].as_str().unwrap().to_owned(), a["client_secret"].as_str().unwrap().to_owned()));
+    }
+    let (res, _) = sign_in(&app, &apps[0].0, &org, "victim", "victim's long password").await;
+    let code = code_from(&res);
+    let pairs = [("grant_type", "authorization_code"), ("code", code.as_str()), ("redirect_uri", "https://app.example/cb"), ("code_verifier", VERIFIER)];
+    let r = token_req(&app, basic(&apps[1].0, &apps[1].1), &pairs).await;
+    assert_eq!(r.json()["error"], "invalid_grant", "client b redeemed client a's code: {}", r.json());
+    let r = token_req(&app, basic(&apps[0].0, "oaz_cs_wrong"), &pairs).await;
+    assert_eq!(r.status, StatusCode::UNAUTHORIZED, "a wrong client secret");
+    let r = token_req(&app, basic(&apps[0].0, &apps[0].1), &pairs).await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.json());
+    let access = r.json()["access_token"].as_str().unwrap().to_owned();
+
+    // --- Forged tokens ----------------------------------------------------
+    let parts: Vec<&str> = access.split('.').collect();
+    let mut claims = jwt_claims(&access);
+    claims["sub"] = json!(format!("{}", super_token.len()));
+    let b64 = |v: &Value| data_encoding::BASE64URL_NOPAD.encode(v.to_string().as_bytes());
+    let tampered = format!("{}.{}.{}", parts[0], b64(&claims), parts[2]);
+    let unsigned = format!("{}.{}.", b64(&json!({"alg": "none", "typ": "JWT"})), parts[1]);
+    let hs256 = format!("{}.{}.{}", b64(&json!({"alg": "HS256", "typ": "JWT", "kid": "x"})), parts[1], parts[2]);
+    for (what, token) in [("tampered payload", &tampered), ("alg none", &unsigned), ("alg confusion", &hs256)] {
+        let intro = raw(
+            &app,
+            Method::POST,
+            "/oauth/introspect",
+            &[("content-type", FORM.into()), basic(&apps[0].0, &apps[0].1)],
+            Some(enc(&[("token", token.as_str())])),
+        )
+        .await;
+        assert_eq!(intro.json()["active"], false, "{what}: {}", intro.json());
+        let me = raw(&app, Method::GET, "/oauth/userinfo", &[("authorization", format!("Bearer {token}"))], None).await;
+        assert_eq!(me.status, StatusCode::UNAUTHORIZED, "{what}");
+    }
+    let me = raw(&app, Method::GET, "/oauth/userinfo", &[("authorization", format!("Bearer {access}"))], None).await;
+    assert_eq!(me.status, StatusCode::OK, "the genuine token works");
+
+    // --- Injection through query parameters -------------------------------
+    let (s, b) = call(&app, Method::GET, BASE, "/api/v1/users?q=%27%20OR%201%3D1%20--", su, None).await;
+    assert_eq!(s, StatusCode::OK);
+    assert_eq!(b["total"], 0, "{b}");
+    let (s, b) = call(&app, Method::GET, BASE, "/api/v1/orgs?after=zzz%27%20OR%20%271%27%3D%271", su, None).await;
+    assert_eq!(s, StatusCode::OK);
+    assert!(b["orgs"].as_array().unwrap().is_empty(), "{b}");
+    let (s, _) = call(&app, Method::GET, BASE, "/api/v1/users/zid:test1:user:%27%3B%20DROP%20TABLE%20users%3B--", su, None).await;
+    assert!(s.is_client_error());
+    assert_eq!(call(&app, Method::GET, BASE, "/api/v1/users?limit=1", su, None).await.0, StatusCode::OK, "users table intact");
+}
+
+// ---------------------------------------------------------------------------
+// private_key_jwt, DPoP, PAR, device flow, token exchange, front-channel logout
+// ---------------------------------------------------------------------------
+
+fn unix_now() -> i64 {
+    time::OffsetDateTime::now_utc().unix_timestamp()
+}
+
+/// A `private_key_jwt` client assertion.
+fn assertion(key: &oauthz_oidc::SigningKey, client_id: &str, aud: &str) -> String {
+    let now = unix_now();
+    oauthz_oidc::proof::sign_with_header(
+        key,
+        &json!({"alg": key.alg.as_str(), "kid": key.kid, "typ": "JWT"}),
+        &json!({"iss": client_id, "sub": client_id, "aud": aud, "jti": format!("{}", rand::random::<u64>()), "iat": now, "exp": now + 60}),
+    )
+    .unwrap()
+}
+
+fn dpop(key: &oauthz_oidc::SigningKey, method: &str, path: &str, at: Option<&str>) -> String {
+    oauthz_oidc::proof::dpop_proof(key, method, &format!("https://{BASE}{path}"), at, unix_now()).unwrap()
+}
+
+const ASSERTION_TYPE: &str = "urn:ietf:params:oauth:client-assertion-type:jwt-bearer";
+const DEVICE_GRANT: &str = "urn:ietf:params:oauth:grant-type:device_code";
+
+async fn form_post(app: &axum::Router, path: &str, headers: &[(&str, String)], pairs: &[(&str, &str)]) -> Raw {
+    let mut h = vec![("content-type", FORM.to_owned())];
+    h.extend(headers.iter().cloned());
+    raw(app, Method::POST, path, &h, Some(enc(pairs))).await
+}
+
+#[tokio::test]
+async fn advanced_oauth_protocols() {
+    use oauthz_oidc::{Alg, SigningKey};
+    let Ctx { app, state, super_token, _guard: _g, .. } = skip_without_db!();
+    let su = Some(super_token.as_str());
+    let token_url = format!("https://{BASE}/oauth/token");
+
+    let (_, org) = call(&app, Method::POST, BASE, "/api/v1/orgs", su, Some(json!({"slug": "acme", "name": "Acme"}))).await;
+    let org_id = org["id"].as_str().unwrap().to_owned();
+    let (_, proj) = call(&app, Method::POST, BASE, "/api/v1/projects", su, Some(json!({"org_id": org_id, "slug": "p", "name": "P"}))).await;
+    let pid = proj["id"].as_str().unwrap().to_owned();
+    let (_, alice) = call(
+        &app,
+        Method::POST,
+        BASE,
+        "/api/v1/users",
+        su,
+        Some(json!({"username": "alice", "email": "alice@acme.test", "password": "correct horse battery"})),
+    )
+    .await;
+    let alice_id = alice["id"].as_str().unwrap().to_owned();
+    let (s, _) = call(&app, Method::POST, BASE, &format!("/api/v1/orgs/{org_id}/members"), su, Some(json!({"principal_id": alice_id}))).await;
+    assert_eq!(s, StatusCode::NO_CONTENT);
+
+    let client_key = SigningKey::generate(Alg::ES256).unwrap();
+    let new_app = |body: Value| {
+        let (app, tok, pid) = (app.clone(), super_token.clone(), pid.clone());
+        async move { call(&app, Method::POST, BASE, &format!("/api/v1/projects/{pid}/apps"), Some(&tok), Some(body)).await }
+    };
+    // Registration rules: private_key_jwt needs keys, which must be public.
+    let (s, b) =
+        new_app(json!({"name": "x", "app_type": "web", "redirect_uris": ["https://app.example/cb"], "token_endpoint_auth_method": "private_key_jwt"})).await;
+    assert_eq!(s, StatusCode::BAD_REQUEST, "{b}");
+    let mut private = client_key.public_jwk().clone();
+    private["d"] = json!("secret");
+    let (s, _) = new_app(json!({"name": "x", "app_type": "web", "redirect_uris": ["https://app.example/cb"], "token_endpoint_auth_method": "private_key_jwt", "jwks": {"keys": [private]}})).await;
+    assert_eq!(s, StatusCode::BAD_REQUEST);
+    let (s, _) = new_app(json!({"name": "x", "app_type": "spa", "redirect_uris": ["https://app.example/cb"], "grant_types": ["urn:ietf:params:oauth:grant-type:token-exchange"]})).await;
+    assert_eq!(s, StatusCode::BAD_REQUEST, "token exchange is for confidential clients");
+
+    let (s, pkj) = new_app(json!({
+        "name": "Key client", "app_type": "web", "redirect_uris": ["https://app.example/cb"],
+        "grant_types": ["authorization_code", "refresh_token", "client_credentials", "urn:ietf:params:oauth:grant-type:token-exchange"],
+        "token_endpoint_auth_method": "private_key_jwt", "jwks": {"keys": [client_key.public_jwk()]},
+        "frontchannel_logout_uri": "https://app.example/fc",
+    }))
+    .await;
+    assert_eq!(s, StatusCode::CREATED, "{pkj}");
+    let pkj_id = pkj["client_id"].as_str().unwrap().to_owned();
+    let pkj_secret = pkj["client_secret"].as_str().unwrap().to_owned();
+    let (s, tv) = new_app(json!({"name": "TV", "app_type": "native", "grant_types": [DEVICE_GRANT, "refresh_token"], "require_dpop": true})).await;
+    assert_eq!(s, StatusCode::CREATED, "{tv}");
+    let tv_id = tv["client_id"].as_str().unwrap().to_owned();
+    let (s, other) =
+        new_app(json!({"name": "Other", "app_type": "service", "grant_types": ["client_credentials", "urn:ietf:params:oauth:grant-type:token-exchange"]}))
+            .await;
+    assert_eq!(s, StatusCode::CREATED, "{other}");
+    let (other_id, other_secret) = (other["client_id"].as_str().unwrap().to_owned(), other["client_secret"].as_str().unwrap().to_owned());
+
+    // Discovery advertises it all.
+    let (_, d) = get(&app, BASE, "/.well-known/openid-configuration").await;
+    assert!(d["token_endpoint_auth_methods_supported"].as_array().unwrap().contains(&json!("private_key_jwt")));
+    assert_eq!(d["pushed_authorization_request_endpoint"], format!("https://{BASE}/oauth/par"));
+    assert_eq!(d["device_authorization_endpoint"], format!("https://{BASE}/oauth/device_authorization"));
+    assert!(d["grant_types_supported"].as_array().unwrap().contains(&json!(DEVICE_GRANT)));
+    assert_eq!(d["frontchannel_logout_supported"], true);
+    assert!(d["dpop_signing_alg_values_supported"].as_array().unwrap().contains(&json!("ES256")));
+
+    // --- private_key_jwt -------------------------------------------------
+    let a = assertion(&client_key, &pkj_id, &token_url);
+    let cc = |a: String, extra: Vec<(&'static str, String)>| {
+        let app = app.clone();
+        async move {
+            form_post(
+                &app,
+                "/oauth/token",
+                &extra,
+                &[("grant_type", "client_credentials"), ("client_assertion_type", ASSERTION_TYPE), ("client_assertion", &a)],
+            )
+            .await
+        }
+    };
+    let r = cc(a.clone(), vec![]).await;
+    assert_eq!(r.status, StatusCode::OK, "{}", String::from_utf8_lossy(&r.body));
+    assert_eq!(r.json()["token_type"], "Bearer");
+    let r = cc(a, vec![]).await;
+    assert_eq!(r.json()["error"], "invalid_client", "an assertion is single-use");
+    let r = cc(assertion(&client_key, &pkj_id, "https://elsewhere.example/token"), vec![]).await;
+    assert_eq!(r.json()["error"], "invalid_client", "wrong audience");
+    let stranger = SigningKey::generate(Alg::ES256).unwrap();
+    let r = cc(assertion(&stranger, &pkj_id, &token_url), vec![]).await;
+    assert_eq!(r.json()["error"], "invalid_client", "unregistered key");
+    let r = token_req(&app, basic(&pkj_id, &pkj_secret), &[("grant_type", "client_credentials")]).await;
+    assert_eq!(r.json()["error"], "invalid_client", "the registered method is enforced");
+    let r = cc(assertion(&client_key, &pkj_id, &token_url), vec![basic(&pkj_id, &pkj_secret)]).await;
+    assert_eq!(r.json()["error"], "invalid_request", "only one authentication method");
+
+    // --- DPoP on the token endpoint ---------------------------------------
+    let dkey = SigningKey::generate(Alg::ES256).unwrap();
+    let jkt = oauthz_oidc::keys::thumbprint(&{
+        let mut j = dkey.public_jwk().clone();
+        j.as_object_mut().unwrap().retain(|k, _| !["kid", "use", "alg"].contains(&k.as_str()));
+        j
+    });
+    let r = cc(assertion(&client_key, &pkj_id, &token_url), vec![("dpop", dpop(&dkey, "POST", "/oauth/token", None))]).await;
+    assert_eq!(r.status, StatusCode::OK, "{}", String::from_utf8_lossy(&r.body));
+    assert_eq!(r.json()["token_type"], "DPoP");
+    let bound = r.json()["access_token"].as_str().unwrap().to_owned();
+    assert_eq!(jwt_claims(&bound)["cnf"]["jkt"], jkt.as_str());
+    let i = form_post(&app, "/oauth/introspect", &[basic(&other_id, &other_secret)], &[("token", &bound)]).await;
+    assert_eq!(i.json()["active"], true);
+    assert_eq!(i.json()["token_type"], "DPoP");
+    let r = cc(assertion(&client_key, &pkj_id, &token_url), vec![("dpop", dpop(&dkey, "POST", "/oauth/userinfo", None))]).await;
+    assert_eq!(r.json()["error"], "invalid_dpop_proof", "htu must be the token endpoint");
+
+    // Authorization code with DPoP: bound access token for userinfo.
+    let (res, session) = sign_in(&app, &pkj_id, &org_id, "alice", "correct horse battery").await;
+    let session = session.expect("session");
+    let code = code_from(&res);
+    let r = form_post(
+        &app,
+        "/oauth/token",
+        &[("dpop", dpop(&dkey, "POST", "/oauth/token", None))],
+        &[
+            ("grant_type", "authorization_code"),
+            ("code", &code),
+            ("redirect_uri", "https://app.example/cb"),
+            ("code_verifier", VERIFIER),
+            ("client_assertion_type", ASSERTION_TYPE),
+            ("client_assertion", &assertion(&client_key, &pkj_id, &token_url)),
+        ],
+    )
+    .await;
+    assert_eq!(r.status, StatusCode::OK, "{}", String::from_utf8_lossy(&r.body));
+    let at = r.json()["access_token"].as_str().unwrap().to_owned();
+    let rt = r.json()["refresh_token"].as_str().unwrap().to_owned();
+    let userinfo = |scheme: &'static str, proof: Option<String>| {
+        let (app, at) = (app.clone(), at.clone());
+        async move {
+            let mut h = vec![("authorization", format!("{scheme} {at}"))];
+            if let Some(p) = proof {
+                h.push(("dpop", p));
+            }
+            raw(&app, Method::GET, "/oauth/userinfo", &h, None).await
+        }
+    };
+    assert_eq!(userinfo("Bearer", None).await.status, StatusCode::UNAUTHORIZED, "a bound token is not a bearer token");
+    assert_eq!(userinfo("DPoP", None).await.status, StatusCode::UNAUTHORIZED, "a proof is required");
+    assert_eq!(userinfo("DPoP", Some(dpop(&dkey, "GET", "/oauth/userinfo", None))).await.status, StatusCode::UNAUTHORIZED, "ath is required");
+    assert_eq!(userinfo("DPoP", Some(dpop(&stranger, "GET", "/oauth/userinfo", Some(&at)))).await.status, StatusCode::UNAUTHORIZED, "another key");
+    let proof = dpop(&dkey, "GET", "/oauth/userinfo", Some(&at));
+    let r = userinfo("DPoP", Some(proof.clone())).await;
+    assert_eq!(r.status, StatusCode::OK, "{}", String::from_utf8_lossy(&r.body));
+    assert_eq!(r.json()["sub"], alice_id.as_str());
+    assert_eq!(userinfo("DPoP", Some(proof)).await.status, StatusCode::UNAUTHORIZED, "a proof is single-use");
+
+    // Confidential clients' refresh tokens are not key-bound; without a
+    // proof the new access token is a plain bearer token.
+    let r = form_post(
+        &app,
+        "/oauth/token",
+        &[],
+        &[
+            ("grant_type", "refresh_token"),
+            ("refresh_token", &rt),
+            ("client_assertion_type", ASSERTION_TYPE),
+            ("client_assertion", &assertion(&client_key, &pkj_id, &token_url)),
+        ],
+    )
+    .await;
+    assert_eq!(r.status, StatusCode::OK, "{}", String::from_utf8_lossy(&r.body));
+    assert_eq!(r.json()["token_type"], "Bearer");
+    let plain = r.json()["access_token"].as_str().unwrap().to_owned();
+    let r = raw(
+        &app,
+        Method::GET,
+        "/oauth/userinfo",
+        &[("authorization", format!("DPoP {plain}")), ("dpop", dpop(&dkey, "GET", "/oauth/userinfo", Some(&plain)))],
+        None,
+    )
+    .await;
+    assert_eq!(r.status, StatusCode::UNAUTHORIZED, "an unbound token must use the Bearer scheme");
+
+    // --- Token exchange -----------------------------------------------------
+    let exchange = |client: (&'static str, String), extra: Vec<(&'static str, String)>| {
+        let (app, plain) = (app.clone(), plain.clone());
+        async move {
+            let mut pairs: Vec<(&str, String)> = vec![
+                ("grant_type", "urn:ietf:params:oauth:grant-type:token-exchange".into()),
+                ("subject_token", plain),
+                ("subject_token_type", "urn:ietf:params:oauth:token-type:access_token".into()),
+            ];
+            pairs.extend(extra);
+            let p: Vec<(&str, &str)> = pairs.iter().map(|(k, v)| (*k, v.as_str())).collect();
+            form_post(&app, "/oauth/token", &[client], &p).await
+        }
+    };
+    let pkj_auth = || ("x-unused", String::new());
+    let with_assertion = |mut v: Vec<(&'static str, String)>| {
+        v.push(("client_assertion_type", ASSERTION_TYPE.into()));
+        v.push(("client_assertion", assertion(&client_key, &pkj_id, &token_url)));
+        v
+    };
+    let r = exchange(pkj_auth(), with_assertion(vec![("scope", "profile".into()), ("audience", tv_id.clone())])).await;
+    assert_eq!(r.status, StatusCode::OK, "{}", String::from_utf8_lossy(&r.body));
+    let x = r.json();
+    assert_eq!(x["issued_token_type"], "urn:ietf:params:oauth:token-type:access_token");
+    assert!(x.get("refresh_token").is_none() && x.get("id_token").is_none());
+    let (orig, exch) = (jwt_claims(&plain), jwt_claims(x["access_token"].as_str().unwrap()));
+    assert_eq!(exch["aud"], tv_id.as_str());
+    assert_eq!(exch["scope"], "profile");
+    assert_eq!(exch["sub"], orig["sub"]);
+    assert_eq!(exch["sid"], orig["sid"]);
+    assert!(exch["exp"].as_i64() <= orig["exp"].as_i64());
+    let r = exchange(pkj_auth(), with_assertion(vec![("scope", "phone".into())])).await;
+    assert_eq!(r.json()["error"], "invalid_scope", "no widening");
+    let r = exchange(pkj_auth(), with_assertion(vec![("actor_token", "x".into())])).await;
+    assert_eq!(r.json()["error"], "invalid_request");
+    let r = exchange(pkj_auth(), with_assertion(vec![("audience", "https://api.example".into())])).await;
+    assert_eq!(r.json()["error"], "invalid_target");
+    let r = exchange(basic(&other_id, &other_secret), vec![]).await;
+    assert_eq!(r.json()["error"], "invalid_grant", "another client's token");
+    let bound_pairs = with_assertion(vec![
+        ("grant_type", "urn:ietf:params:oauth:grant-type:token-exchange".into()),
+        ("subject_token", at.clone()),
+        ("subject_token_type", "urn:ietf:params:oauth:token-type:access_token".into()),
+    ]);
+    let p: Vec<(&str, &str)> = bound_pairs.iter().map(|(k, v)| (*k, v.as_str())).collect();
+    let r = form_post(&app, "/oauth/token", &[], &p).await;
+    assert_eq!(r.json()["error"], "invalid_grant", "DPoP-bound tokens are not exchanged");
+
+    // --- PAR ---------------------------------------------------------------
+    let par = |pairs: Vec<(&'static str, String)>| {
+        let app = app.clone();
+        let mut all = with_assertion(pairs);
+        all.push(("client_id", pkj_id.clone()));
+        async move {
+            let p: Vec<(&str, &str)> = all.iter().map(|(k, v)| (*k, v.as_str())).collect();
+            form_post(&app, "/oauth/par", &[], &p).await
+        }
+    };
+    let params = |redirect: &str| {
+        vec![
+            ("response_type", "code".to_owned()),
+            ("redirect_uri", redirect.to_owned()),
+            ("scope", "openid profile".into()),
+            ("state", "xyz".into()),
+            ("code_challenge", CHALLENGE.into()),
+            ("code_challenge_method", "S256".into()),
+            ("org_id", org_id.clone()),
+        ]
+    };
+    let r = par(params("https://evil.example/cb")).await;
+    assert_eq!(r.json()["error"], "invalid_request");
+    let r = par(params("https://app.example/cb")).await;
+    assert_eq!(r.status, StatusCode::CREATED, "{}", String::from_utf8_lossy(&r.body));
+    assert_eq!(r.json()["expires_in"], 60);
+    let uri = r.json()["request_uri"].as_str().unwrap().to_owned();
+    assert!(uri.starts_with("urn:ietf:params:oauth:request_uri:"));
+    let authz = |client: &str| format!("/oauth/authorize?client_id={client}&request_uri={}", urlencoding(&uri));
+    let r = raw(&app, Method::GET, &authz(&other_id), &[], None).await;
+    assert_eq!(r.status, StatusCode::BAD_REQUEST, "bound to the pushing client");
+    let r = raw(&app, Method::GET, &authz(&pkj_id), &[("cookie", session.clone())], None).await;
+    assert_eq!(r.status, StatusCode::SEE_OTHER, "{}", String::from_utf8_lossy(&r.body));
+    let to = r.location();
+    assert_eq!(to.host_str(), Some("app.example"), "SSO completes with the pushed parameters");
+    assert_eq!(query(&to, "state").as_deref(), Some("xyz"));
+    assert!(query(&to, "code").is_some());
+    let r = raw(&app, Method::GET, &authz(&pkj_id), &[("cookie", session.clone())], None).await;
+    assert_eq!(r.status, StatusCode::BAD_REQUEST, "a request_uri is single-use");
+
+    // --- Device authorization grant ----------------------------------------
+    let start = || {
+        let (app, tv_id) = (app.clone(), tv_id.clone());
+        async move { form_post(&app, "/oauth/device_authorization", &[], &[("client_id", &tv_id), ("scope", "openid profile offline_access")]).await }
+    };
+    let r = start().await;
+    assert_eq!(r.status, StatusCode::OK, "{}", String::from_utf8_lossy(&r.body));
+    let dv = r.json();
+    let device_code = dv["device_code"].as_str().unwrap().to_owned();
+    let user_code = dv["user_code"].as_str().unwrap().to_owned();
+    assert_eq!(user_code.len(), 9);
+    assert_eq!(dv["verification_uri"], format!("https://{BASE}/ui/device"));
+    let poll = |key: Option<&SigningKey>| {
+        let (app, tv_id, device_code) = (app.clone(), tv_id.clone(), device_code.clone());
+        let h: Vec<(&'static str, String)> = key.map(|k| vec![("dpop", dpop(k, "POST", "/oauth/token", None))]).unwrap_or_default();
+        async move { form_post(&app, "/oauth/token", &h, &[("grant_type", DEVICE_GRANT), ("device_code", &device_code), ("client_id", &tv_id)]).await }
+    };
+    let tv_key = SigningKey::generate(Alg::EdDSA).unwrap();
+    assert_eq!(poll(None).await.json()["error"], "invalid_dpop_proof", "this client requires DPoP");
+    assert_eq!(poll(Some(&tv_key)).await.json()["error"], "authorization_pending");
+    assert_eq!(poll(Some(&tv_key)).await.json()["error"], "slow_down");
+
+    let lookup = ui_call(&app, BASE, Method::POST, "/oauth/device/lookup", &session, Some(json!({"user_code": user_code.to_lowercase()}))).await;
+    assert_eq!(lookup.status, StatusCode::OK, "{}", String::from_utf8_lossy(&lookup.body));
+    assert_eq!(lookup.json()["client_name"], "TV");
+    let r =
+        hraw(&app, Method::POST, BASE, "/oauth/device/decide", &[("cookie", session.clone())], Some(json!({"user_code": user_code, "approve": true}))).await;
+    assert_eq!(r.status, StatusCode::FORBIDDEN, "CSRF header required");
+    let r = ui_call(&app, BASE, Method::POST, "/oauth/device/lookup", &session, Some(json!({"user_code": "BCDF-GHJK"}))).await;
+    assert_eq!(r.status, StatusCode::NOT_FOUND);
+    let r = ui_call(&app, BASE, Method::POST, "/oauth/device/decide", &session, Some(json!({"user_code": user_code, "approve": true}))).await;
+    assert_eq!(r.status, StatusCode::NO_CONTENT, "{}", String::from_utf8_lossy(&r.body));
+    let r = ui_call(&app, BASE, Method::POST, "/oauth/device/decide", &session, Some(json!({"user_code": user_code, "approve": false}))).await;
+    assert_eq!(r.status, StatusCode::NOT_FOUND, "decided once");
+    // Skip the polling interval.
+    sqlx::query("UPDATE device_codes SET last_polled_at = NULL").execute(&state.db).await.unwrap();
+    let r = poll(Some(&tv_key)).await;
+    assert_eq!(r.status, StatusCode::OK, "{}", String::from_utf8_lossy(&r.body));
+    let tokens = r.json();
+    assert_eq!(tokens["token_type"], "DPoP");
+    assert_eq!(jwt_claims(tokens["access_token"].as_str().unwrap())["sub"], alice_id.as_str());
+    assert!(tokens["id_token"].is_string());
+    assert_eq!(poll(Some(&tv_key)).await.json()["error"], "invalid_grant", "the device code is spent");
+    // A public client's refresh token is bound to its key.
+    let tv_rt = tokens["refresh_token"].as_str().unwrap().to_owned();
+    let refresh = |key: &SigningKey| {
+        let (app, tv_id, rt) = (app.clone(), tv_id.clone(), tv_rt.clone());
+        let proof = dpop(key, "POST", "/oauth/token", None);
+        async move { form_post(&app, "/oauth/token", &[("dpop", proof)], &[("grant_type", "refresh_token"), ("refresh_token", &rt), ("client_id", &tv_id)]).await }
+    };
+    assert_eq!(refresh(&stranger).await.json()["error"], "invalid_dpop_proof");
+    let r = refresh(&tv_key).await;
+    assert_eq!(r.status, StatusCode::OK, "{}", String::from_utf8_lossy(&r.body));
+
+    // Denied requests.
+    let dv2 = start().await.json();
+    let r = ui_call(&app, BASE, Method::POST, "/oauth/device/decide", &session, Some(json!({"user_code": dv2["user_code"], "approve": false}))).await;
+    assert_eq!(r.status, StatusCode::NO_CONTENT);
+    let r = form_post(
+        &app,
+        "/oauth/token",
+        &[("dpop", dpop(&tv_key, "POST", "/oauth/token", None))],
+        &[("grant_type", DEVICE_GRANT), ("device_code", dv2["device_code"].as_str().unwrap()), ("client_id", &tv_id)],
+    )
+    .await;
+    assert_eq!(r.json()["error"], "access_denied");
+    assert_eq!(r.status, StatusCode::BAD_REQUEST);
+
+    // --- DPoP on the management API ------------------------------------------
+    let (s, b) = call(&app, Method::PATCH, BASE, &format!("/api/v1/apps/{pkj_id}"), su, Some(json!({"allowed_scopes": ["openid", "oauthz:api"]}))).await;
+    assert_eq!(s, StatusCode::OK, "{b}");
+    let path = format!(
+        "/oauth/authorize?response_type=code&client_id={pkj_id}&redirect_uri=https%3A%2F%2Fapp.example%2Fcb&scope=openid%20oauthz%3Aapi\
+         &state=xyz&code_challenge={CHALLENGE}&code_challenge_method=S256&org_id={org_id}"
+    );
+    let r = raw(&app, Method::GET, &path, &[("cookie", session.clone())], None).await;
+    let flow = query(&r.location(), "flow").expect("consent flow");
+    let fc = r.cookies().into_iter().find(|c| c.starts_with("__Secure-oauthz_flow_")).unwrap();
+    let r = step(&app, &flow, &fc, "consent", json!({"approve": true})).await;
+    let code = code_from(&r);
+    let r = form_post(
+        &app,
+        "/oauth/token",
+        &[("dpop", dpop(&dkey, "POST", "/oauth/token", None))],
+        &[
+            ("grant_type", "authorization_code"),
+            ("code", &code),
+            ("redirect_uri", "https://app.example/cb"),
+            ("code_verifier", VERIFIER),
+            ("client_assertion_type", ASSERTION_TYPE),
+            ("client_assertion", &assertion(&client_key, &pkj_id, &token_url)),
+        ],
+    )
+    .await;
+    let api_at = r.json()["access_token"].as_str().unwrap().to_owned();
+    let r = raw(&app, Method::GET, "/api/v1/me", &[("authorization", format!("Bearer {api_at}"))], None).await;
+    assert_eq!(r.status, StatusCode::UNAUTHORIZED);
+    let r =
+        raw(&app, Method::GET, "/api/v1/me", &[("authorization", format!("DPoP {api_at}")), ("dpop", dpop(&dkey, "GET", "/api/v1/orgs", Some(&api_at)))], None)
+            .await;
+    assert_eq!(r.status, StatusCode::UNAUTHORIZED, "htu is the full request URL");
+    let r =
+        raw(&app, Method::GET, "/api/v1/me", &[("authorization", format!("DPoP {api_at}")), ("dpop", dpop(&dkey, "GET", "/api/v1/me", Some(&api_at)))], None)
+            .await;
+    assert_eq!(r.status, StatusCode::OK, "{}", String::from_utf8_lossy(&r.body));
+    let r = raw(&app, Method::GET, "/api/v1/me", &[("authorization", format!("DPoP {super_token}"))], None).await;
+    assert_eq!(r.status, StatusCode::UNAUTHORIZED, "PATs are not DPoP tokens");
+
+    // --- Front-channel logout ------------------------------------------------
+    let r = raw(&app, Method::GET, "/oauth/logout", &[("cookie", session.clone())], None).await;
+    assert_eq!(r.status, StatusCode::OK);
+    let html = String::from_utf8_lossy(&r.body).to_string();
+    let sid = jwt_claims(&plain)["sid"].as_str().unwrap().to_owned();
+    assert!(html.contains("<iframe src=\"https://app.example/fc?iss=https%3A%2F%2Fauth.example.com&amp;sid="), "{html}");
+    assert!(html.contains(&urlencoding(&sid)), "{html}");
+    let csp = r.headers.get("content-security-policy").unwrap().to_str().unwrap();
+    assert!(csp.contains("frame-src https://app.example"), "{csp}");
+    // The session is gone.
+    assert_eq!(userinfo("DPoP", Some(dpop(&dkey, "GET", "/oauth/userinfo", Some(&at)))).await.status, StatusCode::UNAUTHORIZED);
 }

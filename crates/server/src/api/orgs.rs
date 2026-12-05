@@ -56,6 +56,7 @@ async fn create(State(s): State<AppState>, auth: Auth, Json(req): Json<CreateOrg
     let mut tx = auth.begin(&s).await?;
     let org = orgs::create(&mut tx, NewOrg { parent_id: req.parent_id, slug: &req.slug, name: &req.name, branding: req.branding, policy: req.policy }).await?;
     tx.commit().await?;
+    s.caches.tenancy.clear();
     Ok((StatusCode::CREATED, Json(render(&s, &auth, &org).await?)))
 }
 
@@ -68,17 +69,29 @@ async fn get_one(State(s): State<AppState>, auth: Auth, Path(id): Path<OrgId>) -
 #[derive(Deserialize)]
 struct ListQuery {
     parent_id: Option<OrgId>,
+    #[serde(flatten)]
+    page: super::Page,
 }
 
 async fn list(State(s): State<AppState>, auth: Auth, Query(q): Query<ListQuery>) -> Result<Json<Value>, ApiError> {
-    let all = orgs::list(&s.db, auth.tenancy.tenant_id, q.parent_id).await?;
-    let mut out = Vec::new();
-    for o in &all {
-        if auth.can(&s, &ObjectRef::from_zid(o.id), "can_view").await? {
-            out.push(render(&s, &auth, o).await?);
+    let mut p = q.page.pager();
+    while p.more() {
+        let rows = orgs::list(&s.db, auth.tenancy.tenant_id, q.parent_id, p.keyset()).await?;
+        let n = rows.len();
+        for o in rows {
+            let visible = auth.can(&s, &ObjectRef::from_zid(o.id), "can_view").await?;
+            if !p.push(o.id.to_string(), o, visible) {
+                break;
+            }
         }
+        p.fetched(n);
     }
-    Ok(Json(json!({"orgs": out})))
+    let (page, next) = p.finish();
+    let mut out = Vec::with_capacity(page.len());
+    for o in &page {
+        out.push(render(&s, &auth, o).await?);
+    }
+    Ok(Json(json!({"orgs": out, "next": next})))
 }
 
 async fn update(State(s): State<AppState>, auth: Auth, Path(id): Path<OrgId>, Json(req): Json<OrgPatch>) -> Result<Json<Value>, ApiError> {
@@ -90,6 +103,7 @@ async fn update(State(s): State<AppState>, auth: Auth, Path(id): Path<OrgId>, Js
     let mut tx = auth.begin(&s).await?;
     let org = orgs::update(&mut tx, id, &req).await?;
     tx.commit().await?;
+    s.caches.tenancy.clear();
     Ok(Json(render(&s, &auth, &org).await?))
 }
 
@@ -104,5 +118,6 @@ async fn remove(State(s): State<AppState>, auth: Auth, Path(id): Path<OrgId>) ->
     let mut tx = auth.begin(&s).await?;
     orgs::delete(&mut tx, id).await?;
     tx.commit().await?;
+    s.caches.tenancy.clear();
     Ok(StatusCode::NO_CONTENT)
 }

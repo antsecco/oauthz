@@ -19,6 +19,14 @@ pub enum OAuthErrorCode {
     InteractionRequired,
     InvalidToken,
     UnsupportedTokenType,
+    /// RFC 9449.
+    InvalidDpopProof,
+    /// RFC 8628 (device authorization grant).
+    AuthorizationPending,
+    SlowDown,
+    ExpiredToken,
+    /// RFC 8707 / RFC 8693.
+    InvalidTarget,
 }
 
 impl OAuthErrorCode {
@@ -27,7 +35,6 @@ impl OAuthErrorCode {
         match self {
             Self::InvalidClient | Self::InvalidToken => 401,
             Self::ServerError => 500,
-            Self::AccessDenied => 403,
             _ => 400,
         }
     }

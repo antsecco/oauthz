@@ -52,17 +52,30 @@ fn db_error(e: impl std::fmt::Display) -> OAuthError {
 
 #[derive(Debug, Default, Deserialize)]
 pub struct TokenForm {
-    grant_type: Option<String>,
-    code: Option<String>,
-    redirect_uri: Option<String>,
-    code_verifier: Option<String>,
-    refresh_token: Option<String>,
-    scope: Option<String>,
-    client_id: Option<String>,
-    client_secret: Option<String>,
-    token: Option<String>,
+    pub(super) grant_type: Option<String>,
+    pub(super) code: Option<String>,
+    pub(super) redirect_uri: Option<String>,
+    pub(super) code_verifier: Option<String>,
+    pub(super) refresh_token: Option<String>,
+    pub(super) scope: Option<String>,
+    pub(super) client_id: Option<String>,
+    pub(super) client_secret: Option<String>,
+    pub(super) token: Option<String>,
     #[allow(dead_code)]
-    token_type_hint: Option<String>,
+    pub(super) token_type_hint: Option<String>,
+    /// Device authorization requests: the org context (like `/oauth/authorize`).
+    pub(super) org_id: Option<String>,
+    pub(super) client_assertion_type: Option<String>,
+    pub(super) client_assertion: Option<String>,
+    // Device authorization grant (RFC 8628).
+    pub(super) device_code: Option<String>,
+    // Token exchange (RFC 8693).
+    pub(super) subject_token: Option<String>,
+    pub(super) subject_token_type: Option<String>,
+    pub(super) actor_token: Option<String>,
+    pub(super) requested_token_type: Option<String>,
+    pub(super) audience: Option<String>,
+    pub(super) resource: Option<String>,
 }
 
 fn form_decode(s: &str) -> String {
@@ -70,7 +83,8 @@ fn form_decode(s: &str) -> String {
 }
 
 /// Authenticates the client: `client_secret_basic`, `client_secret_post`,
-/// or `none` for public clients. Exactly one method may be used.
+/// `private_key_jwt`, or `none` for public clients. Exactly one method may
+/// be used, and it must be the one registered for the client, if any.
 pub async fn authenticate_client(s: &AppState, t: &Tenancy, headers: &HeaderMap, f: &TokenForm) -> Result<AppRecord, OAuthError> {
     let basic = headers
         .get(header::AUTHORIZATION)
@@ -85,26 +99,74 @@ pub async fn authenticate_client(s: &AppState, t: &Tenancy, headers: &HeaderMap,
         })
         .transpose()
         .map_err(|_| OAuthError::invalid_client("malformed Basic credentials"))?;
-    if basic.is_some() && f.client_secret.is_some() {
+    let methods = [basic.is_some(), f.client_secret.is_some(), f.client_assertion.is_some()].iter().filter(|m| **m).count();
+    if methods > 1 {
         return Err(OAuthError::invalid_request("use only one client authentication method"));
     }
-    let (client_id, secret) = match basic {
+    let unknown = || OAuthError::invalid_client("client authentication failed");
+    if let Some(assertion) = &f.client_assertion {
+        if f.client_assertion_type.as_deref() != Some(oauthz_oidc::proof::CLIENT_ASSERTION_TYPE) {
+            return Err(OAuthError::invalid_client("unsupported client_assertion_type"));
+        }
+        // The client is the assertion's subject (client_id may be omitted).
+        let claimed = unverified_claim(assertion, "sub").ok_or_else(unknown)?;
+        if f.client_id.as_deref().is_some_and(|c| c != claimed) {
+            return Err(OAuthError::invalid_client("client_id mismatch"));
+        }
+        let app_id: AppId = claimed.parse().map_err(|_| unknown())?;
+        let app = apps::get(&s.db, t.tenant_id, app_id).await.map_err(|_| unknown())?;
+        if app.app.token_endpoint_auth_method.as_deref() != Some("private_key_jwt") {
+            return Err(unknown());
+        }
+        let keys: Vec<Value> = app.app.jwks.as_ref().and_then(|j| j.get("keys")).and_then(Value::as_array).cloned().unwrap_or_default();
+        let base = t.issuer.trim_end_matches('/');
+        let endpoints: Vec<String> = ["token", "par", "introspect", "revoke", "device_authorization"].iter().map(|e| format!("{base}/oauth/{e}")).collect();
+        let mut audiences: Vec<&str> = endpoints.iter().map(String::as_str).collect();
+        audiences.push(&t.issuer);
+        let verified = oauthz_oidc::proof::verify_client_assertion(assertion, &keys, &claimed, &audiences, now().unix_timestamp()).map_err(|e| {
+            tracing::debug!(error = %e, "client assertion refused");
+            unknown()
+        })?;
+        let exp = time::OffsetDateTime::from_unix_timestamp(verified.exp).map_err(|_| unknown())?;
+        if !store::use_jti(&s.db, &hash(&format!("client_assertion:{claimed}:{}", verified.jti)), exp).await.map_err(db_error)? {
+            return Err(OAuthError::invalid_client("client assertion already used"));
+        }
+        return Ok(app);
+    }
+    let (client_id, secret, via_basic) = match basic {
         Some((id, secret)) => {
             if f.client_id.as_deref().is_some_and(|c| c != id) {
                 return Err(OAuthError::invalid_client("client_id mismatch"));
             }
-            (id, Some(secret))
+            (id, Some(secret), true)
         }
-        None => (f.client_id.clone().ok_or_else(|| OAuthError::invalid_client("client authentication required"))?, f.client_secret.clone()),
+        None => (f.client_id.clone().ok_or_else(|| OAuthError::invalid_client("client authentication required"))?, f.client_secret.clone(), false),
     };
-    let unknown = || OAuthError::invalid_client("client authentication failed");
     let app_id: AppId = client_id.parse().map_err(|_| unknown())?;
     let app = apps::get(&s.db, t.tenant_id, app_id).await.map_err(|_| unknown())?;
+    let method_ok = match app.app.token_endpoint_auth_method.as_deref() {
+        None => true,
+        Some("client_secret_basic") => via_basic,
+        Some("client_secret_post") => !via_basic,
+        Some("none") => secret.is_none(),
+        Some(_) => false, // private_key_jwt needs an assertion
+    };
+    if !method_ok {
+        return Err(unknown());
+    }
     match (&app.secret_hash, secret) {
         (Some(h), Some(sec)) if parse_secret_kind(&sec) == Some(SecretKind::Cs) && verify_secret(&sec, h) => Ok(app),
         (None, None) if !is_confidential(app.app.app_type) => Ok(app),
         _ => Err(unknown()),
     }
+}
+
+/// A claim of a JWT read without verifying it (only to find the key).
+fn unverified_claim(jwt: &str, claim: &str) -> Option<String> {
+    let payload = jwt.split('.').nth(1)?;
+    let bytes = base64::engine::general_purpose::URL_SAFE_NO_PAD.decode(payload).ok()?;
+    let v: Value = serde_json::from_slice(&bytes).ok()?;
+    v.get(claim).and_then(Value::as_str).map(str::to_owned)
 }
 
 fn audit_ctx(t: &Tenancy, app: &AppRecord, meta: RequestMeta) -> AuditCtx {
@@ -128,11 +190,39 @@ async fn token_inner(s: &AppState, t: &Tenancy, meta: RequestMeta, headers: &Hea
     if !app.app.grant_types.iter().any(|g| g == grant_type) {
         return Err(OAuthError::new(OAuthErrorCode::UnauthorizedClient, format!("client may not use {grant_type}")));
     }
+    // RFC 9449: a proof binds the issued tokens to its key.
+    let dpop = crate::dpop::proof(s, headers, &axum::http::Method::POST, &crate::dpop::request_url(t, "/oauth/token"), None)
+        .await
+        .map_err(|e| OAuthError::new(OAuthErrorCode::InvalidDpopProof, e))?;
+    if app.app.require_dpop && dpop.is_none() {
+        return Err(OAuthError::new(OAuthErrorCode::InvalidDpopProof, "this client must send a DPoP proof"));
+    }
     let ctx = audit_ctx(t, &app, meta);
+    let dpop = dpop.as_deref();
     match grant_type {
-        "authorization_code" => code_grant(s, t, ctx, &app, f).await,
-        "refresh_token" => refresh_grant(s, t, ctx, &app, f).await,
-        "client_credentials" => client_credentials(s, t, ctx, &app, f).await,
+        "authorization_code" => code_grant(s, t, ctx, &app, f, dpop).await,
+        "refresh_token" => refresh_grant(s, t, ctx, &app, f, dpop).await,
+        "client_credentials" => client_credentials(s, t, ctx, &app, f, dpop).await,
+        apps::DEVICE_CODE => super::device::device_grant(s, t, ctx, &app, f.device_code.as_deref(), dpop).await,
+        apps::TOKEN_EXCHANGE => {
+            super::exchange::exchange(
+                s,
+                t,
+                ctx,
+                &app,
+                &super::exchange::Request {
+                    subject_token: f.subject_token.as_deref(),
+                    subject_token_type: f.subject_token_type.as_deref(),
+                    actor_token: f.actor_token.as_deref(),
+                    requested_token_type: f.requested_token_type.as_deref(),
+                    audience: f.audience.as_deref(),
+                    resource: f.resource.as_deref(),
+                    scope: f.scope.as_deref(),
+                },
+                dpop,
+            )
+            .await
+        }
         other => Err(OAuthError::new(OAuthErrorCode::UnsupportedGrantType, format!("unsupported grant_type {other}"))),
     }
 }
@@ -148,7 +238,7 @@ async fn still_member(s: &AppState, t: &Tenancy, org: Option<&str>, user: UserId
     s.authz(t.tenant_id).check(&ObjectRef::from_zid(org_id), "member", &ObjectRef::from_zid(user).subject()).await.unwrap_or(false)
 }
 
-async fn code_grant(s: &AppState, t: &Tenancy, ctx: AuditCtx, app: &AppRecord, f: &TokenForm) -> Result<Value, OAuthError> {
+async fn code_grant(s: &AppState, t: &Tenancy, ctx: AuditCtx, app: &AppRecord, f: &TokenForm, dpop: Option<&str>) -> Result<Value, OAuthError> {
     let code = f.code.as_deref().ok_or_else(|| OAuthError::invalid_request("code is required"))?;
     let code_hash = hash(code);
     let mut tx = AuditedTx::begin(&s.db, ctx).await.map_err(db_error)?;
@@ -187,6 +277,10 @@ async fn code_grant(s: &AppState, t: &Tenancy, ctx: AuditCtx, app: &AppRecord, f
                     amr: row.amr.clone(),
                     nonce: row.nonce.clone(),
                     refresh_family: Some(family.clone()),
+                    dpop_jkt: dpop.map(str::to_owned),
+                    audience: None,
+                    act: None,
+                    not_after: None,
                 },
             )
             .await?;
@@ -201,7 +295,8 @@ async fn code_grant(s: &AppState, t: &Tenancy, ctx: AuditCtx, app: &AppRecord, f
                 store::revoke_family(tx.conn(), t.tenant_id, family).await.map_err(db_error)?;
             }
             if let Some(jti) = &row.access_jti {
-                let exp = now() + time::Duration::seconds(super::ACCESS_TTL_SECS);
+                // Long enough to outlive any access token issued from the code.
+                let exp = now() + time::Duration::seconds(super::MAX_ACCESS_TTL_SECS);
                 store::revoke_jti(tx.conn(), t.tenant_id, jti, exp).await.map_err(db_error)?;
             }
             tx.record(Event::new(EventType::CodeReplayDetected).data(json!({
@@ -214,7 +309,7 @@ async fn code_grant(s: &AppState, t: &Tenancy, ctx: AuditCtx, app: &AppRecord, f
     }
 }
 
-async fn refresh_grant(s: &AppState, t: &Tenancy, ctx: AuditCtx, app: &AppRecord, f: &TokenForm) -> Result<Value, OAuthError> {
+async fn refresh_grant(s: &AppState, t: &Tenancy, ctx: AuditCtx, app: &AppRecord, f: &TokenForm, dpop: Option<&str>) -> Result<Value, OAuthError> {
     let rt = f.refresh_token.as_deref().ok_or_else(|| OAuthError::invalid_request("refresh_token is required"))?;
     if parse_secret_kind(rt) != Some(SecretKind::Rt) {
         return Err(OAuthError::invalid_grant("malformed refresh token"));
@@ -222,6 +317,14 @@ async fn refresh_grant(s: &AppState, t: &Tenancy, ctx: AuditCtx, app: &AppRecord
     let rt_hash = hash(rt);
     let mut tx = AuditedTx::begin(&s.db, ctx).await.map_err(db_error)?;
     let row = store::lock_refresh(tx.conn(), t.tenant_id, &rt_hash).await.map_err(db_error)?;
+    // A DPoP-bound refresh token only works with a proof of the same key
+    // (checked before rotation, so a stolen token cannot burn the family).
+    if let Some(bound) = row.as_ref().and_then(|r| r.dpop_jkt.as_deref())
+        && row.as_ref().is_some_and(|r| r.app_id == app.app.id.to_string())
+        && dpop != Some(bound)
+    {
+        return Err(OAuthError::new(OAuthErrorCode::InvalidDpopProof, "the refresh token is bound to a different DPoP key"));
+    }
     let requested = match &f.scope {
         Some(sc) => Some(scope::parse(sc).map_err(OAuthError::invalid_scope)?),
         None => None,
@@ -271,6 +374,10 @@ async fn refresh_grant(s: &AppState, t: &Tenancy, ctx: AuditCtx, app: &AppRecord
                     amr: row.amr.clone(),
                     nonce: None,
                     refresh_family: Some(row.family_id.clone()),
+                    dpop_jkt: dpop.map(str::to_owned),
+                    audience: None,
+                    act: None,
+                    not_after: None,
                 },
             )
             .await?;
@@ -290,7 +397,7 @@ async fn refresh_grant(s: &AppState, t: &Tenancy, ctx: AuditCtx, app: &AppRecord
     }
 }
 
-async fn client_credentials(s: &AppState, t: &Tenancy, ctx: AuditCtx, app: &AppRecord, f: &TokenForm) -> Result<Value, OAuthError> {
+async fn client_credentials(s: &AppState, t: &Tenancy, ctx: AuditCtx, app: &AppRecord, f: &TokenForm, dpop: Option<&str>) -> Result<Value, OAuthError> {
     if !is_confidential(app.app.app_type) {
         return Err(OAuthError::new(OAuthErrorCode::UnauthorizedClient, "client_credentials requires a confidential client"));
     }
@@ -316,6 +423,10 @@ async fn client_credentials(s: &AppState, t: &Tenancy, ctx: AuditCtx, app: &AppR
             amr: Vec::new(),
             nonce: None,
             refresh_family: None,
+            dpop_jkt: dpop.map(str::to_owned),
+            audience: None,
+            act: None,
+            not_after: None,
         },
     )
     .await?;
@@ -343,6 +454,12 @@ pub async fn introspect(State(s): State<AppState>, t: Tenancy, headers: HeaderMa
         Ok(a) => a,
         Err(e) => return OAuthReply(e).into_response(),
     };
+    // Public clients cannot keep a secret, so anyone could introspect as
+    // them: only confidential clients (resource servers, backends) may.
+    if !oauthz_store::apps::is_confidential(app.app.app_type) {
+        return OAuthReply(OAuthError::new(oauthz_oidc::error::OAuthErrorCode::UnauthorizedClient, "only confidential clients may introspect tokens"))
+            .into_response();
+    }
     let inactive = || reply(json!({"active": false}));
     let Some(token) = f.token.as_deref() else {
         return OAuthReply(OAuthError::invalid_request("token is required")).into_response();
@@ -363,9 +480,35 @@ pub async fn introspect(State(s): State<AppState>, t: Tenancy, headers: HeaderMa
     }
     match crate::signing::verify_access_token(&s, t.tenant_id, &t.issuer, token).await {
         Ok(claims) if access_token_live(&s, &t, &claims).await => {
+            // Token claims for the resource server, without profile data
+            // (that is what UserInfo, with its own consent, is for).
+            const PROFILE: &[&str] = &[
+                "email",
+                "email_verified",
+                "phone_number",
+                "phone_number_verified",
+                "name",
+                "given_name",
+                "family_name",
+                "middle_name",
+                "nickname",
+                "preferred_username",
+                "picture",
+                "profile",
+                "website",
+                "gender",
+                "birthdate",
+                "zoneinfo",
+                "locale",
+                "address",
+            ];
             let mut out = claims;
+            if let Some(m) = out.as_object_mut() {
+                m.retain(|k, _| !PROFILE.contains(&k.as_str()));
+            }
             out["active"] = json!(true);
-            out["token_type"] = json!("Bearer");
+            // RFC 9449 §6.2: bound tokens report `cnf` (kept) and the scheme.
+            out["token_type"] = json!(if crate::dpop::bound_jkt(&out).is_some() { "DPoP" } else { "Bearer" });
             reply(out)
         }
         _ => inactive(),

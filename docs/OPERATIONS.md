@@ -32,23 +32,41 @@
   in the console, then clicks *Verify*. Use on-demand TLS with
   `GET /tls/ask?domain=<host>`: it answers 200 only for hosts that oauthz serves.
 * Set `OAUTHZ_TRUST_PROXY_HEADERS=true` only when every request comes through the
-  proxy, which must overwrite `X-Forwarded-For`.
+  proxy. Set `OAUTHZ_TRUSTED_PROXY_HOPS` to the number of proxies that append to
+  `X-Forwarded-For` (default 1: a single load balancer). oauthz takes the client IP
+  from that many entries from the right, so addresses a client prepends are ignored.
 
 ## Production checklist
 
-- [ ] `OAUTHZ_MASTER_KEY`: 32 random bytes, stored in a secret manager **and backed
-      up separately from the database**. Without it, sealed data (signing keys, IdP
-      secrets, provider credentials) cannot be decrypted.
+- [ ] `OAUTHZ_MASTER_KEY` (or `OAUTHZ_MASTER_KEYS`): 32 random bytes, stored in a
+      secret manager **and backed up separately from the database**. Without it,
+      sealed data (signing keys, IdP secrets, provider credentials, TOTP seeds) cannot
+      be decrypted. Prefer `OAUTHZ_MASTER_KEY_FILE` pointing at a mounted secret:
+      every secret setting (`DATABASE_URL`, `REDIS_URL`, the master keys,
+      `OAUTHZ_EMAIL_PROVIDER`, `OAUTHZ_SMS_PROVIDER`, `OAUTHZ_METRICS_TOKEN`) can be
+      read from `<NAME>_FILE` instead of the environment.
+- [ ] Each tenant's password policy (*Console → Tenant → Settings*): minimum length
+      and the breached-password check. The check sends only the first 5 characters of
+      the password's SHA-1 to `OAUTHZ_BREACH_RANGE_URL` (default: the Pwned Passwords
+      range API) and allows the password if that service cannot be reached.
 - [ ] `OAUTHZ_REGION` chosen once; it is part of every identifier.
 - [ ] Postgres over TLS (`sslmode=verify-full`), point-in-time recovery enabled.
-- [ ] A real email provider (SMTP or HTTP), and SMS if SMS codes are enabled. Never `log`.
+- [ ] A real email provider (SMTP or HTTP), and SMS if SMS codes are enabled. Never `log`
+      (it is refused on https unless `OAUTHZ_ALLOW_LOG_PROVIDER=true`).
 - [ ] `OAUTHZ_METRICS_TOKEN` set, or `/metrics` blocked at the proxy.
 - [ ] `OAUTHZ_ALLOW_PRIVATE_OUTBOUND=false` (default): webhooks and IdPs cannot reach
-      internal addresses.
+      internal addresses, and every outbound call must use https.
+- [ ] Tenants with custom domains and passkeys: set *Shared passkey domain* before users
+      enrol passkeys, so one passkey works on every sign-in domain.
 - [ ] The bootstrap token file read, stored in your vault, and deleted from the volume.
       Create named admin users and, if you like, revoke the bootstrap token.
 - [ ] Rate limits sized for your traffic (`OAUTHZ_RATE_LIMIT_PER_MINUTE`, per client IP;
-      login attempts get half). Use Redis with more than one replica.
+      login attempts get half, device user-code lookups a quarter). Use Redis with more
+      than one replica.
+- [ ] Clients that can keep keys use `private_key_jwt` instead of client secrets, and
+      public clients that call your APIs use DPoP (*Console → App → Client
+      authentication / Require DPoP*). Resource servers that accept oauthz access
+      tokens must honour `cnf.jkt` (RFC 9449) for DPoP-bound tokens.
 - [ ] CAPTCHA provider configured and `login.captcha` enabled if you allow
       self-registration.
 - [ ] Audit retention set per tenant if required by your data policy.
@@ -78,8 +96,18 @@
   `POST /api/v1/keys/rotate {"alg":"ES256"}`. The previous key stays in the JWKS
   until its tokens expire, so relying parties keep verifying.
 * **Client secrets**: rotate per app; the old secret stops working immediately.
-* **Master key**: not rotatable in place yet. Plan a maintenance window: export,
-  re-seal, import (see the roadmap).
+* **Master key**: rotate without downtime.
+  1. Generate a key (`openssl rand -base64 32`) and deploy every replica with
+     `OAUTHZ_MASTER_KEYS=<new>,<old>` (newest first). New secrets are sealed with the
+     new key; both keys open existing ones.
+  2. Run `oauthz rekey` once (same environment, e.g. a one-off job with the image).
+     It re-seals every secret at rest (signing keys, webhook keys, IdP secrets,
+     provider credentials, TOTP seeds) under the new key in one transaction and
+     prints what it changed. It is safe to run again: a second run changes nothing.
+  3. Deploy with `OAUTHZ_MASTER_KEYS=<new>` alone, and destroy the old key once your
+     database backups taken before step 2 have expired (they still need it).
+  OTP and recovery-code hashes do not depend on the master key: they use a
+  derivation secret stored (sealed) in the database, which `rekey` re-seals too.
 
 ## Upgrades
 
@@ -109,6 +137,49 @@ process.
 Logs: `OAUTHZ_LOG_FORMAT=json`, one event per line with `request_id`. Secrets and
 tokens are never logged; one-time codes appear only with the `log` provider, which
 is for development.
+
+Traces (OpenTelemetry): set `OTEL_EXPORTER_OTLP_ENDPOINT` (for example
+`http://otel-collector:4318`) or `OTEL_EXPORTER_OTLP_TRACES_ENDPOINT` to export a
+span per request over OTLP/HTTP (protobuf). The other standard variables apply:
+`OTEL_SERVICE_NAME` (default `oauthz`), `OTEL_EXPORTER_OTLP_HEADERS`,
+`OTEL_TRACES_SAMPLER` / `OTEL_TRACES_SAMPLER_ARG`. An incoming W3C `traceparent`
+continues the caller's trace, and Actions webhooks and function calls send
+`traceparent` on to the receiver. Spans carry the method and path only, never
+query strings (which can hold codes). Spans still pending are flushed on shutdown.
+
+API reference: every tenant host serves the management API's OpenAPI 3.1
+document at `/api/v1/openapi.json`.
+
+## Caching
+
+Each instance caches host → tenant routing for `OAUTHZ_CACHE_TTL_SECS` (default
+10 s), each tenant's verification keys for 60 s and identity provider metadata for an
+hour. Changes made on the same instance take effect at once. Other instances see
+them within the TTL: a newly verified domain, a renamed tenant or a suspended
+tenant can take up to 10 s to show everywhere. Unknown signing keys trigger an
+immediate reload, so key rotation never fails verification. Password hashing runs
+at most one Argon2 computation per CPU core at a time; excess sign-ins wait.
+
+## Audit log integrity and personal data
+
+* The `audit_events` table is append-only (a trigger refuses updates and deletes
+  outside retention). Each event is also hash-chained to the previous event of its
+  tenant: `GET /api/v1/audit/verify` recomputes the chain and lists events whose
+  content or link no longer matches, so edits made with database superuser access
+  are detected.
+* `GET /api/v1/audit/export?after_seq=N` streams every event as NDJSON with its
+  `prev_hash` and `hash`. Ship it regularly (or every event, with an Actions
+  webhook on `event:*`) to WORM storage or your SIEM: an attacker who controls the
+  database can rebuild the whole chain, but not the copy you already hold. Keep the
+  last exported `hash` to anchor the next export.
+* Retention (`audit_retention_days`) deletes the oldest events; the chain then
+  starts at the oldest remaining event. Events written before chaining existed
+  have no hash and are reported as `unchained`.
+* Audit events hold personal data: IP addresses, user agents and the changed
+  fields (emails, names). They are kept to meet security and accountability
+  obligations. Set a retention period that matches your policy. Deleting a user
+  does not rewrite past events (that would break the chain); answer erasure
+  requests by expiring them through retention, or by deleting the tenant.
 
 ## Incident playbook
 

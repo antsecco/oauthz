@@ -43,7 +43,8 @@ fn session(r: SessionRow) -> Result<Session> {
 }
 
 const SESSION_COLS: &str = "id, tenant_id, user_id, auth_events, expires_at, impersonation_id";
-const SESSION_LIVE: &str = "revoked_at IS NULL AND expires_at > now()";
+const SESSION_LIVE: &str =
+    "revoked_at IS NULL AND expires_at > now() AND (idle_timeout_secs IS NULL OR last_seen_at > now() - make_interval(secs => idle_timeout_secs))";
 
 pub struct NewSession<'a> {
     pub tenant_id: TenantId,
@@ -53,13 +54,15 @@ pub struct NewSession<'a> {
     pub ip: Option<std::net::IpAddr>,
     pub user_agent: Option<&'a str>,
     pub expires_at: OffsetDateTime,
+    /// End the session after this long without use.
+    pub idle_timeout_secs: Option<i64>,
 }
 
 pub async fn create_session(conn: &mut PgConnection, n: NewSession<'_>) -> Result<SessionId> {
     let sid = SessionId::generate();
     sqlx::query(
-        "INSERT INTO sessions (id, tenant_id, user_id, token_hash, auth_events, ip, user_agent, expires_at)
-         VALUES ($1, $2, $3, $4, $5, $6, $7, $8)",
+        "INSERT INTO sessions (id, tenant_id, user_id, token_hash, auth_events, ip, user_agent, expires_at, idle_timeout_secs, last_seen_at)
+         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, now())",
     )
     .bind(sid.to_string())
     .bind(n.tenant_id.to_string())
@@ -69,6 +72,7 @@ pub async fn create_session(conn: &mut PgConnection, n: NewSession<'_>) -> Resul
     .bind(n.ip.map(ipnet::IpNet::from))
     .bind(n.user_agent)
     .bind(n.expires_at)
+    .bind(n.idle_timeout_secs.map(|v| v as i32))
     .execute(conn)
     .await?;
     Ok(sid)
@@ -182,6 +186,19 @@ pub async fn backchannel_targets(conn: &mut PgConnection, sid: SessionId) -> Res
     .bind(sid.to_string())
     .fetch_all(conn)
     .await?)
+}
+
+/// Front-channel logout URIs (OIDC Front-Channel Logout 1.0) of the clients
+/// a session signed in to.
+pub async fn frontchannel_targets(conn: &mut PgConnection, sid: SessionId) -> Result<Vec<String>> {
+    let rows: Vec<(String,)> = sqlx::query_as(
+        "SELECT DISTINCT a.frontchannel_logout_uri FROM session_clients sc JOIN apps a ON a.id = sc.app_id
+          WHERE sc.session_id = $1 AND a.frontchannel_logout_uri IS NOT NULL",
+    )
+    .bind(sid.to_string())
+    .fetch_all(conn)
+    .await?;
+    Ok(rows.into_iter().map(|r| r.0).collect())
 }
 
 /// Ends a session and revokes every refresh token bound to it.
@@ -409,13 +426,15 @@ pub struct Refresh {
     pub used_at: Option<OffsetDateTime>,
     pub revoked_at: Option<OffsetDateTime>,
     pub expires_at: OffsetDateTime,
+    /// RFC 9449: the DPoP key a public client's refresh token is bound to.
+    pub dpop_jkt: Option<String>,
 }
 
 pub async fn insert_refresh(conn: &mut PgConnection, tenant_id: TenantId, hash: &[u8; 32], r: &Refresh) -> Result<()> {
     sqlx::query(
         "INSERT INTO refresh_tokens (token_hash, tenant_id, family_id, app_id, subject_type, subject_id, session_id,
-                org_id, scopes, auth_time, amr, expires_at)
-         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12)",
+                org_id, scopes, auth_time, amr, expires_at, dpop_jkt)
+         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13)",
     )
     .bind(hash.as_slice())
     .bind(tenant_id.to_string())
@@ -429,6 +448,7 @@ pub async fn insert_refresh(conn: &mut PgConnection, tenant_id: TenantId, hash: 
     .bind(r.auth_time)
     .bind(&r.amr)
     .bind(r.expires_at)
+    .bind(&r.dpop_jkt)
     .execute(conn)
     .await?;
     Ok(())
@@ -437,7 +457,7 @@ pub async fn insert_refresh(conn: &mut PgConnection, tenant_id: TenantId, hash: 
 pub async fn lock_refresh(conn: &mut PgConnection, tenant_id: TenantId, hash: &[u8; 32]) -> Result<Option<Refresh>> {
     Ok(sqlx::query_as(
         "SELECT family_id, app_id, subject_type, subject_id, session_id, org_id, scopes, auth_time, amr, used_at,
-                revoked_at, expires_at
+                revoked_at, expires_at, dpop_jkt
            FROM refresh_tokens WHERE token_hash = $1 AND tenant_id = $2 FOR UPDATE",
     )
     .bind(hash.as_slice())
@@ -493,8 +513,22 @@ pub async fn purge_expired(pool: &PgPool) -> Result<u64> {
         "DELETE FROM otp_challenges WHERE expires_at < now() - interval '1 day'",
         "DELETE FROM federation_states WHERE expires_at < now() - interval '1 day'",
         "DELETE FROM credentials WHERE NOT confirmed AND created_at < now() - interval '1 day'",
+        "DELETE FROM used_jtis WHERE expires_at < now()",
+        "DELETE FROM par_requests WHERE expires_at < now() - interval '1 day'",
+        "DELETE FROM device_codes WHERE expires_at < now() - interval '1 day'",
+        "DELETE FROM invitations WHERE expires_at < now() - interval '30 days'",
     ] {
         n += sqlx::query(q).execute(pool).await?.rows_affected();
     }
     Ok(n)
+}
+
+/// Records a one-time JWT id; false if it was already used (replay).
+pub async fn use_jti(pool: &PgPool, jti_hash: &[u8; 32], expires_at: OffsetDateTime) -> Result<bool> {
+    let r = sqlx::query("INSERT INTO used_jtis (jti_hash, expires_at) VALUES ($1, $2) ON CONFLICT (jti_hash) DO NOTHING")
+        .bind(jti_hash.as_slice())
+        .bind(expires_at)
+        .execute(pool)
+        .await?;
+    Ok(r.rows_affected() == 1)
 }

@@ -66,13 +66,17 @@ pub async fn default_tenant(pool: &PgPool) -> Result<Tenant> {
     sqlx::query_as::<_, Row>(sqlx::AssertSqlSafe(format!("SELECT {COLS} FROM tenants WHERE is_default"))).fetch_one(pool).await?.try_into()
 }
 
-pub async fn list(pool: &PgPool) -> Result<Vec<Tenant>> {
-    sqlx::query_as::<_, Row>(sqlx::AssertSqlSafe(format!("SELECT {COLS} FROM tenants ORDER BY created_at")))
-        .fetch_all(pool)
-        .await?
-        .into_iter()
-        .map(Tenant::try_from)
-        .collect()
+pub async fn list(pool: &PgPool, page: crate::Keyset<'_>) -> Result<Vec<Tenant>> {
+    sqlx::query_as::<_, Row>(sqlx::AssertSqlSafe(format!(
+        "SELECT {COLS} FROM tenants WHERE ($1::text IS NULL OR id COLLATE \"C\" > $1) ORDER BY id COLLATE \"C\" LIMIT $2"
+    )))
+    .bind(page.after)
+    .bind(page.limit)
+    .fetch_all(pool)
+    .await?
+    .into_iter()
+    .map(Tenant::try_from)
+    .collect()
 }
 
 pub async fn settings(pool: &PgPool, tenant_id: TenantId) -> Result<oauthz_domain::TenantSettings> {

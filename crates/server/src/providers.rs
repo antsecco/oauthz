@@ -83,6 +83,9 @@ fn to_outbox(s: &AppState, o: crate::state::Outgoing) {
 pub async fn send_email(s: &AppState, tenant_id: TenantId, msg: &EmailMessage) -> Result<(), ApiError> {
     let p = email(s, tenant_id).await?.ok_or_else(|| ApiError::bad_request("no email provider is configured"))?;
     if matches!(p, EmailProvider::Log) {
+        if !s.config.log_provider_allowed() {
+            return Err(ApiError::new(axum::http::StatusCode::SERVICE_UNAVAILABLE, "delivery_failed", "the log provider is disabled on this deployment"));
+        }
         to_outbox(s, crate::state::Outgoing { to: msg.to.clone(), subject: Some(msg.subject.clone()), text: msg.text.clone() });
         return Ok(());
     }
@@ -95,6 +98,9 @@ pub async fn send_email(s: &AppState, tenant_id: TenantId, msg: &EmailMessage) -
 pub async fn send_sms(s: &AppState, tenant_id: TenantId, msg: &SmsMessage) -> Result<(), ApiError> {
     let p = sms(s, tenant_id).await?.ok_or_else(|| ApiError::bad_request("no SMS provider is configured"))?;
     if matches!(p, SmsProvider::Log) {
+        if !s.config.log_provider_allowed() {
+            return Err(ApiError::new(axum::http::StatusCode::SERVICE_UNAVAILABLE, "delivery_failed", "the log provider is disabled on this deployment"));
+        }
         to_outbox(s, crate::state::Outgoing { to: msg.to.clone(), subject: None, text: msg.text.clone() });
         return Ok(());
     }
