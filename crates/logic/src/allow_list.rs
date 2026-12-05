@@ -73,10 +73,7 @@ mod proofs {
         let x: u8 = kani::any();
         let eq = |p: &u8, q: &u8| p == q;
         let t = tighten(a.as_deref(), b.as_deref(), eq);
-        assert_eq!(
-            admits(t.as_deref(), &x, eq),
-            admits(a.as_deref(), &x, eq) && admits(b.as_deref(), &x, eq)
-        );
+        assert_eq!(admits(t.as_deref(), &x, eq), admits(a.as_deref(), &x, eq) && admits(b.as_deref(), &x, eq));
         // Restricted stays restricted: never None when either side is Some.
         assert_eq!(t.is_none(), a.is_none() && b.is_none());
     }

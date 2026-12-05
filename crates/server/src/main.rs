@@ -72,11 +72,7 @@ async fn healthcheck() -> anyhow::Result<()> {
     };
     let buf = tokio::time::timeout(std::time::Duration::from_secs(5), check).await??;
     let status = String::from_utf8_lossy(&buf[..buf.len().min(32)]).to_string();
-    if status.starts_with("HTTP/1.1 200") {
-        Ok(())
-    } else {
-        anyhow::bail!("not ready: {}", status.lines().next().unwrap_or_default())
-    }
+    if status.starts_with("HTTP/1.1 200") { Ok(()) } else { anyhow::bail!("not ready: {}", status.lines().next().unwrap_or_default()) }
 }
 
 /// Resolves on SIGINT or SIGTERM (container stop). In-flight requests then

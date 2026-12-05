@@ -31,16 +31,7 @@ type Row = (String, String, String, String, String, Option<String>, Option<Strin
 const COLS: &str = "id, tenant_id, org_id, slug, name, description, external_id, created_at";
 
 fn team(r: Row) -> Result<Team> {
-    Ok(Team {
-        id: id(&r.0)?,
-        tenant_id: id(&r.1)?,
-        org_id: id(&r.2)?,
-        slug: r.3,
-        name: r.4,
-        description: r.5,
-        external_id: r.6,
-        created_at: r.7,
-    })
+    Ok(Team { id: id(&r.0)?, tenant_id: id(&r.1)?, org_id: id(&r.2)?, slug: r.3, name: r.4, description: r.5, external_id: r.6, created_at: r.7 })
 }
 
 fn check_name(name: &str) -> Result<()> {
@@ -95,12 +86,11 @@ pub async fn get(pool: &PgPool, tenant_id: TenantId, team_id: TeamId) -> Result<
 }
 
 pub async fn by_external_id(pool: &PgPool, tenant_id: TenantId, external_id: &str) -> Result<Option<Team>> {
-    let r: Option<Row> =
-        sqlx::query_as(sqlx::AssertSqlSafe(format!("SELECT {COLS} FROM teams WHERE tenant_id = $1 AND external_id = $2")))
-            .bind(tenant_id.to_string())
-            .bind(external_id)
-            .fetch_optional(pool)
-            .await?;
+    let r: Option<Row> = sqlx::query_as(sqlx::AssertSqlSafe(format!("SELECT {COLS} FROM teams WHERE tenant_id = $1 AND external_id = $2")))
+        .bind(tenant_id.to_string())
+        .bind(external_id)
+        .fetch_optional(pool)
+        .await?;
     r.map(team).transpose()
 }
 
@@ -184,31 +174,21 @@ pub async fn add_member(tx: &mut AuditedTx, team: &Team, p: Principal, role: &st
     }
     let tenant_id = tx.ctx().tenant_id.to_string();
     let obj = ObjectRef::from_zid(team.id);
-    let others: Vec<Tuple> = ROLES
-        .iter()
-        .filter(|r| **r != role)
-        .map(|r| Tuple { object: obj.clone(), relation: (*r).into(), subject: subject(p) })
-        .collect();
+    let others: Vec<Tuple> = ROLES.iter().filter(|r| **r != role).map(|r| Tuple { object: obj.clone(), relation: (*r).into(), subject: subject(p) }).collect();
     let t = Tuple { object: obj, relation: role.into(), subject: subject(p) };
     write_tuples(tx.conn(), &tenant_id, &[t], &others).await?;
     let pid: Zid = match p {
         Principal::User(u) => u.into(),
         Principal::ServiceAccount(s) => s.into(),
     };
-    tx.record(
-        Event::new(EventType::TeamMemberAdded)
-            .resource(team.id)
-            .org(team.org_id)
-            .data(json!({"principal": pid, "role": role})),
-    );
+    tx.record(Event::new(EventType::TeamMemberAdded).resource(team.id).org(team.org_id).data(json!({"principal": pid, "role": role})));
     Ok(())
 }
 
 pub async fn remove_member(tx: &mut AuditedTx, team: &Team, p: Principal) -> Result<()> {
     let tenant_id = tx.ctx().tenant_id.to_string();
     let obj = ObjectRef::from_zid(team.id);
-    let del: Vec<Tuple> =
-        ROLES.iter().map(|r| Tuple { object: obj.clone(), relation: (*r).into(), subject: subject(p) }).collect();
+    let del: Vec<Tuple> = ROLES.iter().map(|r| Tuple { object: obj.clone(), relation: (*r).into(), subject: subject(p) }).collect();
     write_tuples(tx.conn(), &tenant_id, &[], &del).await?;
     let pid: Zid = match p {
         Principal::User(u) => u.into(),

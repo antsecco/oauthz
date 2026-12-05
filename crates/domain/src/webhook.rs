@@ -22,10 +22,7 @@ fn mac(key: &str, timestamp: i64, body: &[u8]) -> HmacSha256 {
 
 /// Computes the header value.
 pub fn sign(key: &str, timestamp: i64, body: &[u8]) -> String {
-    format!(
-        "t={timestamp},v1={}",
-        hex::encode(mac(key, timestamp, body).finalize().into_bytes())
-    )
+    format!("t={timestamp},v1={}", hex::encode(mac(key, timestamp, body).finalize().into_bytes()))
 }
 
 #[derive(Debug, PartialEq, Eq, thiserror::Error)]
@@ -39,13 +36,7 @@ pub enum VerifyError {
 }
 
 /// Verifies a header value against the raw body.
-pub fn verify(
-    header: &str,
-    key: &str,
-    body: &[u8],
-    now: i64,
-    tolerance_secs: i64,
-) -> Result<(), VerifyError> {
+pub fn verify(header: &str, key: &str, body: &[u8], now: i64, tolerance_secs: i64) -> Result<(), VerifyError> {
     let mut ts = None;
     let mut sigs = Vec::new();
     for part in header.split(',') {
@@ -62,14 +53,7 @@ pub fn verify(
     if (now - ts).abs() > tolerance_secs {
         return Err(VerifyError::Expired);
     }
-    if sigs
-        .iter()
-        .any(|s| mac(key, ts, body).verify_slice(s).is_ok())
-    {
-        Ok(())
-    } else {
-        Err(VerifyError::Mismatch)
-    }
+    if sigs.iter().any(|s| mac(key, ts, body).verify_slice(s).is_ok()) { Ok(()) } else { Err(VerifyError::Mismatch) }
 }
 
 #[cfg(test)]
@@ -81,18 +65,9 @@ mod tests {
         let h = sign("k", 1000, b"{}");
         assert!(h.starts_with("t=1000,v1="));
         assert_eq!(verify(&h, "k", b"{}", 1010, 300), Ok(()));
-        assert_eq!(
-            verify(&h, "other", b"{}", 1010, 300),
-            Err(VerifyError::Mismatch)
-        );
-        assert_eq!(
-            verify(&h, "k", b"{ }", 1010, 300),
-            Err(VerifyError::Mismatch)
-        );
+        assert_eq!(verify(&h, "other", b"{}", 1010, 300), Err(VerifyError::Mismatch));
+        assert_eq!(verify(&h, "k", b"{ }", 1010, 300), Err(VerifyError::Mismatch));
         assert_eq!(verify(&h, "k", b"{}", 2000, 300), Err(VerifyError::Expired));
-        assert_eq!(
-            verify("v1=00", "k", b"{}", 0, 300),
-            Err(VerifyError::Malformed)
-        );
+        assert_eq!(verify("v1=00", "k", b"{}", 0, 300), Err(VerifyError::Malformed));
     }
 }

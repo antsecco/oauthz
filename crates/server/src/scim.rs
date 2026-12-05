@@ -124,9 +124,7 @@ impl FromRequestParts<AppState> for ScimAuth {
     type Rejection = ScimError;
 
     async fn from_request_parts(parts: &mut Parts, s: &AppState) -> Result<Self, Self::Rejection> {
-        let tenancy = Tenancy::from_request_parts(parts, s)
-            .await
-            .map_err(|_| ScimError::new(StatusCode::NOT_FOUND, None, "unknown tenant"))?;
+        let tenancy = Tenancy::from_request_parts(parts, s).await.map_err(|_| ScimError::new(StatusCode::NOT_FOUND, None, "unknown tenant"))?;
         let unauthorized = || ScimError::new(StatusCode::UNAUTHORIZED, None, "a valid SCIM bearer token is required");
         let bearer = parts
             .headers
@@ -234,9 +232,7 @@ async fn resource_types(a: ScimAuth) -> Response {
 }
 
 async fn schemas(_a: ScimAuth) -> Response {
-    let attr = |name: &str, ty: &str, multi: bool, required: bool| {
-        json!({"name": name, "type": ty, "multiValued": multi, "required": required, "mutability": "readWrite", "returned": "default", "uniqueness": "none"})
-    };
+    let attr = |name: &str, ty: &str, multi: bool, required: bool| json!({"name": name, "type": ty, "multiValued": multi, "required": required, "mutability": "readWrite", "returned": "default", "uniqueness": "none"});
     scim_json(
         StatusCode::OK,
         json!({
@@ -391,11 +387,7 @@ fn opt_str(v: &Value) -> Option<String> {
 /// The primary (or first) `value` of a multi-valued attribute.
 fn primary_value(v: &Value) -> Option<String> {
     let arr = v.as_array()?;
-    arr.iter()
-        .find(|e| e.get("primary").and_then(Value::as_bool) == Some(true))
-        .or_else(|| arr.first())
-        .and_then(|e| e.get("value"))
-        .and_then(opt_str)
+    arr.iter().find(|e| e.get("primary").and_then(Value::as_bool) == Some(true)).or_else(|| arr.first()).and_then(|e| e.get("value")).and_then(opt_str)
 }
 
 fn as_bool(v: &Value) -> Option<bool> {
@@ -480,15 +472,7 @@ async fn list_users(State(s): State<AppState>, a: ScimAuth, Query(q): Query<List
     };
     let start_index = q.start_index.unwrap_or(1).max(1);
     let count = q.count.unwrap_or(100).clamp(0, MAX_PAGE);
-    let (list, total) = users::scim_query(
-        &s.db,
-        a.tenancy.tenant_id,
-        a.org(),
-        filter.as_ref().map(|(k, v)| (*k, v.as_str())),
-        start_index - 1,
-        count,
-    )
-    .await?;
+    let (list, total) = users::scim_query(&s.db, a.tenancy.tenant_id, a.org(), filter.as_ref().map(|(k, v)| (*k, v.as_str())), start_index - 1, count).await?;
     let mut out = Vec::with_capacity(list.len());
     for u in &list {
         out.push(render_user(&a, u, scim::user_external_id(&s.db, u.id).await?));
@@ -803,12 +787,9 @@ async fn replace_group(State(s): State<AppState>, a: ScimAuth, Path(id): Path<St
     let name = body.get("displayName").and_then(opt_str).ok_or_else(|| ScimError::bad("invalidValue", "displayName is required"))?;
     let members = member_users(&s, &a, body.get("members").unwrap_or(&Value::Null)).await?;
     let mut tx = a.begin(&s).await?;
-    let t = teams::update(
-        &mut tx,
-        t.id,
-        &teams::TeamPatch { name: Some(name), description: None, external_id: Some(body.get("externalId").and_then(opt_str)) },
-    )
-    .await?;
+    let t =
+        teams::update(&mut tx, t.id, &teams::TeamPatch { name: Some(name), description: None, external_id: Some(body.get("externalId").and_then(opt_str)) })
+            .await?;
     teams::set_members(&mut tx, &t, &members).await?;
     tx.commit().await?;
     Ok(scim_json(StatusCode::OK, render_group(&s, &a, &t).await?))

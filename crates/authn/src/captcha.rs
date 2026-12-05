@@ -36,27 +36,21 @@ fn default_score() -> f64 {
 impl CaptchaConfig {
     pub fn site_key(&self) -> &str {
         match self {
-            Self::RecaptchaV2 { site_key, .. }
-            | Self::RecaptchaV3 { site_key, .. }
-            | Self::Hcaptcha { site_key, .. }
-            | Self::Turnstile { site_key, .. } => site_key,
+            Self::RecaptchaV2 { site_key, .. } | Self::RecaptchaV3 { site_key, .. } | Self::Hcaptcha { site_key, .. } | Self::Turnstile { site_key, .. } => {
+                site_key
+            }
         }
     }
 
     fn secret(&self) -> &str {
         match self {
-            Self::RecaptchaV2 { secret, .. }
-            | Self::RecaptchaV3 { secret, .. }
-            | Self::Hcaptcha { secret, .. }
-            | Self::Turnstile { secret, .. } => secret,
+            Self::RecaptchaV2 { secret, .. } | Self::RecaptchaV3 { secret, .. } | Self::Hcaptcha { secret, .. } | Self::Turnstile { secret, .. } => secret,
         }
     }
 
     pub fn default_endpoint(&self) -> &'static str {
         match self {
-            Self::RecaptchaV2 { .. } | Self::RecaptchaV3 { .. } => {
-                "https://www.google.com/recaptcha/api/siteverify"
-            }
+            Self::RecaptchaV2 { .. } | Self::RecaptchaV3 { .. } => "https://www.google.com/recaptcha/api/siteverify",
             Self::Hcaptcha { .. } => "https://api.hcaptcha.com/siteverify",
             Self::Turnstile { .. } => "https://challenges.cloudflare.com/turnstile/v0/siteverify",
         }
@@ -82,10 +76,7 @@ pub enum CaptchaError {
     #[error("captcha score {score} below {min}")]
     LowScore { score: f64, min: f64 },
     #[error("captcha action mismatch (expected {expected}, got {got:?})")]
-    ActionMismatch {
-        expected: String,
-        got: Option<String>,
-    },
+    ActionMismatch { expected: String, got: Option<String> },
     #[error("captcha solved for another hostname ({0:?})")]
     HostnameMismatch(Option<String>),
     #[error("captcha provider unavailable: {0}")]
@@ -111,11 +102,7 @@ pub struct CaptchaVerifier {
 
 impl CaptchaVerifier {
     pub fn new(config: CaptchaConfig, http: reqwest::Client) -> Self {
-        Self {
-            config,
-            endpoint: None,
-            http,
-        }
+        Self { config, endpoint: None, http }
     }
 
     pub fn with_endpoint(mut self, endpoint: impl Into<String>) -> Self {
@@ -127,17 +114,11 @@ impl CaptchaVerifier {
         if token.trim().is_empty() {
             return Err(CaptchaError::Missing);
         }
-        let mut form = vec![
-            ("secret", self.config.secret().to_owned()),
-            ("response", token.to_owned()),
-        ];
+        let mut form = vec![("secret", self.config.secret().to_owned()), ("response", token.to_owned())];
         if let Some(ip) = expect.remote_ip {
             form.push(("remoteip", ip.to_string()));
         }
-        let endpoint = self
-            .endpoint
-            .as_deref()
-            .unwrap_or(self.config.default_endpoint());
+        let endpoint = self.endpoint.as_deref().unwrap_or(self.config.default_endpoint());
         let res: SiteVerify = self
             .http
             .post(endpoint)
@@ -155,27 +136,19 @@ impl CaptchaVerifier {
             return Err(CaptchaError::Rejected(res.error_codes));
         }
         if let (Some(want), got) = (expect.hostname, &res.hostname)
-            && got
-                .as_deref()
-                .is_some_and(|g| !g.eq_ignore_ascii_case(want))
+            && got.as_deref().is_some_and(|g| !g.eq_ignore_ascii_case(want))
         {
             return Err(CaptchaError::HostnameMismatch(got.clone()));
         }
         if let CaptchaConfig::RecaptchaV3 { min_score, .. } = &self.config {
             let score = res.score.unwrap_or(0.0);
             if score < *min_score {
-                return Err(CaptchaError::LowScore {
-                    score,
-                    min: *min_score,
-                });
+                return Err(CaptchaError::LowScore { score, min: *min_score });
             }
             if let Some(want) = expect.action
                 && res.action.as_deref() != Some(want)
             {
-                return Err(CaptchaError::ActionMismatch {
-                    expected: want.to_owned(),
-                    got: res.action,
-                });
+                return Err(CaptchaError::ActionMismatch { expected: want.to_owned(), got: res.action });
             }
         }
         Ok(())
@@ -212,67 +185,22 @@ mod tests {
     async fn providers() {
         let url = mock().await;
         let http = reqwest::Client::new();
-        let exp = Expectation {
-            hostname: Some("login.acme.com"),
-            action: Some("login"),
-            remote_ip: None,
-        };
+        let exp = Expectation { hostname: Some("login.acme.com"), action: Some("login"), remote_ip: None };
 
-        let v3 = CaptchaVerifier::new(
-            CaptchaConfig::RecaptchaV3 {
-                site_key: "k".into(),
-                secret: "s3cret".into(),
-                min_score: 0.5,
-            },
-            http.clone(),
-        )
-        .with_endpoint(&url);
+        let v3 = CaptchaVerifier::new(CaptchaConfig::RecaptchaV3 { site_key: "k".into(), secret: "s3cret".into(), min_score: 0.5 }, http.clone())
+            .with_endpoint(&url);
         assert_eq!(v3.verify("good", &exp).await, Ok(()));
-        assert!(matches!(
-            v3.verify("bot", &exp).await,
-            Err(CaptchaError::LowScore { .. })
-        ));
-        let login_other = Expectation {
-            action: Some("register"),
-            ..exp.clone()
-        };
-        assert!(matches!(
-            v3.verify("good", &login_other).await,
-            Err(CaptchaError::ActionMismatch { .. })
-        ));
+        assert!(matches!(v3.verify("bot", &exp).await, Err(CaptchaError::LowScore { .. })));
+        let login_other = Expectation { action: Some("register"), ..exp.clone() };
+        assert!(matches!(v3.verify("good", &login_other).await, Err(CaptchaError::ActionMismatch { .. })));
 
-        let ts = CaptchaVerifier::new(
-            CaptchaConfig::Turnstile {
-                site_key: "k".into(),
-                secret: "s3cret".into(),
-            },
-            http.clone(),
-        )
-        .with_endpoint(&url);
+        let ts = CaptchaVerifier::new(CaptchaConfig::Turnstile { site_key: "k".into(), secret: "s3cret".into() }, http.clone()).with_endpoint(&url);
         assert_eq!(ts.verify("good", &exp).await, Ok(()));
-        assert!(matches!(
-            ts.verify("elsewhere", &exp).await,
-            Err(CaptchaError::HostnameMismatch(_))
-        ));
-        assert_eq!(
-            ts.verify("nope", &exp).await,
-            Err(CaptchaError::Rejected(vec![
-                "invalid-input-response".into()
-            ]))
-        );
+        assert!(matches!(ts.verify("elsewhere", &exp).await, Err(CaptchaError::HostnameMismatch(_))));
+        assert_eq!(ts.verify("nope", &exp).await, Err(CaptchaError::Rejected(vec!["invalid-input-response".into()])));
         assert_eq!(ts.verify("", &exp).await, Err(CaptchaError::Missing));
 
-        let down = CaptchaVerifier::new(
-            CaptchaConfig::Hcaptcha {
-                site_key: "k".into(),
-                secret: "s3cret".into(),
-            },
-            http,
-        )
-        .with_endpoint("http://127.0.0.1:9/x");
-        assert!(matches!(
-            down.verify("good", &exp).await,
-            Err(CaptchaError::Unavailable(_))
-        ));
+        let down = CaptchaVerifier::new(CaptchaConfig::Hcaptcha { site_key: "k".into(), secret: "s3cret".into() }, http).with_endpoint("http://127.0.0.1:9/x");
+        assert!(matches!(down.verify("good", &exp).await, Err(CaptchaError::Unavailable(_))));
     }
 }

@@ -34,11 +34,9 @@ struct CreateTeam {
 async fn create(State(s): State<AppState>, auth: Auth, Json(req): Json<CreateTeam>) -> Result<(StatusCode, Json<teams::Team>), ApiError> {
     auth.require(&s, &ObjectRef::from_zid(req.org_id), "can_manage").await?;
     let mut tx = auth.begin(&s).await?;
-    let t = teams::create(
-        &mut tx,
-        NewTeam { org_id: req.org_id, slug: &req.slug, name: &req.name, description: req.description.as_deref(), external_id: None },
-    )
-    .await?;
+    let t =
+        teams::create(&mut tx, NewTeam { org_id: req.org_id, slug: &req.slug, name: &req.name, description: req.description.as_deref(), external_id: None })
+            .await?;
     tx.commit().await?;
     Ok((StatusCode::CREATED, Json(t)))
 }
@@ -65,12 +63,7 @@ async fn get_one(State(s): State<AppState>, auth: Auth, Path(id): Path<TeamId>) 
     Ok(Json(t))
 }
 
-async fn update(
-    State(s): State<AppState>,
-    auth: Auth,
-    Path(id): Path<TeamId>,
-    Json(req): Json<TeamPatch>,
-) -> Result<Json<teams::Team>, ApiError> {
+async fn update(State(s): State<AppState>, auth: Auth, Path(id): Path<TeamId>, Json(req): Json<TeamPatch>) -> Result<Json<teams::Team>, ApiError> {
     teams::get(&s.db, auth.tenancy.tenant_id, id).await?;
     auth.require(&s, &ObjectRef::from_zid(id), "can_manage").await?;
     let mut tx = auth.begin(&s).await?;
@@ -105,19 +98,10 @@ fn member() -> String {
     "member".into()
 }
 
-async fn add_member(
-    State(s): State<AppState>,
-    auth: Auth,
-    Path(id): Path<TeamId>,
-    Json(req): Json<AddMember>,
-) -> Result<StatusCode, ApiError> {
+async fn add_member(State(s): State<AppState>, auth: Auth, Path(id): Path<TeamId>, Json(req): Json<AddMember>) -> Result<StatusCode, ApiError> {
     let t = teams::get(&s.db, auth.tenancy.tenant_id, id).await?;
     // Maintainers manage members; making someone a maintainer needs org admin.
-    let (obj, rel) = if req.role == "maintainer" {
-        (ObjectRef::from_zid(t.org_id), "can_manage")
-    } else {
-        (ObjectRef::from_zid(id), "can_manage")
-    };
+    let (obj, rel) = if req.role == "maintainer" { (ObjectRef::from_zid(t.org_id), "can_manage") } else { (ObjectRef::from_zid(id), "can_manage") };
     auth.require(&s, &obj, rel).await?;
     let p = principal(req.principal_id)?;
     // Only principals of this tenant can join.
@@ -139,11 +123,7 @@ async fn add_member(
     Ok(StatusCode::NO_CONTENT)
 }
 
-async fn remove_member(
-    State(s): State<AppState>,
-    auth: Auth,
-    Path((id, pid)): Path<(TeamId, Zid)>,
-) -> Result<StatusCode, ApiError> {
+async fn remove_member(State(s): State<AppState>, auth: Auth, Path((id, pid)): Path<(TeamId, Zid)>) -> Result<StatusCode, ApiError> {
     let t = teams::get(&s.db, auth.tenancy.tenant_id, id).await?;
     auth.require(&s, &ObjectRef::from_zid(id), "can_manage").await?;
     let mut tx = auth.begin(&s).await?;

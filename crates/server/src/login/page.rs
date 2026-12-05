@@ -139,7 +139,12 @@ pub async fn page(State(s): State<AppState>, t: Tenancy, Meta(meta): Meta, heade
         }
         StageName::Consent => {
             let client = match &ctx.target {
-                super::Target::Authorize(r) => oauthz_store::apps::get(&s.db, t.tenant_id, r.client_id.parse().unwrap_or_else(|_| oauthz_zid::AppId::generate())).await.map(|a| a.app.name).unwrap_or_default(),
+                super::Target::Authorize(r) => {
+                    oauthz_store::apps::get(&s.db, t.tenant_id, r.client_id.parse().unwrap_or_else(|_| oauthz_zid::AppId::generate()))
+                        .await
+                        .map(|a| a.app.name)
+                        .unwrap_or_default()
+                }
                 _ => String::new(),
             };
             let scopes = match &ctx.target {

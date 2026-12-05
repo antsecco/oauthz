@@ -38,13 +38,7 @@ impl Totp {
     pub fn generate() -> Self {
         let mut secret = vec![0u8; 20];
         rand::rng().fill_bytes(&mut secret);
-        Self {
-            secret,
-            algorithm: Algorithm::Sha1,
-            digits: 6,
-            period: 30,
-            skew: 1,
-        }
+        Self { secret, algorithm: Algorithm::Sha1, digits: 6, period: 30, skew: 1 }
     }
 
     pub fn secret_base32(&self) -> String {
@@ -55,10 +49,7 @@ impl Totp {
     pub fn provisioning_uri(&self, issuer: &str, account: &str) -> String {
         let label = format!("{issuer}:{account}");
         let mut u = url::Url::parse("otpauth://totp/").expect("static url");
-        u.set_path(&format!(
-            "/{}",
-            url::form_urlencoded::byte_serialize(label.as_bytes()).collect::<String>()
-        ));
+        u.set_path(&format!("/{}", url::form_urlencoded::byte_serialize(label.as_bytes()).collect::<String>()));
         u.query_pairs_mut()
             .append_pair("secret", &self.secret_base32())
             .append_pair("issuer", issuer)
@@ -81,12 +72,7 @@ impl Totp {
             Algorithm::Sha512 => hmac_digest::<sha2::Sha512>(&self.secret, &msg),
         };
         let offset = (digest[digest.len() - 1] & 0x0f) as usize;
-        let bin = u32::from_be_bytes([
-            digest[offset] & 0x7f,
-            digest[offset + 1],
-            digest[offset + 2],
-            digest[offset + 3],
-        ]);
+        let bin = u32::from_be_bytes([digest[offset] & 0x7f, digest[offset + 1], digest[offset + 2], digest[offset + 3]]);
         let modulo = 10u32.pow(self.digits);
         format!("{:0width$}", bin % modulo, width = self.digits as usize)
     }
@@ -119,12 +105,8 @@ where
         + hmac::digest::core_api::BufferKindUser<BufferKind = hmac::digest::block_buffer::Eager>
         + Default
         + Clone,
-    <D::Core as hmac::digest::core_api::BlockSizeUser>::BlockSize:
-        hmac::digest::typenum::IsLess<hmac::digest::typenum::U256>,
-    hmac::digest::typenum::Le<
-        <D::Core as hmac::digest::core_api::BlockSizeUser>::BlockSize,
-        hmac::digest::typenum::U256,
-    >: hmac::digest::typenum::NonZero,
+    <D::Core as hmac::digest::core_api::BlockSizeUser>::BlockSize: hmac::digest::typenum::IsLess<hmac::digest::typenum::U256>,
+    hmac::digest::typenum::Le<<D::Core as hmac::digest::core_api::BlockSizeUser>::BlockSize, hmac::digest::typenum::U256>: hmac::digest::typenum::NonZero,
 {
     let mut m = Hmac::<D>::new_from_slice(key).expect("any key length");
     m.update(msg);
@@ -136,13 +118,7 @@ mod tests {
     use super::*;
 
     fn rfc(alg: Algorithm, secret: &[u8]) -> Totp {
-        Totp {
-            secret: secret.to_vec(),
-            algorithm: alg,
-            digits: 8,
-            period: 30,
-            skew: 1,
-        }
+        Totp { secret: secret.to_vec(), algorithm: alg, digits: 8, period: 30, skew: 1 }
     }
 
     /// RFC 6238 Appendix B test vectors.
@@ -161,16 +137,8 @@ mod tests {
         ];
         for (t, c1, c256, c512) in cases {
             assert_eq!(rfc(Algorithm::Sha1, s1).code_at(t), c1, "sha1 t={t}");
-            assert_eq!(
-                rfc(Algorithm::Sha256, s256).code_at(t),
-                c256,
-                "sha256 t={t}"
-            );
-            assert_eq!(
-                rfc(Algorithm::Sha512, s512).code_at(t),
-                c512,
-                "sha512 t={t}"
-            );
+            assert_eq!(rfc(Algorithm::Sha256, s256).code_at(t), c256, "sha256 t={t}");
+            assert_eq!(rfc(Algorithm::Sha512, s512).code_at(t), c512, "sha512 t={t}");
         }
     }
 
@@ -181,24 +149,15 @@ mod tests {
         let code = t.code_at(now);
         let step = t.verify(&code, now, None).expect("valid");
         assert_eq!(t.verify(&code, now, Some(step)), None, "replay rejected");
-        assert!(
-            t.verify(&t.code_at(now - 30), now, None).is_some(),
-            "previous step within skew"
-        );
-        assert!(
-            t.verify(&t.code_at(now - 90), now, None).is_none(),
-            "outside skew"
-        );
+        assert!(t.verify(&t.code_at(now - 30), now, None).is_some(), "previous step within skew");
+        assert!(t.verify(&t.code_at(now - 90), now, None).is_none(), "outside skew");
         assert!(t.verify("abcdef", now, None).is_none());
         assert!(t.verify("12345", now, None).is_none());
     }
 
     #[test]
     fn uri() {
-        let t = Totp {
-            secret: b"12345678901234567890".to_vec(),
-            ..Totp::generate()
-        };
+        let t = Totp { secret: b"12345678901234567890".to_vec(), ..Totp::generate() };
         let u = t.provisioning_uri("Acme", "alice@acme.com");
         assert!(u.starts_with("otpauth://totp/Acme%3Aalice%40acme.com?secret=GEZDGNBVGY3TQOJQGEZDGNBVGY3TQOJQ&issuer=Acme"), "{u}");
     }

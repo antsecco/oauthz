@@ -40,12 +40,7 @@ impl TargetType {
 }
 
 /// Functions that can be extended with `call` targets.
-pub const FUNCTIONS: &[&str] = &[
-    "pre_userinfo",
-    "pre_access_token",
-    "pre_id_token",
-    "pre_saml_response",
-];
+pub const FUNCTIONS: &[&str] = &["pre_userinfo", "pre_access_token", "pre_id_token", "pre_saml_response"];
 
 /// Validates an execution condition:
 /// `event:*`, `event:<group>.*`, `event:<type>`, `function:<name>`,
@@ -55,11 +50,7 @@ pub fn validate_condition(c: &str) -> Result<()> {
     let Some((kind, what)) = c.split_once(':') else {
         return bad();
     };
-    let op_like = |s: &str| {
-        !s.is_empty()
-            && s.bytes()
-                .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'_' || b == b'.')
-    };
+    let op_like = |s: &str| !s.is_empty() && s.bytes().all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'_' || b == b'.');
     match kind {
         "event" => {
             if what == "*" || crate::audit::EventType::parse(what).is_some() {
@@ -73,11 +64,7 @@ pub fn validate_condition(c: &str) -> Result<()> {
         "function" if FUNCTIONS.contains(&what) => Ok(()),
         "request" | "response" => {
             let core = what.strip_suffix(".*").unwrap_or(what);
-            if what == "*" || op_like(core) {
-                Ok(())
-            } else {
-                bad()
-            }
+            if what == "*" || op_like(core) { Ok(()) } else { bad() }
         }
         _ => bad(),
     }
@@ -124,8 +111,7 @@ impl TryFrom<TargetRow> for Target {
     }
 }
 
-const TCOLS: &str =
-    "id, tenant_id, name, target_type, endpoint, timeout_ms, interrupt_on_error, created_at";
+const TCOLS: &str = "id, tenant_id, name, target_type, endpoint, timeout_ms, interrupt_on_error, created_at";
 
 pub fn signing_key_context(target: TargetId) -> String {
     format!("action_target:{target}")
@@ -145,18 +131,12 @@ pub struct NewTarget {
 fn validate_endpoint(e: &str) -> Result<()> {
     match e.split_once("://") {
         Some(("https" | "http", rest)) if !rest.is_empty() => Ok(()),
-        _ => Err(StoreError::Invalid(
-            "endpoint must be an http(s) URL".into(),
-        )),
+        _ => Err(StoreError::Invalid("endpoint must be an http(s) URL".into())),
     }
 }
 
 /// Creates a target and returns it with its signing key (shown once).
-pub async fn create_target(
-    tx: &mut AuditedTx,
-    sealer: &Sealer,
-    new: &NewTarget,
-) -> Result<(Target, String)> {
+pub async fn create_target(tx: &mut AuditedTx, sealer: &Sealer, new: &NewTarget) -> Result<(Target, String)> {
     validate_endpoint(&new.endpoint)?;
     let tid = TargetId::generate();
     let key = oauthz_domain::token::generate_secret(oauthz_domain::token::SecretKind::Cs).plaintext;
@@ -176,35 +156,27 @@ pub async fn create_target(
     .fetch_one(tx.conn())
     .await?;
     let t = Target::try_from(row)?;
-    tx.record(
-        Event::new(EventType::TargetCreated)
-            .resource(t.id)
-            .data(json!({"name": t.name, "type": t.target_type, "endpoint": t.endpoint})),
-    );
+    tx.record(Event::new(EventType::TargetCreated).resource(t.id).data(json!({"name": t.name, "type": t.target_type, "endpoint": t.endpoint})));
     Ok((t, key))
 }
 
 pub async fn list_targets(pool: &PgPool, tenant_id: TenantId) -> Result<Vec<Target>> {
-    sqlx::query_as::<_, TargetRow>(sqlx::AssertSqlSafe(format!(
-        "SELECT {TCOLS} FROM action_targets WHERE tenant_id = $1 ORDER BY name"
-    )))
-    .bind(tenant_id.to_string())
-    .fetch_all(pool)
-    .await?
-    .into_iter()
-    .map(Target::try_from)
-    .collect()
+    sqlx::query_as::<_, TargetRow>(sqlx::AssertSqlSafe(format!("SELECT {TCOLS} FROM action_targets WHERE tenant_id = $1 ORDER BY name")))
+        .bind(tenant_id.to_string())
+        .fetch_all(pool)
+        .await?
+        .into_iter()
+        .map(Target::try_from)
+        .collect()
 }
 
 pub async fn get_target(pool: &PgPool, tenant_id: TenantId, target_id: TargetId) -> Result<Target> {
-    sqlx::query_as::<_, TargetRow>(sqlx::AssertSqlSafe(format!(
-        "SELECT {TCOLS} FROM action_targets WHERE id = $1 AND tenant_id = $2"
-    )))
-    .bind(target_id.to_string())
-    .bind(tenant_id.to_string())
-    .fetch_one(pool)
-    .await?
-    .try_into()
+    sqlx::query_as::<_, TargetRow>(sqlx::AssertSqlSafe(format!("SELECT {TCOLS} FROM action_targets WHERE id = $1 AND tenant_id = $2")))
+        .bind(target_id.to_string())
+        .bind(tenant_id.to_string())
+        .fetch_one(pool)
+        .await?
+        .try_into()
 }
 
 pub async fn delete_target(tx: &mut AuditedTx, target_id: TargetId) -> Result<()> {
@@ -224,12 +196,7 @@ pub async fn delete_target(tx: &mut AuditedTx, target_id: TargetId) -> Result<()
         .bind(&tenant)
         .execute(tx.conn())
         .await?;
-    sqlx::query(
-        "DELETE FROM action_executions WHERE tenant_id = $1 AND cardinality(target_ids) = 0",
-    )
-    .bind(&tenant)
-    .execute(tx.conn())
-    .await?;
+    sqlx::query("DELETE FROM action_executions WHERE tenant_id = $1 AND cardinality(target_ids) = 0").bind(&tenant).execute(tx.conn()).await?;
     tx.record(Event::new(EventType::TargetDeleted).resource(target_id));
     Ok(())
 }
@@ -241,28 +208,18 @@ pub struct Execution {
 }
 
 /// Sets the targets for a condition (empty list removes the execution).
-pub async fn set_execution(
-    tx: &mut AuditedTx,
-    condition: &str,
-    target_ids: &[TargetId],
-) -> Result<()> {
+pub async fn set_execution(tx: &mut AuditedTx, condition: &str, target_ids: &[TargetId]) -> Result<()> {
     validate_condition(condition)?;
     let tenant = tx.ctx().tenant_id.to_string();
     let ids: Vec<String> = target_ids.iter().map(|t| t.to_string()).collect();
     if ids.is_empty() {
-        sqlx::query("DELETE FROM action_executions WHERE tenant_id = $1 AND condition = $2")
-            .bind(&tenant)
-            .bind(condition)
-            .execute(tx.conn())
-            .await?;
+        sqlx::query("DELETE FROM action_executions WHERE tenant_id = $1 AND condition = $2").bind(&tenant).bind(condition).execute(tx.conn()).await?;
     } else {
-        let rows: Vec<(String, String)> = sqlx::query_as(
-            "SELECT id, target_type FROM action_targets WHERE tenant_id = $1 AND id = ANY($2)",
-        )
-        .bind(&tenant)
-        .bind(&ids)
-        .fetch_all(tx.conn())
-        .await?;
+        let rows: Vec<(String, String)> = sqlx::query_as("SELECT id, target_type FROM action_targets WHERE tenant_id = $1 AND id = ANY($2)")
+            .bind(&tenant)
+            .bind(&ids)
+            .fetch_all(tx.conn())
+            .await?;
         if rows.len() != {
             let mut u = ids.clone();
             u.sort();
@@ -272,9 +229,7 @@ pub async fn set_execution(
             return Err(StoreError::Invalid("unknown target id".into()));
         }
         if condition.starts_with("function:") && rows.iter().any(|(_, t)| t != "call") {
-            return Err(StoreError::Invalid(
-                "function executions require targets of type 'call'".into(),
-            ));
+            return Err(StoreError::Invalid("function executions require targets of type 'call'".into()));
         }
         sqlx::query(
             "INSERT INTO action_executions (tenant_id, condition, target_ids) VALUES ($1, $2, $3)
@@ -286,10 +241,7 @@ pub async fn set_execution(
         .execute(tx.conn())
         .await?;
     }
-    tx.record(
-        Event::new(EventType::ExecutionSet)
-            .data(json!({"condition": condition, "target_ids": ids})),
-    );
+    tx.record(Event::new(EventType::ExecutionSet).data(json!({"condition": condition, "target_ids": ids})));
     Ok(())
 }
 
@@ -315,20 +267,13 @@ async fn open_key(sealer: &Sealer, target: TargetId, sealed: &[u8]) -> Result<St
 /// Targets (in order) of the first matching execution for a synchronous
 /// condition. Specific conditions win over wildcards: `request:orgs.create`
 /// beats `request:orgs.*` beats `request:*`.
-pub async fn resolve_sync(
-    pool: &PgPool,
-    sealer: &Sealer,
-    tenant_id: TenantId,
-    candidates: &[String],
-) -> Result<Vec<ResolvedTarget>> {
+pub async fn resolve_sync(pool: &PgPool, sealer: &Sealer, tenant_id: TenantId, candidates: &[String]) -> Result<Vec<ResolvedTarget>> {
     for c in candidates {
-        let row: Option<(Vec<String>,)> = sqlx::query_as(
-            "SELECT target_ids FROM action_executions WHERE tenant_id = $1 AND condition = $2",
-        )
-        .bind(tenant_id.to_string())
-        .bind(c)
-        .fetch_optional(pool)
-        .await?;
+        let row: Option<(Vec<String>,)> = sqlx::query_as("SELECT target_ids FROM action_executions WHERE tenant_id = $1 AND condition = $2")
+            .bind(tenant_id.to_string())
+            .bind(c)
+            .fetch_optional(pool)
+            .await?;
         let Some((ids,)) = row else { continue };
         let mut out = Vec::with_capacity(ids.len());
         for tid in ids {
@@ -345,10 +290,7 @@ pub async fn resolve_sync(
             if let Some((row, sealed)) = r {
                 let target = Target::try_from(row)?;
                 let signing_key = open_key(sealer, target.id, &sealed).await?;
-                out.push(ResolvedTarget {
-                    target,
-                    signing_key,
-                });
+                out.push(ResolvedTarget { target, signing_key });
             }
         }
         return Ok(out);
@@ -371,26 +313,8 @@ pub struct Delivery {
 /// Claims up to `limit` due deliveries. Claimed rows are leased for
 /// `lease_secs` (their `next_attempt_at` moves forward), so a crashed worker's
 /// deliveries are retried by another node. Safe to call concurrently.
-pub async fn claim_due(
-    pool: &PgPool,
-    sealer: &Sealer,
-    limit: i64,
-    lease_secs: i64,
-) -> Result<Vec<Delivery>> {
-    type Claimed = (
-        i64,
-        i32,
-        Value,
-        String,
-        String,
-        String,
-        String,
-        String,
-        i32,
-        bool,
-        OffsetDateTime,
-        Vec<u8>,
-    );
+pub async fn claim_due(pool: &PgPool, sealer: &Sealer, limit: i64, lease_secs: i64) -> Result<Vec<Delivery>> {
+    type Claimed = (i64, i32, Value, String, String, String, String, String, i32, bool, OffsetDateTime, Vec<u8>);
     let rows: Vec<Claimed> = sqlx::query_as(
         "WITH due AS (
             SELECT id FROM action_deliveries
@@ -413,41 +337,10 @@ pub async fn claim_due(
     .fetch_all(pool)
     .await?;
     let mut out = Vec::with_capacity(rows.len());
-    for (
-        did,
-        attempts,
-        payload,
-        id,
-        tenant_id,
-        name,
-        target_type,
-        endpoint,
-        timeout_ms,
-        interrupt_on_error,
-        created_at,
-        sealed,
-    ) in rows
-    {
-        let target = Target::try_from(TargetRow {
-            id,
-            tenant_id,
-            name,
-            target_type,
-            endpoint,
-            timeout_ms,
-            interrupt_on_error,
-            created_at,
-        })?;
+    for (did, attempts, payload, id, tenant_id, name, target_type, endpoint, timeout_ms, interrupt_on_error, created_at, sealed) in rows {
+        let target = Target::try_from(TargetRow { id, tenant_id, name, target_type, endpoint, timeout_ms, interrupt_on_error, created_at })?;
         let signing_key = open_key(sealer, target.id, &sealed).await?;
-        out.push(Delivery {
-            id: did,
-            attempts,
-            payload,
-            target: ResolvedTarget {
-                target,
-                signing_key,
-            },
-        });
+        out.push(Delivery { id: did, attempts, payload, target: ResolvedTarget { target, signing_key } });
     }
     Ok(out)
 }
@@ -460,22 +353,15 @@ pub fn backoff_secs(attempts: i32) -> i64 {
 }
 
 pub async fn complete_delivery(pool: &PgPool, id: i64, status: Option<u16>) -> Result<()> {
-    sqlx::query(
-        "UPDATE action_deliveries SET status = 'succeeded', completed_at = now(), last_status = $2, last_error = NULL WHERE id = $1",
-    )
-    .bind(id)
-    .bind(status.map(i32::from))
-    .execute(pool)
-    .await?;
+    sqlx::query("UPDATE action_deliveries SET status = 'succeeded', completed_at = now(), last_status = $2, last_error = NULL WHERE id = $1")
+        .bind(id)
+        .bind(status.map(i32::from))
+        .execute(pool)
+        .await?;
     Ok(())
 }
 
-pub async fn fail_delivery(
-    pool: &PgPool,
-    d: &Delivery,
-    status: Option<u16>,
-    error: &str,
-) -> Result<()> {
+pub async fn fail_delivery(pool: &PgPool, d: &Delivery, status: Option<u16>, error: &str) -> Result<()> {
     let give_up = d.attempts >= MAX_ATTEMPTS;
     sqlx::query(
         "UPDATE action_deliveries
@@ -507,12 +393,7 @@ pub struct DeliveryRecord {
     pub created_at: OffsetDateTime,
 }
 
-pub async fn list_deliveries(
-    pool: &PgPool,
-    tenant_id: TenantId,
-    target_id: TargetId,
-    limit: i64,
-) -> Result<Vec<DeliveryRecord>> {
+pub async fn list_deliveries(pool: &PgPool, tenant_id: TenantId, target_id: TargetId, limit: i64) -> Result<Vec<DeliveryRecord>> {
     Ok(sqlx::query_as(
         "SELECT id, event_id, status, attempts, last_status, last_error, created_at
            FROM action_deliveries WHERE tenant_id = $1 AND target_id = $2 ORDER BY id DESC LIMIT $3",
@@ -530,26 +411,10 @@ mod tests {
 
     #[test]
     fn conditions() {
-        for ok in [
-            "event:*",
-            "event:org.*",
-            "event:org.created",
-            "function:pre_access_token",
-            "request:*",
-            "request:orgs.create",
-            "response:orgs.*",
-        ] {
+        for ok in ["event:*", "event:org.*", "event:org.created", "function:pre_access_token", "request:*", "request:orgs.create", "response:orgs.*"] {
             assert!(validate_condition(ok).is_ok(), "{ok}");
         }
-        for bad in [
-            "event:nope",
-            "event:nope.*",
-            "function:x",
-            "org.created",
-            "request:",
-            "request:Orgs",
-            "x:y",
-        ] {
+        for bad in ["event:nope", "event:nope.*", "function:x", "org.created", "request:", "request:Orgs", "x:y"] {
             assert!(validate_condition(bad).is_err(), "{bad}");
         }
     }

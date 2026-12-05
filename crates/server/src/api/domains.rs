@@ -16,10 +16,7 @@ use crate::error::ApiError;
 use crate::state::AppState;
 
 pub fn router() -> Router<AppState> {
-    Router::new()
-        .route("/domains", get(list).post(create))
-        .route("/domains/{id}", get(get_one).delete(delete))
-        .route("/domains/{id}/verify", post(verify))
+    Router::new().route("/domains", get(list).post(create)).route("/domains/{id}", get(get_one).delete(delete)).route("/domains/{id}/verify", post(verify))
 }
 
 fn render(d: &CustomDomain) -> Value {
@@ -47,11 +44,7 @@ struct CreateDomain {
     org_id: Option<OrgId>,
 }
 
-async fn create(
-    State(s): State<AppState>,
-    auth: Auth,
-    Json(req): Json<CreateDomain>,
-) -> Result<(StatusCode, Json<Value>), ApiError> {
+async fn create(State(s): State<AppState>, auth: Auth, Json(req): Json<CreateDomain>) -> Result<(StatusCode, Json<Value>), ApiError> {
     require_manage(&s, &auth, req.org_id).await?;
     let mut tx = auth.begin(&s).await?;
     let d = domains::add(&mut tx, req.org_id, &req.hostname, &s.config.base_domain()).await?;
@@ -64,16 +57,10 @@ struct ListQuery {
     org_id: Option<OrgId>,
 }
 
-async fn list(
-    State(s): State<AppState>,
-    auth: Auth,
-    Query(q): Query<ListQuery>,
-) -> Result<Json<Value>, ApiError> {
+async fn list(State(s): State<AppState>, auth: Auth, Query(q): Query<ListQuery>) -> Result<Json<Value>, ApiError> {
     require_manage(&s, &auth, q.org_id).await?;
     let ds = domains::list(&s.db, auth.tenancy.tenant_id, q.org_id).await?;
-    Ok(Json(
-        json!({"domains": ds.iter().map(render).collect::<Vec<_>>()}),
-    ))
+    Ok(Json(json!({"domains": ds.iter().map(render).collect::<Vec<_>>()})))
 }
 
 async fn load(s: &AppState, auth: &Auth, id: DomainId) -> Result<CustomDomain, ApiError> {
@@ -82,32 +69,16 @@ async fn load(s: &AppState, auth: &Auth, id: DomainId) -> Result<CustomDomain, A
     Ok(d)
 }
 
-async fn get_one(
-    State(s): State<AppState>,
-    auth: Auth,
-    Path(id): Path<DomainId>,
-) -> Result<Json<Value>, ApiError> {
+async fn get_one(State(s): State<AppState>, auth: Auth, Path(id): Path<DomainId>) -> Result<Json<Value>, ApiError> {
     Ok(Json(render(&load(&s, &auth, id).await?)))
 }
 
-async fn verify(
-    State(s): State<AppState>,
-    auth: Auth,
-    Path(id): Path<DomainId>,
-) -> Result<Json<Value>, ApiError> {
+async fn verify(State(s): State<AppState>, auth: Auth, Path(id): Path<DomainId>) -> Result<Json<Value>, ApiError> {
     let d = load(&s, &auth, id).await?;
     let (ok, detail) = match s.dns.lookup_txt(&d.challenge_record_name()).await {
-        Ok(values) if values.iter().any(|v| v.trim() == d.verification_token) => {
-            (true, "TXT record matched".to_owned())
-        }
-        Ok(values) if values.is_empty() => (
-            false,
-            format!("no TXT record found at {}", d.challenge_record_name()),
-        ),
-        Ok(_) => (
-            false,
-            "TXT record present but value does not match".to_owned(),
-        ),
+        Ok(values) if values.iter().any(|v| v.trim() == d.verification_token) => (true, "TXT record matched".to_owned()),
+        Ok(values) if values.is_empty() => (false, format!("no TXT record found at {}", d.challenge_record_name())),
+        Ok(_) => (false, "TXT record present but value does not match".to_owned()),
         Err(e) => (false, format!("DNS lookup failed: {e}")),
     };
     let mut tx = auth.begin(&s).await?;
@@ -118,11 +89,7 @@ async fn verify(
     Ok(Json(v))
 }
 
-async fn delete(
-    State(s): State<AppState>,
-    auth: Auth,
-    Path(id): Path<DomainId>,
-) -> Result<StatusCode, ApiError> {
+async fn delete(State(s): State<AppState>, auth: Auth, Path(id): Path<DomainId>) -> Result<StatusCode, ApiError> {
     let d = load(&s, &auth, id).await?;
     let mut tx = auth.begin(&s).await?;
     domains::delete(&mut tx, &d).await?;

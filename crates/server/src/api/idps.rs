@@ -18,9 +18,7 @@ use crate::login::federation::{self, Idp, IdpConfig};
 use crate::state::AppState;
 
 pub fn router() -> Router<AppState> {
-    Router::new()
-        .route("/idps", get(list).post(create))
-        .route("/idps/{id}", get(get_one).patch(update).delete(remove))
+    Router::new().route("/idps", get(list).post(create)).route("/idps/{id}", get(get_one).patch(update).delete(remove))
 }
 
 async fn require(s: &AppState, auth: &Auth, org: Option<OrgId>) -> Result<(), ApiError> {
@@ -99,10 +97,7 @@ async fn create(State(s): State<AppState>, auth: Auth, Json(req): Json<CreateIdp
     .execute(tx.conn())
     .await?;
     tx.record(
-        Event::new(EventType::IdpCreated)
-            .resource(id)
-            .org_opt(req.org_id)
-            .data(json!({"kind": req.kind, "name": req.name, "client_id": req.config.client_id})),
+        Event::new(EventType::IdpCreated).resource(id).org_opt(req.org_id).data(json!({"kind": req.kind, "name": req.name, "client_id": req.config.client_id})),
     );
     tx.commit().await?;
     let idp = federation::get_idp(&s, auth.tenancy.tenant_id, id).await?;
@@ -128,10 +123,11 @@ async fn list(State(s): State<AppState>, auth: Auth, Query(q): Query<ListQuery>)
     let mut out = Vec::new();
     for r in rows {
         let i = federation::idp_from_row(r)?;
-        let ok = tenant_admin || match i.org_id {
-            Some(o) => auth.can(&s, &ObjectRef::from_zid(o), "can_manage").await?,
-            None => false,
-        };
+        let ok = tenant_admin
+            || match i.org_id {
+                Some(o) => auth.can(&s, &ObjectRef::from_zid(o), "can_manage").await?,
+                None => false,
+            };
         if ok {
             out.push(render(&s, &i));
         }
@@ -156,12 +152,7 @@ struct UpdateIdp {
     enabled: Option<bool>,
 }
 
-async fn update(
-    State(s): State<AppState>,
-    auth: Auth,
-    Path(id): Path<IdpId>,
-    Json(req): Json<UpdateIdp>,
-) -> Result<Json<Value>, ApiError> {
+async fn update(State(s): State<AppState>, auth: Auth, Path(id): Path<IdpId>, Json(req): Json<UpdateIdp>) -> Result<Json<Value>, ApiError> {
     let mut i = federation::get_idp(&s, auth.tenancy.tenant_id, id).await?;
     require(&s, &auth, i.org_id).await?;
     if let Some(n) = req.name {

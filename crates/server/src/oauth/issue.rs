@@ -17,8 +17,26 @@ use crate::tenancy::Tenancy;
 
 /// Claims Actions may never add, change or remove.
 pub const PROTECTED_CLAIMS: &[&str] = &[
-    "iss", "sub", "aud", "exp", "iat", "nbf", "jti", "client_id", "scope", "tenant_id", "org_id", "sid",
-    "auth_time", "amr", "acr", "azp", "nonce", "at_hash", "c_hash", "cnf",
+    "iss",
+    "sub",
+    "aud",
+    "exp",
+    "iat",
+    "nbf",
+    "jti",
+    "client_id",
+    "scope",
+    "tenant_id",
+    "org_id",
+    "sid",
+    "auth_time",
+    "amr",
+    "acr",
+    "azp",
+    "nonce",
+    "at_hash",
+    "c_hash",
+    "cnf",
 ];
 
 /// RFC 8176 authentication method references.
@@ -219,13 +237,9 @@ pub async fn issue(s: &AppState, t: &Tenancy, tx: &mut AuditedTx, g: Grant<'_>) 
         body["refresh_token"] = json!(rt.plaintext);
     }
 
-    tx.record(
-        oauthz_store::Event::new(oauthz_store::EventType::TokenIssued)
-            .org_opt(g.org_id.as_deref().and_then(|o| o.parse().ok()))
-            .data(json!({
-                "client_id": client_id, "grant_type": g.grant_type, "subject": sub, "scopes": g.scopes,
-                "jti": jti, "refresh_family": g.refresh_family, "session_id": g.session_id,
-            })),
-    );
+    tx.record(oauthz_store::Event::new(oauthz_store::EventType::TokenIssued).org_opt(g.org_id.as_deref().and_then(|o| o.parse().ok())).data(json!({
+        "client_id": client_id, "grant_type": g.grant_type, "subject": sub, "scopes": g.scopes,
+        "jti": jti, "refresh_family": g.refresh_family, "session_id": g.session_id,
+    })));
     Ok(Issued { body, access_jti: jti })
 }

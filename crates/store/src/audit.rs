@@ -146,18 +146,10 @@ pub struct Actor {
 
 impl Actor {
     pub fn system() -> Self {
-        Self {
-            kind: ActorKind::System,
-            id: None,
-            cred_id: None,
-        }
+        Self { kind: ActorKind::System, id: None, cred_id: None }
     }
     pub fn anonymous() -> Self {
-        Self {
-            kind: ActorKind::Anonymous,
-            id: None,
-            cred_id: None,
-        }
+        Self { kind: ActorKind::Anonymous, id: None, cred_id: None }
     }
 }
 
@@ -191,13 +183,7 @@ pub struct Event {
 
 impl Event {
     pub fn new(event_type: EventType) -> Self {
-        Self {
-            event_type,
-            tenant_id: None,
-            org_id: None,
-            resource: None,
-            data: json!({}),
-        }
+        Self { event_type, tenant_id: None, org_id: None, resource: None, data: json!({}) }
     }
     pub fn resource(mut self, z: impl Into<Zid>) -> Self {
         self.resource = Some(z.into());
@@ -231,11 +217,7 @@ pub struct AuditedTx {
 
 impl AuditedTx {
     pub async fn begin(pool: &PgPool, ctx: AuditCtx) -> Result<Self> {
-        Ok(Self {
-            tx: pool.begin().await?,
-            ctx,
-            pending: Vec::new(),
-        })
+        Ok(Self { tx: pool.begin().await?, ctx, pending: Vec::new() })
     }
 
     pub fn conn(&mut self) -> &mut PgConnection {
@@ -274,10 +256,7 @@ impl AuditedTx {
             enqueued += n;
         }
         if enqueued > 0 {
-            sqlx::query("SELECT pg_notify($1, '')")
-                .bind(DELIVERY_CHANNEL)
-                .execute(&mut *self.tx)
-                .await?;
+            sqlx::query("SELECT pg_notify($1, '')").bind(DELIVERY_CHANNEL).execute(&mut *self.tx).await?;
         }
         self.tx.commit().await?;
         Ok(ids)
@@ -285,11 +264,7 @@ impl AuditedTx {
 }
 
 /// Records standalone events (no accompanying data change).
-pub async fn record(
-    pool: &PgPool,
-    ctx: AuditCtx,
-    events: impl IntoIterator<Item = Event>,
-) -> Result<Vec<EventId>> {
+pub async fn record(pool: &PgPool, ctx: AuditCtx, events: impl IntoIterator<Item = Event>) -> Result<Vec<EventId>> {
     let mut tx = AuditedTx::begin(pool, ctx).await?;
     for e in events {
         tx.record(e);
@@ -299,11 +274,7 @@ pub async fn record(
 
 /// Inserts one event and its outbox rows. Returns the event id and the
 /// number of deliveries enqueued.
-async fn insert_event(
-    conn: &mut PgConnection,
-    ctx: &AuditCtx,
-    ev: &Event,
-) -> Result<(EventId, u64)> {
+async fn insert_event(conn: &mut PgConnection, ctx: &AuditCtx, ev: &Event) -> Result<(EventId, u64)> {
     let event_id = EventId::generate();
     let tenant_id = ev.tenant_id.unwrap_or(ctx.tenant_id);
     let (created_at,): (OffsetDateTime,) = sqlx::query_as(
@@ -341,11 +312,7 @@ async fn insert_event(
         "created_at": created_at.format(&time::format_description::well_known::Rfc3339).unwrap_or_default(),
         "data": ev.data,
     });
-    let conditions = [
-        "event:*".to_owned(),
-        format!("event:{}.*", ev.event_type.group()),
-        format!("event:{}", ev.event_type.as_str()),
-    ];
+    let conditions = ["event:*".to_owned(), format!("event:{}.*", ev.event_type.group()), format!("event:{}", ev.event_type.as_str())];
     let res = sqlx::query(
         "INSERT INTO action_deliveries (tenant_id, target_id, event_id, payload)
          SELECT DISTINCT e.tenant_id, t.id, $3, $4
@@ -434,15 +401,9 @@ pub async fn query(pool: &PgPool, tenant_id: TenantId, q: &AuditQuery) -> Result
 }
 
 /// Deletes events older than `older_than` for a tenant (retention).
-pub async fn apply_retention(
-    pool: &PgPool,
-    tenant_id: TenantId,
-    older_than: OffsetDateTime,
-) -> Result<u64> {
+pub async fn apply_retention(pool: &PgPool, tenant_id: TenantId, older_than: OffsetDateTime) -> Result<u64> {
     let mut tx = pool.begin().await?;
-    sqlx::query("SELECT set_config('oauthz.audit_retention', 'on', true)")
-        .execute(&mut *tx)
-        .await?;
+    sqlx::query("SELECT set_config('oauthz.audit_retention', 'on', true)").execute(&mut *tx).await?;
     let n = sqlx::query("DELETE FROM audit_events WHERE tenant_id = $1 AND created_at < $2")
         .bind(tenant_id.to_string())
         .bind(older_than)

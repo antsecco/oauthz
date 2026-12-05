@@ -35,9 +35,6 @@ pub struct Outgoing {
 impl AppState {
     /// Authorization engine over a tenant's tuples.
     pub fn authz(&self, tenant_id: TenantId) -> Engine<PgTupleStore> {
-        Engine::new(
-            self.schema.clone(),
-            PgTupleStore::new(self.db.clone(), tenant_id),
-        )
+        Engine::new(self.schema.clone(), PgTupleStore::new(self.db.clone(), tenant_id))
     }
 }

@@ -15,9 +15,7 @@ use crate::error::ApiError;
 use crate::state::AppState;
 
 pub fn router() -> Router<AppState> {
-    Router::new()
-        .route("/scim-tokens", get(list).post(create))
-        .route("/scim-tokens/{id}", delete(revoke))
+    Router::new().route("/scim-tokens", get(list).post(create)).route("/scim-tokens/{id}", delete(revoke))
 }
 
 async fn require(s: &AppState, auth: &Auth, org: Option<OrgId>) -> Result<(), ApiError> {

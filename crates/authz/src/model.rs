@@ -29,17 +29,12 @@ pub struct ParseError {
 }
 
 fn perr(what: &'static str, input: &str, reason: &'static str) -> ParseError {
-    ParseError {
-        what,
-        input: input.to_owned(),
-        reason,
-    }
+    ParseError { what, input: input.to_owned(), reason }
 }
 
 pub(crate) fn valid_ident(s: &str) -> bool {
     let mut chars = s.chars();
-    matches!(chars.next(), Some(c) if c.is_ascii_lowercase())
-        && chars.all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '_' || c == '-')
+    matches!(chars.next(), Some(c) if c.is_ascii_lowercase()) && chars.all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '_' || c == '-')
 }
 
 /// A typed object, e.g. `org:zid:eu1:org:01j…` or `document:readme`.
@@ -51,10 +46,7 @@ pub struct ObjectRef {
 
 impl ObjectRef {
     pub fn new(object_type: impl Into<String>, id: impl Into<String>) -> Self {
-        Self {
-            object_type: object_type.into(),
-            id: id.into(),
-        }
+        Self { object_type: object_type.into(), id: id.into() }
     }
 
     /// Platform objects use their zid as id and the zid kind as type.
@@ -69,18 +61,12 @@ impl ObjectRef {
 
     /// Subject `self#relation`.
     pub fn userset(&self, relation: impl Into<String>) -> SubjectRef {
-        SubjectRef {
-            object: self.clone(),
-            relation: Some(relation.into()),
-        }
+        SubjectRef { object: self.clone(), relation: Some(relation.into()) }
     }
 
     /// Subject `self` (a concrete subject).
     pub fn subject(&self) -> SubjectRef {
-        SubjectRef {
-            object: self.clone(),
-            relation: None,
-        }
+        SubjectRef { object: self.clone(), relation: None }
     }
 }
 
@@ -93,9 +79,7 @@ impl fmt::Display for ObjectRef {
 impl FromStr for ObjectRef {
     type Err = ParseError;
     fn from_str(s: &str) -> Result<Self, ParseError> {
-        let (t, id) = s
-            .split_once(':')
-            .ok_or_else(|| perr("object", s, "missing ':'"))?;
+        let (t, id) = s.split_once(':').ok_or_else(|| perr("object", s, "missing ':'"))?;
         if !valid_ident(t) {
             return Err(perr("object", s, "bad type name"));
         }
@@ -147,15 +131,9 @@ impl FromStr for SubjectRef {
                 if object.is_wildcard() {
                     return Err(perr("subject", s, "wildcard cannot have a relation"));
                 }
-                Ok(Self {
-                    object,
-                    relation: Some(r.to_owned()),
-                })
+                Ok(Self { object, relation: Some(r.to_owned()) })
             }
-            None => Ok(Self {
-                object: s.parse()?,
-                relation: None,
-            }),
+            None => Ok(Self { object: s.parse()?, relation: None }),
         }
     }
 }
@@ -169,16 +147,8 @@ pub struct Tuple {
 }
 
 impl Tuple {
-    pub fn new(
-        object: ObjectRef,
-        relation: impl Into<String>,
-        subject: impl Into<SubjectRef>,
-    ) -> Self {
-        Self {
-            object,
-            relation: relation.into(),
-            subject: subject.into(),
-        }
+    pub fn new(object: ObjectRef, relation: impl Into<String>, subject: impl Into<SubjectRef>) -> Self {
+        Self { object, relation: relation.into(), subject: subject.into() }
     }
 }
 
@@ -191,12 +161,8 @@ impl fmt::Display for Tuple {
 impl FromStr for Tuple {
     type Err = ParseError;
     fn from_str(s: &str) -> Result<Self, ParseError> {
-        let (lhs, subject) = s
-            .split_once('@')
-            .ok_or_else(|| perr("tuple", s, "missing '@'"))?;
-        let (object, relation) = lhs
-            .split_once('#')
-            .ok_or_else(|| perr("tuple", s, "missing '#'"))?;
+        let (lhs, subject) = s.split_once('@').ok_or_else(|| perr("tuple", s, "missing '@'"))?;
+        let (object, relation) = lhs.split_once('#').ok_or_else(|| perr("tuple", s, "missing '#'"))?;
         if !valid_ident(relation) {
             return Err(perr("tuple", s, "bad relation name"));
         }
@@ -204,11 +170,7 @@ impl FromStr for Tuple {
         if object.is_wildcard() {
             return Err(perr("tuple", s, "object cannot be a wildcard"));
         }
-        Ok(Self {
-            object,
-            relation: relation.to_owned(),
-            subject: subject.parse()?,
-        })
+        Ok(Self { object, relation: relation.to_owned(), subject: subject.parse()? })
     }
 }
 
@@ -233,9 +195,7 @@ mod tests {
 
     #[test]
     fn parse_tuples() {
-        let t: Tuple = "org:zid:eu1:org:01jexk2q8m4w7v3h9t5r6c0bna#admin@team:zid:eu1:team:01jexk2q8m4w7v3h9t5r6c0bnb#member"
-            .parse()
-            .unwrap();
+        let t: Tuple = "org:zid:eu1:org:01jexk2q8m4w7v3h9t5r6c0bna#admin@team:zid:eu1:team:01jexk2q8m4w7v3h9t5r6c0bnb#member".parse().unwrap();
         assert_eq!(t.object.object_type, "org");
         assert_eq!(t.object.id, "zid:eu1:org:01jexk2q8m4w7v3h9t5r6c0bna");
         assert_eq!(t.relation, "admin");
@@ -245,14 +205,7 @@ mod tests {
         let w: Tuple = "document:readme#viewer@user:*".parse().unwrap();
         assert!(w.subject.object.is_wildcard());
 
-        for bad in [
-            "doc:a#viewer",
-            "doc:a@user:b",
-            "doc#viewer@user:b",
-            "doc:*#viewer@user:b",
-            "doc:a#viewer@user:*#member",
-            "Doc:a#v@user:b",
-        ] {
+        for bad in ["doc:a#viewer", "doc:a@user:b", "doc#viewer@user:b", "doc:*#viewer@user:b", "doc:a#viewer@user:*#member", "Doc:a#v@user:b"] {
             assert!(bad.parse::<Tuple>().is_err(), "{bad}");
         }
     }

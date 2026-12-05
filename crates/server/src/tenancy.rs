@@ -73,8 +73,7 @@ fn parse_id<T: std::str::FromStr>(s: &str) -> Result<T, ApiError>
 where
     T::Err: std::fmt::Display,
 {
-    s.parse()
-        .map_err(|e: T::Err| ApiError::internal(format!("corrupt id {s:?} in database: {e}")))
+    s.parse().map_err(|e: T::Err| ApiError::internal(format!("corrupt id {s:?} in database: {e}")))
 }
 
 impl Tenancy {
@@ -82,11 +81,7 @@ impl Tenancy {
         let cfg = &state.config;
         let base = cfg.base_domain();
         let scheme = cfg.public_url.scheme();
-        let port = cfg
-            .public_url
-            .port()
-            .map(|p| format!(":{p}"))
-            .unwrap_or_default();
+        let port = cfg.public_url.port().map(|p| format!(":{p}")).unwrap_or_default();
         let host = raw_host.and_then(normalize_hostname);
         let db = &state.db;
 
@@ -114,22 +109,16 @@ impl Tenancy {
             match classify_host(host, &base) {
                 HostPattern::Tenant { tenant } => {
                     if let Some(t) = tenant_by_slug(db, &tenant).await? {
-                        return Ok(Self {
-                            tenant_id: parse_id(&t.id)?,
-                            tenant_slug: t.slug,
-                            org_id: None,
-                            issuer: format!("{scheme}://{host}{port}"),
-                        });
+                        return Ok(Self { tenant_id: parse_id(&t.id)?, tenant_slug: t.slug, org_id: None, issuer: format!("{scheme}://{host}{port}") });
                     }
                 }
                 HostPattern::Org { tenant, org } => {
                     if let Some(t) = tenant_by_slug(db, &tenant).await? {
-                        let org_id: Option<(String,)> =
-                            sqlx::query_as("SELECT id FROM orgs WHERE tenant_id = $1 AND parent_id IS NULL AND slug = $2")
-                                .bind(&t.id)
-                                .bind(&org)
-                                .fetch_optional(db)
-                                .await?;
+                        let org_id: Option<(String,)> = sqlx::query_as("SELECT id FROM orgs WHERE tenant_id = $1 AND parent_id IS NULL AND slug = $2")
+                            .bind(&t.id)
+                            .bind(&org)
+                            .fetch_optional(db)
+                            .await?;
                         if let Some((org_id,)) = org_id {
                             return Ok(Self {
                                 tenant_id: parse_id(&t.id)?,
@@ -149,20 +138,12 @@ impl Tenancy {
             .fetch_optional(db)
             .await?
             .ok_or_else(|| ApiError::internal("no default tenant configured"))?;
-        Ok(Self {
-            tenant_id: parse_id(&t.id)?,
-            tenant_slug: t.slug,
-            org_id: None,
-            issuer: cfg.public_url.as_str().trim_end_matches('/').to_owned(),
-        })
+        Ok(Self { tenant_id: parse_id(&t.id)?, tenant_slug: t.slug, org_id: None, issuer: cfg.public_url.as_str().trim_end_matches('/').to_owned() })
     }
 }
 
 async fn tenant_by_slug(db: &PgPool, slug: &str) -> Result<Option<TenantRow>, sqlx::Error> {
-    sqlx::query_as("SELECT id, slug FROM tenants WHERE slug = $1")
-        .bind(slug)
-        .fetch_optional(db)
-        .await
+    sqlx::query_as("SELECT id, slug FROM tenants WHERE slug = $1").bind(slug).fetch_optional(db).await
 }
 
 impl FromRequestParts<AppState> for Tenancy {
@@ -172,11 +153,7 @@ impl FromRequestParts<AppState> for Tenancy {
         if let Some(t) = parts.extensions.get::<Tenancy>() {
             return Ok(t.clone());
         }
-        let host = parts
-            .headers
-            .get(HOST)
-            .and_then(|h| h.to_str().ok())
-            .or_else(|| parts.uri.host());
+        let host = parts.headers.get(HOST).and_then(|h| h.to_str().ok()).or_else(|| parts.uri.host());
         let t = Tenancy::resolve(state, host).await?;
         parts.extensions.insert(t.clone());
         Ok(t)
@@ -196,7 +173,6 @@ pub async fn serves_host(state: &AppState, host: &str) -> Result<bool, ApiError>
     Ok(t.issuer != state.config.public_url.as_str().trim_end_matches('/'))
 }
 
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -205,23 +181,9 @@ mod tests {
     fn classify() {
         let b = "auth.example.com";
         assert_eq!(classify_host("auth.example.com", b), HostPattern::Base);
-        assert_eq!(
-            classify_host("acme.auth.example.com", b),
-            HostPattern::Tenant {
-                tenant: "acme".into()
-            }
-        );
-        assert_eq!(
-            classify_host("emea.acme.auth.example.com", b),
-            HostPattern::Org {
-                tenant: "acme".into(),
-                org: "emea".into()
-            }
-        );
-        assert_eq!(
-            classify_host("a.b.c.auth.example.com", b),
-            HostPattern::Other
-        );
+        assert_eq!(classify_host("acme.auth.example.com", b), HostPattern::Tenant { tenant: "acme".into() });
+        assert_eq!(classify_host("emea.acme.auth.example.com", b), HostPattern::Org { tenant: "acme".into(), org: "emea".into() });
+        assert_eq!(classify_host("a.b.c.auth.example.com", b), HostPattern::Other);
         assert_eq!(classify_host("evilauth.example.com", b), HostPattern::Other);
         assert_eq!(classify_host("login.acme.io", b), HostPattern::Other);
     }

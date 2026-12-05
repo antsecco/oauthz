@@ -25,13 +25,7 @@ pub fn join(scopes: &[String]) -> String {
 /// allow-list means "only the OIDC standard scopes".
 pub fn grant(requested: &[String], allowed: &[String]) -> Vec<String> {
     const STANDARD: [&str; 5] = ["openid", "profile", "email", "phone", "offline_access"];
-    requested
-        .iter()
-        .filter(|s| {
-            if allowed.is_empty() { STANDARD.contains(&s.as_str()) } else { allowed.iter().any(|a| a == *s) }
-        })
-        .cloned()
-        .collect()
+    requested.iter().filter(|s| if allowed.is_empty() { STANDARD.contains(&s.as_str()) } else { allowed.iter().any(|a| a == *s) }).cloned().collect()
 }
 
 pub fn is_subset(sub: &[String], sup: &[String]) -> bool {

@@ -24,9 +24,7 @@ pub fn router(state: AppState) -> Router {
         .merge(crate::login::router())
         .merge(crate::scim::router());
     if let Some(dir) = ui {
-        r = r
-            .merge(crate::hardening::ui_service(&dir))
-            .route("/", get(|| async { axum::response::Redirect::to("/ui/") }));
+        r = r.merge(crate::hardening::ui_service(&dir)).route("/", get(|| async { axum::response::Redirect::to("/ui/") }));
     }
     r.with_state(state)
 }
@@ -95,12 +93,7 @@ struct ContextResponse {
 
 /// What the UI needs to know about the host it was loaded from.
 async fn context(t: Tenancy) -> Json<ContextResponse> {
-    Json(ContextResponse {
-        tenant_id: t.tenant_id.to_string(),
-        tenant_slug: t.tenant_slug,
-        org_id: t.org_id.map(|o| o.to_string()),
-        issuer: t.issuer,
-    })
+    Json(ContextResponse { tenant_id: t.tenant_id.to_string(), tenant_slug: t.tenant_slug, org_id: t.org_id.map(|o| o.to_string()), issuer: t.issuer })
 }
 
 #[derive(sqlx::FromRow)]
@@ -109,11 +102,7 @@ struct OrgBrandingRow {
 }
 
 /// Branding of every org from the root down to `org_id`.
-async fn org_branding_chain(
-    db: &sqlx::PgPool,
-    tenant_id: &str,
-    org_id: &str,
-) -> Result<Vec<OrgBrandingRow>, ApiError> {
+async fn org_branding_chain(db: &sqlx::PgPool, tenant_id: &str, org_id: &str) -> Result<Vec<OrgBrandingRow>, ApiError> {
     Ok(sqlx::query_as(
         "SELECT o.branding
            FROM orgs leaf
@@ -131,10 +120,7 @@ async fn org_branding_chain(
 pub async fn effective_branding(s: &AppState, t: &Tenancy) -> Result<Branding, ApiError> {
     let tenant_id = t.tenant_id.to_string();
     let (tenant_branding,): (sqlx::types::Json<Branding>,) =
-        sqlx::query_as("SELECT branding FROM tenants WHERE id = $1")
-            .bind(&tenant_id)
-            .fetch_one(&s.db)
-            .await?;
+        sqlx::query_as("SELECT branding FROM tenants WHERE id = $1").bind(&tenant_id).fetch_one(&s.db).await?;
     let chain = match t.org_id {
         Some(org) => org_branding_chain(&s.db, &tenant_id, &org.to_string()).await?,
         None => Vec::new(),

@@ -16,7 +16,9 @@ pub enum Verdict {
     /// Correct: the challenge is now consumed.
     Accepted,
     /// Wrong code: the attempt counter was incremented.
-    Rejected { remaining: u32 },
+    Rejected {
+        remaining: u32,
+    },
     Expired,
     Exhausted,
     AlreadyUsed,
@@ -42,11 +44,7 @@ pub fn submit(s: State, expired: bool, code_ok: bool) -> (Verdict, State) {
         (Verdict::Accepted, State { attempts, consumed: true, ..s })
     } else {
         let next = State { attempts, ..s };
-        if attempts >= s.max_attempts {
-            (Verdict::Exhausted, next)
-        } else {
-            (Verdict::Rejected { remaining: s.max_attempts - attempts }, next)
-        }
+        if attempts >= s.max_attempts { (Verdict::Exhausted, next) } else { (Verdict::Rejected { remaining: s.max_attempts - attempts }, next) }
     }
 }
 

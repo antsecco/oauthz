@@ -37,9 +37,7 @@ impl std::fmt::Debug for Sealer {
 
 impl Sealer {
     pub fn from_base64(key: &str) -> Result<Self, CryptoError> {
-        let bytes = STANDARD
-            .decode(key.trim())
-            .map_err(|_| CryptoError::BadKey)?;
+        let bytes = STANDARD.decode(key.trim()).map_err(|_| CryptoError::BadKey)?;
         Self::from_bytes(&bytes)
     }
 
@@ -49,10 +47,7 @@ impl Sealer {
         }
         let mut m = <hmac::Hmac<sha2::Sha256> as hmac::Mac>::new_from_slice(key).map_err(|_| CryptoError::BadKey)?;
         hmac::Mac::update(&mut m, b"oauthz/kdf/v1");
-        Ok(Self {
-            cipher: Aes256Gcm::new_from_slice(key).map_err(|_| CryptoError::BadKey)?,
-            kdf: hmac::Mac::finalize(m).into_bytes().into(),
-        })
+        Ok(Self { cipher: Aes256Gcm::new_from_slice(key).map_err(|_| CryptoError::BadKey)?, kdf: hmac::Mac::finalize(m).into_bytes().into() })
     }
 
     /// A fresh random key, base64-encoded (for `oauthz` key generation / tests).
@@ -75,13 +70,7 @@ impl Sealer {
         rand::rng().fill_bytes(&mut nonce);
         let ct = self
             .cipher
-            .encrypt(
-                Nonce::from_slice(&nonce),
-                Payload {
-                    msg: plaintext,
-                    aad: context.as_bytes(),
-                },
-            )
+            .encrypt(Nonce::from_slice(&nonce), Payload { msg: plaintext, aad: context.as_bytes() })
             .expect("AES-GCM encryption cannot fail for in-memory buffers");
         let mut out = Vec::with_capacity(1 + 12 + ct.len());
         out.push(VERSION);
@@ -95,15 +84,7 @@ impl Sealer {
             return Err(CryptoError::Open);
         }
         let (nonce, ct) = sealed[1..].split_at(12);
-        self.cipher
-            .decrypt(
-                Nonce::from_slice(nonce),
-                Payload {
-                    msg: ct,
-                    aad: context.as_bytes(),
-                },
-            )
-            .map_err(|_| CryptoError::Open)
+        self.cipher.decrypt(Nonce::from_slice(nonce), Payload { msg: ct, aad: context.as_bytes() }).map_err(|_| CryptoError::Open)
     }
 }
 

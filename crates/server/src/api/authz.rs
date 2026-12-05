@@ -14,9 +14,7 @@ use crate::error::ApiError;
 use crate::state::AppState;
 
 pub fn router() -> Router<AppState> {
-    Router::new()
-        .route("/authz/check", post(check))
-        .route("/authz/tuples", post(write))
+    Router::new().route("/authz/check", post(check)).route("/authz/tuples", post(write))
 }
 
 #[derive(Deserialize)]
@@ -27,11 +25,7 @@ struct CheckReq {
     subject: Option<SubjectRef>,
 }
 
-async fn check(
-    State(s): State<AppState>,
-    auth: Auth,
-    Json(req): Json<CheckReq>,
-) -> Result<Json<Value>, ApiError> {
+async fn check(State(s): State<AppState>, auth: Auth, Json(req): Json<CheckReq>) -> Result<Json<Value>, ApiError> {
     let subject = match req.subject {
         Some(sub) if sub != auth.subject() => {
             auth.require_tenant(&s, "can_manage").await?;
@@ -39,10 +33,7 @@ async fn check(
         }
         _ => auth.subject(),
     };
-    let allowed = s
-        .authz(auth.tenancy.tenant_id)
-        .check(&req.object, &req.relation, &subject)
-        .await?;
+    let allowed = s.authz(auth.tenancy.tenant_id).check(&req.object, &req.relation, &subject).await?;
     Ok(Json(json!({"allowed": allowed})))
 }
 
@@ -54,11 +45,7 @@ struct WriteReq {
     deletes: Vec<Tuple>,
 }
 
-async fn write(
-    State(s): State<AppState>,
-    auth: Auth,
-    Json(req): Json<WriteReq>,
-) -> Result<Json<Value>, ApiError> {
+async fn write(State(s): State<AppState>, auth: Auth, Json(req): Json<WriteReq>) -> Result<Json<Value>, ApiError> {
     auth.require_tenant(&s, "can_manage").await?;
     if req.writes.is_empty() && req.deletes.is_empty() {
         return Err(ApiError::bad_request("nothing to write"));
@@ -66,34 +53,16 @@ async fn write(
     if req.writes.len() + req.deletes.len() > 1000 {
         return Err(ApiError::bad_request("at most 1000 tuples per request"));
     }
-    if req
-        .writes
-        .iter()
-        .chain(&req.deletes)
-        .any(|t| t.object.object_type == "system")
-    {
-        return Err(ApiError::forbidden(
-            "system relationships cannot be changed through this API",
-        ));
+    if req.writes.iter().chain(&req.deletes).any(|t| t.object.object_type == "system") {
+        return Err(ApiError::forbidden("system relationships cannot be changed through this API"));
     }
     let engine = s.authz(auth.tenancy.tenant_id);
     for t in &req.writes {
         engine.validate_tuple(t)?;
     }
     let mut tx = auth.begin(&s).await?;
-    write_tuples(
-        tx.conn(),
-        &auth.tenancy.tenant_id.to_string(),
-        &req.writes,
-        &req.deletes,
-    )
-    .await?;
-    tx.record(
-        Event::new(EventType::AuthzTuplesWritten)
-            .data(json!({"writes": req.writes, "deletes": req.deletes})),
-    );
+    write_tuples(tx.conn(), &auth.tenancy.tenant_id.to_string(), &req.writes, &req.deletes).await?;
+    tx.record(Event::new(EventType::AuthzTuplesWritten).data(json!({"writes": req.writes, "deletes": req.deletes})));
     tx.commit().await?;
-    Ok(Json(
-        json!({"written": req.writes.len(), "deleted": req.deletes.len()}),
-    ))
+    Ok(Json(json!({"written": req.writes.len(), "deleted": req.deletes.len()})))
 }

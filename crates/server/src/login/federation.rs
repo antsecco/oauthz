@@ -234,7 +234,8 @@ async fn endpoints(s: &AppState, idp: &Idp) -> Result<Endpoints, ApiError> {
             let get = |k: &str, o: &Option<String>| o.clone().or_else(|| d.get(k).and_then(Value::as_str).map(str::to_owned));
             Ok(Endpoints {
                 issuer: d.get("issuer").and_then(Value::as_str).map(str::to_owned).or(Some(iss)),
-                authorization: get("authorization_endpoint", &cfg.authorization_endpoint).ok_or_else(|| ApiError::bad_request("IdP has no authorization endpoint"))?,
+                authorization: get("authorization_endpoint", &cfg.authorization_endpoint)
+                    .ok_or_else(|| ApiError::bad_request("IdP has no authorization endpoint"))?,
                 token: get("token_endpoint", &cfg.token_endpoint).ok_or_else(|| ApiError::bad_request("IdP has no token endpoint"))?,
                 userinfo: get("userinfo_endpoint", &cfg.userinfo_endpoint),
                 jwks: get("jwks_uri", &cfg.jwks_uri),
@@ -439,12 +440,9 @@ async fn exchange(s: &AppState, idp: &Idp, ep: &Endpoints, code: &str, verifier:
                 .ok_or_else(|| gateway("id_token without tid".into()))?;
             issuer = issuer.replace("{tenantid}", &tid);
         }
-        let claims = oauthz_oidc::jwt::verify(
-            idt,
-            &keys,
-            &oauthz_oidc::jwt::Validation { issuer: &issuer, typ: None, now: now().unix_timestamp(), leeway: 60 },
-        )
-        .map_err(|e| gateway(format!("id_token: {e}")))?;
+        let claims =
+            oauthz_oidc::jwt::verify(idt, &keys, &oauthz_oidc::jwt::Validation { issuer: &issuer, typ: None, now: now().unix_timestamp(), leeway: 60 })
+                .map_err(|e| gateway(format!("id_token: {e}")))?;
         let aud_ok = match claims.get("aud") {
             Some(Value::String(a)) => *a == idp.config.client_id,
             Some(Value::Array(a)) => {
@@ -519,7 +517,14 @@ async fn get_with_token(s: &AppState, url: &str, token: &str) -> Result<Value, A
 }
 
 /// Finds or provisions the local user for an external identity.
-async fn resolve_user(s: &AppState, t: &Tenancy, idp: &Idp, ext: &External, flow_user: Option<&User>, meta: &oauthz_store::RequestMeta) -> Result<User, ApiError> {
+async fn resolve_user(
+    s: &AppState,
+    t: &Tenancy,
+    idp: &Idp,
+    ext: &External,
+    flow_user: Option<&User>,
+    meta: &oauthz_store::RequestMeta,
+) -> Result<User, ApiError> {
     let linked: Option<(String,)> = sqlx::query_as("SELECT user_id FROM user_identities WHERE idp_id = $1 AND external_sub = $2")
         .bind(idp.id.to_string())
         .bind(&ext.sub)
@@ -623,10 +628,7 @@ async fn jit_membership(s: &AppState, t: &Tenancy, idp: &Idp, org: OrgId, user: 
     if !idp_ok {
         return Ok(());
     }
-    let already = s
-        .authz(t.tenant_id)
-        .check(&oauthz_authz::ObjectRef::from_zid(org), "member", &oauthz_authz::ObjectRef::from_zid(user.id).subject())
-        .await?;
+    let already = s.authz(t.tenant_id).check(&oauthz_authz::ObjectRef::from_zid(org), "member", &oauthz_authz::ObjectRef::from_zid(user.id).subject()).await?;
     if already {
         return Ok(());
     }

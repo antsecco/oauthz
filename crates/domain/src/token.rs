@@ -48,9 +48,7 @@ pub struct NewSecret {
 
 impl std::fmt::Debug for NewSecret {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("NewSecret")
-            .field("plaintext", &"<redacted>")
-            .finish()
+        f.debug_struct("NewSecret").field("plaintext", &"<redacted>").finish()
     }
 }
 
@@ -112,10 +110,7 @@ mod tests {
         assert!(s.plaintext.starts_with("oaz_pat_"));
         assert_eq!(parse_secret_kind(&s.plaintext), Some(SecretKind::Pat));
         assert!(verify_secret(&s.plaintext, &s.hash));
-        assert!(!verify_secret(
-            &generate_secret(SecretKind::Pat).plaintext,
-            &s.hash
-        ));
+        assert!(!verify_secret(&generate_secret(SecretKind::Pat).plaintext, &s.hash));
         assert_eq!(parse_secret_kind("oaz_pat_short"), None);
         assert!(!format!("{s:?}").contains(&s.plaintext));
     }

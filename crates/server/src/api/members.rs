@@ -16,9 +16,7 @@ use crate::error::ApiError;
 use crate::state::AppState;
 
 pub fn router() -> Router<AppState> {
-    Router::new()
-        .route("/orgs/{id}/members", get(list).post(add))
-        .route("/orgs/{id}/members/{principal}", delete(remove).put(set_roles))
+    Router::new().route("/orgs/{id}/members", get(list).post(add)).route("/orgs/{id}/members/{principal}", delete(remove).put(set_roles))
 }
 
 pub(super) fn principal(z: Zid) -> Result<Principal, ApiError> {
@@ -40,12 +38,7 @@ fn default_role() -> String {
     "member".into()
 }
 
-async fn add(
-    State(s): State<AppState>,
-    auth: Auth,
-    Path(org_id): Path<OrgId>,
-    Json(req): Json<AddMember>,
-) -> Result<StatusCode, ApiError> {
+async fn add(State(s): State<AppState>, auth: Auth, Path(org_id): Path<OrgId>, Json(req): Json<AddMember>) -> Result<StatusCode, ApiError> {
     oauthz_store::orgs::get(&s.db, auth.tenancy.tenant_id, org_id).await?;
     // Granting ownership requires ownership; other roles require member management.
     let needed = if req.role == "owner" { "owner" } else { "can_manage_members" };
@@ -57,11 +50,7 @@ async fn add(
     Ok(StatusCode::NO_CONTENT)
 }
 
-async fn remove(
-    State(s): State<AppState>,
-    auth: Auth,
-    Path((org_id, pid)): Path<(OrgId, Zid)>,
-) -> Result<StatusCode, ApiError> {
+async fn remove(State(s): State<AppState>, auth: Auth, Path((org_id, pid)): Path<(OrgId, Zid)>) -> Result<StatusCode, ApiError> {
     auth.require(&s, &ObjectRef::from_zid(org_id), "can_manage_members").await?;
     let mut tx = auth.begin(&s).await?;
     members::remove(&mut tx, org_id, principal(pid)?).await?;
@@ -79,12 +68,7 @@ struct SetRoles {
     roles: Vec<String>,
 }
 
-async fn set_roles(
-    State(s): State<AppState>,
-    auth: Auth,
-    Path((org_id, pid)): Path<(OrgId, Zid)>,
-    Json(req): Json<SetRoles>,
-) -> Result<StatusCode, ApiError> {
+async fn set_roles(State(s): State<AppState>, auth: Auth, Path((org_id, pid)): Path<(OrgId, Zid)>, Json(req): Json<SetRoles>) -> Result<StatusCode, ApiError> {
     oauthz_store::orgs::get(&s.db, auth.tenancy.tenant_id, org_id).await?;
     let needed = if req.roles.iter().any(|r| r == "owner") { "owner" } else { "can_manage_members" };
     auth.require(&s, &ObjectRef::from_zid(org_id), needed).await?;

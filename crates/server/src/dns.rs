@@ -14,9 +14,7 @@ pub struct HickoryResolver(hickory_resolver::TokioResolver);
 
 impl HickoryResolver {
     pub fn from_system() -> anyhow::Result<Self> {
-        Ok(Self(
-            hickory_resolver::TokioResolver::builder_tokio()?.build()?,
-        ))
+        Ok(Self(hickory_resolver::TokioResolver::builder_tokio()?.build()?))
     }
 }
 
@@ -28,12 +26,7 @@ impl TxtResolver for HickoryResolver {
                     .answers()
                     .iter()
                     .filter_map(|rec| match &rec.data {
-                        hickory_resolver::proto::rr::RData::TXT(txt) => Some(
-                            txt.txt_data
-                                .iter()
-                                .map(|d| String::from_utf8_lossy(d))
-                                .collect::<String>(),
-                        ),
+                        hickory_resolver::proto::rr::RData::TXT(txt) => Some(txt.txt_data.iter().map(|d| String::from_utf8_lossy(d)).collect::<String>()),
                         _ => None,
                     })
                     .collect()),
@@ -56,13 +49,7 @@ impl StaticResolver {
 
 impl TxtResolver for StaticResolver {
     fn lookup_txt<'a>(&'a self, name: &'a str) -> BoxFuture<'a, Result<Vec<String>, String>> {
-        let v = self
-            .0
-            .lock()
-            .unwrap()
-            .get(name)
-            .cloned()
-            .unwrap_or_default();
+        let v = self.0.lock().unwrap().get(name).cloned().unwrap_or_default();
         Box::pin(async move { Ok(v) })
     }
 }

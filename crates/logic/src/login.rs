@@ -49,13 +49,7 @@ mod proofs {
 
     #[kani::proof]
     fn completes_only_when_satisfied() {
-        let f = Facts {
-            identified: kani::any(),
-            mfa_required: kani::any(),
-            methods: kani::any(),
-            policy_fatal: kani::any(),
-            policy_step_up: kani::any(),
-        };
+        let f = Facts { identified: kani::any(), mfa_required: kani::any(), methods: kani::any(), policy_fatal: kani::any(), policy_step_up: kani::any() };
         if stage(f) == Stage::Complete {
             assert!(f.identified);
             assert!(!f.policy_fatal && !f.policy_step_up);

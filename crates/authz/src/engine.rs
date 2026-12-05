@@ -16,10 +16,7 @@ pub const DEFAULT_MAX_DEPTH: u32 = 32;
 #[derive(Debug, thiserror::Error)]
 pub enum AuthzError {
     #[error("unknown relation {object_type}#{relation}")]
-    UnknownRelation {
-        object_type: String,
-        relation: String,
-    },
+    UnknownRelation { object_type: String, relation: String },
     #[error("tuple {tuple} is not allowed by the schema: {reason}")]
     InvalidTuple { tuple: String, reason: String },
     #[error("maximum check depth ({0}) exceeded")]
@@ -56,11 +53,7 @@ pub struct Engine<S> {
 
 impl<S: TupleStore> Engine<S> {
     pub fn new(schema: Arc<Schema>, store: S) -> Self {
-        Self {
-            schema,
-            store,
-            max_depth: DEFAULT_MAX_DEPTH,
-        }
+        Self { schema, store, max_depth: DEFAULT_MAX_DEPTH }
     }
 
     pub fn with_max_depth(mut self, d: u32) -> Self {
@@ -78,35 +71,20 @@ impl<S: TupleStore> Engine<S> {
     /// Validates a tuple against the schema: the relation must exist and
     /// directly allow the subject's type (and relation / wildcard form).
     pub fn validate_tuple(&self, t: &Tuple) -> Result<(), AuthzError> {
-        let invalid = |reason: String| AuthzError::InvalidTuple {
-            tuple: t.to_string(),
-            reason,
-        };
+        let invalid = |reason: String| AuthzError::InvalidTuple { tuple: t.to_string(), reason };
         let rw = self
             .schema
             .relation(&t.object.object_type, &t.relation)
-            .ok_or_else(|| AuthzError::UnknownRelation {
-                object_type: t.object.object_type.clone(),
-                relation: t.relation.clone(),
-            })?;
+            .ok_or_else(|| AuthzError::UnknownRelation { object_type: t.object.object_type.clone(), relation: t.relation.clone() })?;
         let allowed = rw.direct_allowed();
         if allowed.is_empty() {
-            return Err(invalid(format!(
-                "{}#{} is not directly assignable",
-                t.object.object_type, t.relation
-            )));
+            return Err(invalid(format!("{}#{} is not directly assignable", t.object.object_type, t.relation)));
         }
-        let ok = allowed.iter().any(|a| {
-            a.subject_type == t.subject.object.object_type
-                && a.relation == t.subject.relation
-                && a.wildcard == t.subject.object.is_wildcard()
-        });
+        let ok = allowed
+            .iter()
+            .any(|a| a.subject_type == t.subject.object.object_type && a.relation == t.subject.relation && a.wildcard == t.subject.object.is_wildcard());
         if !ok {
-            let list = allowed
-                .iter()
-                .map(|a| a.to_string())
-                .collect::<Vec<_>>()
-                .join(", ");
+            let list = allowed.iter().map(|a| a.to_string()).collect::<Vec<_>>().join(", ");
             return Err(invalid(format!("subject must be one of [{list}]")));
         }
         Ok(())
@@ -122,12 +100,7 @@ impl<S: TupleStore> Engine<S> {
     }
 
     /// Does `subject` have `relation` on `object`?
-    pub async fn check(
-        &self,
-        object: &ObjectRef,
-        relation: &str,
-        subject: &SubjectRef,
-    ) -> Result<bool, AuthzError> {
+    pub async fn check(&self, object: &ObjectRef, relation: &str, subject: &SubjectRef) -> Result<bool, AuthzError> {
         self.check_inner(object, relation, subject, 0, None).await
     }
 
@@ -135,17 +108,9 @@ impl<S: TupleStore> Engine<S> {
     ///
     /// Current implementation: candidate enumeration + check. Correct but
     /// O(objects); a reverse-index implementation will replace it.
-    pub async fn list_objects(
-        &self,
-        object_type: &str,
-        relation: &str,
-        subject: &SubjectRef,
-    ) -> Result<Vec<ObjectRef>, AuthzError> {
+    pub async fn list_objects(&self, object_type: &str, relation: &str, subject: &SubjectRef) -> Result<Vec<ObjectRef>, AuthzError> {
         if self.schema.relation(object_type, relation).is_none() {
-            return Err(AuthzError::UnknownRelation {
-                object_type: object_type.to_owned(),
-                relation: relation.to_owned(),
-            });
+            return Err(AuthzError::UnknownRelation { object_type: object_type.to_owned(), relation: relation.to_owned() });
         }
         let mut out = Vec::new();
         for o in self.store.objects_of_type(object_type).await? {
@@ -179,15 +144,8 @@ impl<S: TupleStore> Engine<S> {
             let rw = self
                 .schema
                 .relation(&object.object_type, relation)
-                .ok_or_else(|| AuthzError::UnknownRelation {
-                    object_type: object.object_type.clone(),
-                    relation: relation.to_owned(),
-                })?;
-            let here = Path {
-                object,
-                relation,
-                prev: path,
-            };
+                .ok_or_else(|| AuthzError::UnknownRelation { object_type: object.object_type.clone(), relation: relation.to_owned() })?;
+            let here = Path { object, relation, prev: path };
             self.eval(rw, object, relation, subject, depth, &here).await
         })
     }
@@ -208,18 +166,12 @@ impl<S: TupleStore> Engine<S> {
                         match &s.relation {
                             None => {
                                 let type_match = s.object.object_type == subject.object.object_type;
-                                if subject.relation.is_none()
-                                    && type_match
-                                    && (s.object.id == subject.object.id || s.object.is_wildcard())
-                                {
+                                if subject.relation.is_none() && type_match && (s.object.id == subject.object.id || s.object.is_wildcard()) {
                                     return Ok(true);
                                 }
                             }
                             Some(r) => {
-                                if self
-                                    .check_inner(&s.object, r, subject, depth + 1, Some(path))
-                                    .await?
-                                {
+                                if self.check_inner(&s.object, r, subject, depth + 1, Some(path)).await? {
                                     return Ok(true);
                                 }
                             }
@@ -227,26 +179,16 @@ impl<S: TupleStore> Engine<S> {
                     }
                     Ok(false)
                 }
-                Rewrite::Computed { relation: r } => {
-                    self.check_inner(object, r, subject, depth + 1, Some(path))
-                        .await
-                }
+                Rewrite::Computed { relation: r } => self.check_inner(object, r, subject, depth + 1, Some(path)).await,
                 Rewrite::TupleToUserset { tupleset, computed } => {
                     for s in self.store.read(object, tupleset).await? {
                         // Skip related objects whose type lacks the relation
                         // (allowed by the schema when a tupleset admits
                         // several types).
-                        if self
-                            .schema
-                            .relation(&s.object.object_type, computed)
-                            .is_none()
-                        {
+                        if self.schema.relation(&s.object.object_type, computed).is_none() {
                             continue;
                         }
-                        if self
-                            .check_inner(&s.object, computed, subject, depth + 1, Some(path))
-                            .await?
-                        {
+                        if self.check_inner(&s.object, computed, subject, depth + 1, Some(path)).await? {
                             return Ok(true);
                         }
                     }
@@ -268,12 +210,9 @@ impl<S: TupleStore> Engine<S> {
                     }
                     Ok(true)
                 }
-                Rewrite::Exclusion { base, subtract } => Ok(self
-                    .eval(base, object, relation, subject, depth, path)
-                    .await?
-                    && !self
-                        .eval(subtract, object, relation, subject, depth, path)
-                        .await?),
+                Rewrite::Exclusion { base, subtract } => {
+                    Ok(self.eval(base, object, relation, subject, depth, path).await? && !self.eval(subtract, object, relation, subject, depth, path).await?)
+                }
             }
         })
     }

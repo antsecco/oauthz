@@ -39,10 +39,7 @@ pub async fn security_headers(State(s): State<AppState>, req: Request, next: Nex
     if s.config.public_url.scheme() == "https" {
         set(h, header::STRICT_TRANSPORT_SECURITY, "max-age=63072000; includeSubDomains");
     }
-    let is_html = h
-        .get(header::CONTENT_TYPE)
-        .and_then(|v| v.to_str().ok())
-        .is_some_and(|c| c.starts_with("text/html"));
+    let is_html = h.get(header::CONTENT_TYPE).and_then(|v| v.to_str().ok()).is_some_and(|c| c.starts_with("text/html"));
     if is_html && !h.contains_key(header::CONTENT_SECURITY_POLICY) {
         let csp = format!(
             "default-src 'self'; script-src 'self' {CAPTCHA_SOURCES}; frame-src {CAPTCHA_SOURCES}; \
@@ -287,7 +284,10 @@ pub async fn metrics(State(s): State<AppState>, headers: HeaderMap) -> Response 
     }
     if let Some(want) = &s.config.metrics_token {
         let got = headers.get(header::AUTHORIZATION).and_then(|v| v.to_str().ok()).and_then(|v| v.strip_prefix("Bearer "));
-        let ok = got.is_some_and(|g| { use sha2::Digest; sha2::Sha256::digest(g.as_bytes()) == sha2::Sha256::digest(want.as_bytes()) });
+        let ok = got.is_some_and(|g| {
+            use sha2::Digest;
+            sha2::Sha256::digest(g.as_bytes()) == sha2::Sha256::digest(want.as_bytes())
+        });
         if !ok {
             return StatusCode::UNAUTHORIZED.into_response();
         }

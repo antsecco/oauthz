@@ -44,12 +44,24 @@ impl OAuthError {
     pub fn new(error: OAuthErrorCode, description: impl Into<String>) -> Self {
         Self { error, error_description: description.into() }
     }
-    pub fn invalid_request(d: impl Into<String>) -> Self { Self::new(OAuthErrorCode::InvalidRequest, d) }
-    pub fn invalid_client(d: impl Into<String>) -> Self { Self::new(OAuthErrorCode::InvalidClient, d) }
-    pub fn invalid_grant(d: impl Into<String>) -> Self { Self::new(OAuthErrorCode::InvalidGrant, d) }
-    pub fn invalid_scope(d: impl Into<String>) -> Self { Self::new(OAuthErrorCode::InvalidScope, d) }
-    pub fn server_error(d: impl Into<String>) -> Self { Self::new(OAuthErrorCode::ServerError, d) }
-    pub fn status(&self) -> u16 { self.error.status() }
+    pub fn invalid_request(d: impl Into<String>) -> Self {
+        Self::new(OAuthErrorCode::InvalidRequest, d)
+    }
+    pub fn invalid_client(d: impl Into<String>) -> Self {
+        Self::new(OAuthErrorCode::InvalidClient, d)
+    }
+    pub fn invalid_grant(d: impl Into<String>) -> Self {
+        Self::new(OAuthErrorCode::InvalidGrant, d)
+    }
+    pub fn invalid_scope(d: impl Into<String>) -> Self {
+        Self::new(OAuthErrorCode::InvalidScope, d)
+    }
+    pub fn server_error(d: impl Into<String>) -> Self {
+        Self::new(OAuthErrorCode::ServerError, d)
+    }
+    pub fn status(&self) -> u16 {
+        self.error.status()
+    }
 }
 
 #[cfg(test)]

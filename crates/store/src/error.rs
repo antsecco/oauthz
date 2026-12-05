@@ -22,16 +22,10 @@ impl From<sqlx::Error> for StoreError {
         match &e {
             sqlx::Error::RowNotFound => StoreError::NotFound,
             sqlx::Error::Database(d) if d.code().as_deref() == Some("23505") => {
-                StoreError::Conflict(
-                    d.constraint()
-                        .map_or_else(|| d.message().to_owned(), |c| format!("{c} already exists")),
-                )
+                StoreError::Conflict(d.constraint().map_or_else(|| d.message().to_owned(), |c| format!("{c} already exists")))
             }
             sqlx::Error::Database(d) if d.code().as_deref() == Some("23503") => {
-                StoreError::Invalid(format!(
-                    "referenced resource does not exist ({})",
-                    d.constraint().unwrap_or("fk")
-                ))
+                StoreError::Invalid(format!("referenced resource does not exist ({})", d.constraint().unwrap_or("fk")))
             }
             _ => StoreError::Db(e),
         }
@@ -45,6 +39,5 @@ pub(crate) fn id<T: std::str::FromStr>(s: &str) -> Result<T>
 where
     T::Err: std::fmt::Display,
 {
-    s.parse()
-        .map_err(|e: T::Err| StoreError::Corrupt(format!("{s:?}: {e}")))
+    s.parse().map_err(|e: T::Err| StoreError::Corrupt(format!("{s:?}: {e}")))
 }

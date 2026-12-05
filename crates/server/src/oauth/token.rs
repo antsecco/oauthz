@@ -1,9 +1,9 @@
 //! Token, introspection (RFC 7662) and revocation (RFC 7009) endpoints.
 
+use axum::Json;
 use axum::extract::{Form, State};
 use axum::http::{HeaderMap, StatusCode, header};
 use axum::response::{IntoResponse, Response};
-use axum::Json;
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD;
 use oauthz_authz::ObjectRef;
@@ -172,18 +172,23 @@ async fn code_grant(s: &AppState, t: &Tenancy, ctx: AuditCtx, app: &AppRecord, f
                 return Err(OAuthError::invalid_grant("no longer a member of the organization"));
             }
             let family = uuid::Uuid::new_v4().to_string();
-            let issued = issue(s, t, &mut tx, Grant {
-                app: &app.app,
-                grant_type: "authorization_code",
-                user: Some(&user),
-                scopes: row.scopes.clone(),
-                session_id: Some(row.session_id.clone()),
-                org_id: row.org_id.clone(),
-                auth_time: Some(row.auth_time),
-                amr: row.amr.clone(),
-                nonce: row.nonce.clone(),
-                refresh_family: Some(family.clone()),
-            })
+            let issued = issue(
+                s,
+                t,
+                &mut tx,
+                Grant {
+                    app: &app.app,
+                    grant_type: "authorization_code",
+                    user: Some(&user),
+                    scopes: row.scopes.clone(),
+                    session_id: Some(row.session_id.clone()),
+                    org_id: row.org_id.clone(),
+                    auth_time: Some(row.auth_time),
+                    amr: row.amr.clone(),
+                    nonce: row.nonce.clone(),
+                    refresh_family: Some(family.clone()),
+                },
+            )
             .await?;
             store::consume_code(tx.conn(), &code_hash, Some(&family), &issued.access_jti).await.map_err(db_error)?;
             store::note_session_client(tx.conn(), &row.session_id, &row.app_id).await.map_err(db_error)?;
@@ -251,18 +256,23 @@ async fn refresh_grant(s: &AppState, t: &Tenancy, ctx: AuditCtx, app: &AppRecord
     match (redeem_refresh(facts), row, user) {
         (RefreshOutcome::Rotate, Some(row), Some(user)) => {
             store::mark_refresh_used(tx.conn(), &rt_hash).await.map_err(db_error)?;
-            let issued = issue(s, t, &mut tx, Grant {
-                app: &app.app,
-                grant_type: "refresh_token",
-                user: Some(&user),
-                scopes: requested.unwrap_or_else(|| row.scopes.clone()),
-                session_id: row.session_id.clone(),
-                org_id: row.org_id.clone(),
-                auth_time: row.auth_time,
-                amr: row.amr.clone(),
-                nonce: None,
-                refresh_family: Some(row.family_id.clone()),
-            })
+            let issued = issue(
+                s,
+                t,
+                &mut tx,
+                Grant {
+                    app: &app.app,
+                    grant_type: "refresh_token",
+                    user: Some(&user),
+                    scopes: requested.unwrap_or_else(|| row.scopes.clone()),
+                    session_id: row.session_id.clone(),
+                    org_id: row.org_id.clone(),
+                    auth_time: row.auth_time,
+                    amr: row.amr.clone(),
+                    nonce: None,
+                    refresh_family: Some(row.family_id.clone()),
+                },
+            )
             .await?;
             tx.commit().await.map_err(db_error)?;
             Ok(issued.body)
@@ -291,18 +301,23 @@ async fn client_credentials(s: &AppState, t: &Tenancy, ctx: AuditCtx, app: &AppR
         .filter(|s| !["openid", "offline_access", "profile", "email", "phone"].contains(&s.as_str()))
         .collect();
     let mut tx = AuditedTx::begin(&s.db, ctx).await.map_err(db_error)?;
-    let issued = issue(s, t, &mut tx, Grant {
-        app: &app.app,
-        grant_type: "client_credentials",
-        user: None,
-        scopes,
-        session_id: None,
-        org_id: None,
-        auth_time: None,
-        amr: Vec::new(),
-        nonce: None,
-        refresh_family: None,
-    })
+    let issued = issue(
+        s,
+        t,
+        &mut tx,
+        Grant {
+            app: &app.app,
+            grant_type: "client_credentials",
+            user: None,
+            scopes,
+            session_id: None,
+            org_id: None,
+            auth_time: None,
+            amr: Vec::new(),
+            nonce: None,
+            refresh_family: None,
+        },
+    )
     .await?;
     tx.commit().await.map_err(db_error)?;
     Ok(issued.body)

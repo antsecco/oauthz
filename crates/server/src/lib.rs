@@ -32,10 +32,7 @@ pub static MIGRATOR: sqlx::migrate::Migrator = sqlx::migrate!("../../migrations"
 
 /// Connects, migrates and bootstraps; returns the ready-to-serve state.
 /// `dns` overrides the TXT resolver (tests); defaults to the system resolver.
-pub async fn init(
-    config: Config,
-    dns: Option<Arc<dyn dns::TxtResolver>>,
-) -> anyhow::Result<AppState> {
+pub async fn init(config: Config, dns: Option<Arc<dyn dns::TxtResolver>>) -> anyhow::Result<AppState> {
     oauthz_zid::init_region(&config.region)?;
     if config.public_url.scheme() == "https" {
         use oauthz_authn::sender::{EmailProvider, SmsProvider};

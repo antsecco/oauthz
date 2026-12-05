@@ -16,10 +16,7 @@ use crate::config::Config;
 /// Creates the default tenant if none exists. Idempotent and safe to run
 /// concurrently from several nodes (guarded by the unique partial index).
 pub async fn ensure_default_tenant(db: &PgPool, cfg: &Config) -> anyhow::Result<TenantId> {
-    if let Some((id,)) = sqlx::query_as::<_, (String,)>("SELECT id FROM tenants WHERE is_default")
-        .fetch_optional(db)
-        .await?
-    {
+    if let Some((id,)) = sqlx::query_as::<_, (String,)>("SELECT id FROM tenants WHERE is_default").fetch_optional(db).await? {
         return Ok(id.parse()?);
     }
     let id = TenantId::generate();
@@ -33,22 +30,14 @@ pub async fn ensure_default_tenant(db: &PgPool, cfg: &Config) -> anyhow::Result<
     .execute(db)
     .await?
     .rows_affected();
-    let (id,): (String,) = sqlx::query_as("SELECT id FROM tenants WHERE is_default")
-        .fetch_one(db)
-        .await?;
+    let (id,): (String,) = sqlx::query_as("SELECT id FROM tenants WHERE is_default").fetch_one(db).await?;
     let tenant_id: TenantId = id.parse()?;
     if inserted == 1 {
-        let ctx = AuditCtx {
-            tenant_id,
-            actor: Actor::system(),
-            meta: RequestMeta::default(),
-        };
+        let ctx = AuditCtx { tenant_id, actor: Actor::system(), meta: RequestMeta::default() };
         oauthz_store::audit::record(
             db,
             ctx,
-            [Event::new(EventType::TenantCreated)
-                .resource(tenant_id)
-                .data(json!({"slug": cfg.default_tenant_slug, "default": true}))],
+            [Event::new(EventType::TenantCreated).resource(tenant_id).data(json!({"slug": cfg.default_tenant_slug, "default": true}))],
         )
         .await?;
     }
@@ -60,11 +49,7 @@ pub async fn ensure_default_tenant(db: &PgPool, cfg: &Config) -> anyhow::Result<
 /// tenant, makes it a super admin and writes a PAT for it to
 /// `OAUTHZ_BOOTSTRAP_PAT_FILE` (mode 0600). Does nothing once any super admin
 /// exists. The token is never logged.
-pub async fn ensure_super_admin(
-    db: &PgPool,
-    cfg: &Config,
-    default_tenant: TenantId,
-) -> anyhow::Result<()> {
+pub async fn ensure_super_admin(db: &PgPool, cfg: &Config, default_tenant: TenantId) -> anyhow::Result<()> {
     let exists: Option<(i32,)> = sqlx::query_as(
         "SELECT 1 FROM relation_tuples
           WHERE tenant_id = $1 AND object_type = 'system' AND object_id = 'platform' AND relation = 'super_admin' LIMIT 1",
@@ -83,64 +68,25 @@ pub async fn ensure_super_admin(
         );
     }
 
-    let ctx = AuditCtx {
-        tenant_id: default_tenant,
-        actor: Actor::system(),
-        meta: RequestMeta::default(),
-    };
+    let ctx = AuditCtx { tenant_id: default_tenant, actor: Actor::system(), meta: RequestMeta::default() };
     let mut tx = AuditedTx::begin(db, ctx).await?;
     // Serialize concurrent first starts.
-    sqlx::query("SELECT pg_advisory_xact_lock(hashtext('oauthz.bootstrap_super_admin'))")
-        .execute(tx.conn())
-        .await?;
-    let still_missing: Option<(i32,)> = sqlx::query_as(
-        "SELECT 1 FROM relation_tuples WHERE tenant_id = $1 AND object_type = 'system' AND relation = 'super_admin' LIMIT 1",
-    )
-    .bind(default_tenant.to_string())
-    .fetch_optional(tx.conn())
-    .await?;
+    sqlx::query("SELECT pg_advisory_xact_lock(hashtext('oauthz.bootstrap_super_admin'))").execute(tx.conn()).await?;
+    let still_missing: Option<(i32,)> =
+        sqlx::query_as("SELECT 1 FROM relation_tuples WHERE tenant_id = $1 AND object_type = 'system' AND relation = 'super_admin' LIMIT 1")
+            .bind(default_tenant.to_string())
+            .fetch_optional(tx.conn())
+            .await?;
     if still_missing.is_some() {
         return Ok(());
     }
 
-    let sa = create_service_account(
-        &mut tx,
-        None,
-        "bootstrap-admin",
-        Some("Created on first start. Rotate its token."),
-    )
-    .await?;
-    let grant = Tuple::new(
-        SYSTEM_OBJECT.parse()?,
-        "super_admin",
-        ObjectRef::from_zid(sa.id),
-    );
-    let tenant_admin = Tuple::new(
-        ObjectRef::from_zid(default_tenant),
-        "admin",
-        ObjectRef::from_zid(sa.id),
-    );
-    write_tuples(
-        tx.conn(),
-        &default_tenant.to_string(),
-        &[grant.clone(), tenant_admin.clone()],
-        &[],
-    )
-    .await?;
-    tx.record(
-        Event::new(EventType::AuthzTuplesWritten).data(json!({"writes": [grant, tenant_admin]})),
-    );
-    let (_, secret) = create_pat(
-        &mut tx,
-        NewPat {
-            owner: sa.id.into_principal(),
-            name: "bootstrap",
-            scopes: vec![],
-            org_id: None,
-            expires_at: None,
-        },
-    )
-    .await?;
+    let sa = create_service_account(&mut tx, None, "bootstrap-admin", Some("Created on first start. Rotate its token.")).await?;
+    let grant = Tuple::new(SYSTEM_OBJECT.parse()?, "super_admin", ObjectRef::from_zid(sa.id));
+    let tenant_admin = Tuple::new(ObjectRef::from_zid(default_tenant), "admin", ObjectRef::from_zid(sa.id));
+    write_tuples(tx.conn(), &default_tenant.to_string(), &[grant.clone(), tenant_admin.clone()], &[]).await?;
+    tx.record(Event::new(EventType::AuthzTuplesWritten).data(json!({"writes": [grant, tenant_admin]})));
+    let (_, secret) = create_pat(&mut tx, NewPat { owner: sa.id.into_principal(), name: "bootstrap", scopes: vec![], org_id: None, expires_at: None }).await?;
 
     // Write the token before committing; remove it if the commit fails.
     write_secret_file(path, &secret.plaintext)?;

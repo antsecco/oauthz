@@ -80,13 +80,12 @@ pub async fn session_by_token(pool: &PgPool, tenant_id: TenantId, hash: &[u8; 32
 
 /// A live session by id.
 pub async fn live_session(conn: &mut PgConnection, tenant_id: TenantId, sid: SessionId) -> Result<Option<Session>> {
-    let r: Option<SessionRow> = sqlx::query_as(sqlx::AssertSqlSafe(format!(
-        "SELECT {SESSION_COLS} FROM sessions WHERE id = $1 AND tenant_id = $2 AND {SESSION_LIVE}"
-    )))
-    .bind(sid.to_string())
-    .bind(tenant_id.to_string())
-    .fetch_optional(conn)
-    .await?;
+    let r: Option<SessionRow> =
+        sqlx::query_as(sqlx::AssertSqlSafe(format!("SELECT {SESSION_COLS} FROM sessions WHERE id = $1 AND tenant_id = $2 AND {SESSION_LIVE}")))
+            .bind(sid.to_string())
+            .bind(tenant_id.to_string())
+            .fetch_optional(conn)
+            .await?;
     r.map(session).transpose()
 }
 
@@ -129,31 +128,23 @@ pub async fn user_sessions(pool: &PgPool, tenant_id: TenantId, user_id: UserId) 
     .fetch_all(pool)
     .await?;
     rows.into_iter()
-        .map(|r| {
-            Ok(SessionInfo { id: id(&r.0)?, user_agent: r.1, ip: r.2, auth_events: r.3.0, created_at: r.4, last_seen_at: r.5, expires_at: r.6 })
-        })
+        .map(|r| Ok(SessionInfo { id: id(&r.0)?, user_agent: r.1, ip: r.2, auth_events: r.3.0, created_at: r.4, last_seen_at: r.5, expires_at: r.6 }))
         .collect()
 }
 
 /// Ids of a user's live sessions (to end them all).
 pub async fn user_session_ids(conn: &mut PgConnection, tenant_id: TenantId, user_id: UserId) -> Result<Vec<SessionId>> {
-    let rows: Vec<(String,)> = sqlx::query_as(sqlx::AssertSqlSafe(format!(
-        "SELECT id FROM sessions WHERE tenant_id = $1 AND user_id = $2 AND {SESSION_LIVE}"
-    )))
-    .bind(tenant_id.to_string())
-    .bind(user_id.to_string())
-    .fetch_all(conn)
-    .await?;
+    let rows: Vec<(String,)> = sqlx::query_as(sqlx::AssertSqlSafe(format!("SELECT id FROM sessions WHERE tenant_id = $1 AND user_id = $2 AND {SESSION_LIVE}")))
+        .bind(tenant_id.to_string())
+        .bind(user_id.to_string())
+        .fetch_all(conn)
+        .await?;
     rows.iter().map(|(s,)| id(s)).collect()
 }
 
 /// Records that `app_id` obtained tokens through session `sid`.
 pub async fn note_session_client(conn: &mut PgConnection, sid: &str, app_id: &str) -> Result<()> {
-    sqlx::query("INSERT INTO session_clients (session_id, app_id) VALUES ($1, $2) ON CONFLICT DO NOTHING")
-        .bind(sid)
-        .bind(app_id)
-        .execute(conn)
-        .await?;
+    sqlx::query("INSERT INTO session_clients (session_id, app_id) VALUES ($1, $2) ON CONFLICT DO NOTHING").bind(sid).bind(app_id).execute(conn).await?;
     Ok(())
 }
 
@@ -176,10 +167,7 @@ pub async fn revoke_session(conn: &mut PgConnection, tenant_id: TenantId, sid: S
         .execute(&mut *conn)
         .await?
         .rows_affected();
-    sqlx::query("UPDATE refresh_tokens SET revoked_at = now() WHERE session_id = $1 AND revoked_at IS NULL")
-        .bind(sid.to_string())
-        .execute(conn)
-        .await?;
+    sqlx::query("UPDATE refresh_tokens SET revoked_at = now() WHERE session_id = $1 AND revoked_at IS NULL").bind(sid.to_string()).execute(conn).await?;
     Ok(n > 0)
 }
 
@@ -235,10 +223,7 @@ pub async fn create_flow(pool: &PgPool, n: NewFlow<'_>) -> Result<FlowId> {
     Ok(fid)
 }
 
-type FlowRow = (
-    String, String, String, Vec<u8>, Value, i32, bool, bool,
-    Option<String>, sqlx::types::Json<Vec<AuthEvent>>, Option<String>, Value,
-);
+type FlowRow = (String, String, String, Vec<u8>, Value, i32, bool, bool, Option<String>, sqlx::types::Json<Vec<AuthEvent>>, Option<String>, Value);
 
 pub async fn get_flow(pool: &PgPool, tenant_id: TenantId, fid: FlowId) -> Result<Flow> {
     let r: FlowRow = sqlx::query_as(
@@ -286,32 +271,24 @@ pub async fn flow_step_done(pool: &PgPool, fid: FlowId, user_id: UserId, event: 
 
 /// Replaces the flow's ceremony state.
 pub async fn set_flow_state(pool: &PgPool, fid: FlowId, state: &Value) -> Result<()> {
-    sqlx::query("UPDATE login_flows SET state = $2 WHERE id = $1")
-        .bind(fid.to_string())
-        .bind(state)
-        .execute(pool)
-        .await?;
+    sqlx::query("UPDATE login_flows SET state = $2 WHERE id = $1").bind(fid.to_string()).bind(state).execute(pool).await?;
     Ok(())
 }
 
 /// Counts a credential attempt against the flow; returns the new count.
 pub async fn flow_attempt(pool: &PgPool, fid: FlowId) -> Result<i32> {
-    let (n,): (i32,) = sqlx::query_as("UPDATE login_flows SET attempts = attempts + 1 WHERE id = $1 RETURNING attempts")
-        .bind(fid.to_string())
-        .fetch_one(pool)
-        .await?;
+    let (n,): (i32,) =
+        sqlx::query_as("UPDATE login_flows SET attempts = attempts + 1 WHERE id = $1 RETURNING attempts").bind(fid.to_string()).fetch_one(pool).await?;
     Ok(n)
 }
 
 /// Marks the flow completed; false if it already was (single use).
 pub async fn complete_flow(conn: &mut PgConnection, fid: FlowId) -> Result<bool> {
-    let n = sqlx::query(
-        "UPDATE login_flows SET completed_at = now() WHERE id = $1 AND completed_at IS NULL AND expires_at > now()",
-    )
-    .bind(fid.to_string())
-    .execute(conn)
-    .await?
-    .rows_affected();
+    let n = sqlx::query("UPDATE login_flows SET completed_at = now() WHERE id = $1 AND completed_at IS NULL AND expires_at > now()")
+        .bind(fid.to_string())
+        .execute(conn)
+        .await?
+        .rows_affected();
     Ok(n > 0)
 }
 
@@ -440,10 +417,7 @@ pub async fn lock_refresh(conn: &mut PgConnection, tenant_id: TenantId, hash: &[
 }
 
 pub async fn mark_refresh_used(conn: &mut PgConnection, hash: &[u8; 32]) -> Result<()> {
-    sqlx::query("UPDATE refresh_tokens SET used_at = now() WHERE token_hash = $1")
-        .bind(hash.as_slice())
-        .execute(conn)
-        .await?;
+    sqlx::query("UPDATE refresh_tokens SET used_at = now() WHERE token_hash = $1").bind(hash.as_slice()).execute(conn).await?;
     Ok(())
 }
 
@@ -472,11 +446,8 @@ pub async fn revoke_jti(conn: &mut PgConnection, tenant_id: TenantId, jti: &str,
 }
 
 pub async fn is_jti_revoked(pool: &PgPool, tenant_id: TenantId, jti: &str) -> Result<bool> {
-    let r: Option<(i32,)> = sqlx::query_as("SELECT 1 FROM revoked_tokens WHERE jti = $1 AND tenant_id = $2")
-        .bind(jti)
-        .bind(tenant_id.to_string())
-        .fetch_optional(pool)
-        .await?;
+    let r: Option<(i32,)> =
+        sqlx::query_as("SELECT 1 FROM revoked_tokens WHERE jti = $1 AND tenant_id = $2").bind(jti).bind(tenant_id.to_string()).fetch_optional(pool).await?;
     Ok(r.is_some())
 }
 

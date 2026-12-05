@@ -30,31 +30,17 @@ pub const SYSTEM_OBJECT: &str = "system:platform";
 /// Request metadata for auditing.
 pub fn request_meta(parts: &Parts, state: &AppState) -> RequestMeta {
     let header = |name: &str| parts.headers.get(name).and_then(|v| v.to_str().ok());
-    let request_id = header("x-request-id")
-        .filter(|v| v.len() <= 128)
-        .map(str::to_owned)
-        .unwrap_or_else(|| uuid::Uuid::new_v4().to_string());
+    let request_id = header("x-request-id").filter(|v| v.len() <= 128).map(str::to_owned).unwrap_or_else(|| uuid::Uuid::new_v4().to_string());
     let forwarded = state
         .config
         .trust_proxy_headers
-        .then(|| {
-            header("x-forwarded-for")
-                .and_then(|v| v.split(',').next())
-                .and_then(|v| v.trim().parse::<IpAddr>().ok())
-        })
+        .then(|| header("x-forwarded-for").and_then(|v| v.split(',').next()).and_then(|v| v.trim().parse::<IpAddr>().ok()))
         .flatten();
-    let peer = parts
-        .extensions
-        .get::<ConnectInfo<SocketAddr>>()
-        .map(|c| c.0.ip());
+    let peer = parts.extensions.get::<ConnectInfo<SocketAddr>>().map(|c| c.0.ip());
     RequestMeta {
         request_id: Some(request_id),
         ip: forwarded.or(peer),
-        user_agent: parts
-            .headers
-            .get(USER_AGENT)
-            .and_then(|v| v.to_str().ok())
-            .map(|s| s.chars().take(512).collect()),
+        user_agent: parts.headers.get(USER_AGENT).and_then(|v| v.to_str().ok()).map(|s| s.chars().take(512).collect()),
     }
 }
 
@@ -137,21 +123,13 @@ impl Auth {
 
     /// Does the caller have `relation` on `object`? Applies the token's org
     /// restriction, if any.
-    pub async fn can(
-        &self,
-        state: &AppState,
-        object: &ObjectRef,
-        relation: &str,
-    ) -> Result<bool, ApiError> {
+    pub async fn can(&self, state: &AppState, object: &ObjectRef, relation: &str) -> Result<bool, ApiError> {
         if let Some(scope) = self.org_scope
             && !self.within_org_scope(state, scope, object).await?
         {
             return Ok(false);
         }
-        Ok(state
-            .authz(self.tenancy.tenant_id)
-            .check(object, relation, &self.subject())
-            .await?)
+        Ok(state.authz(self.tenancy.tenant_id).check(object, relation, &self.subject()).await?)
     }
 
     /// Org-scoped tokens reach only objects owned by their org's subtree.
@@ -165,11 +143,7 @@ impl Auth {
             "sa" => "SELECT org_id FROM service_accounts WHERE id = $1 AND tenant_id = $2 AND org_id IS NOT NULL",
             _ => return Ok(false),
         };
-        let owner: Option<(String,)> = sqlx::query_as(owner_sql)
-            .bind(&object.id)
-            .bind(self.tenancy.tenant_id.to_string())
-            .fetch_optional(&state.db)
-            .await?;
+        let owner: Option<(String,)> = sqlx::query_as(owner_sql).bind(&object.id).bind(self.tenancy.tenant_id.to_string()).fetch_optional(&state.db).await?;
         let Some(owner) = owner.and_then(|(o,)| o.parse::<OrgId>().ok()) else { return Ok(false) };
         if owner == scope {
             return Ok(true);
@@ -177,19 +151,8 @@ impl Auth {
         Ok(oauthz_store::orgs::get(&state.db, self.tenancy.tenant_id, owner).await.is_ok_and(|o| o.is_descendant_of(scope)))
     }
 
-    pub async fn require(
-        &self,
-        state: &AppState,
-        object: &ObjectRef,
-        relation: &str,
-    ) -> Result<(), ApiError> {
-        if self.can(state, object, relation).await? {
-            Ok(())
-        } else {
-            Err(ApiError::forbidden(format!(
-                "missing permission {relation} on {object}"
-            )))
-        }
+    pub async fn require(&self, state: &AppState, object: &ObjectRef, relation: &str) -> Result<(), ApiError> {
+        if self.can(state, object, relation).await? { Ok(()) } else { Err(ApiError::forbidden(format!("missing permission {relation} on {object}"))) }
     }
 
     pub async fn can_tenant(&self, state: &AppState, relation: &str) -> Result<bool, ApiError> {
@@ -201,12 +164,7 @@ impl Auth {
     }
 
     pub async fn require_tenant(&self, state: &AppState, relation: &str) -> Result<(), ApiError> {
-        self.require(
-            state,
-            &ObjectRef::from_zid(self.tenancy.tenant_id),
-            relation,
-        )
-        .await
+        self.require(state, &ObjectRef::from_zid(self.tenancy.tenant_id), relation).await
     }
 
     /// Super admins are principals of the default tenant with
@@ -215,19 +173,8 @@ impl Auth {
         let default = oauthz_store::tenants::default_tenant(&state.db).await?;
         let ok = self.tenancy.tenant_id == default.id
             && self.org_scope.is_none()
-            && state
-                .authz(default.id)
-                .check(
-                    &SYSTEM_OBJECT.parse().expect("valid"),
-                    "super_admin",
-                    &self.subject(),
-                )
-                .await?;
-        if ok {
-            Ok(())
-        } else {
-            Err(ApiError::forbidden("super admin required"))
-        }
+            && state.authz(default.id).check(&SYSTEM_OBJECT.parse().expect("valid"), "super_admin", &self.subject()).await?;
+        if ok { Ok(()) } else { Err(ApiError::forbidden("super admin required")) }
     }
 }
 
