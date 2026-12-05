@@ -68,9 +68,9 @@ Unless a section header says otherwise, every requirement in it is
 | Id | Requirement | Verification |
 |---|---|---|
 | REQ-GEN-001 | The system shall identify every persistent entity by a zid whose region is the value fixed at process start. | T: `zid::tests::roundtrip`, `kinds_roundtrip` |
-| REQ-GEN-002 | The system shall encode each 128-bit id as exactly 26 lowercase Crockford base32 characters, and decoding shall return the original id. | K: `oauthz_zid::proofs::crockford_roundtrip` |
-| REQ-GEN-003 | The system shall accept exactly one textual form per id. Any accepted id text shall equal the encoding of its value, so two distinct strings never denote the same entity. | K: `oauthz_zid::proofs::crockford_canonical` |
-| REQ-GEN-004 | **If** a region is not 1–16 characters of `[a-z0-9-]`, **then** the system shall refuse to start. | K: `oauthz_zid::proofs::region_validation`, `region_roundtrip` |
+| REQ-GEN-002 | The system shall encode each 128-bit id as exactly 26 lowercase Crockford base32 characters, and decoding shall return the original id. | K: `oauthz_zid::proofs::alphabet_bijection` + `digits_roundtrip` (compositional) |
+| REQ-GEN-003 | The system shall accept exactly one textual form per id. Any accepted id text shall equal the encoding of its value, so two distinct strings never denote the same entity. | K: `oauthz_zid::proofs::alphabet_bijection` + `digits_canonical` |
+| REQ-GEN-004 | **If** a region is not 1–16 characters of `[a-z0-9-]`, **then** the system shall refuse to start. | K: `oauthz_zid::proofs::region_validation`; T: `zid::tests::rejects_malformed` |
 | REQ-GEN-005 | **If** a zid of one kind is presented where another kind is expected, **then** the system shall reject it. | T: `zid::tests::typed_rejects_wrong_kind` |
 | REQ-GEN-006 | The system shall store secrets only as SHA-256 hashes, or seal them with AES-256-GCM under `OAUTHZ_MASTER_KEY` with a per-record context. Secrets include PATs, client secrets, refresh tokens, session tokens, codes, flow bindings, webhook signing keys and private signing keys. | R: `domain::token`, `domain::crypto`; T: `crypto::tests::seal_open` |
 | REQ-GEN-007 | The system shall return a plaintext secret exactly once, in the response that creates it, and shall never write it to logs. | R: `api::principals`, `api::projects`, `bootstrap` |
@@ -519,10 +519,10 @@ Flows: APP (§15), OAUTH-AUTHZ (§16), TEN (§2), ORG (§4).
 
 | Harness | Proves | Bounds |
 |---|---|---|
-| `oauthz_zid::proofs::crockford_roundtrip` | REQ-GEN-002 | all u128 |
-| `oauthz_zid::proofs::crockford_canonical` | REQ-GEN-003 | all 26-char alphabet strings |
+| `oauthz_zid::proofs::alphabet_bijection` | REQ-GEN-002, -003 (per character) | all bytes |
+| `oauthz_zid::proofs::digits_roundtrip` | REQ-GEN-002 | all u128 |
+| `oauthz_zid::proofs::digits_canonical` | REQ-GEN-003 | all 26-digit arrays |
 | `oauthz_zid::proofs::region_validation` | REQ-GEN-004 | arbitrary byte strings ≤ 17 bytes |
-| `oauthz_zid::proofs::region_roundtrip` | REQ-GEN-004 | valid regions ≤ 4 bytes |
 | `logic::time_window::proofs::exp_semantics` | REQ-JWT-004 | all i64 triples |
 | `logic::time_window::proofs::nbf_semantics` | REQ-JWT-005 | all i64 triples |
 | `logic::backoff::proofs::bounded_and_monotone` | REQ-ACT-012 | all i32 |

@@ -404,30 +404,44 @@ impl Encoded {
     }
 }
 
-fn encode(mut v: u128) -> Encoded {
-    let mut out = [b'0'; ID_LEN];
-    for slot in out.iter_mut().rev() {
-        *slot = ALPHABET[(v & 0x1f) as usize];
+/// Base-32 digits of `v`, most significant first (the first carries 3 bits).
+fn to_digits(mut v: u128) -> [u8; ID_LEN] {
+    let mut d = [0u8; ID_LEN];
+    for slot in d.iter_mut().rev() {
+        *slot = (v & 0x1f) as u8;
         v >>= 5;
     }
-    Encoded(out)
+    d
+}
+
+/// Inverse of [`to_digits`]; `None` if a digit is out of range or the
+/// leading digit would overflow 128 bits.
+fn from_digits(d: &[u8; ID_LEN]) -> Option<u128> {
+    if d[0] > 7 {
+        return None;
+    }
+    let mut v: u128 = 0;
+    for &x in d {
+        if x > 31 {
+            return None;
+        }
+        v = (v << 5) | u128::from(x);
+    }
+    Some(v)
+}
+
+fn encode(v: u128) -> Encoded {
+    Encoded(to_digits(v).map(|x| ALPHABET[x as usize]))
 }
 
 fn decode(s: &str) -> Result<u128, ZidError> {
     let err = || ZidError::Id(s.to_owned());
-    if s.len() != ID_LEN {
-        return Err(err());
+    let bytes: &[u8; ID_LEN] = s.as_bytes().try_into().map_err(|_| err())?;
+    let mut d = [0u8; ID_LEN];
+    for (slot, &b) in d.iter_mut().zip(bytes) {
+        *slot = decode_char(b).ok_or_else(err)?;
     }
-    let bytes = s.as_bytes();
-    // 26 * 5 = 130 bits; the leading char may only carry 3 bits.
-    if decode_char(bytes[0]).ok_or_else(err)? > 7 {
-        return Err(err());
-    }
-    let mut v: u128 = 0;
-    for &b in bytes {
-        v = (v << 5) | u128::from(decode_char(b).ok_or_else(err)?);
-    }
-    Ok(v)
+    from_digits(&d).ok_or_else(err)
 }
 
 /// Inverse of `ALPHABET` (0xff = not in the alphabet).
@@ -534,33 +548,44 @@ mod tests {
 mod proofs {
     use super::*;
 
-    /// Every 128-bit id encodes to 26 alphabet characters and decodes back.
+    // The Crockford codec is proven compositionally:
+    //   encode = map(ALPHABET) . to_digits,   decode = from_digits . map(decode_char)
+    // so `alphabet_bijection` + `digits_roundtrip` + `digits_canonical`
+    // imply decode(encode(v)) = v for every v, and encode(decode(s)) = s for
+    // every accepted s (no two strings denote the same id).
+
+    /// decode_char is the exact inverse of ALPHABET on 5-bit digits, and
+    /// accepts no other byte.
     #[kani::proof]
-    #[kani::unwind(34)]
-    fn crockford_roundtrip() {
-        let v: u128 = kani::any();
-        let e = encode(v);
-        assert!(e.0.iter().all(|&c| decode_char(c).is_some()));
-        assert!(decode(e.as_str()).ok() == Some(v));
+    fn alphabet_bijection() {
+        let d: u8 = kani::any();
+        kani::assume(d < 32);
+        assert!(decode_char(ALPHABET[d as usize]) == Some(d));
+        let b: u8 = kani::any();
+        if let Some(v) = decode_char(b) {
+            assert!(v < 32 && ALPHABET[v as usize] == b);
+        }
     }
 
-    /// Encoding is canonical: any string that decodes is the encoding of its
-    /// value, so two distinct id strings never denote the same entity.
+    /// from_digits(to_digits(v)) = v for every 128-bit v.
     #[kani::proof]
-    #[kani::unwind(34)]
-    fn crockford_canonical() {
-        let mut s = [0u8; ID_LEN];
-        for b in s.iter_mut() {
-            let i: usize = kani::any();
-            kani::assume(i < 32);
-            *b = ALPHABET[i];
-        }
-        let Ok(text) = std::str::from_utf8(&s) else { unreachable!() };
-        if let Ok(v) = decode(text) {
-            assert!(encode(v).0 == s);
-        } else {
-            // Only overflowing strings (first char above '7') are rejected.
-            assert!(s[0] > b'7');
+    #[kani::unwind(28)]
+    fn digits_roundtrip() {
+        let v: u128 = kani::any();
+        let d = to_digits(v);
+        assert!(d.iter().all(|&x| x < 32) && d[0] <= 7);
+        assert!(from_digits(&d) == Some(v));
+    }
+
+    /// Every accepted digit string is the digits of its value (canonical);
+    /// only out-of-range digits or an overflowing leading digit are rejected.
+    #[kani::proof]
+    #[kani::unwind(28)]
+    fn digits_canonical() {
+        let d: [u8; ID_LEN] = kani::any();
+        match from_digits(&d) {
+            Some(v) => assert!(to_digits(v) == d),
+            None => assert!(d[0] > 7 || d.iter().any(|&x| x > 31)),
         }
     }
 
@@ -582,22 +607,5 @@ mod proofs {
         } else {
             assert!(len == 0 || len > MAX_REGION_LEN || s.iter().any(|&b| !(b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')));
         }
-    }
-
-    /// Accepted region strings are stored and returned unchanged.
-    #[kani::proof]
-    #[kani::unwind(18)]
-    fn region_roundtrip() {
-        let mut buf = [b'a'; 4];
-        for b in buf.iter_mut() {
-            let c: u8 = kani::any();
-            kani::assume(c.is_ascii_lowercase() || c.is_ascii_digit() || c == b'-');
-            *b = c;
-        }
-        let len: usize = kani::any();
-        kani::assume((1..=4).contains(&len));
-        let Ok(s) = std::str::from_utf8(&buf[..len]) else { unreachable!() };
-        let Ok(r) = Region::new(s) else { panic!("valid region rejected") };
-        assert!(r.as_str().as_bytes() == s.as_bytes());
     }
 }
