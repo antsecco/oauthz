@@ -441,6 +441,12 @@ Unless a section header says otherwise, every requirement in it is
 | REQ-PRIV-007 | The system shall send at most one code per destination per 30 s, 5 per 10 minutes per tenant and 20 per hour across tenants, serialized per destination. | T: `http::pat_scopes_and_code_send_throttling` |
 | REQ-PRIV-008 | **Where** proxy headers are trusted, the client IP shall be the `X-Forwarded-For` entry `OAUTHZ_TRUSTED_PROXY_HOPS` places from the right. | T: `auth::tests::xff_takes_the_entry_written_by_the_trusted_proxy` |
 | REQ-PRIV-009 | Custom CSS shall contain no markup, script, `url()`, `@import`, `image-set()` or backslash escapes (checked on save and on serve), and the hosted UI shall not apply it while impersonating. | T: `branding::tests::layering` |
+| REQ-PRIV-010 | **If** an account is locked, **then** a credential step shall answer exactly like a wrong credential (after the same hashing work) and shall not extend the lock. Passkey steps shall be neither blocked by nor counted towards the lock. The flow attempt budget shall be counted atomically. | T: `http::mfa_otp_recovery_lockout_and_session_api` |
+| REQ-PRIV-011 | Only confidential clients shall introspect tokens, and introspection shall not return profile claims. | T: `http::oauth_authorization_code_flow_end_to_end` |
+| REQ-PRIV-012 | **Where** a tenant sets `session_idle_timeout_secs`, a session unused for that long shall end. Access, ID and refresh token lifetimes shall follow the tenant's settings within fixed bounds. | T: `http::session_idle_timeout_and_token_lifetimes` |
+| REQ-PRIV-013 | Every audit event shall carry `prev_hash` and `hash` chaining it to the previous event of its tenant. `GET /api/v1/audit/verify` shall report events whose content or link no longer matches, and `GET /api/v1/audit/export` shall stream the events with their hashes. | T: `http::audit_chain_detects_tampering_and_exports` |
+| REQ-PRIV-014 | **When** a user's management-API request reaches an object owned by an org, the system shall require that org's effective membership policy to be met by the credential (session events for sessions and access tokens; hard requirements only for org-scoped PATs; nothing for unscoped PATs), unless the user administers the tenant. Otherwise it shall respond 403 `org_policy_unmet`. | T: `http::org_policy_applies_to_management_api` |
+| REQ-PRIV-015 | The client IP shall be read from all `X-Forwarded-For` lines joined in order. | T: `http::org_policy_applies_to_management_api` |
 
 ### 25.8 Planned
 
@@ -644,6 +650,9 @@ under proof.
 | `http::custom_roles_and_impersonation` | ROLE-001, -002, IMP-002…006 |
 | `http::org_admins_cannot_take_over_accounts_outside_their_org` | PRIV-001…005, FED-001, -003 |
 | `http::pat_scopes_and_code_send_throttling` | PRIV-006, -007 |
+| `http::session_idle_timeout_and_token_lifetimes` | PRIV-012 |
+| `http::audit_chain_detects_tampering_and_exports` | PRIV-013 |
+| `http::org_policy_applies_to_management_api` | PRIV-014, -015 |
 
 ## 28. Known gaps
 

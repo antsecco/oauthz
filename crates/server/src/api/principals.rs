@@ -193,6 +193,8 @@ async fn create_my_token(State(s): State<AppState>, auth: Auth, Json(req): Json<
     }
     super::me::require_recent_auth(&s, &auth).await?;
     if let Some(o) = req.org_id {
+        // `require` also checks the org's sign-in policy against this
+        // session: an org-scoped token is how a PAT meets SSO/MFA rules.
         auth.require(&s, &ObjectRef::from_zid(o), "can_view").await?;
     }
     let expires_at = match req.expires_in_days.unwrap_or(90) {

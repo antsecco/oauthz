@@ -2305,3 +2305,49 @@ async fn audit_chain_detects_tampering_and_exports() {
     assert_eq!(v["ok"], false, "{v}");
     assert_eq!(v["broken"], json!([victim]), "{v}");
 }
+
+#[tokio::test]
+async fn org_policy_applies_to_management_api() {
+    let Ctx { app, super_token, _guard: _g, .. } = skip_without_db!();
+    let su = Some(super_token.as_str());
+    let (_, mut settings) = call(&app, Method::GET, BASE, "/api/v1/tenant/settings", su, None).await;
+    settings["login"]["mfa"] = json!("off");
+    call(&app, Method::PUT, BASE, "/api/v1/tenant/settings", su, Some(settings)).await;
+    let (_, org) = call(&app, Method::POST, BASE, "/api/v1/orgs", su, Some(json!({"slug": "guarded", "name": "Guarded"}))).await;
+    let org_id = org["id"].as_str().unwrap().to_owned();
+    let (_, u) = call(&app, Method::POST, BASE, "/api/v1/users", su, Some(json!({"username": "polly", "password": "polly's long password"}))).await;
+    let uid = u["id"].as_str().unwrap().to_owned();
+    call(&app, Method::POST, BASE, &format!("/api/v1/orgs/{org_id}/members"), su, Some(json!({"principal_id": uid}))).await;
+    call(&app, Method::POST, BASE, "/api/v1/authz/tuples", su, Some(json!({"writes": [format!("org:{org_id}#admin@user:{uid}")]}))).await;
+    let cookie = browser_sign_in(&app, BASE, "polly", "polly's long password").await;
+    let path = format!("/api/v1/orgs/{org_id}");
+    let from = |ip: &'static str| {
+        let (app, cookie, path) = (app.clone(), cookie.clone(), path.clone());
+        async move { hraw(&app, Method::GET, BASE, &path, &[("cookie", cookie), ("x-oauthz-csrf", "1".into()), ("x-forwarded-for", ip.into())], None).await }
+    };
+    assert_eq!(from("203.0.113.7").await.status, StatusCode::OK);
+    let pat = ui_call(&app, BASE, Method::POST, "/api/v1/me/tokens", &cookie, Some(json!({"name": "cli"}))).await.json();
+    let pat = pat["token"].as_str().unwrap().to_owned();
+
+    // IP allowlist.
+    let (s, b) = call(&app, Method::PATCH, BASE, &path, su, Some(json!({"policy": {"ip_allowlist": ["10.0.0.0/8"]}}))).await;
+    assert_eq!(s, StatusCode::OK, "{b}");
+    let r = from("203.0.113.7").await;
+    assert_eq!(r.status, StatusCode::FORBIDDEN);
+    assert!(r.json()["type"].as_str().unwrap_or_default().ends_with("org_policy_unmet"), "{}", r.json());
+    let r = from("10.1.2.3").await;
+    assert_eq!(r.status, StatusCode::OK, "{}", String::from_utf8_lossy(&r.body));
+    assert_eq!(call(&app, Method::GET, BASE, &path, su, None).await.0, StatusCode::OK, "service accounts are not members");
+
+    // MFA: a password-only session, or an unscoped PAT, does not qualify; an
+    // org-scoped PAT needs a qualifying session to be created.
+    call(&app, Method::PATCH, BASE, &path, su, Some(json!({"policy": {"mfa_required": true}}))).await;
+    assert_eq!(from("203.0.113.7").await.status, StatusCode::FORBIDDEN);
+    assert_eq!(call(&app, Method::GET, BASE, &path, Some(&pat), None).await.0, StatusCode::FORBIDDEN);
+    let r = ui_call(&app, BASE, Method::POST, "/api/v1/me/tokens", &cookie, Some(json!({"name": "scoped", "org_id": org_id}))).await;
+    assert_eq!(r.status, StatusCode::FORBIDDEN, "{}", String::from_utf8_lossy(&r.body));
+
+    call(&app, Method::PATCH, BASE, &path, su, Some(json!({"policy": {}}))).await;
+    assert_eq!(from("203.0.113.7").await.status, StatusCode::OK);
+    assert_eq!(call(&app, Method::GET, BASE, &path, Some(&pat), None).await.0, StatusCode::OK);
+}

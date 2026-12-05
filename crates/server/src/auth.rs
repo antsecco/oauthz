@@ -32,8 +32,16 @@ pub const SYSTEM_OBJECT: &str = "system:platform";
 pub fn request_meta(parts: &Parts, state: &AppState) -> RequestMeta {
     let header = |name: &str| parts.headers.get(name).and_then(|v| v.to_str().ok());
     let request_id = header("x-request-id").filter(|v| v.len() <= 128).map(str::to_owned).unwrap_or_else(|| uuid::Uuid::new_v4().to_string());
-    let forwarded =
-        state.config.trust_proxy_headers.then(|| header("x-forwarded-for").and_then(|v| client_ip_from_xff(v, state.config.trusted_proxy_hops))).flatten();
+    // Repeated header lines form one list (RFC 9110 §5.3): a proxy may
+    // append its own line after one the client sent.
+    let forwarded = state
+        .config
+        .trust_proxy_headers
+        .then(|| {
+            let joined = parts.headers.get_all("x-forwarded-for").iter().filter_map(|v| v.to_str().ok()).collect::<Vec<_>>().join(",");
+            client_ip_from_xff(&joined, state.config.trusted_proxy_hops)
+        })
+        .flatten();
     let peer = parts.extensions.get::<ConnectInfo<SocketAddr>>().map(|c| c.0.ip());
     RequestMeta {
         request_id: Some(request_id),
@@ -97,8 +105,16 @@ pub fn has_csrf_header(h: &axum::http::HeaderMap) -> bool {
 #[derive(Debug, Clone)]
 pub enum Credential {
     Pat(PatAuth),
-    Session { session_id: oauthz_zid::SessionId },
-    AccessToken { jti: String, client_id: String, auth_time: Option<i64> },
+    Session {
+        session_id: oauthz_zid::SessionId,
+    },
+    /// `sid`: the browser session the token was issued from.
+    AccessToken {
+        jti: String,
+        client_id: String,
+        auth_time: Option<i64>,
+        sid: Option<String>,
+    },
 }
 
 /// An authenticated caller within the request's tenant.
@@ -113,6 +129,8 @@ pub struct Auth {
     /// Set when someone else is acting as `principal` (an impersonation
     /// session, or an access token issued through one).
     pub impersonation: Option<Impersonation>,
+    /// Org policy decisions made during this request.
+    policy_checked: std::sync::Arc<std::sync::Mutex<std::collections::HashMap<OrgId, bool>>>,
 }
 
 impl Auth {
@@ -160,7 +178,73 @@ impl Auth {
         {
             return Ok(false);
         }
-        Ok(state.authz(self.tenancy.tenant_id).check(object, relation, &self.subject()).await?)
+        if !state.authz(self.tenancy.tenant_id).check(object, relation, &self.subject()).await? {
+            return Ok(false);
+        }
+        self.require_org_policy(state, object).await?;
+        Ok(true)
+    }
+
+    /// A user reaching an org-owned object must meet that org's membership
+    /// policy (IP allowlist, email domain, SSO, MFA, authentication age,
+    /// methods) with the credential at hand, as at sign-in. Tenant
+    /// administrators and service accounts are not members and are exempt.
+    ///
+    /// Browser sessions and access tokens are judged by the session's
+    /// authentication events. A personal access token has none: it passes
+    /// the step-up requirements only when it is scoped to an org, which needs
+    /// a session meeting that org's policy when it is created.
+    async fn require_org_policy(&self, state: &AppState, object: &ObjectRef) -> Result<(), ApiError> {
+        let Principal::User(uid) = self.principal else { return Ok(()) };
+        let Some(org) = crate::confine::owner_org(state, self.tenancy.tenant_id, object).await? else { return Ok(()) };
+        let cached = self.policy_checked.lock().unwrap_or_else(|e| e.into_inner()).get(&org).copied();
+        let ok = match cached {
+            Some(ok) => ok,
+            None => {
+                let ok = self.org_policy_met(state, uid, org).await?;
+                self.policy_checked.lock().unwrap_or_else(|e| e.into_inner()).insert(org, ok);
+                ok
+            }
+        };
+        if ok {
+            Ok(())
+        } else {
+            Err(ApiError::new(
+                axum::http::StatusCode::FORBIDDEN,
+                "org_policy_unmet",
+                "this organization's sign-in policy is not met by this credential (network, email domain, SSO, MFA or a recent sign-in); sign in again through the organization",
+            ))
+        }
+    }
+
+    async fn org_policy_met(&self, state: &AppState, uid: oauthz_zid::UserId, org: OrgId) -> Result<bool, ApiError> {
+        let policy = crate::oauth::authorize::effective_policy(state, &self.tenancy, org).await?;
+        if policy.is_unrestricted() {
+            return Ok(true);
+        }
+        let tenant = ObjectRef::from_zid(self.tenancy.tenant_id);
+        if state.authz(self.tenancy.tenant_id).check(&tenant, "can_manage", &self.subject()).await? {
+            return Ok(true);
+        }
+        let session_events = |sid: Option<oauthz_zid::SessionId>| async move {
+            let Some(sid) = sid else { return Ok::<_, ApiError>(Vec::new()) };
+            let mut conn = state.db.acquire().await.map_err(|e| ApiError::internal(e.to_string()))?;
+            Ok(oauthz_store::oauth::live_session(&mut conn, self.tenancy.tenant_id, sid).await?.map(|s| s.auth_events).unwrap_or_default())
+        };
+        let (events, step_up_exempt) = match &self.cred {
+            Credential::Session { session_id } => (session_events(Some(*session_id)).await?, false),
+            Credential::AccessToken { sid, .. } => (session_events(sid.as_deref().and_then(|s| s.parse().ok())).await?, false),
+            Credential::Pat(p) => (Vec::new(), p.org_id.is_some()),
+        };
+        let user = oauthz_store::users::get(&state.db, self.tenancy.tenant_id, uid).await?;
+        let unmet = policy.evaluate(&oauthz_domain::policy::SessionContext {
+            events: &events,
+            email: user.email.as_deref(),
+            email_verified: user.email_verified,
+            ip: self.audit.meta.ip,
+            now: time::OffsetDateTime::now_utc(),
+        });
+        Ok(unmet.iter().all(|u| step_up_exempt && u.is_step_up()))
     }
 
     /// Org-scoped tokens reach only objects owned by their org's subtree.
@@ -281,7 +365,8 @@ impl FromRequestParts<AppState> for Auth {
                 let jti = claims.get("jti").and_then(serde_json::Value::as_str).unwrap_or_default().to_owned();
                 let client_id = claims.get("client_id").and_then(serde_json::Value::as_str).unwrap_or_default().to_owned();
                 let auth_time = claims.get("auth_time").and_then(serde_json::Value::as_i64);
-                (Principal::User(uid), org, Credential::AccessToken { jti, client_id, auth_time })
+                let sid = claims.get("sid").and_then(serde_json::Value::as_str).map(str::to_owned);
+                (Principal::User(uid), org, Credential::AccessToken { jti, client_id, auth_time, sid })
             }
             Some(_) => return Err(ApiError::unauthorized("unsupported or malformed token")),
             None => {
@@ -343,7 +428,7 @@ impl FromRequestParts<AppState> for Auth {
         };
         let impersonator = impersonation.as_ref().and_then(|i| i.actor_id.parse::<Zid>().ok());
         let audit = AuditCtx { tenant_id: tenancy.tenant_id, actor: Actor { kind, id: Some(principal_zid), cred_id, impersonator }, meta };
-        Ok(Self { tenancy, principal, org_scope, cred, audit, impersonation })
+        Ok(Self { tenancy, principal, org_scope, cred, audit, impersonation, policy_checked: Default::default() })
     }
 }
 
