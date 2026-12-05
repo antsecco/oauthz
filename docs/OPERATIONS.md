@@ -1,0 +1,118 @@
+# Operating oauthz in production
+
+## Topology
+
+```
+            ┌──────────── TLS (wildcard + custom domains) ────────────┐
+ browsers → │ reverse proxy / ingress  (Caddy, nginx, ingress-nginx)  │
+            └───────────────┬─────────────────────────────────────────┘
+                            │ HTTP, X-Forwarded-For / -Proto
+                  ┌─────────┴─────────┐
+                  │ oauthz × N         │  stateless; any replica serves any host
+                  └───┬───────────┬───┘
+                      │           │
+                 Postgres 14+   Redis (optional: shared rate limits)
+```
+
+* Every replica runs the HTTP server and, unless `OAUTHZ_RUN_WORKERS=false`, the
+  Actions delivery worker and housekeeping. Deliveries are leased in Postgres, so
+  several workers never send the same delivery twice at once.
+* Migrations run at start-up inside a Postgres advisory lock (sqlx), so a rolling
+  deployment can start several replicas at the same time.
+
+## DNS and TLS
+
+* `OAUTHZ_PUBLIC_URL=https://auth.example.com` serves the default tenant.
+* Tenants are served at `https://<tenant>.auth.example.com`, root orgs at
+  `https://<org>.<tenant>.auth.example.com`. Point `auth.example.com` and
+  `*.auth.example.com` at the proxy and use a wildcard certificate (DNS-01).
+  If you have nested subdomains for orgs, add `*.*.auth.example.com` or use
+  custom domains instead.
+* Custom domains: the customer adds a CNAME to your proxy and the TXT record shown
+  in the console, then clicks *Verify*. Use on-demand TLS with
+  `GET /tls/ask?domain=<host>`: it answers 200 only for hosts that oauthz serves.
+* Set `OAUTHZ_TRUST_PROXY_HEADERS=true` only when every request comes through the
+  proxy, which must overwrite `X-Forwarded-For`.
+
+## Production checklist
+
+- [ ] `OAUTHZ_MASTER_KEY`: 32 random bytes, stored in a secret manager **and backed
+      up separately from the database**. Without it, sealed data (signing keys, IdP
+      secrets, provider credentials) cannot be decrypted.
+- [ ] `OAUTHZ_REGION` chosen once; it is part of every identifier.
+- [ ] Postgres over TLS (`sslmode=verify-full`), point-in-time recovery enabled.
+- [ ] A real email provider (SMTP or HTTP), and SMS if SMS codes are enabled. Never `log`.
+- [ ] `OAUTHZ_METRICS_TOKEN` set, or `/metrics` blocked at the proxy.
+- [ ] `OAUTHZ_ALLOW_PRIVATE_OUTBOUND=false` (default): webhooks and IdPs cannot reach
+      internal addresses.
+- [ ] The bootstrap token file read, stored in your vault, and deleted from the volume.
+      Create named admin users and, if you like, revoke the bootstrap token.
+- [ ] Rate limits sized for your traffic (`OAUTHZ_RATE_LIMIT_PER_MINUTE`, per client IP;
+      login attempts get half). Use Redis with more than one replica.
+- [ ] CAPTCHA provider configured and `login.captcha` enabled if you allow
+      self-registration.
+- [ ] Audit retention set per tenant if required by your data policy.
+
+## The container
+
+* `gcr.io/distroless/cc-debian12:nonroot`, user 65532, no shell.
+* Writable paths: `/var/lib/oauthz` (bootstrap token on first start) and `/tmp`.
+  Run with a read-only root filesystem and all capabilities dropped.
+* `oauthz healthcheck` checks `/readyz` locally (for `HEALTHCHECK` and exec probes).
+  Prefer HTTP probes in Kubernetes: `/readyz` checks the database, `/healthz` only the process.
+* On SIGTERM the server stops accepting connections, finishes in-flight requests,
+  lets the workers finish their round, then closes the pool. Give it 30 s or more
+  (`terminationGracePeriodSeconds`), and a few seconds of `preStop` sleep so the
+  load balancer drains first.
+
+## Backups and restore
+
+* Back up Postgres (all state lives there) and, separately, the master key.
+* Restore: restore the database, start oauthz with the same `OAUTHZ_MASTER_KEY` and
+  `OAUTHZ_REGION`. Sessions and refresh tokens in the backup become valid again;
+  revoke them (`DELETE /api/v1/users/{id}/sessions`) if the backup is old.
+
+## Key rotation
+
+* **Token signing keys**: *Console → Signing keys → Rotate*, or
+  `POST /api/v1/keys/rotate {"alg":"ES256"}`. The previous key stays in the JWKS
+  until its tokens expire, so relying parties keep verifying.
+* **Client secrets**: rotate per app; the old secret stops working immediately.
+* **Master key**: not rotatable in place yet. Plan a maintenance window: export,
+  re-seal, import (see the roadmap).
+
+## Upgrades
+
+Images are tagged by version. Read the release notes, back up, then roll out:
+migrations are forward-only and run on start. Downgrading after a migration is not
+supported; restore the backup instead.
+
+## Monitoring
+
+`/metrics` (Prometheus text format):
+
+| Metric | Meaning |
+|---|---|
+| `oauthz_http_requests_total{group,status}` | requests by route group (`oauth`, `login`, `api`, `scim`, `ui`, …) and status class |
+| `oauthz_http_request_duration_seconds_*{group}` | latency histogram |
+| `oauthz_rate_limited_total` | requests refused by the rate limiter |
+| `oauthz_db_pool_connections{state="open"\|"idle"}` | pool usage |
+| `oauthz_uptime_seconds`, `oauthz_build_info{version}` | process info |
+
+Alert on: 5xx rate, p99 latency of the `oauth` group, a pool near
+`OAUTHZ_DB_MAX_CONNECTIONS`, spikes in `user.locked` or `session.login_failed`
+audit events (send them to your SIEM with an Actions webhook on `event:*`), and
+failed Actions deliveries (Console → Actions → Deliveries).
+
+Logs: `OAUTHZ_LOG_FORMAT=json`, one event per line with `request_id`. Secrets and
+tokens are never logged; one-time codes appear only with the `log` provider, which
+is for development.
+
+## Incident playbook
+
+| Situation | Action |
+|---|---|
+| A user's device is lost | Console → user → Security → *Reset MFA*, then *End all sessions*. |
+| A PAT or client secret leaked | Revoke the token / rotate the secret; check the audit log for `actor_cred_id`. |
+| A signing key may be compromised | Rotate the key, then revoke sessions; tokens signed by the old key stay valid until the grace period ends, so shorten it by deleting the retired key if needed. |
+| Credential stuffing | Lower the rate limit, enable CAPTCHA, watch `session.login_failed`. Lockout is per user with exponential backoff. |

@@ -1,8 +1,6 @@
 //! Service accounts and personal access tokens.
 
-use oauthz_domain::token::{
-    NewSecret, PersonalAccessToken, SecretKind, generate_secret, hash_secret,
-};
+use oauthz_domain::token::{NewSecret, PersonalAccessToken, SecretKind, generate_secret, hash_secret};
 use oauthz_domain::{Principal, ServiceAccount};
 use oauthz_zid::{OrgId, PatId, ServiceAccountId, TenantId, Zid};
 use serde_json::json;
@@ -12,12 +10,7 @@ use time::OffsetDateTime;
 use crate::audit::{AuditedTx, Event, EventType};
 use crate::error::{Result, StoreError, id};
 
-pub async fn create_service_account(
-    tx: &mut AuditedTx,
-    org_id: Option<OrgId>,
-    name: &str,
-    description: Option<&str>,
-) -> Result<ServiceAccount> {
+pub async fn create_service_account(tx: &mut AuditedTx, org_id: Option<OrgId>, name: &str, description: Option<&str>) -> Result<ServiceAccount> {
     if name.trim().is_empty() || name.len() > 200 {
         return Err(StoreError::Invalid("name must be 1-200 characters".into()));
     }
@@ -34,21 +27,8 @@ pub async fn create_service_account(
     .bind(description)
     .fetch_one(tx.conn())
     .await?;
-    tx.record(
-        Event::new(EventType::ServiceAccountCreated)
-            .resource(sid)
-            .org_opt(org_id)
-            .data(json!({"name": name})),
-    );
-    Ok(ServiceAccount {
-        id: sid,
-        tenant_id,
-        org_id,
-        name: name.to_owned(),
-        description: description.map(str::to_owned),
-        disabled: false,
-        created_at,
-    })
+    tx.record(Event::new(EventType::ServiceAccountCreated).resource(sid).org_opt(org_id).data(json!({"name": name})));
+    Ok(ServiceAccount { id: sid, tenant_id, org_id, name: name.to_owned(), description: description.map(str::to_owned), disabled: false, created_at })
 }
 
 fn principal_parts(p: Principal) -> (&'static str, String) {
@@ -75,27 +55,17 @@ pub struct NewPat<'a> {
 }
 
 /// Creates a PAT in the context tenant. The plaintext is returned once.
-pub async fn create_pat(
-    tx: &mut AuditedTx,
-    new: NewPat<'_>,
-) -> Result<(PersonalAccessToken, NewSecret)> {
+pub async fn create_pat(tx: &mut AuditedTx, new: NewPat<'_>) -> Result<(PersonalAccessToken, NewSecret)> {
     let tenant_id = tx.ctx().tenant_id;
     let (owner_type, owner_id) = principal_parts(new.owner);
     // The owner must exist in this tenant.
-    let table = if owner_type == "user" {
-        "users"
-    } else {
-        "service_accounts"
-    };
-    let exists: Option<(i32,)> = sqlx::query_as(sqlx::AssertSqlSafe(format!(
-        "SELECT 1 FROM {table} WHERE id = $1 AND tenant_id = $2"
-    )))
-    .bind(&owner_id)
-    .bind(tenant_id.to_string())
-    .fetch_optional(tx.conn())
-    .await?;
-    exists
-        .ok_or_else(|| StoreError::Invalid("token owner does not exist in this tenant".into()))?;
+    let table = if owner_type == "user" { "users" } else { "service_accounts" };
+    let exists: Option<(i32,)> = sqlx::query_as(sqlx::AssertSqlSafe(format!("SELECT 1 FROM {table} WHERE id = $1 AND tenant_id = $2")))
+        .bind(&owner_id)
+        .bind(tenant_id.to_string())
+        .fetch_optional(tx.conn())
+        .await?;
+    exists.ok_or_else(|| StoreError::Invalid("token owner does not exist in this tenant".into()))?;
 
     let secret = generate_secret(SecretKind::Pat);
     let pid = PatId::generate();
@@ -117,12 +87,7 @@ pub async fn create_pat(
     .bind(created_by)
     .fetch_one(tx.conn())
     .await?;
-    tx.record(
-        Event::new(EventType::PatCreated)
-            .resource(pid)
-            .org_opt(new.org_id)
-            .data(json!({"name": new.name, "owner": owner_id, "scopes": new.scopes})),
-    );
+    tx.record(Event::new(EventType::PatCreated).resource(pid).org_opt(new.org_id).data(json!({"name": new.name, "owner": owner_id, "scopes": new.scopes})));
     let pat = PersonalAccessToken {
         id: pid,
         tenant_id,
@@ -187,59 +152,28 @@ pub async fn authenticate_pat(pool: &PgPool, plaintext: &str) -> Result<Option<P
     .bind(&pid)
     .execute(pool)
     .await?;
-    Ok(Some(PatAuth {
-        pat_id: id(&pid)?,
-        tenant_id: id(&tid)?,
-        owner: principal_from(&otype, &oid)?,
-        scopes,
-        org_id: org.as_deref().map(id).transpose()?,
-    }))
+    Ok(Some(PatAuth { pat_id: id(&pid)?, tenant_id: id(&tid)?, owner: principal_from(&otype, &oid)?, scopes, org_id: org.as_deref().map(id).transpose()? }))
 }
 
-pub async fn get_service_account(
-    pool: &PgPool,
-    tenant_id: TenantId,
-    sa_id: ServiceAccountId,
-) -> Result<ServiceAccount> {
-    let r: (String, Option<String>, String, Option<String>, bool, OffsetDateTime) = sqlx::query_as(
-        "SELECT id, org_id, name, description, disabled, created_at FROM service_accounts WHERE id = $1 AND tenant_id = $2",
-    )
-    .bind(sa_id.to_string())
-    .bind(tenant_id.to_string())
-    .fetch_one(pool)
-    .await?;
-    Ok(ServiceAccount {
-        id: id(&r.0)?,
-        tenant_id,
-        org_id: r.1.as_deref().map(id).transpose()?,
-        name: r.2,
-        description: r.3,
-        disabled: r.4,
-        created_at: r.5,
-    })
+pub async fn get_service_account(pool: &PgPool, tenant_id: TenantId, sa_id: ServiceAccountId) -> Result<ServiceAccount> {
+    let r: (String, Option<String>, String, Option<String>, bool, OffsetDateTime) =
+        sqlx::query_as("SELECT id, org_id, name, description, disabled, created_at FROM service_accounts WHERE id = $1 AND tenant_id = $2")
+            .bind(sa_id.to_string())
+            .bind(tenant_id.to_string())
+            .fetch_one(pool)
+            .await?;
+    Ok(ServiceAccount { id: id(&r.0)?, tenant_id, org_id: r.1.as_deref().map(id).transpose()?, name: r.2, description: r.3, disabled: r.4, created_at: r.5 })
 }
 
 type SaRow = (String, Option<String>, String, Option<String>, bool, OffsetDateTime);
 
 fn sa_from(tenant_id: TenantId, r: SaRow) -> Result<ServiceAccount> {
-    Ok(ServiceAccount {
-        id: id(&r.0)?,
-        tenant_id,
-        org_id: r.1.as_deref().map(id).transpose()?,
-        name: r.2,
-        description: r.3,
-        disabled: r.4,
-        created_at: r.5,
-    })
+    Ok(ServiceAccount { id: id(&r.0)?, tenant_id, org_id: r.1.as_deref().map(id).transpose()?, name: r.2, description: r.3, disabled: r.4, created_at: r.5 })
 }
 
 /// Service accounts of the tenant; `org` = `Some(None)` lists tenant-level
 /// ones only, `Some(Some(o))` those of one org, `None` all.
-pub async fn list_service_accounts(
-    pool: &PgPool,
-    tenant_id: TenantId,
-    org: Option<Option<OrgId>>,
-) -> Result<Vec<ServiceAccount>> {
+pub async fn list_service_accounts(pool: &PgPool, tenant_id: TenantId, org: Option<Option<OrgId>>) -> Result<Vec<ServiceAccount>> {
     let rows: Vec<SaRow> = sqlx::query_as(
         "SELECT id, org_id, name, description, disabled, created_at FROM service_accounts
           WHERE tenant_id = $1
@@ -286,32 +220,22 @@ pub async fn update_service_account(tx: &mut AuditedTx, sa_id: ServiceAccountId,
     .fetch_one(tx.conn())
     .await?;
     let sa = sa_from(tenant_id, r)?;
-    tx.record(
-        Event::new(EventType::ServiceAccountUpdated)
-            .resource(sa.id)
-            .org_opt(sa.org_id)
-            .data(json!({"name": p.name, "disabled": p.disabled})),
-    );
+    tx.record(Event::new(EventType::ServiceAccountUpdated).resource(sa.id).org_opt(sa.org_id).data(json!({"name": p.name, "disabled": p.disabled})));
     Ok(sa)
 }
 
 pub async fn delete_service_account(tx: &mut AuditedTx, sa_id: ServiceAccountId) -> Result<()> {
     let tenant_id = tx.ctx().tenant_id.to_string();
-    let row: Option<(Option<String>,)> =
-        sqlx::query_as("DELETE FROM service_accounts WHERE id = $1 AND tenant_id = $2 RETURNING org_id")
-            .bind(sa_id.to_string())
-            .bind(&tenant_id)
-            .fetch_optional(tx.conn())
-            .await?;
+    let row: Option<(Option<String>,)> = sqlx::query_as("DELETE FROM service_accounts WHERE id = $1 AND tenant_id = $2 RETURNING org_id")
+        .bind(sa_id.to_string())
+        .bind(&tenant_id)
+        .fetch_optional(tx.conn())
+        .await?;
     let Some((org,)) = row else { return Err(StoreError::NotFound) };
     let sid = sa_id.to_string();
     crate::tuples::delete_object(tx.conn(), &tenant_id, &sid).await?;
     for table in ["memberships WHERE tenant_id = $1 AND principal_id = $2", "personal_access_tokens WHERE tenant_id = $1 AND owner_id = $2"] {
-        sqlx::query(sqlx::AssertSqlSafe(format!("DELETE FROM {table}")))
-            .bind(&tenant_id)
-            .bind(&sid)
-            .execute(tx.conn())
-            .await?;
+        sqlx::query(sqlx::AssertSqlSafe(format!("DELETE FROM {table}"))).bind(&tenant_id).bind(&sid).execute(tx.conn()).await?;
     }
     let org: Option<OrgId> = org.as_deref().map(id).transpose()?;
     tx.record(Event::new(EventType::ServiceAccountDeleted).resource(sa_id).org_opt(org));
@@ -331,9 +255,7 @@ pub async fn list_pats(pool: &PgPool, tenant_id: TenantId, owner: Principal) -> 
         .bind(&owner_id)
         .fetch_all(pool)
         .await?;
-    let ts = |t: Option<OffsetDateTime>| {
-        t.and_then(|t| t.format(&time::format_description::well_known::Rfc3339).ok())
-    };
+    let ts = |t: Option<OffsetDateTime>| t.and_then(|t| t.format(&time::format_description::well_known::Rfc3339).ok());
     Ok(rows
         .into_iter()
         .map(|r| {

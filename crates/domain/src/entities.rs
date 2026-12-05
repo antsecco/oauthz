@@ -1,8 +1,6 @@
 //! Core entities. These are plain data; persistence lives in the store crate.
 
-use oauthz_zid::{
-    AppId, DomainId, IdpId, OrgId, ProjectId, ServiceAccountId, TeamId, TenantId, UserId,
-};
+use oauthz_zid::{AppId, DomainId, IdpId, OrgId, ProjectId, ServiceAccountId, TeamId, TenantId, UserId};
 use serde::{Deserialize, Serialize};
 use time::OffsetDateTime;
 
@@ -158,13 +156,7 @@ pub fn normalize_hostname(input: &str) -> Option<String> {
     if host.starts_with('[') {
         return None;
     }
-    let host = host.rsplit_once(':').map_or(host, |(h, port)| {
-        if port.chars().all(|c| c.is_ascii_digit()) {
-            h
-        } else {
-            host
-        }
-    });
+    let host = host.rsplit_once(':').map_or(host, |(h, port)| if port.chars().all(|c| c.is_ascii_digit()) { h } else { host });
     let host = host.trim_end_matches('.').to_ascii_lowercase();
     let ok = !host.is_empty()
         && host.len() <= 253
@@ -260,18 +252,9 @@ mod tests {
 
     #[test]
     fn hostnames() {
-        assert_eq!(
-            normalize_hostname("Auth.Example.COM:8443").as_deref(),
-            Some("auth.example.com")
-        );
-        assert_eq!(
-            normalize_hostname("auth.example.com.").as_deref(),
-            Some("auth.example.com")
-        );
-        assert_eq!(
-            normalize_hostname("localhost").as_deref(),
-            Some("localhost")
-        );
+        assert_eq!(normalize_hostname("Auth.Example.COM:8443").as_deref(), Some("auth.example.com"));
+        assert_eq!(normalize_hostname("auth.example.com.").as_deref(), Some("auth.example.com"));
+        assert_eq!(normalize_hostname("localhost").as_deref(), Some("localhost"));
         for bad in ["", "[::1]:80", "-a.com", "a..com", "a_b.com", "a.com/x"] {
             assert_eq!(normalize_hostname(bad), None, "{bad}");
         }

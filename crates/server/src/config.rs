@@ -54,8 +54,9 @@ pub struct Config {
     pub request_timeout_secs: u64,
     /// `OAUTHZ_MAX_BODY_BYTES` (default 1 MiB).
     pub max_body_bytes: usize,
-    /// `OAUTHZ_RATE_LIMIT_PER_MINUTE` (default 60): sign-in and token
-    /// requests per client IP per minute (0 disables).
+    /// `OAUTHZ_RATE_LIMIT_PER_MINUTE` (default 300): API and token requests
+    /// per client IP per minute; sign-in steps get half (0 disables). Shared
+    /// across replicas when `REDIS_URL` is set.
     pub rate_limit_per_minute: u32,
     /// `OAUTHZ_ALLOW_PRIVATE_OUTBOUND` (default false): allow webhooks, IdPs
     /// and delivery providers on private / loopback addresses.
@@ -69,30 +70,18 @@ pub struct Config {
 impl Config {
     pub fn from_env() -> anyhow::Result<Self> {
         let var = |k: &str| std::env::var(k).ok().filter(|v| !v.is_empty());
-        let public_url: Url = var("OAUTHZ_PUBLIC_URL")
-            .unwrap_or_else(|| "http://localhost:8080".into())
-            .parse()
-            .context("OAUTHZ_PUBLIC_URL")?;
+        let public_url: Url = var("OAUTHZ_PUBLIC_URL").unwrap_or_else(|| "http://localhost:8080".into()).parse().context("OAUTHZ_PUBLIC_URL")?;
         Self::validate_public_url(&public_url)?;
         Ok(Self {
             region: var("OAUTHZ_REGION").context("OAUTHZ_REGION is required (e.g. eu1)")?,
             database_url: var("DATABASE_URL").context("DATABASE_URL is required")?,
             redis_url: var("REDIS_URL"),
-            listen: var("OAUTHZ_LISTEN")
-                .unwrap_or_else(|| "0.0.0.0:8080".into())
-                .parse()
-                .context("OAUTHZ_LISTEN")?,
+            listen: var("OAUTHZ_LISTEN").unwrap_or_else(|| "0.0.0.0:8080".into()).parse().context("OAUTHZ_LISTEN")?,
             public_url,
-            default_tenant_slug: var("OAUTHZ_DEFAULT_TENANT_SLUG")
-                .unwrap_or_else(|| "default".into()),
-            master_key: var("OAUTHZ_MASTER_KEY").context(
-                "OAUTHZ_MASTER_KEY is required (generate with: openssl rand -base64 32)",
-            )?,
-            bootstrap_pat_file: var("OAUTHZ_BOOTSTRAP_PAT_FILE")
-                .unwrap_or_else(|| "./bootstrap-admin.pat".into())
-                .into(),
-            trust_proxy_headers: var("OAUTHZ_TRUST_PROXY_HEADERS")
-                .is_some_and(|v| v == "true" || v == "1"),
+            default_tenant_slug: var("OAUTHZ_DEFAULT_TENANT_SLUG").unwrap_or_else(|| "default".into()),
+            master_key: var("OAUTHZ_MASTER_KEY").context("OAUTHZ_MASTER_KEY is required (generate with: openssl rand -base64 32)")?,
+            bootstrap_pat_file: var("OAUTHZ_BOOTSTRAP_PAT_FILE").unwrap_or_else(|| "./bootstrap-admin.pat".into()).into(),
+            trust_proxy_headers: var("OAUTHZ_TRUST_PROXY_HEADERS").is_some_and(|v| v == "true" || v == "1"),
             run_workers: var("OAUTHZ_RUN_WORKERS").is_none_or(|v| v == "true" || v == "1"),
             email_provider: var("OAUTHZ_EMAIL_PROVIDER")
                 .map(|v| serde_json::from_str(&v))
@@ -111,7 +100,7 @@ impl Config {
             db_max_connections: num(var("OAUTHZ_DB_MAX_CONNECTIONS"), 20, "OAUTHZ_DB_MAX_CONNECTIONS")?,
             request_timeout_secs: num(var("OAUTHZ_REQUEST_TIMEOUT_SECS"), 30, "OAUTHZ_REQUEST_TIMEOUT_SECS")?,
             max_body_bytes: num(var("OAUTHZ_MAX_BODY_BYTES"), 1 << 20, "OAUTHZ_MAX_BODY_BYTES")?,
-            rate_limit_per_minute: num(var("OAUTHZ_RATE_LIMIT_PER_MINUTE"), 60, "OAUTHZ_RATE_LIMIT_PER_MINUTE")?,
+            rate_limit_per_minute: num(var("OAUTHZ_RATE_LIMIT_PER_MINUTE"), 300, "OAUTHZ_RATE_LIMIT_PER_MINUTE")?,
             allow_private_outbound: var("OAUTHZ_ALLOW_PRIVATE_OUTBOUND").is_some_and(|v| v == "true" || v == "1"),
             metrics: var("OAUTHZ_METRICS").is_none_or(|v| v == "true" || v == "1"),
             metrics_token: var("OAUTHZ_METRICS_TOKEN"),
@@ -152,19 +141,14 @@ impl Config {
             bail!("OAUTHZ_PUBLIC_URL must be http(s)");
         }
         if u.host_str().is_none() || u.path() != "/" || u.query().is_some() {
-            bail!(
-                "OAUTHZ_PUBLIC_URL must be an origin without path or query, e.g. https://auth.example.com"
-            );
+            bail!("OAUTHZ_PUBLIC_URL must be an origin without path or query, e.g. https://auth.example.com");
         }
         Ok(())
     }
 
     /// The base domain, lowercased (e.g. `auth.example.com`).
     pub fn base_domain(&self) -> String {
-        self.public_url
-            .host_str()
-            .unwrap_or_default()
-            .to_ascii_lowercase()
+        self.public_url.host_str().unwrap_or_default().to_ascii_lowercase()
     }
 }
 

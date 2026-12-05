@@ -7,9 +7,7 @@
 use aws_lc_rs::encoding::AsDer;
 use aws_lc_rs::rand::SystemRandom;
 use aws_lc_rs::rsa::KeySize;
-use aws_lc_rs::signature::{
-    self, ECDSA_P256_SHA256_FIXED_SIGNING, EcdsaKeyPair, Ed25519KeyPair, KeyPair, RsaKeyPair, UnparsedPublicKey,
-};
+use aws_lc_rs::signature::{self, ECDSA_P256_SHA256_FIXED_SIGNING, EcdsaKeyPair, Ed25519KeyPair, KeyPair, RsaKeyPair, UnparsedPublicKey};
 use base64::Engine as _;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD as B64;
 use serde::{Deserialize, Serialize};
@@ -114,10 +112,7 @@ impl SigningKey {
                 let kp = RsaKeyPair::generate(KeySize::Rsa2048).map_err(|_| KeyError::Generate)?;
                 AsDer::<aws_lc_rs::encoding::Pkcs8V1Der>::as_der(&kp).map_err(|_| KeyError::Generate)?.as_ref().to_vec()
             }
-            Alg::ES256 => EcdsaKeyPair::generate_pkcs8(&ECDSA_P256_SHA256_FIXED_SIGNING, &rng)
-                .map_err(|_| KeyError::Generate)?
-                .as_ref()
-                .to_vec(),
+            Alg::ES256 => EcdsaKeyPair::generate_pkcs8(&ECDSA_P256_SHA256_FIXED_SIGNING, &rng).map_err(|_| KeyError::Generate)?.as_ref().to_vec(),
             Alg::EdDSA => Ed25519KeyPair::generate_pkcs8(&rng).map_err(|_| KeyError::Generate)?.as_ref().to_vec(),
         };
         Self::from_pkcs8(alg, pkcs8)
@@ -132,10 +127,14 @@ impl SigningKey {
         Ok(Self { alg, kid, pkcs8, public_jwk })
     }
 
-    pub fn pkcs8(&self) -> &[u8] { &self.pkcs8 }
+    pub fn pkcs8(&self) -> &[u8] {
+        &self.pkcs8
+    }
 
     /// The public JWK (with `kid`, `alg`, `use`).
-    pub fn public_jwk(&self) -> &Value { &self.public_jwk }
+    pub fn public_jwk(&self) -> &Value {
+        &self.public_jwk
+    }
 
     pub fn sign(&self, msg: &[u8]) -> Result<Vec<u8>, KeyError> {
         let rng = SystemRandom::new();
@@ -185,8 +184,7 @@ pub fn verify_with_jwk(jwk: &Value, alg: Alg, msg: &[u8], sig: &[u8]) -> bool {
         }
         (Alg::EdDSA, "OKP") => {
             let Some(x) = field("x") else { return false };
-            jwk.get("crv").and_then(Value::as_str) == Some("Ed25519")
-                && UnparsedPublicKey::new(&signature::ED25519, x).verify(msg, sig).is_ok()
+            jwk.get("crv").and_then(Value::as_str) == Some("Ed25519") && UnparsedPublicKey::new(&signature::ED25519, x).verify(msg, sig).is_ok()
         }
         _ => false,
     }

@@ -1,0 +1,87 @@
+# Self-hosted oauthz: Postgres, Redis, two oauthz replicas and Caddy (TLS).
+#
+#   cp ../env/production.env oauthz.env   # then edit every CHANGE_ME
+#   echo "POSTGRES_PASSWORD=$(openssl rand -hex 24)" > .env
+#   docker compose up -d
+#   docker compose exec oauthz-1 cat /var/lib/oauthz/bootstrap-admin.pat
+#
+# Set DATABASE_URL in oauthz.env to
+#   postgres://oauthz:<POSTGRES_PASSWORD>@postgres:5432/oauthz
+# and REDIS_URL to redis://redis:6379/0.
+
+name: oauthz
+
+x-oauthz: &oauthz
+  image: ghcr.io/antsecco/oauthz:latest
+  build: { context: ../.., dockerfile: Dockerfile }
+  env_file: oauthz.env
+  environment:
+    OAUTHZ_TRUST_PROXY_HEADERS: "true"
+  depends_on:
+    postgres: { condition: service_healthy }
+    redis: { condition: service_healthy }
+  restart: unless-stopped
+  read_only: true
+  cap_drop: [ALL]
+  security_opt: ["no-new-privileges:true"]
+  tmpfs: ["/tmp"]
+  networks: [backend]
+
+services:
+  postgres:
+    image: postgres:16
+    environment:
+      POSTGRES_USER: oauthz
+      POSTGRES_DB: oauthz
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?set POSTGRES_PASSWORD in .env}
+    volumes: [pgdata:/var/lib/postgresql/data]
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U oauthz -d oauthz"]
+      interval: 5s
+      timeout: 5s
+      retries: 20
+    restart: unless-stopped
+    networks: [backend]
+
+  redis:
+    image: redis:7-alpine
+    command: ["redis-server", "--save", "", "--appendonly", "no", "--maxmemory", "128mb", "--maxmemory-policy", "allkeys-lru"]
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 5s
+      timeout: 3s
+      retries: 20
+    restart: unless-stopped
+    networks: [backend]
+
+  # Only the first replica runs migrations concurrently-safe; both may run
+  # workers (deliveries are leased in Postgres).
+  oauthz-1:
+    <<: *oauthz
+    volumes: [bootstrap:/var/lib/oauthz]
+  oauthz-2:
+    <<: *oauthz
+    depends_on:
+      oauthz-1: { condition: service_healthy }
+    volumes: [bootstrap-2:/var/lib/oauthz]
+
+  caddy:
+    image: caddy:2
+    ports: ["80:80", "443:443", "443:443/udp"]
+    volumes:
+      - ../reverse-proxy/Caddyfile:/etc/caddy/Caddyfile:ro
+      - caddy-data:/data
+      - caddy-config:/config
+    depends_on: [oauthz-1, oauthz-2]
+    restart: unless-stopped
+    networks: [backend]
+
+networks:
+  backend: {}
+
+volumes:
+  pgdata: {}
+  bootstrap: {}
+  bootstrap-2: {}
+  caddy-data: {}
+  caddy-config: {}

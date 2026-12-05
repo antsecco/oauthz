@@ -36,14 +36,7 @@ struct Row {
 impl TryFrom<Row> for Project {
     type Error = StoreError;
     fn try_from(r: Row) -> Result<Self> {
-        Ok(Project {
-            id: id(&r.id)?,
-            tenant_id: id(&r.tenant_id)?,
-            org_id: id(&r.org_id)?,
-            slug: r.slug,
-            name: r.name,
-            created_at: r.created_at,
-        })
+        Ok(Project { id: id(&r.id)?, tenant_id: id(&r.tenant_id)?, org_id: id(&r.org_id)?, slug: r.slug, name: r.name, created_at: r.created_at })
     }
 }
 
@@ -100,14 +93,12 @@ pub async fn update(tx: &mut AuditedTx, project_id: ProjectId, name: &str) -> Re
         return Err(StoreError::Invalid("name must be 1-200 characters".into()));
     }
     let tenant_id = tx.ctx().tenant_id;
-    let row: Row = sqlx::query_as(sqlx::AssertSqlSafe(format!(
-        "UPDATE projects SET name = $3 WHERE id = $1 AND tenant_id = $2 RETURNING {COLS}"
-    )))
-    .bind(project_id.to_string())
-    .bind(tenant_id.to_string())
-    .bind(name)
-    .fetch_one(tx.conn())
-    .await?;
+    let row: Row = sqlx::query_as(sqlx::AssertSqlSafe(format!("UPDATE projects SET name = $3 WHERE id = $1 AND tenant_id = $2 RETURNING {COLS}")))
+        .bind(project_id.to_string())
+        .bind(tenant_id.to_string())
+        .bind(name)
+        .fetch_one(tx.conn())
+        .await?;
     let p = Project::try_from(row)?;
     tx.record(Event::new(EventType::ProjectUpdated).resource(p.id).org(p.org_id).data(json!({"name": name})));
     Ok(p)

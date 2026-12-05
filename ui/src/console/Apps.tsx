@@ -1,0 +1,254 @@
+import { useState } from "react";
+import { Link, useNavigate, useParams } from "react-router";
+import { api, enc, qs } from "../lib/api";
+import { items } from "../lib/me";
+import { Badge, Button, Card, Check, Confirm, Copy, ErrorText, Field, Id, Loading, Modal, PageHead, SecretOnce, Table, lines, useAction, useLoad } from "../components/ui";
+import { FormModal, slugify } from "./forms";
+import { OrgSelect, useOrgs } from "./Orgs";
+
+const APP_TYPES: [string, string, string][] = [
+  ["web", "Web application", "Server-side app that can keep a client secret."],
+  ["spa", "Single-page app", "Browser app; public client with PKCE."],
+  ["native", "Native / mobile", "Desktop or mobile app; public client with PKCE."],
+  ["service", "Machine to machine", "Backend service using the client credentials grant."],
+];
+const GRANTS = ["authorization_code", "refresh_token", "client_credentials"];
+
+export function ProjectsPanel({ orgId }: { orgId?: string }) {
+  const nav = useNavigate();
+  const orgs = useOrgs();
+  const p = useLoad(() => api.get("/api/v1/projects" + qs({ org_id: orgId })).then((d) => items<any>(d, "projects")), [orgId]);
+  const [f, setF] = useState({ name: "", slug: "", org_id: orgId ?? "", touched: false });
+  const orgName = (id: string) => orgs.data?.find((o) => o.id === id)?.name ?? id;
+  return (
+    <>
+      <ErrorText error={p.error} />
+      <Card flush title="Projects" actions={
+        <FormModal label="New project" title="New project" submit={async () => {
+          const r = await api.post("/api/v1/projects", { org_id: f.org_id, name: f.name, slug: f.slug });
+          nav(`/console/projects/${enc(r.id)}`);
+        }}>
+          {() => (
+            <>
+              <Field label="Name"><input autoFocus required value={f.name} onChange={(e) => setF({ ...f, name: e.target.value, slug: f.touched ? f.slug : slugify(e.target.value) })} /></Field>
+              <Field label="Slug"><input required value={f.slug} onChange={(e) => setF({ ...f, slug: e.target.value, touched: true })} /></Field>
+              {!orgId ? <Field label="Organization"><OrgSelect value={f.org_id} onChange={(v) => setF({ ...f, org_id: v })} /></Field> : null}
+            </>
+          )}
+        </FormModal>
+      }>
+        <Table rows={p.data} rowKey={(x) => x.id} empty="No projects yet. A project groups the applications of one product." cols={[
+          { h: "Name", c: (x) => <Link to={`/console/projects/${enc(x.id)}`}>{x.name}</Link> },
+          { h: "Slug", c: (x) => <code>{x.slug}</code> },
+          ...(orgId ? [] : [{ h: "Organization", c: (x: any) => <Link to={`/console/orgs/${enc(x.org_id)}`}>{orgName(x.org_id)}</Link> }]),
+        ]} />
+      </Card>
+    </>
+  );
+}
+
+export function ProjectList() {
+  return (
+    <>
+      <PageHead title="Projects & apps" sub="Applications (OAuth clients) live in projects, which belong to an organization." />
+      <ProjectsPanel />
+    </>
+  );
+}
+
+export function ProjectDetail() {
+  const { id = "" } = useParams();
+  const nav = useNavigate();
+  const p = useLoad(() => api.get(`/api/v1/projects/${enc(id)}`), [id]);
+  const apps = useLoad(() => api.get(`/api/v1/projects/${enc(id)}/apps`).then((d) => items<any>(d, "apps")), [id]);
+  const [name, setName] = useState<string | null>(null);
+  const a = useAction();
+  if (p.error) return <ErrorText error={p.error} />;
+  if (!p.data) return <Loading />;
+  return (
+    <>
+      <PageHead crumbs={<><Link to="/console/projects">Projects</Link> / <Link to={`/console/orgs/${enc(p.data.org_id)}/projects`}>organization</Link></>} title={p.data.name} sub={<code>{p.data.slug}</code>} actions={<CreateApp projectId={id} onCreated={(app) => nav(`/console/apps/${enc(app.id)}`, { state: { secret: app.client_secret } })} />} />
+      <Card flush title="Applications">
+        <Table rows={apps.data} rowKey={(x) => x.id} empty="No applications yet." cols={[
+          { h: "Name", c: (x) => <Link to={`/console/apps/${enc(x.id)}`}>{x.name}</Link> },
+          { h: "Type", c: (x) => <Badge>{x.app_type}</Badge> },
+          { h: "Client ID", c: (x) => <Id id={x.client_id} /> },
+          { h: "Grants", c: (x) => <div className="chips">{x.grant_types.map((g: string) => <Badge key={g}>{g}</Badge>)}</div> },
+        ]} />
+      </Card>
+      <Card title="Settings">
+        <form className="row" onSubmit={async (e) => { e.preventDefault(); if (await a.run(() => api.patch(`/api/v1/projects/${enc(id)}`, { name }))) { setName(null); p.reload(); } }}>
+          <input style={{ maxWidth: 360 }} value={name ?? p.data.name} onChange={(e) => setName(e.target.value)} required />
+          <Button type="submit" kind="primary" busy={a.busy} disabled={name === null}>Rename</Button>
+          <div className="spacer" />
+          <Confirm label="Delete project" confirmText={p.data.slug} question="Delete this project and all of its applications? Their clients stop working immediately." onConfirm={async () => { await api.del(`/api/v1/projects/${enc(id)}`); nav("/console/projects"); }} />
+        </form>
+        <ErrorText error={a.error} />
+      </Card>
+    </>
+  );
+}
+
+function CreateApp({ projectId, onCreated }: { projectId: string; onCreated: (app: any) => void }) {
+  const [f, setF] = useState({ name: "", app_type: "web", redirect_uris: "", post_logout: "", require_consent: false });
+  return (
+    <FormModal label="New application" title="New application" submit={async () => {
+      const app = await api.post(`/api/v1/projects/${enc(projectId)}/apps`, {
+        name: f.name,
+        app_type: f.app_type,
+        redirect_uris: lines(f.redirect_uris),
+        post_logout_redirect_uris: lines(f.post_logout),
+        require_consent: f.require_consent,
+      });
+      onCreated(app);
+    }}>
+      {() => (
+        <>
+          <Field label="Name"><input autoFocus required value={f.name} onChange={(e) => setF({ ...f, name: e.target.value })} /></Field>
+          <Field label="Type">
+            <div className="stack" style={{ gap: 6 }}>
+              {APP_TYPES.map(([v, l, d]) => (
+                <label key={v} className="check" style={{ alignItems: "flex-start" }}>
+                  <input type="radio" name="app_type" checked={f.app_type === v} onChange={() => setF({ ...f, app_type: v })} />
+                  <span><strong>{l}</strong> <span className="muted small">{d}</span></span>
+                </label>
+              ))}
+            </div>
+          </Field>
+          {f.app_type !== "service" ? (
+            <>
+              <Field label="Redirect URIs" hint="One per line. Exact match; https required outside development."><textarea rows={3} required value={f.redirect_uris} onChange={(e) => setF({ ...f, redirect_uris: e.target.value })} placeholder="https://app.example.com/callback" /></Field>
+              <Field label="Post-logout redirect URIs" hint="One per line (optional)."><textarea rows={2} value={f.post_logout} onChange={(e) => setF({ ...f, post_logout: e.target.value })} /></Field>
+              <Check label="Ask users for consent" checked={f.require_consent} onChange={(v) => setF({ ...f, require_consent: v })} />
+            </>
+          ) : null}
+        </>
+      )}
+    </FormModal>
+  );
+}
+
+export function AppDetail() {
+  const { id = "" } = useParams();
+  const nav = useNavigate();
+  const app = useLoad(() => api.get(`/api/v1/apps/${enc(id)}`), [id]);
+  const [secret, setSecret] = useState<string | null>(() => (history.state?.usr?.secret as string | undefined) ?? null);
+  if (app.error) return <ErrorText error={app.error} />;
+  if (!app.data) return <Loading />;
+  const x = app.data;
+  const issuer = window.location.origin;
+  return (
+    <>
+      <PageHead crumbs={<><Link to="/console/projects">Projects</Link> / <Link to={`/console/projects/${enc(x.project_id)}`}>project</Link></>} title={x.name} sub={<Badge>{x.app_type}</Badge>} />
+      {secret ? (
+        <Modal title="Client secret" onClose={() => setSecret(null)}>
+          <div className="stack">
+            <SecretOnce label="client secret" value={secret} />
+            <div className="row end"><Button kind="primary" onClick={() => setSecret(null)}>Done</Button></div>
+          </div>
+        </Modal>
+      ) : null}
+      <Card title="Credentials">
+        <div className="kv">
+          <div>Client ID</div>
+          <div className="row"><code>{x.client_id}</code><Copy text={x.client_id} /></div>
+          <div>Client type</div>
+          <div>{x.confidential ? "Confidential (client secret)" : "Public (PKCE)"}</div>
+          {x.confidential ? (
+            <>
+              <div>Client secret</div>
+              <div><Confirm kind="primary" label="Rotate secret" question="Generate a new client secret? The old one stops working immediately." onConfirm={async () => {
+                const r = await api.post<{ client_secret: string }>(`/api/v1/apps/${enc(id)}/secret`);
+                setSecret(r.client_secret);
+              }} /></div>
+            </>
+          ) : null}
+          <div>Issuer</div>
+          <div className="row"><code>{issuer}</code><Copy text={issuer} /></div>
+          <div>Discovery</div>
+          <div><code>{issuer}/.well-known/openid-configuration</code></div>
+        </div>
+      </Card>
+      <AppForm app={x} onSaved={app.reload} />
+      <Card title="Danger zone">
+        <div className="row between">
+          <span className="muted">Deleting the application revokes all of its tokens.</span>
+          <Confirm label="Delete application" confirmText={x.name} question="Delete this application? Every user signed in through it is signed out." onConfirm={async () => { await api.del(`/api/v1/apps/${enc(id)}`); nav(`/console/projects/${enc(x.project_id)}`); }} />
+        </div>
+      </Card>
+    </>
+  );
+}
+
+function AppForm({ app, onSaved }: { app: any; onSaved: () => void }) {
+  const [f, setF] = useState({
+    name: app.name,
+    description: app.description ?? "",
+    redirect_uris: (app.redirect_uris ?? []).join("\n"),
+    post_logout: (app.post_logout_redirect_uris ?? []).join("\n"),
+    scopes: (app.allowed_scopes ?? []).join(" "),
+    grants: app.grant_types as string[],
+    allowed_orgs: app.allowed_orgs as string[],
+    require_consent: !!app.require_consent,
+    backchannel: app.backchannel_logout_uri ?? "",
+  });
+  const [addOrg, setAddOrg] = useState("");
+  const orgs = useOrgs();
+  const a = useAction();
+  const [saved, setSaved] = useState(false);
+  return (
+    <Card title="Configuration">
+      <form className="stack" onSubmit={async (e) => {
+        e.preventDefault();
+        setSaved(false);
+        const ok = await a.run(() => api.patch(`/api/v1/apps/${enc(app.id)}`, {
+          name: f.name,
+          description: f.description.trim() || null,
+          redirect_uris: lines(f.redirect_uris),
+          post_logout_redirect_uris: lines(f.post_logout),
+          allowed_scopes: f.scopes.split(/[\s,]+/).filter(Boolean),
+          grant_types: f.grants,
+          allowed_orgs: f.allowed_orgs,
+          require_consent: f.require_consent,
+          backchannel_logout_uri: f.backchannel.trim() || null,
+        }));
+        if (ok) { setSaved(true); onSaved(); }
+      }}>
+        <div className="grid2">
+          <Field label="Name"><input required value={f.name} onChange={(e) => setF({ ...f, name: e.target.value })} /></Field>
+          <Field label="Description"><input value={f.description} onChange={(e) => setF({ ...f, description: e.target.value })} /></Field>
+        </div>
+        <Field label="Grant types">
+          <div className="chips">
+            {GRANTS.map((g) => (
+              <Check key={g} label={g} disabled={g === "client_credentials" && !app.confidential} checked={f.grants.includes(g)} onChange={(v) => setF({ ...f, grants: v ? [...f.grants, g] : f.grants.filter((x) => x !== g) })} />
+            ))}
+          </div>
+        </Field>
+        <div className="grid2">
+          <Field label="Redirect URIs" hint="One per line."><textarea rows={4} value={f.redirect_uris} onChange={(e) => setF({ ...f, redirect_uris: e.target.value })} /></Field>
+          <Field label="Post-logout redirect URIs" hint="One per line."><textarea rows={4} value={f.post_logout} onChange={(e) => setF({ ...f, post_logout: e.target.value })} /></Field>
+        </div>
+        <Field label="Allowed scopes" hint="Space separated. Empty: the standard OIDC scopes."><input value={f.scopes} onChange={(e) => setF({ ...f, scopes: e.target.value })} placeholder="openid profile email offline_access" /></Field>
+        <Field label="Back-channel logout URI" hint="Receives a signed logout token when a user's session ends."><input type="url" value={f.backchannel} onChange={(e) => setF({ ...f, backchannel: e.target.value })} /></Field>
+        <Check label="Ask users for consent before the first sign-in" checked={f.require_consent} onChange={(v) => setF({ ...f, require_consent: v })} />
+        <Field label="Restrict sign-in to organizations" hint="Only members of these organizations (or their sub-organizations) can sign in. Empty: anyone in the tenant.">
+          <div className="stack" style={{ gap: 6 }}>
+            <div className="chips">
+              {f.allowed_orgs.map((o) => (
+                <span key={o} className="badge accent">{orgs.data?.find((x) => x.id === o)?.name ?? o} <button type="button" className="btn link small" onClick={() => setF({ ...f, allowed_orgs: f.allowed_orgs.filter((x) => x !== o) })}>✕</button></span>
+              ))}
+            </div>
+            <div className="row" style={{ flexWrap: "nowrap" }}>
+              <OrgSelect value={addOrg} onChange={setAddOrg} allowNone noneLabel="Add an organization…" />
+              <Button small disabled={!addOrg} onClick={() => { if (!f.allowed_orgs.includes(addOrg)) setF({ ...f, allowed_orgs: [...f.allowed_orgs, addOrg] }); setAddOrg(""); }}>Add</Button>
+            </div>
+          </div>
+        </Field>
+        <ErrorText error={a.error} />
+        {saved ? <div className="alert success">Saved.</div> : null}
+        <div className="row end"><Button type="submit" kind="primary" busy={a.busy}>Save</Button></div>
+      </form>
+    </Card>
+  );
+}

@@ -6,9 +6,9 @@ use axum::response::{Html, IntoResponse, Redirect, Response};
 use oauthz_authz::ObjectRef;
 use oauthz_domain::{AuthEvent, MembershipPolicy, SessionContext, Unmet, UserState};
 use oauthz_oidc::{OAuthError, OAuthErrorCode, pkce, redirect, scope};
+use oauthz_store::RequestMeta;
 use oauthz_store::apps::{self, AppRecord};
 use oauthz_store::oauth::{self as store, Code, Session};
-use oauthz_store::RequestMeta;
 use oauthz_zid::{AppId, OrgId};
 use serde::Deserialize;
 
@@ -78,17 +78,10 @@ pub fn client_redirect(redirect_uri: &str, params: &[(&str, &str)], state: Optio
 
 pub fn error_redirect(req_redirect: &str, state: Option<&str>, issuer: &str, err: &OAuthError) -> Response {
     let code = serde_json::to_value(err.error).ok().and_then(|v| v.as_str().map(str::to_owned)).unwrap_or_default();
-    Redirect::to(&client_redirect(req_redirect, &[("error", &code), ("error_description", &err.error_description)], state, issuer))
-        .into_response()
+    Redirect::to(&client_redirect(req_redirect, &[("error", &code), ("error_description", &err.error_description)], state, issuer)).into_response()
 }
 
-pub async fn authorize(
-    State(s): State<AppState>,
-    t: Tenancy,
-    Meta(meta): Meta,
-    headers: HeaderMap,
-    Query(p): Query<AuthorizeParams>,
-) -> Response {
+pub async fn authorize(State(s): State<AppState>, t: Tenancy, Meta(meta): Meta, headers: HeaderMap, Query(p): Query<AuthorizeParams>) -> Response {
     // 1. Client and redirect URI: until both are verified, errors are shown
     //    to the user instead of redirecting (open-redirect protection).
     let Some(app) = load_client(&s, &t, p.client_id.as_deref()).await else {
@@ -250,10 +243,7 @@ pub async fn finish(s: &AppState, t: &Tenancy, req: &AuthRequest, session: &Sess
 
     if let Some(org) = &req.org_id {
         let org_id: OrgId = org.parse().map_err(|_| Finish::Denied(OAuthError::invalid_request("bad org")))?;
-        let member = s
-            .authz(t.tenant_id)
-            .check(&ObjectRef::from_zid(org_id), "member", &ObjectRef::from_zid(user.id).subject())
-            .await?;
+        let member = s.authz(t.tenant_id).check(&ObjectRef::from_zid(org_id), "member", &ObjectRef::from_zid(user.id).subject()).await?;
         if !member {
             return Err(Finish::Denied(OAuthError::new(OAuthErrorCode::AccessDenied, "not a member of this organization")));
         }
@@ -273,10 +263,7 @@ pub async fn finish(s: &AppState, t: &Tenancy, req: &AuthRequest, session: &Sess
                 return Err(Finish::StepUp(unmet));
             }
             let detail = serde_json::to_string(&unmet).unwrap_or_default();
-            return Err(Finish::Denied(OAuthError::new(
-                OAuthErrorCode::AccessDenied,
-                format!("organization policy not satisfied: {detail}"),
-            )));
+            return Err(Finish::Denied(OAuthError::new(OAuthErrorCode::AccessDenied, format!("organization policy not satisfied: {detail}"))));
         }
     }
 

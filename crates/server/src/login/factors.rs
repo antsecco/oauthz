@@ -139,7 +139,17 @@ pub async fn otp_send(State(s): State<AppState>, t: Tenancy, Meta(meta): Meta, h
     let step: OtpSend = tri!(reply, id, reply.parse(&body));
     let ctx = tri!(reply, id, load(&s, &t, &headers, &id).await);
     let l = &ctx.settings.login;
-    tri!(reply, id, method_enabled(&ctx, match step.channel { Channel::Email => l.email_otp, Channel::Sms => l.sms_otp }));
+    tri!(
+        reply,
+        id,
+        method_enabled(
+            &ctx,
+            match step.channel {
+                Channel::Email => l.email_otp,
+                Channel::Sms => l.sms_otp,
+            }
+        )
+    );
     let verify_email = ctx.flow.state.get("verify_email").and_then(Value::as_bool) == Some(true);
     if ctx.user.is_some() && !verify_email {
         let m = match step.channel {
@@ -172,7 +182,10 @@ pub async fn otp_send(State(s): State<AppState>, t: Tenancy, Meta(meta): Meta, h
     state["otp"] = json!(oid);
     tri!(reply, id, oauthz_store::oauth::set_flow_state(&s.db, ctx.flow.id, &state).await);
     match reply {
-        Reply::Form => axum::response::Redirect::to(&format!("/login?flow={}&otp=sent", url::form_urlencoded::byte_serialize(id.as_bytes()).collect::<String>())).into_response(),
+        Reply::Form => {
+            axum::response::Redirect::to(&format!("/login?flow={}&otp=sent", url::form_urlencoded::byte_serialize(id.as_bytes()).collect::<String>()))
+                .into_response()
+        }
         Reply::Json => axum::Json(json!({"status": "code_sent", "channel": step.channel})).into_response(),
     }
 }
@@ -234,7 +247,11 @@ pub async fn totp_enroll(State(s): State<AppState>, t: Tenancy, Meta(meta): Meta
     let data = creds::seal_totp(&s, user.id, &totp);
     let r = async {
         let mut tx = AuditedTx::begin(&s.db, audit).await?;
-        let cid = credentials::add(&mut tx, NewCredential { user_id: user.id, kind: Kind::Totp, name: Some("Authenticator app"), lookup_key: None, data, confirmed: false }).await?;
+        let cid = credentials::add(
+            &mut tx,
+            NewCredential { user_id: user.id, kind: Kind::Totp, name: Some("Authenticator app"), lookup_key: None, data, confirmed: false },
+        )
+        .await?;
         tx.commit().await?;
         Ok::<_, oauthz_store::StoreError>(cid)
     }
@@ -277,7 +294,8 @@ pub async fn totp(State(s): State<AppState>, t: Tenancy, Meta(meta): Meta, heade
             let mut codes = None;
             if with_codes && credentials::of_user(&s.db, t.tenant_id, user.id, Some(Kind::RecoveryCodes)).await?.is_empty() {
                 let (plain, data) = creds::new_recovery_codes(&s, user.id);
-                credentials::add(&mut tx, NewCredential { user_id: user.id, kind: Kind::RecoveryCodes, name: None, lookup_key: None, data, confirmed: true }).await?;
+                credentials::add(&mut tx, NewCredential { user_id: user.id, kind: Kind::RecoveryCodes, name: None, lookup_key: None, data, confirmed: true })
+                    .await?;
                 codes = Some(plain);
             }
             tx.commit().await?;
@@ -378,7 +396,8 @@ pub async fn passkey(State(s): State<AppState>, t: Tenancy, Meta(meta): Meta, he
 
     let (user, cred, result) = match &ctx.user {
         None => {
-            let Some(st) = ctx.flow.state.get("passkey_discoverable").cloned().and_then(|v| serde_json::from_value::<DiscoverableAuthentication>(v).ok()) else {
+            let Some(st) = ctx.flow.state.get("passkey_discoverable").cloned().and_then(|v| serde_json::from_value::<DiscoverableAuthentication>(v).ok())
+            else {
                 return reply.error(&id, ApiError::bad_request("request passkey options first"));
             };
             let (handle, cred_id) = match svc.identify(&step.credential) {

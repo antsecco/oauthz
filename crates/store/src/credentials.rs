@@ -73,16 +73,7 @@ type Row = (String, String, String, Option<String>, Option<String>, Value, bool,
 const COLS: &str = "id, user_id, kind, name, lookup_key, data, confirmed, totp_last_step";
 
 fn cred(r: Row) -> Result<Credential> {
-    Ok(Credential {
-        id: id(&r.0)?,
-        user_id: id(&r.1)?,
-        kind: Kind::parse(&r.2)?,
-        name: r.3,
-        lookup_key: r.4,
-        data: r.5,
-        confirmed: r.6,
-        totp_last_step: r.7,
-    })
+    Ok(Credential { id: id(&r.0)?, user_id: id(&r.1)?, kind: Kind::parse(&r.2)?, name: r.3, lookup_key: r.4, data: r.5, confirmed: r.6, totp_last_step: r.7 })
 }
 
 /// Confirmed credentials of a user, optionally of one kind.
@@ -122,10 +113,8 @@ pub async fn passkey_by_lookup(pool: &PgPool, tenant_id: TenantId, lookup: &str)
 
 /// Which kinds of second factor / passwordless credentials a user has.
 pub async fn kinds(pool: &PgPool, user_id: UserId) -> Result<Vec<Kind>> {
-    let rows: Vec<(String,)> = sqlx::query_as("SELECT DISTINCT kind FROM credentials WHERE user_id = $1 AND confirmed")
-        .bind(user_id.to_string())
-        .fetch_all(pool)
-        .await?;
+    let rows: Vec<(String,)> =
+        sqlx::query_as("SELECT DISTINCT kind FROM credentials WHERE user_id = $1 AND confirmed").bind(user_id.to_string()).fetch_all(pool).await?;
     rows.iter().map(|(k,)| Kind::parse(k)).collect()
 }
 
@@ -149,8 +138,7 @@ pub async fn list_info(pool: &PgPool, tenant_id: TenantId, user_id: UserId) -> R
                 confirmed: r.3,
                 last_used_at: r.4,
                 created_at: r.5,
-                remaining: (kind == Kind::RecoveryCodes)
-                    .then(|| r.6.get("hashes").and_then(Value::as_array).map_or(0, Vec::len)),
+                remaining: (kind == Kind::RecoveryCodes).then(|| r.6.get("hashes").and_then(Value::as_array).map_or(0, Vec::len)),
             })
         })
         .collect()
@@ -173,10 +161,7 @@ pub async fn add(tx: &mut AuditedTx, n: NewCredential<'_>) -> Result<CredentialI
         return Err(StoreError::Invalid("use users::set_password".into()));
     }
     if n.kind == Kind::RecoveryCodes {
-        sqlx::query("DELETE FROM credentials WHERE user_id = $1 AND kind = 'recovery_codes'")
-            .bind(n.user_id.to_string())
-            .execute(tx.conn())
-            .await?;
+        sqlx::query("DELETE FROM credentials WHERE user_id = $1 AND kind = 'recovery_codes'").bind(n.user_id.to_string()).execute(tx.conn()).await?;
     }
     let cid = CredentialId::generate();
     sqlx::query(
@@ -213,50 +198,35 @@ pub async fn confirm(tx: &mut AuditedTx, user_id: UserId, cid: CredentialId, las
     .await?;
     let Some((kind,)) = row else { return Err(StoreError::NotFound) };
     // Drop other abandoned enrollments of the same kind.
-    sqlx::query("DELETE FROM credentials WHERE user_id = $1 AND kind = $2 AND NOT confirmed")
-        .bind(user_id.to_string())
-        .bind(&kind)
-        .execute(tx.conn())
-        .await?;
-    tx.record(
-        Event::new(EventType::CredentialAdded)
-            .resource(user_id)
-            .data(json!({"kind": kind, "credential_id": cid})),
-    );
+    sqlx::query("DELETE FROM credentials WHERE user_id = $1 AND kind = $2 AND NOT confirmed").bind(user_id.to_string()).bind(&kind).execute(tx.conn()).await?;
+    tx.record(Event::new(EventType::CredentialAdded).resource(user_id).data(json!({"kind": kind, "credential_id": cid})));
     Ok(())
 }
 
 /// Removes a credential of a user (not the password).
 pub async fn remove(tx: &mut AuditedTx, user_id: UserId, cid: CredentialId) -> Result<()> {
     let tenant_id = tx.ctx().tenant_id;
-    let row: Option<(String,)> = sqlx::query_as(
-        "DELETE FROM credentials WHERE id = $1 AND tenant_id = $2 AND user_id = $3 AND kind <> 'password' RETURNING kind",
-    )
-    .bind(cid.to_string())
-    .bind(tenant_id.to_string())
-    .bind(user_id.to_string())
-    .fetch_optional(tx.conn())
-    .await?;
+    let row: Option<(String,)> =
+        sqlx::query_as("DELETE FROM credentials WHERE id = $1 AND tenant_id = $2 AND user_id = $3 AND kind <> 'password' RETURNING kind")
+            .bind(cid.to_string())
+            .bind(tenant_id.to_string())
+            .bind(user_id.to_string())
+            .fetch_optional(tx.conn())
+            .await?;
     let Some((kind,)) = row else { return Err(StoreError::NotFound) };
-    tx.record(
-        Event::new(EventType::CredentialRemoved)
-            .resource(user_id)
-            .data(json!({"kind": kind, "credential_id": cid})),
-    );
+    tx.record(Event::new(EventType::CredentialRemoved).resource(user_id).data(json!({"kind": kind, "credential_id": cid})));
     Ok(())
 }
 
 /// Removes every second-factor credential of a user (admin MFA reset).
 pub async fn reset_mfa(tx: &mut AuditedTx, user_id: UserId) -> Result<u64> {
     let tenant_id = tx.ctx().tenant_id;
-    let n = sqlx::query(
-        "DELETE FROM credentials WHERE tenant_id = $1 AND user_id = $2 AND kind IN ('totp', 'passkey', 'recovery_codes')",
-    )
-    .bind(tenant_id.to_string())
-    .bind(user_id.to_string())
-    .execute(tx.conn())
-    .await?
-    .rows_affected();
+    let n = sqlx::query("DELETE FROM credentials WHERE tenant_id = $1 AND user_id = $2 AND kind IN ('totp', 'passkey', 'recovery_codes')")
+        .bind(tenant_id.to_string())
+        .bind(user_id.to_string())
+        .execute(tx.conn())
+        .await?
+        .rows_affected();
     tx.record(Event::new(EventType::MfaReset).resource(user_id).data(json!({"count": n})));
     Ok(n)
 }
@@ -278,11 +248,7 @@ pub async fn use_totp(conn: &mut PgConnection, cid: CredentialId, step: i64) -> 
 
 /// Replaces a credential's data (passkey counter update) and marks it used.
 pub async fn touch(conn: &mut PgConnection, cid: CredentialId, data: Option<&Value>) -> Result<()> {
-    sqlx::query("UPDATE credentials SET data = COALESCE($2, data), last_used_at = now() WHERE id = $1")
-        .bind(cid.to_string())
-        .bind(data)
-        .execute(conn)
-        .await?;
+    sqlx::query("UPDATE credentials SET data = COALESCE($2, data), last_used_at = now() WHERE id = $1").bind(cid.to_string()).bind(data).execute(conn).await?;
     Ok(())
 }
 

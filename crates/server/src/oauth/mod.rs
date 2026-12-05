@@ -144,13 +144,7 @@ pub async fn backchannel_logout(
                 tracing::warn!(%uri, "back-channel logout URI refused by outbound policy");
                 return;
             }
-            let r = s2
-                .http
-                .post(&uri)
-                .timeout(std::time::Duration::from_secs(5))
-                .form(&[("logout_token", token)])
-                .send()
-                .await;
+            let r = s2.http.post(&uri).timeout(std::time::Duration::from_secs(5)).form(&[("logout_token", token)]).send().await;
             if let Err(e) = r.and_then(|r| r.error_for_status()) {
                 tracing::warn!(%uri, error = %e, "back-channel logout delivery failed");
             }

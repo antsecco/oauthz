@@ -69,10 +69,7 @@ impl Region {
         }
         let mut buf = [0u8; MAX_REGION_LEN];
         buf[..s.len()].copy_from_slice(s.as_bytes());
-        Ok(Self {
-            len: s.len() as u8,
-            buf,
-        })
+        Ok(Self { len: s.len() as u8, buf })
     }
 
     pub fn as_str(&self) -> &str {
@@ -100,11 +97,7 @@ pub fn init_region(region: &str) -> Result<Region, ZidError> {
         Ok(()) => Ok(r),
         Err(_) => {
             let existing = *REGION.get().expect("set");
-            if existing == r {
-                Ok(r)
-            } else {
-                Err(ZidError::RegionAlreadySet(existing))
-            }
+            if existing == r { Ok(r) } else { Err(ZidError::RegionAlreadySet(existing)) }
         }
     }
 }
@@ -187,9 +180,7 @@ impl fmt::Display for Kind {
 }
 
 /// Implemented by the zero-sized markers in [`marker`].
-pub trait KindMarker:
-    Copy + Eq + Ord + std::hash::Hash + fmt::Debug + Send + Sync + 'static
-{
+pub trait KindMarker: Copy + Eq + Ord + std::hash::Hash + fmt::Debug + Send + Sync + 'static {
     const KIND: Kind;
 }
 
@@ -217,11 +208,7 @@ impl Zid {
 
     /// Generates a new id in an explicit region.
     pub fn generate_in(region: Region, kind: Kind) -> Self {
-        Self {
-            region,
-            kind,
-            id: uuid::Uuid::now_v7().as_u128(),
-        }
+        Self { region, kind, id: uuid::Uuid::now_v7().as_u128() }
     }
 
     pub const fn from_parts(region: Region, kind: Kind, id: u128) -> Self {
@@ -266,23 +253,13 @@ impl FromStr for Zid {
     type Err = ZidError;
     fn from_str(s: &str) -> Result<Self, ZidError> {
         let mut parts = s.split(':');
-        let (Some(prefix), Some(region), Some(kind), Some(id), None) = (
-            parts.next(),
-            parts.next(),
-            parts.next(),
-            parts.next(),
-            parts.next(),
-        ) else {
+        let (Some(prefix), Some(region), Some(kind), Some(id), None) = (parts.next(), parts.next(), parts.next(), parts.next(), parts.next()) else {
             return Err(ZidError::Format);
         };
         if prefix != PREFIX {
             return Err(ZidError::Format);
         }
-        Ok(Self {
-            region: Region::new(region)?,
-            kind: kind.parse()?,
-            id: decode(id)?,
-        })
+        Ok(Self { region: Region::new(region)?, kind: kind.parse()?, id: decode(id)? })
     }
 }
 
@@ -313,17 +290,11 @@ pub struct TypedZid<K: KindMarker> {
 impl<K: KindMarker> TypedZid<K> {
     /// Generates a new id in the process region. See [`Zid::generate`].
     pub fn generate() -> Self {
-        Self {
-            inner: Zid::generate(K::KIND),
-            _k: PhantomData,
-        }
+        Self { inner: Zid::generate(K::KIND), _k: PhantomData }
     }
 
     pub fn generate_in(region: Region) -> Self {
-        Self {
-            inner: Zid::generate_in(region, K::KIND),
-            _k: PhantomData,
-        }
+        Self { inner: Zid::generate_in(region, K::KIND), _k: PhantomData }
     }
 
     pub fn untyped(self) -> Zid {
@@ -340,17 +311,7 @@ impl<K: KindMarker> TypedZid<K> {
 impl<K: KindMarker> TryFrom<Zid> for TypedZid<K> {
     type Error = ZidError;
     fn try_from(z: Zid) -> Result<Self, ZidError> {
-        if z.kind == K::KIND {
-            Ok(Self {
-                inner: z,
-                _k: PhantomData,
-            })
-        } else {
-            Err(ZidError::WrongKind {
-                expected: K::KIND,
-                actual: z.kind,
-            })
-        }
+        if z.kind == K::KIND { Ok(Self { inner: z, _k: PhantomData }) } else { Err(ZidError::WrongKind { expected: K::KIND, actual: z.kind }) }
     }
 }
 
@@ -387,9 +348,7 @@ impl<K: KindMarker> Serialize for TypedZid<K> {
 
 impl<'de, K: KindMarker> Deserialize<'de> for TypedZid<K> {
     fn deserialize<D: Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
-        Zid::deserialize(d)?
-            .try_into()
-            .map_err(serde::de::Error::custom)
+        Zid::deserialize(d)?.try_into().map_err(serde::de::Error::custom)
     }
 }
 
@@ -501,13 +460,7 @@ mod tests {
     fn typed_rejects_wrong_kind() {
         let z = Zid::generate_in(eu1(), Kind::User).to_string();
         assert!(z.parse::<UserId>().is_ok());
-        assert_eq!(
-            z.parse::<OrgId>().unwrap_err(),
-            ZidError::WrongKind {
-                expected: Kind::Org,
-                actual: Kind::User
-            }
-        );
+        assert_eq!(z.parse::<OrgId>().unwrap_err(), ZidError::WrongKind { expected: Kind::Org, actual: Kind::User });
     }
 
     #[test]

@@ -15,10 +15,7 @@ use crate::state::AppState;
 
 async fn load<T: DeserializeOwned>(s: &AppState, tenant_id: TenantId, kind: &str) -> Result<Option<T>, ApiError> {
     let Some(sealed) = providers::get_sealed(&s.db, tenant_id, kind).await? else { return Ok(None) };
-    let plain = s
-        .sealer
-        .open(&providers::seal_context(tenant_id, kind), &sealed)
-        .map_err(|e| ApiError::internal(format!("provider {kind}: {e}")))?;
+    let plain = s.sealer.open(&providers::seal_context(tenant_id, kind), &sealed).map_err(|e| ApiError::internal(format!("provider {kind}: {e}")))?;
     serde_json::from_slice(&plain).map(Some).map_err(|e| ApiError::internal(format!("provider {kind}: {e}")))
 }
 
@@ -73,7 +70,9 @@ pub async fn redacted(s: &AppState, tenant_id: TenantId, kind: &str) -> Result<O
 }
 
 fn to_outbox(s: &AppState, o: crate::state::Outgoing) {
-    tracing::info!(to = %o.to, subject = ?o.subject, "log provider: message not sent (development delivery)");
+    // Development delivery: the message (including any one-time code) goes to
+    // the log so it can be read. Never configure the log provider in production.
+    tracing::warn!(to = %o.to, subject = ?o.subject, text = %o.text, "log provider: message not sent (development delivery)");
     let mut q = s.outbox.lock().expect("outbox lock");
     if q.len() >= 100 {
         q.pop_front();
@@ -106,23 +105,16 @@ pub async fn send_sms(s: &AppState, tenant_id: TenantId, msg: &SmsMessage) -> Re
 }
 
 /// Checks a CAPTCHA token if the tenant requires one and has a provider.
-pub async fn check_captcha(
-    s: &AppState,
-    tenant_id: TenantId,
-    required: bool,
-    token: Option<&str>,
-    expect: Expectation<'_>,
-) -> Result<(), ApiError> {
+pub async fn check_captcha(s: &AppState, tenant_id: TenantId, required: bool, token: Option<&str>, expect: Expectation<'_>) -> Result<(), ApiError> {
     if !required {
         return Ok(());
     }
     let Some(cfg) = captcha(s, tenant_id).await? else { return Ok(()) };
-    let token = token.filter(|t| !t.is_empty()).ok_or_else(|| ApiError::new(axum::http::StatusCode::BAD_REQUEST, "captcha_required", "complete the CAPTCHA"))?;
+    let token =
+        token.filter(|t| !t.is_empty()).ok_or_else(|| ApiError::new(axum::http::StatusCode::BAD_REQUEST, "captcha_required", "complete the CAPTCHA"))?;
     let mut v = CaptchaVerifier::new(cfg, s.http.clone());
     if let Some(ep) = &s.config.captcha_endpoint {
         v = v.with_endpoint(ep.clone());
     }
-    v.verify(token, &expect)
-        .await
-        .map_err(|e| ApiError::new(axum::http::StatusCode::BAD_REQUEST, "captcha_failed", e.to_string()))
+    v.verify(token, &expect).await.map_err(|e| ApiError::new(axum::http::StatusCode::BAD_REQUEST, "captcha_failed", e.to_string()))
 }

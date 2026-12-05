@@ -14,9 +14,7 @@ use crate::error::ApiError;
 use crate::state::AppState;
 
 pub fn router() -> Router<AppState> {
-    Router::new()
-        .route("/orgs", get(list).post(create))
-        .route("/orgs/{id}", get(get_one).patch(update).delete(remove))
+    Router::new().route("/orgs", get(list).post(create)).route("/orgs/{id}", get(get_one).patch(update).delete(remove))
 }
 
 #[derive(Deserialize)]
@@ -37,13 +35,7 @@ async fn render(s: &AppState, auth: &Auth, org: &Org) -> Result<Value, ApiError>
     if org.parent_id.is_none() {
         let u = &s.config.public_url;
         let port = u.port().map(|p| format!(":{p}")).unwrap_or_default();
-        urls.push(format!(
-            "{}://{}.{}.{}{port}",
-            u.scheme(),
-            org.slug,
-            auth.tenancy.tenant_slug,
-            s.config.base_domain()
-        ));
+        urls.push(format!("{}://{}.{}.{}{port}", u.scheme(), org.slug, auth.tenancy.tenant_slug, s.config.base_domain()));
     }
     for d in oauthz_store::domains::list(&s.db, org.tenant_id, Some(org.id)).await? {
         if d.status == DomainStatus::Verified {
@@ -55,43 +47,21 @@ async fn render(s: &AppState, auth: &Auth, org: &Org) -> Result<Value, ApiError>
     Ok(v)
 }
 
-async fn create(
-    State(s): State<AppState>,
-    auth: Auth,
-    Json(req): Json<CreateOrg>,
-) -> Result<(StatusCode, Json<Value>), ApiError> {
+async fn create(State(s): State<AppState>, auth: Auth, Json(req): Json<CreateOrg>) -> Result<(StatusCode, Json<Value>), ApiError> {
     match req.parent_id {
-        Some(p) => {
-            auth.require(&s, &ObjectRef::from_zid(p), "can_manage")
-                .await?
-        }
+        Some(p) => auth.require(&s, &ObjectRef::from_zid(p), "can_manage").await?,
         None => auth.require_tenant(&s, "can_manage").await?,
     }
     req.branding.validate().map_err(ApiError::bad_request)?;
     let mut tx = auth.begin(&s).await?;
-    let org = orgs::create(
-        &mut tx,
-        NewOrg {
-            parent_id: req.parent_id,
-            slug: &req.slug,
-            name: &req.name,
-            branding: req.branding,
-            policy: req.policy,
-        },
-    )
-    .await?;
+    let org = orgs::create(&mut tx, NewOrg { parent_id: req.parent_id, slug: &req.slug, name: &req.name, branding: req.branding, policy: req.policy }).await?;
     tx.commit().await?;
     Ok((StatusCode::CREATED, Json(render(&s, &auth, &org).await?)))
 }
 
-async fn get_one(
-    State(s): State<AppState>,
-    auth: Auth,
-    Path(id): Path<OrgId>,
-) -> Result<Json<Value>, ApiError> {
+async fn get_one(State(s): State<AppState>, auth: Auth, Path(id): Path<OrgId>) -> Result<Json<Value>, ApiError> {
     let org = orgs::get(&s.db, auth.tenancy.tenant_id, id).await?;
-    auth.require(&s, &ObjectRef::from_zid(id), "can_view")
-        .await?;
+    auth.require(&s, &ObjectRef::from_zid(id), "can_view").await?;
     Ok(Json(render(&s, &auth, &org).await?))
 }
 
@@ -100,11 +70,7 @@ struct ListQuery {
     parent_id: Option<OrgId>,
 }
 
-async fn list(
-    State(s): State<AppState>,
-    auth: Auth,
-    Query(q): Query<ListQuery>,
-) -> Result<Json<Value>, ApiError> {
+async fn list(State(s): State<AppState>, auth: Auth, Query(q): Query<ListQuery>) -> Result<Json<Value>, ApiError> {
     let all = orgs::list(&s.db, auth.tenancy.tenant_id, q.parent_id).await?;
     let mut out = Vec::new();
     for o in &all {
@@ -115,12 +81,7 @@ async fn list(
     Ok(Json(json!({"orgs": out})))
 }
 
-async fn update(
-    State(s): State<AppState>,
-    auth: Auth,
-    Path(id): Path<OrgId>,
-    Json(req): Json<OrgPatch>,
-) -> Result<Json<Value>, ApiError> {
+async fn update(State(s): State<AppState>, auth: Auth, Path(id): Path<OrgId>, Json(req): Json<OrgPatch>) -> Result<Json<Value>, ApiError> {
     orgs::get(&s.db, auth.tenancy.tenant_id, id).await?;
     auth.require(&s, &ObjectRef::from_zid(id), "can_manage").await?;
     if let Some(b) = &req.branding {

@@ -101,10 +101,7 @@ mod proofs {
     fn code_redemption() {
         let f = any_code();
         let o = redeem_code(f);
-        assert_eq!(
-            o == CodeOutcome::Issue,
-            f.found && !f.consumed && !f.expired && f.client_matches && f.redirect_matches && f.pkce_ok
-        );
+        assert_eq!(o == CodeOutcome::Issue, f.found && !f.consumed && !f.expired && f.client_matches && f.redirect_matches && f.pkce_ok);
         if o == CodeOutcome::Replay {
             assert!(f.found && f.consumed && f.client_matches);
         }
@@ -127,10 +124,7 @@ mod proofs {
             subject_active: kani::any(),
         };
         let o = redeem_refresh(f);
-        assert_eq!(
-            o == RefreshOutcome::Rotate,
-            f.found && f.client_matches && !f.revoked && !f.used && !f.expired && f.scope_subset && f.subject_active
-        );
+        assert_eq!(o == RefreshOutcome::Rotate, f.found && f.client_matches && !f.revoked && !f.used && !f.expired && f.scope_subset && f.subject_active);
         if f.found && f.client_matches && !f.revoked && f.used {
             assert_eq!(o, RefreshOutcome::ReuseDetected);
         }

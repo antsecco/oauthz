@@ -33,11 +33,7 @@ struct CreateProject {
     name: String,
 }
 
-async fn create_project(
-    State(s): State<AppState>,
-    auth: Auth,
-    Json(req): Json<CreateProject>,
-) -> Result<(StatusCode, Json<projects::Project>), ApiError> {
+async fn create_project(State(s): State<AppState>, auth: Auth, Json(req): Json<CreateProject>) -> Result<(StatusCode, Json<projects::Project>), ApiError> {
     auth.require(&s, &ObjectRef::from_zid(req.org_id), "can_manage").await?;
     let mut tx = auth.begin(&s).await?;
     let p = projects::create(&mut tx, req.org_id, &req.slug, &req.name).await?;
@@ -215,12 +211,7 @@ async fn delete_project(State(s): State<AppState>, auth: Auth, Path(id): Path<Pr
     Ok(StatusCode::NO_CONTENT)
 }
 
-async fn update_app(
-    State(s): State<AppState>,
-    auth: Auth,
-    Path(id): Path<AppId>,
-    Json(req): Json<AppPatch>,
-) -> Result<Json<Value>, ApiError> {
+async fn update_app(State(s): State<AppState>, auth: Auth, Path(id): Path<AppId>, Json(req): Json<AppPatch>) -> Result<Json<Value>, ApiError> {
     apps::get(&s.db, auth.tenancy.tenant_id, id).await?;
     auth.require(&s, &ObjectRef::from_zid(id), "admin").await?;
     for uri in req.redirect_uris.iter().flatten().chain(req.post_logout_redirect_uris.iter().flatten()) {

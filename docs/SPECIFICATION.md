@@ -364,21 +364,63 @@ Unless a section header says otherwise, every requirement in it is
 |---|---|---|
 | REQ-BRAND-001 | The system shall resolve branding by layering defaults, then tenant, then each org from root to leaf. A later layer overrides only the fields it sets. | T: `branding::tests::layering` |
 
-## 25. Planned flows (status: Planned)
+## 25. Provisioning, federation, hosted UI and operations
+
+### 25.1 SCIM (SCIM)
+
+| Id | Requirement | Verification |
+|---|---|---|
+| REQ-SCIM-001 | The system shall expose SCIM 2.0 `/scim/v2/Users`, `/Groups`, `/ServiceProviderConfig`, `/ResourceTypes` and `/Schemas` (RFC 7643/7644), authenticated with a bearer SCIM token (`oaz_scim_…`) that is tenant-wide or bound to one org. | T: `http::management_crud_teams_and_scim` |
+| REQ-SCIM-002 | **When** a SCIM client creates, updates or deactivates a user or group, the system shall apply the change in an AuditedTx. Groups shall map to teams of the token's org, and group membership to `team#member` tuples. | T: `http::management_crud_teams_and_scim` |
+| REQ-SCIM-003 | **If** an org-bound token addresses a user who is not a member of its org, **then** the system shall respond 404. **When** an org-bound token deletes a user, the system shall remove the membership only. | T: `http::management_crud_teams_and_scim` |
+| REQ-SCIM-004 | The system shall support `eq`, `co`, `sw` and `pr` filters on `userName`, `externalId`, `emails.value` and `displayName`, and pagination with `startIndex` / `count`. | T: `scim::tests::eq_filters`, `scim::tests::user_attrs_from_resource` |
+
+### 25.2 Federation (FED)
+
+| Id | Requirement | Verification |
+|---|---|---|
+| REQ-FED-001 | **Where** an identity provider (OIDC, OAuth 2.0, or a Google / Microsoft / GitHub / GitLab preset) is enabled for the tenant or the flow's org, the login flow shall offer it and record `AuthMethod::Federated` with the IdP id. | R |
+| REQ-FED-002 | **Where** an org policy has `jit_provisioning`, **when** a federated user without membership signs in, the system shall add the membership with source `jit`. | R |
+| REQ-FED-003 | **Where** an IdP has `link_by_email`, the system shall link a federated identity to an existing user only when the IdP asserts the email is verified. | R |
+| REQ-FED-004 | The system shall store IdP client secrets sealed with the master key (context `idp_secret:<id>`) and never return them from the API. | T: `http::management_crud_teams_and_scim` |
+
+### 25.3 Step-up (STEP)
+
+| Id | Requirement | Verification |
+|---|---|---|
+| REQ-STEP-001 | **When** a policy's unmet requirements are all step-up kinds, the login flow shall ask for the missing factor (TOTP, email/SMS OTP, passkey, recovery code or re-authentication) instead of denying access. | T: `http::mfa_otp_recovery_lockout_and_session_api`, `http::org_restrictions_key_rotation_and_membership_revocation` |
+| REQ-STEP-002 | **Where** the tenant MFA mode is `required`, **when** a user without a second factor signs in, the login flow shall enroll TOTP (or use a verified email code when email OTP is enabled) before completing. | T: `http::mfa_otp_recovery_lockout_and_session_api` |
+
+### 25.4 Hosted UI (UI)
+
+| Id | Requirement | Verification |
+|---|---|---|
+| REQ-UI-001 | **Where** `OAUTHZ_UI_DIR` is set, the system shall serve the hosted UI at `/ui/`, answer unknown `/ui/*` paths with the SPA shell, serve hashed assets as immutable and redirect `/` to `/ui/`. | T: `http::hosted_ui_is_served_with_spa_fallback` |
+| REQ-UI-002 | The hosted UI shall render the effective branding of the request host (theme, dark-mode theme, logo, favicon, custom CSS, text overrides). | R; browser smoke test (docs/OPERATIONS.md) |
+| REQ-UI-003 | The hosted login shall drive every flow stage through the JSON flow API: identify (password, email code, passkey, IdPs, registration, CAPTCHA), step-up, TOTP enrollment, email verification, consent, denial, and the one-time display of recovery codes. | R; browser smoke test |
+| REQ-UI-004 | The UI shall send `X-OAuthz-CSRF` on every API request authenticated by the session cookie, and on `reauthentication_required` send the user through `/login/start?prompt=login` and back. | R; T: `http::mfa_otp_recovery_lockout_and_session_api` (server side) |
+| REQ-UI-005 | The console shall show each administrative section only to principals with the matching permission, and the server shall enforce every permission regardless of the UI. | R |
+
+### 25.5 Operations (OPS)
+
+| Id | Requirement | Verification |
+|---|---|---|
+| REQ-REDIS-001 | **Where** `REDIS_URL` is set, the system shall share rate-limit windows through Redis, and **if** Redis is unavailable, fall back to per-process limits. | R |
+| REQ-OPS-001 | The system shall set security headers on every response (CSP with `frame-ancestors 'none'` on HTML, HSTS, `nosniff`, `DENY` framing, referrer policy). | T: `http::hardening_headers_cors_rate_limit_and_metrics` |
+| REQ-OPS-002 | The system shall rate-limit the login, token and API route groups per client IP and answer 429 with `Retry-After` when exceeded. | T: `http::hardening_headers_cors_rate_limit_and_metrics` |
+| REQ-OPS-003 | **Where** metrics are enabled, the system shall expose Prometheus metrics at `/metrics`, protected by `OAUTHZ_METRICS_TOKEN` when set. | T: `http::hardening_headers_cors_rate_limit_and_metrics` |
+| REQ-OPS-004 | **When** the process receives SIGTERM or SIGINT, it shall stop accepting connections, finish in-flight requests, stop the background workers after their current round, close the database pool and exit, each step bounded by a timeout. | R; manual (container stop) |
+| REQ-OPS-005 | `GET /tls/ask?domain=<host>` shall answer 200 only for the canonical host, existing tenant / root-org subdomains and verified custom domains, and 404 otherwise. | T: `http::hosted_ui_is_served_with_spa_fallback` (404 case) |
+| REQ-OPS-006 | The system shall refuse outbound requests (webhooks, IdPs, back-channel logout) to private, loopback and link-local addresses unless `OAUTHZ_ALLOW_PRIVATE_OUTBOUND` is set. | T: `outbound` unit tests |
+| REQ-OPS-007 | The system shall purge expired flows, codes, OTPs, sessions and tokens and apply per-tenant audit retention periodically. | R |
+
+### 25.6 Planned
 
 | Id | Requirement |
 |---|---|
-| REQ-SCIM-001 | **Where** SCIM is enabled for an org, the system shall expose SCIM 2.0 `/Users` and `/Groups` (RFC 7643/7644), authenticated with an org-scoped token. |
-| REQ-SCIM-002 | **When** a SCIM client creates, updates or deactivates a user or group, the system shall apply the change in an AuditedTx and record `scim.provisioned`. Group membership shall map to `team#member` tuples. |
-| REQ-SCIM-003 | **If** a SCIM request targets a resource outside the token's org, **then** the system shall respond 404. |
-| REQ-UI-001 | The system shall serve a React (Vite + React Router) hosted UI for login, step-up, account management and administration, themed by the effective branding of the host (§24). |
-| REQ-UI-002 | **Where** an org sets custom branding, the hosted UI shall render that org's theme, logo and texts on the org's hosts. |
-| REQ-FED-001 | **Where** an identity provider is configured (OIDC, OAuth social, SAML), the login flow shall offer it and record `AuthMethod::Federated` with the IdP id. |
-| REQ-FED-002 | **Where** an org policy has `jit_provisioning`, **when** a federated user without membership signs in, the system shall add the membership with source `jit`. |
-| REQ-STEP-001 | **When** a policy's unmet requirements are all step-up kinds, the login flow shall ask for the missing factor (TOTP, OTP or passkey) instead of denying access. |
+| REQ-SAML-001 | **Where** a SAML 2.0 IdP is configured, the login flow shall offer it like any other IdP. |
 | REQ-DEV-001 | The system shall support the device authorization grant (RFC 8628) for `device` apps. |
 | REQ-PAR-001 | The system shall support pushed authorization requests (RFC 9126). |
-| REQ-REDIS-001 | **Where** `REDIS_URL` is set, the system shall use Redis for rate limiting and caching key material. |
 
 ---
 
@@ -565,23 +607,28 @@ under proof.
 | `http::management_audit_and_actions` | SYS-003, ORG-001, -002, -004, DOM-001, -002, AUTHZ-006, AUD-003, -007, ACT-001, -002, -010, -020, CMB-01-2, CMB-10-1, CMB-10-3, CMB-11-1 |
 | `http::mutations_without_audit_events_are_refused` | AUD-002, AUD-005, CMB-11-1 |
 | `http::oauth_authorization_code_flow_end_to_end` | APP-001, -002, -003, USR-003, -005, ORG-005, OAUTH-AUTHZ-002, -004, -007, -008, -009, -011, LOGIN-001, -002, -005, -006, -007, -008, OAUTH-CLIENT-001, -003, -004, -005, OAUTH-CODE-003, -004, -006, -007, -008, OAUTH-RT-002, -004, OAUTH-CC-001, -002, OAUTH-UI-001, -002, OAUTH-INT-001, OAUTH-REV-001, -002, OAUTH-LOGOUT-001, -002, KEY-002, -006, AUD-006, CMB-04-1, CMB-06-1, CMB-06-2, CMB-07-1 |
+| `http::mfa_otp_recovery_lockout_and_session_api` | STEP-001, STEP-002, UI-004 (server side), LOGIN lockout, recovery codes, session API |
+| `http::consent_and_self_registration` | consent, self-registration, CAPTCHA gate |
+| `http::hardening_headers_cors_rate_limit_and_metrics` | OPS-001, OPS-002, OPS-003, CORS per tenant |
+| `http::management_crud_teams_and_scim` | SCIM-001…003, FED-004, teams, management CRUD |
+| `http::org_restrictions_key_rotation_and_membership_revocation` | ORG-008, KEY-005, CMB-08-1, CMB-09-1, CMB-12, STEP-001 |
+| `http::hosted_ui_is_served_with_spa_fallback` | UI-001, OPS-005 |
 
 ## 28. Known gaps
 
-These are requirements verified by review only, which should gain tests:
+Requirements verified by review only, which should gain automated tests:
 
-- REQ-ORG-008: member removal.
-- REQ-KEY-005: rotation grace.
-- REQ-CMB-08-1: verification during rotation.
-- REQ-CMB-09-1: refresh after member removal.
-- REQ-CMB-12: org-restricted apps.
-- REQ-PAT-004: an end-to-end test of the org-scope check for project and app objects.
+- REQ-FED-001…003: an end-to-end federation test against a mock OIDC provider.
+- REQ-UI-002, REQ-UI-003, REQ-UI-005: browser tests are run manually (Playwright smoke
+  scripts covering login, MFA enrollment and step-up, the full OIDC code flow through the
+  hosted login, and every console page); they should run in CI.
+- REQ-REDIS-001: a test with a Redis service.
+- REQ-OPS-004, REQ-OPS-007.
 
-These are protocol features not yet implemented:
+Protocol features not yet implemented:
 
-- `private_key_jwt` client authentication.
-- DPoP.
+- SAML 2.0 identity providers.
+- `private_key_jwt` client authentication, DPoP.
 - The PAR, device and token-exchange grants.
-- Back- and front-channel logout.
-- Consent screens (all clients are currently treated as first-party).
-- Step-up inside the login flow (REQ-STEP-001).
+- Front-channel logout.
+- Rotation of the master key in place.

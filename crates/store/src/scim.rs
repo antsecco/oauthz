@@ -27,14 +27,7 @@ pub struct ScimToken {
 type Row = (String, Option<String>, String, Option<OffsetDateTime>, Option<OffsetDateTime>, OffsetDateTime);
 
 fn token(r: Row) -> Result<ScimToken> {
-    Ok(ScimToken {
-        id: id(&r.0)?,
-        org_id: r.1.as_deref().map(id).transpose()?,
-        name: r.2,
-        last_used_at: r.3,
-        revoked_at: r.4,
-        created_at: r.5,
-    })
+    Ok(ScimToken { id: id(&r.0)?, org_id: r.1.as_deref().map(id).transpose()?, name: r.2, last_used_at: r.3, revoked_at: r.4, created_at: r.5 })
 }
 
 pub async fn create(tx: &mut AuditedTx, org_id: Option<OrgId>, name: &str) -> Result<(ScimToken, NewSecret)> {
@@ -74,24 +67,21 @@ pub async fn list(pool: &PgPool, tenant_id: TenantId, org_id: Option<OrgId>) -> 
 }
 
 pub async fn get(pool: &PgPool, tenant_id: TenantId, tid: ScimTokenId) -> Result<ScimToken> {
-    let r: Row = sqlx::query_as(
-        "SELECT id, org_id, name, last_used_at, revoked_at, created_at FROM scim_tokens WHERE id = $1 AND tenant_id = $2",
-    )
-    .bind(tid.to_string())
-    .bind(tenant_id.to_string())
-    .fetch_one(pool)
-    .await?;
+    let r: Row = sqlx::query_as("SELECT id, org_id, name, last_used_at, revoked_at, created_at FROM scim_tokens WHERE id = $1 AND tenant_id = $2")
+        .bind(tid.to_string())
+        .bind(tenant_id.to_string())
+        .fetch_one(pool)
+        .await?;
     token(r)
 }
 
 pub async fn revoke(tx: &mut AuditedTx, tid: ScimTokenId) -> Result<()> {
-    let row: Option<(Option<String>,)> = sqlx::query_as(
-        "UPDATE scim_tokens SET revoked_at = now() WHERE id = $1 AND tenant_id = $2 AND revoked_at IS NULL RETURNING org_id",
-    )
-    .bind(tid.to_string())
-    .bind(tx.ctx().tenant_id.to_string())
-    .fetch_optional(tx.conn())
-    .await?;
+    let row: Option<(Option<String>,)> =
+        sqlx::query_as("UPDATE scim_tokens SET revoked_at = now() WHERE id = $1 AND tenant_id = $2 AND revoked_at IS NULL RETURNING org_id")
+            .bind(tid.to_string())
+            .bind(tx.ctx().tenant_id.to_string())
+            .fetch_optional(tx.conn())
+            .await?;
     let Some((org,)) = row else { return Err(StoreError::NotFound) };
     let org: Option<OrgId> = org.as_deref().map(id).transpose()?;
     tx.record(Event::new(EventType::ScimTokenRevoked).resource(tid).org_opt(org));
@@ -114,18 +104,11 @@ pub async fn authenticate(pool: &PgPool, tenant_id: TenantId, plaintext: &str) -
 }
 
 pub async fn user_external_id(pool: &PgPool, user_id: UserId) -> Result<Option<String>> {
-    let r: Option<(Option<String>,)> = sqlx::query_as("SELECT external_id FROM users WHERE id = $1")
-        .bind(user_id.to_string())
-        .fetch_optional(pool)
-        .await?;
+    let r: Option<(Option<String>,)> = sqlx::query_as("SELECT external_id FROM users WHERE id = $1").bind(user_id.to_string()).fetch_optional(pool).await?;
     Ok(r.and_then(|(e,)| e))
 }
 
 pub async fn set_user_external_id(conn: &mut PgConnection, user_id: UserId, external_id: Option<&str>) -> Result<()> {
-    sqlx::query("UPDATE users SET external_id = $2, updated_at = now() WHERE id = $1")
-        .bind(user_id.to_string())
-        .bind(external_id)
-        .execute(conn)
-        .await?;
+    sqlx::query("UPDATE users SET external_id = $2, updated_at = now() WHERE id = $1").bind(user_id.to_string()).bind(external_id).execute(conn).await?;
     Ok(())
 }

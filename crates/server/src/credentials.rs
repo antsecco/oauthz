@@ -34,12 +34,8 @@ pub fn seal_totp(s: &AppState, user_id: UserId, totp: &Totp) -> Value {
 }
 
 pub fn open_totp(s: &AppState, c: &Credential) -> Result<Totp, ApiError> {
-    let sealed = c
-        .data
-        .get("sealed")
-        .and_then(Value::as_str)
-        .and_then(|b| STANDARD.decode(b).ok())
-        .ok_or_else(|| ApiError::internal("totp credential without seed"))?;
+    let sealed =
+        c.data.get("sealed").and_then(Value::as_str).and_then(|b| STANDARD.decode(b).ok()).ok_or_else(|| ApiError::internal("totp credential without seed"))?;
     let plain = s.sealer.open(&totp_context(c.user_id), &sealed).map_err(|e| ApiError::internal(e.to_string()))?;
     serde_json::from_slice(&plain).map_err(|e| ApiError::internal(e.to_string()))
 }
@@ -116,11 +112,7 @@ pub fn passkey_lookup(cred_id: &[u8]) -> String {
 }
 
 pub async fn user_passkeys(s: &AppState, tenant_id: TenantId, user_id: UserId) -> Result<Vec<(Credential, Passkey)>, ApiError> {
-    credentials::of_user(&s.db, tenant_id, user_id, Some(Kind::Passkey))
-        .await?
-        .into_iter()
-        .map(|c| passkey_of(&c).map(|p| (c, p)))
-        .collect()
+    credentials::of_user(&s.db, tenant_id, user_id, Some(Kind::Passkey)).await?.into_iter().map(|c| passkey_of(&c).map(|p| (c, p))).collect()
 }
 
 /// WebAuthn user handle of a user: its zid's UUID.
@@ -204,9 +196,7 @@ pub async fn send_code(
             let msg = EmailMessage {
                 to: destination.to_owned(),
                 subject: format!("Your {brand} {what} code: {code}"),
-                text: format!(
-                    "Your {brand} {what} code is {code}\n\nIt expires in {minutes} minutes. If you did not request it, ignore this email."
-                ),
+                text: format!("Your {brand} {what} code is {code}\n\nIt expires in {minutes} minutes. If you did not request it, ignore this email."),
                 html: Some(format!(
                     "<p>Your {brand} {what} code is</p><p style=\"font-size:28px;font-weight:600;letter-spacing:4px\">{code}</p>\
                      <p>It expires in {minutes} minutes. If you did not request it, ignore this email.</p>",

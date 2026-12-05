@@ -61,26 +61,12 @@ impl fmt::Display for AllowedSubject {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "op", rename_all = "snake_case")]
 pub enum Rewrite {
-    Direct {
-        allowed: Vec<AllowedSubject>,
-    },
-    Computed {
-        relation: String,
-    },
-    TupleToUserset {
-        tupleset: String,
-        computed: String,
-    },
-    Union {
-        children: Vec<Rewrite>,
-    },
-    Intersection {
-        children: Vec<Rewrite>,
-    },
-    Exclusion {
-        base: Box<Rewrite>,
-        subtract: Box<Rewrite>,
-    },
+    Direct { allowed: Vec<AllowedSubject> },
+    Computed { relation: String },
+    TupleToUserset { tupleset: String, computed: String },
+    Union { children: Vec<Rewrite> },
+    Intersection { children: Vec<Rewrite> },
+    Exclusion { base: Box<Rewrite>, subtract: Box<Rewrite> },
 }
 
 impl Rewrite {
@@ -98,9 +84,7 @@ impl Rewrite {
     fn visit<'a>(&'a self, f: &mut impl FnMut(&'a Rewrite)) {
         f(self);
         match self {
-            Rewrite::Union { children } | Rewrite::Intersection { children } => {
-                children.iter().for_each(|c| c.visit(f))
-            }
+            Rewrite::Union { children } | Rewrite::Intersection { children } => children.iter().for_each(|c| c.visit(f)),
             Rewrite::Exclusion { base, subtract } => {
                 base.visit(f);
                 subtract.visit(f);
@@ -185,9 +169,7 @@ impl Schema {
             let entry = self.types.entry(name.clone()).or_default();
             for (rel, rw) in td.relations {
                 if entry.relations.contains_key(&rel) {
-                    return Err(SchemaError::Invalid(format!(
-                        "relation {name}#{rel} defined twice"
-                    )));
+                    return Err(SchemaError::Invalid(format!("relation {name}#{rel} defined twice")));
                 }
                 entry.relations.insert(rel, rw);
             }
@@ -232,9 +214,7 @@ impl Schema {
                                 if allowed.iter().any(|a| a.relation.is_some() || a.wildcard) {
                                     err = Some(format!("{ctx}: tupleset {tupleset} must only allow concrete objects"));
                                 } else if !allowed.iter().any(|a| self.relation(&a.subject_type, computed).is_some()) {
-                                    err = Some(format!(
-                                        "{ctx}: none of the types allowed by {tupleset} define relation {computed}"
-                                    ));
+                                    err = Some(format!("{ctx}: none of the types allowed by {tupleset} define relation {computed}"));
                                 }
                             }
                             Some(_) => err = Some(format!("{ctx}: tupleset {tupleset} must be a direct relation")),
@@ -318,10 +298,7 @@ fn tokenize(s: &str, line: usize) -> Result<Vec<Tok>, SchemaError> {
                 out.push(Tok::Ident(id));
             }
             other => {
-                return Err(SchemaError::Syntax {
-                    line,
-                    msg: format!("unexpected character {other:?}"),
-                });
+                return Err(SchemaError::Syntax { line, msg: format!("unexpected character {other:?}") });
             }
         }
     }
@@ -336,10 +313,7 @@ struct ExprParser {
 
 impl ExprParser {
     fn err<T>(&self, msg: impl Into<String>) -> Result<T, SchemaError> {
-        Err(SchemaError::Syntax {
-            line: self.line,
-            msg: msg.into(),
-        })
+        Err(SchemaError::Syntax { line: self.line, msg: msg.into() })
     }
     fn peek(&self) -> Option<&Tok> {
         self.toks.get(self.pos)
@@ -371,11 +345,7 @@ impl ExprParser {
             self.next();
             children.push(self.and_expr()?);
         }
-        Ok(if children.len() == 1 {
-            children.pop().unwrap()
-        } else {
-            Rewrite::Union { children }
-        })
+        Ok(if children.len() == 1 { children.pop().unwrap() } else { Rewrite::Union { children } })
     }
 
     fn and_expr(&mut self) -> Result<Rewrite, SchemaError> {
@@ -384,11 +354,7 @@ impl ExprParser {
             self.next();
             children.push(self.but_not()?);
         }
-        Ok(if children.len() == 1 {
-            children.pop().unwrap()
-        } else {
-            Rewrite::Intersection { children }
-        })
+        Ok(if children.len() == 1 { children.pop().unwrap() } else { Rewrite::Intersection { children } })
     }
 
     fn but_not(&mut self) -> Result<Rewrite, SchemaError> {
@@ -400,10 +366,7 @@ impl ExprParser {
                 _ => return self.err("expected 'not' after 'but'"),
             }
             let subtract = self.primary()?;
-            return Ok(Rewrite::Exclusion {
-                base: Box::new(base),
-                subtract: Box::new(subtract),
-            });
+            return Ok(Rewrite::Exclusion { base: Box::new(base), subtract: Box::new(subtract) });
         }
         Ok(base)
     }
@@ -421,11 +384,7 @@ impl ExprParser {
                 let mut allowed = Vec::new();
                 loop {
                     let subject_type = self.ident()?;
-                    let mut a = AllowedSubject {
-                        subject_type,
-                        relation: None,
-                        wildcard: false,
-                    };
+                    let mut a = AllowedSubject { subject_type, relation: None, wildcard: false };
                     if self.peek() == Some(&Tok::Colon) {
                         self.next();
                         self.expect(Tok::Star)?;
@@ -448,10 +407,7 @@ impl ExprParser {
                 if self.peek_kw("from") {
                     self.next();
                     let tupleset = self.ident()?;
-                    Ok(Rewrite::TupleToUserset {
-                        tupleset,
-                        computed: rel,
-                    })
+                    Ok(Rewrite::TupleToUserset { tupleset, computed: rel })
                 } else {
                     Ok(Rewrite::Computed { relation: rel })
                 }
@@ -493,36 +449,21 @@ fn parse(src: &str) -> Result<Schema, SchemaError> {
             if !valid_ident(name) || is_keyword(name) {
                 return Err(syn(format!("invalid type name {name:?}")));
             }
-            if schema
-                .types
-                .insert(name.to_owned(), TypeDef::default())
-                .is_some()
-            {
+            if schema.types.insert(name.to_owned(), TypeDef::default()).is_some() {
                 return Err(syn(format!("type {name} defined twice")));
             }
             current = Some(name.to_owned());
         } else if let Some(rest) = line.strip_prefix("relation ") {
-            let t = current
-                .as_ref()
-                .ok_or_else(|| syn("relation outside of a type".into()))?;
-            let (name, expr) = rest
-                .split_once(':')
-                .ok_or_else(|| syn("expected 'relation <name>: <expr>'".into()))?;
+            let t = current.as_ref().ok_or_else(|| syn("relation outside of a type".into()))?;
+            let (name, expr) = rest.split_once(':').ok_or_else(|| syn("expected 'relation <name>: <expr>'".into()))?;
             let name = name.trim();
             if !valid_ident(name) || is_keyword(name) {
                 return Err(syn(format!("invalid relation name {name:?}")));
             }
-            let mut p = ExprParser {
-                toks: tokenize(expr, line_no)?,
-                pos: 0,
-                line: line_no,
-            };
+            let mut p = ExprParser { toks: tokenize(expr, line_no)?, pos: 0, line: line_no };
             let rw = p.expr()?;
             if p.pos != p.toks.len() {
-                return Err(syn(format!(
-                    "unexpected trailing input {:?}",
-                    &p.toks[p.pos..]
-                )));
+                return Err(syn(format!("unexpected trailing input {:?}", &p.toks[p.pos..])));
             }
             let td = schema.types.get_mut(t).expect("current type exists");
             if td.relations.insert(name.to_owned(), rw).is_some() {
@@ -557,15 +498,9 @@ mod tests {
         let s = Schema::parse(SRC).unwrap();
         assert_eq!(s.types.len(), 3);
         let admin = s.relation("org", "admin").unwrap();
-        assert_eq!(
-            admin.to_string(),
-            "([user, team#member] or owner or admin from parent)"
-        );
+        assert_eq!(admin.to_string(), "([user, team#member] or owner or admin from parent)");
         let viewer = s.relation("org", "viewer").unwrap();
-        assert_eq!(
-            viewer.to_string(),
-            "([user:*] or ((admin and owner) but not banned))"
-        );
+        assert_eq!(viewer.to_string(), "([user:*] or ((admin and owner) but not banned))");
         // Display output re-parses to the same schema.
         let printed = s.to_string();
         let reparsed = Schema::parse(&printed).unwrap();
@@ -578,18 +513,9 @@ mod tests {
             ("type a\n  relation r: [b]", "unknown type b"),
             ("type a\n  relation r: x", "unknown relation x"),
             ("type a\n  relation r: x from y", "unknown tupleset y"),
-            (
-                "type a\n  relation p: [a]\n  relation r: nope from p",
-                "define relation nope",
-            ),
-            (
-                "type a\n  relation p: [a] or q\n  relation q: [a]\n  relation r: q from p",
-                "must be a direct",
-            ),
-            (
-                "type u\ntype a\n  relation p: [u:*]\n  relation r: x from p",
-                "concrete",
-            ),
+            ("type a\n  relation p: [a]\n  relation r: nope from p", "define relation nope"),
+            ("type a\n  relation p: [a] or q\n  relation q: [a]\n  relation r: q from p", "must be a direct"),
+            ("type u\ntype a\n  relation p: [u:*]\n  relation r: x from p", "concrete"),
         ];
         for (src, needle) in cases {
             let e = Schema::parse(src).unwrap_err().to_string();
@@ -599,17 +525,8 @@ mod tests {
 
     #[test]
     fn syntax_errors() {
-        for src in [
-            "relation r: [a]",
-            "type a\n  relation r [a]",
-            "type a\n  relation r: [a",
-            "type a\n  relation r: a or",
-            "type or",
-        ] {
-            assert!(
-                matches!(Schema::parse(src), Err(SchemaError::Syntax { .. })),
-                "{src}"
-            );
+        for src in ["relation r: [a]", "type a\n  relation r [a]", "type a\n  relation r: [a", "type a\n  relation r: a or", "type or"] {
+            assert!(matches!(Schema::parse(src), Err(SchemaError::Syntax { .. })), "{src}");
         }
     }
 }

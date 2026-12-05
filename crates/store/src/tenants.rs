@@ -20,14 +20,7 @@ struct Row {
 impl TryFrom<Row> for Tenant {
     type Error = StoreError;
     fn try_from(r: Row) -> Result<Self> {
-        Ok(Tenant {
-            id: id(&r.id)?,
-            slug: r.slug,
-            name: r.name,
-            is_default: r.is_default,
-            branding: r.branding.0,
-            created_at: r.created_at,
-        })
+        Ok(Tenant { id: id(&r.id)?, slug: r.slug, name: r.name, is_default: r.is_default, branding: r.branding.0, created_at: r.created_at })
     }
 }
 
@@ -35,18 +28,10 @@ const COLS: &str = "id, slug, name, is_default, branding, created_at";
 
 pub fn validate_slug(slug: &str) -> Result<()> {
     let ok = (1..=63).contains(&slug.len())
-        && slug
-            .bytes()
-            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
+        && slug.bytes().all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
         && !slug.starts_with('-')
         && !slug.ends_with('-');
-    if ok {
-        Ok(())
-    } else {
-        Err(StoreError::Invalid(format!(
-            "invalid slug {slug:?}: use 1-63 chars of [a-z0-9-]"
-        )))
-    }
+    if ok { Ok(()) } else { Err(StoreError::Invalid(format!("invalid slug {slug:?}: use 1-63 chars of [a-z0-9-]"))) }
 }
 
 /// Creates a tenant. The event is recorded both in the actor's tenant (the
@@ -54,28 +39,17 @@ pub fn validate_slug(slug: &str) -> Result<()> {
 pub async fn create(tx: &mut AuditedTx, slug: &str, name: &str) -> Result<Tenant> {
     validate_slug(slug)?;
     let tid = TenantId::generate();
-    let row: Row = sqlx::query_as(sqlx::AssertSqlSafe(format!(
-        "INSERT INTO tenants (id, slug, name) VALUES ($1, $2, $3) RETURNING {COLS}"
-    )))
-    .bind(tid.to_string())
-    .bind(slug)
-    .bind(name)
-    .fetch_one(tx.conn())
-    .await?;
+    let row: Row = sqlx::query_as(sqlx::AssertSqlSafe(format!("INSERT INTO tenants (id, slug, name) VALUES ($1, $2, $3) RETURNING {COLS}")))
+        .bind(tid.to_string())
+        .bind(slug)
+        .bind(name)
+        .fetch_one(tx.conn())
+        .await?;
     let t = Tenant::try_from(row)?;
     let data = json!({"slug": t.slug, "name": t.name});
-    tx.record(
-        Event::new(EventType::TenantCreated)
-            .resource(t.id)
-            .data(data.clone()),
-    );
+    tx.record(Event::new(EventType::TenantCreated).resource(t.id).data(data.clone()));
     if tx.ctx().tenant_id != t.id {
-        tx.record(
-            Event::new(EventType::TenantCreated)
-                .resource(t.id)
-                .in_tenant(t.id)
-                .data(data),
-        );
+        tx.record(Event::new(EventType::TenantCreated).resource(t.id).in_tenant(t.id).data(data));
     }
     Ok(t)
 }
@@ -89,10 +63,7 @@ pub async fn get(pool: &PgPool, tenant_id: TenantId) -> Result<Tenant> {
 }
 
 pub async fn default_tenant(pool: &PgPool) -> Result<Tenant> {
-    sqlx::query_as::<_, Row>(sqlx::AssertSqlSafe(format!("SELECT {COLS} FROM tenants WHERE is_default")))
-        .fetch_one(pool)
-        .await?
-        .try_into()
+    sqlx::query_as::<_, Row>(sqlx::AssertSqlSafe(format!("SELECT {COLS} FROM tenants WHERE is_default"))).fetch_one(pool).await?.try_into()
 }
 
 pub async fn list(pool: &PgPool) -> Result<Vec<Tenant>> {
@@ -105,10 +76,8 @@ pub async fn list(pool: &PgPool) -> Result<Vec<Tenant>> {
 }
 
 pub async fn settings(pool: &PgPool, tenant_id: TenantId) -> Result<oauthz_domain::TenantSettings> {
-    let (s,): (sqlx::types::Json<oauthz_domain::TenantSettings>,) = sqlx::query_as("SELECT settings FROM tenants WHERE id = $1")
-        .bind(tenant_id.to_string())
-        .fetch_one(pool)
-        .await?;
+    let (s,): (sqlx::types::Json<oauthz_domain::TenantSettings>,) =
+        sqlx::query_as("SELECT settings FROM tenants WHERE id = $1").bind(tenant_id.to_string()).fetch_one(pool).await?;
     Ok(s.0)
 }
 
@@ -149,10 +118,8 @@ pub async fn update(tx: &mut AuditedTx, tenant_id: TenantId, name: Option<&str>,
 
 /// Deletes a tenant and everything in it. The default tenant cannot be deleted.
 pub async fn delete(tx: &mut AuditedTx, tenant_id: TenantId) -> Result<()> {
-    let r: Option<(bool,)> = sqlx::query_as("SELECT is_default FROM tenants WHERE id = $1 FOR UPDATE")
-        .bind(tenant_id.to_string())
-        .fetch_optional(tx.conn())
-        .await?;
+    let r: Option<(bool,)> =
+        sqlx::query_as("SELECT is_default FROM tenants WHERE id = $1 FOR UPDATE").bind(tenant_id.to_string()).fetch_optional(tx.conn()).await?;
     match r {
         None => return Err(StoreError::NotFound),
         Some((true,)) => return Err(StoreError::Invalid("the default tenant cannot be deleted".into())),

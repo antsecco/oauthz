@@ -10,5 +10,5 @@ pub mod webhook;
 
 pub use branding::{Branding, Theme};
 pub use entities::*;
-pub use settings::{LoginSettings, MfaMode, TenantSettings};
 pub use policy::{AuthEvent, AuthMethod, MembershipPolicy, SessionContext, Unmet};
+pub use settings::{LoginSettings, MfaMode, TenantSettings};

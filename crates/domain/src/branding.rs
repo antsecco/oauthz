@@ -112,7 +112,8 @@ impl Branding {
         }
         if let Some(css) = &self.custom_css {
             let lower = css.to_ascii_lowercase();
-            if css.len() > 64 * 1024 || lower.contains("</style") || lower.contains("<script") || lower.contains("javascript:") || lower.contains("expression(") {
+            if css.len() > 64 * 1024 || lower.contains("</style") || lower.contains("<script") || lower.contains("javascript:") || lower.contains("expression(")
+            {
                 return Err("custom_css must be plain CSS (max 64 KiB, no markup or script)".into());
             }
         }
@@ -126,10 +127,7 @@ impl Branding {
     pub fn layer(&self, top: &Branding) -> Branding {
         let mut texts = self.texts.clone();
         for (locale, msgs) in &top.texts {
-            texts
-                .entry(locale.clone())
-                .or_default()
-                .extend(msgs.iter().map(|(k, v)| (k.clone(), v.clone())));
+            texts.entry(locale.clone()).or_default().extend(msgs.iter().map(|(k, v)| (k.clone(), v.clone())));
         }
         let mut templates = self.templates.clone();
         templates.extend(top.templates.iter().map(|(k, v)| (k.clone(), v.clone())));
@@ -157,9 +155,7 @@ impl Branding {
 
     /// Effective branding for a tenant → root org → … → leaf org chain.
     pub fn resolve<'a>(chain: impl IntoIterator<Item = &'a Branding>) -> Branding {
-        chain
-            .into_iter()
-            .fold(Branding::default(), |acc, b| acc.layer(b))
+        chain.into_iter().fold(Branding::default(), |acc, b| acc.layer(b))
     }
 }
 
@@ -169,34 +165,15 @@ mod tests {
 
     #[test]
     fn layering() {
-        let mut tenant = Branding {
-            display_name: Some("Acme Cloud".into()),
-            custom_css: Some("a{}".into()),
-            ..Default::default()
-        };
+        let mut tenant = Branding { display_name: Some("Acme Cloud".into()), custom_css: Some("a{}".into()), ..Default::default() };
         tenant.theme.primary_color = Some("#111".into());
         tenant.theme.font_family = Some("Inter".into());
-        tenant
-            .texts
-            .entry("en".into())
-            .or_default()
-            .insert("login.title".into(), "Sign in".into());
-        tenant
-            .texts
-            .entry("en".into())
-            .or_default()
-            .insert("login.subtitle".into(), "Welcome".into());
+        tenant.texts.entry("en".into()).or_default().insert("login.title".into(), "Sign in".into());
+        tenant.texts.entry("en".into()).or_default().insert("login.subtitle".into(), "Welcome".into());
 
-        let mut org = Branding {
-            logo_url: Some("https://x/logo.svg".into()),
-            custom_css: Some("b{}".into()),
-            ..Default::default()
-        };
+        let mut org = Branding { logo_url: Some("https://x/logo.svg".into()), custom_css: Some("b{}".into()), ..Default::default() };
         org.theme.primary_color = Some("#e00".into());
-        org.texts
-            .entry("en".into())
-            .or_default()
-            .insert("login.title".into(), "Sign in to EMEA".into());
+        org.texts.entry("en".into()).or_default().insert("login.title".into(), "Sign in to EMEA".into());
 
         let eff = Branding::resolve([&tenant, &org]);
         assert_eq!(eff.display_name.as_deref(), Some("Acme Cloud"));

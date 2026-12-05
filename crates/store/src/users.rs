@@ -123,11 +123,7 @@ pub async fn create(tx: &mut AuditedTx, new: &NewUser, password_hash: Option<&st
     .fetch_one(tx.conn())
     .await?;
     let user = User::try_from(row)?;
-    tx.record(
-        Event::new(EventType::UserCreated)
-            .resource(user.id)
-            .data(json!({"username": user.username, "email": user.email})),
-    );
+    tx.record(Event::new(EventType::UserCreated).resource(user.id).data(json!({"username": user.username, "email": user.email})));
     if let Some(h) = password_hash {
         set_password(tx, user.id, h).await?;
     }
@@ -184,10 +180,8 @@ pub async fn find_for_login(pool: &PgPool, tenant_id: TenantId, login: &str) -> 
         return Ok(None);
     };
     let user = User::try_from(row)?;
-    let phc: Option<(Value,)> = sqlx::query_as("SELECT data FROM credentials WHERE user_id = $1 AND kind = 'password'")
-        .bind(user.id.to_string())
-        .fetch_optional(pool)
-        .await?;
+    let phc: Option<(Value,)> =
+        sqlx::query_as("SELECT data FROM credentials WHERE user_id = $1 AND kind = 'password'").bind(user.id.to_string()).fetch_optional(pool).await?;
     let phc = phc.and_then(|(d,)| d.get("phc").and_then(Value::as_str).map(str::to_owned));
     Ok(Some((user, phc)))
 }
@@ -363,11 +357,13 @@ pub async fn delete(tx: &mut AuditedTx, user_id: UserId) -> Result<()> {
         return Err(StoreError::NotFound);
     }
     // Relationships and memberships naming the user.
-    sqlx::query("DELETE FROM relation_tuples WHERE tenant_id = $1 AND ((subject_type = 'user' AND subject_id = $2) OR (object_type = 'user' AND object_id = $2))")
-        .bind(tenant_id.to_string())
-        .bind(user_id.to_string())
-        .execute(tx.conn())
-        .await?;
+    sqlx::query(
+        "DELETE FROM relation_tuples WHERE tenant_id = $1 AND ((subject_type = 'user' AND subject_id = $2) OR (object_type = 'user' AND object_id = $2))",
+    )
+    .bind(tenant_id.to_string())
+    .bind(user_id.to_string())
+    .execute(tx.conn())
+    .await?;
     sqlx::query("DELETE FROM memberships WHERE tenant_id = $1 AND principal_id = $2")
         .bind(tenant_id.to_string())
         .bind(user_id.to_string())
@@ -384,10 +380,7 @@ pub async fn delete(tx: &mut AuditedTx, user_id: UserId) -> Result<()> {
 
 /// Lockout state for a user (failed attempts, lock deadline).
 pub async fn lockout_state(pool: &PgPool, user_id: UserId) -> Result<(i32, Option<OffsetDateTime>)> {
-    Ok(sqlx::query_as("SELECT failed_logins, locked_until FROM users WHERE id = $1")
-        .bind(user_id.to_string())
-        .fetch_one(pool)
-        .await?)
+    Ok(sqlx::query_as("SELECT failed_logins, locked_until FROM users WHERE id = $1").bind(user_id.to_string()).fetch_one(pool).await?)
 }
 
 /// Counts a failed sign-in; locks the account for `lock_secs(failures)`
@@ -411,10 +404,7 @@ pub async fn record_failure(pool: &PgPool, user_id: UserId, lock: impl Fn(i32) -
 }
 
 pub async fn record_success(conn: &mut sqlx::PgConnection, user_id: UserId) -> Result<()> {
-    sqlx::query("UPDATE users SET failed_logins = 0, locked_until = NULL, last_login_at = now() WHERE id = $1")
-        .bind(user_id.to_string())
-        .execute(conn)
-        .await?;
+    sqlx::query("UPDATE users SET failed_logins = 0, locked_until = NULL, last_login_at = now() WHERE id = $1").bind(user_id.to_string()).execute(conn).await?;
     Ok(())
 }
 
@@ -425,10 +415,8 @@ pub async fn find_by_login(pool: &PgPool, tenant_id: TenantId, login: &str) -> R
 
 /// The current password hash, if any.
 pub async fn password_hash(pool: &PgPool, user_id: UserId) -> Result<Option<String>> {
-    let r: Option<(Value,)> = sqlx::query_as("SELECT data FROM credentials WHERE user_id = $1 AND kind = 'password'")
-        .bind(user_id.to_string())
-        .fetch_optional(pool)
-        .await?;
+    let r: Option<(Value,)> =
+        sqlx::query_as("SELECT data FROM credentials WHERE user_id = $1 AND kind = 'password'").bind(user_id.to_string()).fetch_optional(pool).await?;
     Ok(r.and_then(|(d,)| d.get("phc").and_then(Value::as_str).map(str::to_owned)))
 }
 
@@ -452,18 +440,16 @@ pub async fn search(pool: &PgPool, tenant_id: TenantId, q: Option<&str>, limit: 
         .bind(&pat)
         .fetch_one(pool)
         .await?;
-    let users = sqlx::query_as::<_, Row>(sqlx::AssertSqlSafe(format!(
-        "SELECT {COLS} FROM users WHERE {filter} ORDER BY created_at LIMIT $3 OFFSET $4"
-    )))
-    .bind(tenant_id.to_string())
-    .bind(&pat)
-    .bind(limit.clamp(1, 500))
-    .bind(offset.max(0))
-    .fetch_all(pool)
-    .await?
-    .into_iter()
-    .map(User::try_from)
-    .collect::<Result<_>>()?;
+    let users = sqlx::query_as::<_, Row>(sqlx::AssertSqlSafe(format!("SELECT {COLS} FROM users WHERE {filter} ORDER BY created_at LIMIT $3 OFFSET $4")))
+        .bind(tenant_id.to_string())
+        .bind(&pat)
+        .bind(limit.clamp(1, 500))
+        .bind(offset.max(0))
+        .fetch_all(pool)
+        .await?
+        .into_iter()
+        .map(User::try_from)
+        .collect::<Result<_>>()?;
     Ok((users, total))
 }
 

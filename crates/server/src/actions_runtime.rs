@@ -13,12 +13,10 @@ use sqlx::postgres::PgListener;
 use crate::state::AppState;
 
 /// Sends one signed request. Returns the HTTP status on any response.
-async fn send(
-    state: &AppState,
-    t: &ResolvedTarget,
-    body: &[u8],
-    kind: &str,
-) -> Result<(u16, Vec<u8>), (Option<u16>, String)> {
+async fn send(state: &AppState, t: &ResolvedTarget, body: &[u8], kind: &str) -> Result<(u16, Vec<u8>), (Option<u16>, String)> {
+    // Endpoints are re-checked at send time: DNS may have changed since the
+    // target was registered (SSRF).
+    crate::outbound::check_url(&state.config, &t.target.endpoint).await.map_err(|e| (None, format!("endpoint refused: {}", e.detail)))?;
     let ts = time::OffsetDateTime::now_utc().unix_timestamp();
     let res = state
         .http
@@ -33,10 +31,7 @@ async fn send(
         .await
         .map_err(|e| (None, e.to_string()))?;
     let status = res.status().as_u16();
-    let bytes = res
-        .bytes()
-        .await
-        .map_err(|e| (Some(status), e.to_string()))?;
+    let bytes = res.bytes().await.map_err(|e| (Some(status), e.to_string()))?;
     Ok((status, bytes.to_vec()))
 }
 
@@ -45,21 +40,11 @@ async fn deliver(state: &AppState, d: Delivery) {
     let result = send(state, &d.target, &body, "event").await;
     let outcome = match result {
         // Async targets are fire-and-forget: any response counts.
-        Ok((status, _)) if d.target.target.target_type == TargetType::Async => {
-            actions::complete_delivery(&state.db, d.id, Some(status)).await
-        }
-        Ok((status, _)) if (200..300).contains(&status) => {
-            actions::complete_delivery(&state.db, d.id, Some(status)).await
-        }
+        Ok((status, _)) if d.target.target.target_type == TargetType::Async => actions::complete_delivery(&state.db, d.id, Some(status)).await,
+        Ok((status, _)) if (200..300).contains(&status) => actions::complete_delivery(&state.db, d.id, Some(status)).await,
         Ok((status, body)) => {
             let snippet = String::from_utf8_lossy(&body[..body.len().min(200)]).into_owned();
-            actions::fail_delivery(
-                &state.db,
-                &d,
-                Some(status),
-                &format!("HTTP {status}: {snippet}"),
-            )
-            .await
+            actions::fail_delivery(&state.db, &d, Some(status), &format!("HTTP {status}: {snippet}")).await
         }
         Err((status, e)) => actions::fail_delivery(&state.db, &d, status, &e).await,
     };
@@ -84,7 +69,9 @@ pub async fn run_once(state: &AppState) -> anyhow::Result<usize> {
 
 /// Background loop: woken by NOTIFY on new deliveries, and polls every few
 /// seconds for retries and missed notifications.
-pub fn spawn_worker(state: AppState) -> tokio::task::JoinHandle<()> {
+/// Runs the delivery loop until `shutdown` flips to true. The in-flight round
+/// finishes first, so no claimed delivery is abandoned mid-send.
+pub fn spawn_worker(state: AppState, mut shutdown: tokio::sync::watch::Receiver<bool>) -> tokio::task::JoinHandle<()> {
     tokio::spawn(async move {
         let mut listener = match PgListener::connect_with(&state.db).await {
             Ok(mut l) => match l.listen(DELIVERY_CHANNEL).await {
@@ -99,20 +86,29 @@ pub fn spawn_worker(state: AppState) -> tokio::task::JoinHandle<()> {
                 None
             }
         };
-        loop {
+        while !*shutdown.borrow() {
             match run_once(&state).await {
                 Ok(n) if n > 0 => continue, // drain backlog
                 Ok(_) => {}
                 Err(e) => tracing::error!(error = %e, "delivery round failed"),
             }
             let wait = Duration::from_secs(5);
-            match listener.as_mut() {
-                Some(l) => {
-                    let _ = tokio::time::timeout(wait, l.recv()).await;
+            let idle = async {
+                match listener.as_mut() {
+                    Some(l) => {
+                        let _ = tokio::time::timeout(wait, l.recv()).await;
+                    }
+                    None => tokio::time::sleep(wait).await,
                 }
-                None => tokio::time::sleep(wait).await,
+            };
+            tokio::select! {
+                () = idle => {}
+                _ = shutdown.changed() => {}
             }
         }
+        // Release the LISTEN connection so the pool can close.
+        drop(listener);
+        tracing::info!("delivery worker stopped");
     })
 }
 
@@ -132,19 +128,11 @@ pub enum CallError {
 /// `candidates` are conditions from most to least specific, e.g.
 /// `["function:pre_access_token"]` or
 /// `["request:orgs.create", "request:orgs.*", "request:*"]`.
-pub async fn invoke_sync(
-    state: &AppState,
-    tenant_id: TenantId,
-    candidates: &[String],
-    mut payload: Value,
-) -> Result<Value, CallError> {
+pub async fn invoke_sync(state: &AppState, tenant_id: TenantId, candidates: &[String], mut payload: Value) -> Result<Value, CallError> {
     let targets = actions::resolve_sync(&state.db, &state.sealer, tenant_id, candidates).await?;
     for t in targets {
         let body = serde_json::to_vec(&payload).unwrap_or_default();
-        let kind = candidates
-            .first()
-            .and_then(|c| c.split(':').next())
-            .unwrap_or("call");
+        let kind = candidates.first().and_then(|c| c.split(':').next()).unwrap_or("call");
         let res = send(state, &t, &body, kind).await;
         let failure = match res {
             Ok((status, body)) if (200..300).contains(&status) => {
@@ -166,10 +154,7 @@ pub async fn invoke_sync(
         if let Some(reason) = failure {
             tracing::warn!(target = %t.target.id, %reason, "action call failed");
             if t.target.interrupt_on_error {
-                return Err(CallError::Interrupted {
-                    target: t.target.id.to_string(),
-                    reason,
-                });
+                return Err(CallError::Interrupted { target: t.target.id.to_string(), reason });
             }
         }
     }

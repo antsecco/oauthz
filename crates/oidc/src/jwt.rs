@@ -10,11 +10,7 @@ use crate::keys::{Alg, KeyError, SigningKey, verify_with_jwk};
 /// Signs `claims` with `key`. `typ` is e.g. `JWT` or `at+jwt` (RFC 9068).
 pub fn encode(key: &SigningKey, typ: &str, claims: &Value) -> Result<String, KeyError> {
     let header = json!({"alg": key.alg.as_str(), "kid": key.kid, "typ": typ});
-    let signing_input = format!(
-        "{}.{}",
-        B64.encode(serde_json::to_vec(&header).expect("json")),
-        B64.encode(serde_json::to_vec(claims).expect("json"))
-    );
+    let signing_input = format!("{}.{}", B64.encode(serde_json::to_vec(&header).expect("json")), B64.encode(serde_json::to_vec(claims).expect("json")));
     let sig = key.sign(signing_input.as_bytes())?;
     Ok(format!("{signing_input}.{}", B64.encode(sig)))
 }

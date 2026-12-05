@@ -48,7 +48,10 @@ pub async fn add(tx: &mut AuditedTx, org_id: OrgId, principal: Principal, role: 
     let tenant_id = tx.ctx().tenant_id;
     let pz = principal_zid(principal);
     // The principal must exist in this tenant.
-    let table = match principal { Principal::User(_) => "users", Principal::ServiceAccount(_) => "service_accounts" };
+    let table = match principal {
+        Principal::User(_) => "users",
+        Principal::ServiceAccount(_) => "service_accounts",
+    };
     let exists: Option<(i32,)> = sqlx::query_as(sqlx::AssertSqlSafe(format!("SELECT 1 FROM {table} WHERE id = $1 AND tenant_id = $2")))
         .bind(pz.to_string())
         .bind(tenant_id.to_string())
@@ -72,12 +75,7 @@ pub async fn add(tx: &mut AuditedTx, org_id: OrgId, principal: Principal, role: 
     .await?;
     let tuple = Tuple::new(ObjectRef::from_zid(org_id), role, ObjectRef::from_zid(pz).subject());
     write_tuples(tx.conn(), &tenant_id.to_string(), &[tuple], &[]).await?;
-    tx.record(
-        Event::new(EventType::MemberAdded)
-            .resource(pz)
-            .org(org_id)
-            .data(json!({"principal": pz, "role": role, "source": source})),
-    );
+    tx.record(Event::new(EventType::MemberAdded).resource(pz).org(org_id).data(json!({"principal": pz, "role": role, "source": source})));
     Ok(())
 }
 
@@ -94,10 +92,7 @@ pub async fn remove(tx: &mut AuditedTx, org_id: OrgId, principal: Principal) -> 
     if r.rows_affected() == 0 {
         return Err(StoreError::NotFound);
     }
-    let deletes: Vec<Tuple> = ROLES
-        .iter()
-        .map(|role| Tuple::new(ObjectRef::from_zid(org_id), *role, ObjectRef::from_zid(pz).subject()))
-        .collect();
+    let deletes: Vec<Tuple> = ROLES.iter().map(|role| Tuple::new(ObjectRef::from_zid(org_id), *role, ObjectRef::from_zid(pz).subject())).collect();
     write_tuples(tx.conn(), &tenant_id.to_string(), &[], &deletes).await?;
     tx.record(Event::new(EventType::MemberRemoved).resource(pz).org(org_id).data(json!({"principal": pz})));
     Ok(())
@@ -172,7 +167,8 @@ pub async fn set_roles(tx: &mut AuditedTx, org_id: OrgId, principal: Principal, 
         return Err(StoreError::NotFound);
     }
     let subject = ObjectRef::from_zid(pz).subject();
-    let deletes: Vec<Tuple> = ROLES.iter().filter(|r| !roles.iter().any(|x| x == *r)).map(|r| Tuple::new(ObjectRef::from_zid(org_id), *r, subject.clone())).collect();
+    let deletes: Vec<Tuple> =
+        ROLES.iter().filter(|r| !roles.iter().any(|x| x == *r)).map(|r| Tuple::new(ObjectRef::from_zid(org_id), *r, subject.clone())).collect();
     let writes: Vec<Tuple> = roles.iter().map(|r| Tuple::new(ObjectRef::from_zid(org_id), r, subject.clone())).collect();
     write_tuples(tx.conn(), &tenant_id.to_string(), &writes, &deletes).await?;
     tx.record(Event::new(EventType::MemberAdded).resource(pz).org(org_id).data(json!({"principal": pz, "roles": roles})));

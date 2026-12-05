@@ -68,12 +68,7 @@ pub const MAX_SESSION_TTL: i64 = 90 * 24 * 3600;
 
 impl Default for TenantSettings {
     fn default() -> Self {
-        Self {
-            login: LoginSettings::default(),
-            session_ttl_secs: 14 * 24 * 3600,
-            audit_retention_days: None,
-            cors_origins: Vec::new(),
-        }
+        Self { login: LoginSettings::default(), session_ttl_secs: 14 * 24 * 3600, audit_retention_days: None, cors_origins: Vec::new() }
     }
 }
 
@@ -93,8 +88,7 @@ impl TenantSettings {
             return Err("mfa=required needs TOTP or passkeys enabled (for enrollment)".into());
         }
         for o in &self.cors_origins {
-            let ok = (o.starts_with("https://") || o.starts_with("http://"))
-                && !o[o.find("//").unwrap_or(0) + 2..].contains('/');
+            let ok = (o.starts_with("https://") || o.starts_with("http://")) && !o[o.find("//").unwrap_or(0) + 2..].contains('/');
             if !ok {
                 return Err(format!("cors origin {o:?} must be scheme://host[:port]"));
             }

@@ -75,7 +75,9 @@ pub enum Target {
     Authorize(AuthRequest),
     /// A same-origin path of the hosted UI (validated: starts with `/`,
     /// not `//`, no backslashes).
-    Local { return_to: String },
+    Local {
+        return_to: String,
+    },
 }
 
 impl Target {
@@ -118,11 +120,7 @@ pub fn flow_cookie_name(flow_id: &str) -> String {
 
 /// Validates a same-origin return path (open-redirect protection).
 pub fn safe_return_to(p: &str) -> Option<String> {
-    let ok = p.starts_with('/')
-        && !p.starts_with("//")
-        && !p.contains('\\')
-        && !p.chars().any(|c| c.is_control())
-        && p.len() <= 1024;
+    let ok = p.starts_with('/') && !p.starts_with("//") && !p.contains('\\') && !p.chars().any(|c| c.is_control()) && p.len() <= 1024;
     ok.then(|| p.to_owned())
 }
 
@@ -343,21 +341,12 @@ pub async fn assess(s: &AppState, t: &Tenancy, ctx: &FlowCtx, meta: &RequestMeta
     let mut reasons = Vec::new();
     let mut fatal = false;
     if let Some(org) = ctx.target.org_id() {
-        let member = s
-            .authz(t.tenant_id)
-            .check(&ObjectRef::from_zid(org), "member", &ObjectRef::from_zid(user.id).subject())
-            .await?;
+        let member = s.authz(t.tenant_id).check(&ObjectRef::from_zid(org), "member", &ObjectRef::from_zid(user.id).subject()).await?;
         if !member {
             return Ok(deny("you are not a member of this organization"));
         }
         let policy = crate::oauth::authorize::effective_policy(s, t, org).await?;
-        reasons = policy.evaluate(&SessionContext {
-            events: &events,
-            email: user.email.as_deref(),
-            email_verified: user.email_verified,
-            ip: meta.ip,
-            now,
-        });
+        reasons = policy.evaluate(&SessionContext { events: &events, email: user.email.as_deref(), email_verified: user.email_verified, ip: meta.ip, now });
         fatal = reasons.iter().any(|u| !u.is_step_up());
     }
     // The client's max_age: some step must be recent enough.
@@ -386,7 +375,13 @@ pub async fn assess(s: &AppState, t: &Tenancy, ctx: &FlowCtx, meta: &RequestMeta
         Stage::Identify => unreachable!("identified"),
         Stage::Denied => {
             let detail = serde_json::to_string(&reasons).unwrap_or_default();
-            Ok(Assessment { stage: StageName::Denied, methods: vec![], idps: vec![], message: Some(format!("organization policy not satisfied: {detail}")), reasons })
+            Ok(Assessment {
+                stage: StageName::Denied,
+                methods: vec![],
+                idps: vec![],
+                message: Some(format!("organization policy not satisfied: {detail}")),
+                reasons,
+            })
         }
         Stage::Complete => {
             if let Target::Authorize(req) = &ctx.target
@@ -506,7 +501,13 @@ pub async fn describe(s: &AppState, t: &Tenancy, ctx: &FlowCtx, meta: &RequestMe
     }))
 }
 
-async fn describe_flow(State(s): State<AppState>, t: Tenancy, Meta(meta): Meta, headers: HeaderMap, Path(id): Path<String>) -> Result<axum::Json<Value>, ApiError> {
+async fn describe_flow(
+    State(s): State<AppState>,
+    t: Tenancy,
+    Meta(meta): Meta,
+    headers: HeaderMap,
+    Path(id): Path<String>,
+) -> Result<axum::Json<Value>, ApiError> {
     let ctx = load(&s, &t, &headers, &id).await?;
     Ok(axum::Json(describe(&s, &t, &ctx, &meta).await?))
 }
@@ -521,10 +522,7 @@ pub enum Reply {
 
 impl Reply {
     pub fn from_headers(h: &HeaderMap) -> Self {
-        let form = h
-            .get(header::CONTENT_TYPE)
-            .and_then(|v| v.to_str().ok())
-            .is_some_and(|c| c.starts_with("application/x-www-form-urlencoded"));
+        let form = h.get(header::CONTENT_TYPE).and_then(|v| v.to_str().ok()).is_some_and(|c| c.starts_with("application/x-www-form-urlencoded"));
         if form { Reply::Form } else { Reply::Json }
     }
 
@@ -606,7 +604,11 @@ async fn deny(s: &AppState, t: &Tenancy, ctx: &FlowCtx, reply: Reply, message: &
         }
         Target::Local { .. } => match reply {
             Reply::Json => ([(header::SET_COOKIE, clear)], ApiError::forbidden(message)).into_response(),
-            Reply::Form => ([(header::SET_COOKIE, clear)], crate::oauth::authorize::error_page(StatusCode::FORBIDDEN, &OAuthError::new(OAuthErrorCode::AccessDenied, message))).into_response(),
+            Reply::Form => (
+                [(header::SET_COOKIE, clear)],
+                crate::oauth::authorize::error_page(StatusCode::FORBIDDEN, &OAuthError::new(OAuthErrorCode::AccessDenied, message)),
+            )
+                .into_response(),
         },
     }
 }
@@ -614,11 +616,7 @@ async fn deny(s: &AppState, t: &Tenancy, ctx: &FlowCtx, reply: Reply, message: &
 /// Creates (or steps up) the session and sends the user on.
 async fn complete(s: &AppState, t: &Tenancy, ctx: FlowCtx, meta: &RequestMeta, reply: Reply, extra: Option<Value>) -> Response {
     let Some(user) = ctx.user.clone() else { return ApiError::internal("complete without user").into_response() };
-    let audit = AuditCtx {
-        tenant_id: t.tenant_id,
-        actor: Actor { kind: ActorKind::User, id: Some(user.id.into()), cred_id: None },
-        meta: meta.clone(),
-    };
+    let audit = AuditCtx { tenant_id: t.tenant_id, actor: Actor { kind: ActorKind::User, id: Some(user.id.into()), cred_id: None }, meta: meta.clone() };
     let ttl = ctx.settings.session_ttl_secs;
     let methods: Vec<&str> = ctx.flow.events.iter().map(|e| e.method.amr()).collect();
     let result = async {

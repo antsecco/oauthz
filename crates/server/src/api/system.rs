@@ -18,9 +18,7 @@ use crate::error::ApiError;
 use crate::state::AppState;
 
 pub fn router() -> Router<AppState> {
-    Router::new()
-        .route("/tenants", get(list).post(create))
-        .route("/tenants/{id}", get(get_one).patch(update).delete(remove))
+    Router::new().route("/tenants", get(list).post(create)).route("/tenants/{id}", get(get_one).patch(update).delete(remove))
 }
 
 #[derive(Deserialize)]
@@ -36,71 +34,30 @@ fn yes() -> bool {
     true
 }
 
-async fn create(
-    State(s): State<AppState>,
-    auth: Auth,
-    Json(req): Json<CreateTenant>,
-) -> Result<(StatusCode, Json<Value>), ApiError> {
+async fn create(State(s): State<AppState>, auth: Auth, Json(req): Json<CreateTenant>) -> Result<(StatusCode, Json<Value>), ApiError> {
     auth.require_super_admin(&s).await?;
     let mut tx = auth.begin(&s).await?;
     let tenant = tenants::create(&mut tx, &req.slug, &req.name).await?;
     let mut admin = Value::Null;
     if req.create_admin {
         tx.set_tenant(tenant.id);
-        let sa = create_service_account(
-            &mut tx,
-            None,
-            "tenant-admin",
-            Some("Initial tenant administrator"),
-        )
-        .await?;
-        let grant = Tuple::new(
-            ObjectRef::from_zid(tenant.id),
-            "admin",
-            ObjectRef::from_zid(sa.id),
-        );
-        write_tuples(
-            tx.conn(),
-            &tenant.id.to_string(),
-            std::slice::from_ref(&grant),
-            &[],
-        )
-        .await?;
+        let sa = create_service_account(&mut tx, None, "tenant-admin", Some("Initial tenant administrator")).await?;
+        let grant = Tuple::new(ObjectRef::from_zid(tenant.id), "admin", ObjectRef::from_zid(sa.id));
+        write_tuples(tx.conn(), &tenant.id.to_string(), std::slice::from_ref(&grant), &[]).await?;
         tx.record(Event::new(EventType::AuthzTuplesWritten).data(json!({"writes": [grant]})));
-        let (pat, secret) = create_pat(
-            &mut tx,
-            NewPat {
-                owner: Principal::ServiceAccount(sa.id),
-                name: "initial",
-                scopes: vec![],
-                org_id: None,
-                expires_at: None,
-            },
-        )
-        .await?;
+        let (pat, secret) =
+            create_pat(&mut tx, NewPat { owner: Principal::ServiceAccount(sa.id), name: "initial", scopes: vec![], org_id: None, expires_at: None }).await?;
         admin = json!({"service_account_id": sa.id, "token_id": pat.id, "token": secret.plaintext});
     }
     tx.commit().await?;
-    Ok((
-        StatusCode::CREATED,
-        Json(json!({"tenant": with_urls(&s, &tenant), "admin": admin})),
-    ))
+    Ok((StatusCode::CREATED, Json(json!({"tenant": with_urls(&s, &tenant), "admin": admin}))))
 }
 
 fn with_urls(s: &AppState, t: &Tenant) -> Value {
     let u = &s.config.public_url;
     let port = u.port().map(|p| format!(":{p}")).unwrap_or_default();
     let mut v = serde_json::to_value(t).unwrap_or_default();
-    let url = if t.is_default {
-        u.as_str().trim_end_matches('/').to_owned()
-    } else {
-        format!(
-            "{}://{}.{}{port}",
-            u.scheme(),
-            t.slug,
-            s.config.base_domain()
-        )
-    };
+    let url = if t.is_default { u.as_str().trim_end_matches('/').to_owned() } else { format!("{}://{}.{}{port}", u.scheme(), t.slug, s.config.base_domain()) };
     v["url"] = json!(url);
     v
 }
@@ -108,16 +65,10 @@ fn with_urls(s: &AppState, t: &Tenant) -> Value {
 async fn list(State(s): State<AppState>, auth: Auth) -> Result<Json<Value>, ApiError> {
     auth.require_super_admin(&s).await?;
     let ts = tenants::list(&s.db).await?;
-    Ok(Json(
-        json!({"tenants": ts.iter().map(|t| with_urls(&s, t)).collect::<Vec<_>>()}),
-    ))
+    Ok(Json(json!({"tenants": ts.iter().map(|t| with_urls(&s, t)).collect::<Vec<_>>()})))
 }
 
-async fn get_one(
-    State(s): State<AppState>,
-    auth: Auth,
-    Path(id): Path<TenantId>,
-) -> Result<Json<Value>, ApiError> {
+async fn get_one(State(s): State<AppState>, auth: Auth, Path(id): Path<TenantId>) -> Result<Json<Value>, ApiError> {
     auth.require_super_admin(&s).await?;
     Ok(Json(with_urls(&s, &tenants::get(&s.db, id).await?)))
 }
@@ -129,12 +80,7 @@ struct UpdateTenant {
     branding: Option<oauthz_domain::Branding>,
 }
 
-async fn update(
-    State(s): State<AppState>,
-    auth: Auth,
-    Path(id): Path<TenantId>,
-    Json(req): Json<UpdateTenant>,
-) -> Result<Json<Value>, ApiError> {
+async fn update(State(s): State<AppState>, auth: Auth, Path(id): Path<TenantId>, Json(req): Json<UpdateTenant>) -> Result<Json<Value>, ApiError> {
     auth.require_super_admin(&s).await?;
     if let Some(b) = &req.branding {
         b.validate().map_err(ApiError::bad_request)?;

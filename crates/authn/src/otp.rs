@@ -36,11 +36,7 @@ pub struct OtpPolicy {
 
 impl Default for OtpPolicy {
     fn default() -> Self {
-        Self {
-            length: 6,
-            ttl: Duration::minutes(10),
-            max_attempts: 5,
-        }
+        Self { length: 6, ttl: Duration::minutes(10), max_attempts: 5 }
     }
 }
 
@@ -67,9 +63,7 @@ impl CodeHasher {
 /// A uniformly random numeric code.
 pub fn generate_code(length: usize) -> String {
     let mut rng = rand::rng();
-    (0..length)
-        .map(|_| char::from(b'0' + rng.random_range(0..10u8)))
-        .collect()
+    (0..length).map(|_| char::from(b'0' + rng.random_range(0..10u8))).collect()
 }
 
 /// Persisted state of a challenge.
@@ -119,11 +113,7 @@ impl OtpChallenge {
     /// The state transitions are proven in `oauthz_logic::otp`.
     pub fn verify(&mut self, code: &str, hasher: &CodeHasher, now: OffsetDateTime) -> Verdict {
         let ok: bool = hasher.hash(&self.id, code.trim()).ct_eq(&self.code_hash).into();
-        let state = oauthz_logic::otp::State {
-            attempts: self.attempts,
-            max_attempts: self.max_attempts,
-            consumed: self.consumed,
-        };
+        let state = oauthz_logic::otp::State { attempts: self.attempts, max_attempts: self.max_attempts, consumed: self.consumed };
         let (verdict, next) = oauthz_logic::otp::submit(state, now >= self.expires_at, ok);
         self.attempts = next.attempts;
         self.consumed = next.consumed;
@@ -139,19 +129,8 @@ mod tests {
     fn lifecycle() {
         let h = CodeHasher::new(b"k".to_vec());
         let now = OffsetDateTime::from_unix_timestamp(1_800_000_000).unwrap();
-        let p = OtpPolicy {
-            max_attempts: 3,
-            ..Default::default()
-        };
-        let (mut c, code) = OtpChallenge::issue(
-            "otp1".into(),
-            Channel::Email,
-            Purpose::Login,
-            "a@b.c".into(),
-            &p,
-            &h,
-            now,
-        );
+        let p = OtpPolicy { max_attempts: 3, ..Default::default() };
+        let (mut c, code) = OtpChallenge::issue("otp1".into(), Channel::Email, Purpose::Login, "a@b.c".into(), &p, &h, now);
         assert_eq!(code.len(), 6);
         assert!(code.bytes().all(|b| b.is_ascii_digit()));
         let wrong = if code == "000000" { "111111" } else { "000000" };
@@ -159,28 +138,13 @@ mod tests {
         assert_eq!(c.verify(&code, &h, now), Verdict::Accepted);
         assert_eq!(c.verify(&code, &h, now), Verdict::AlreadyUsed);
 
-        let (mut c, code) = OtpChallenge::issue(
-            "otp2".into(),
-            Channel::Sms,
-            Purpose::Login,
-            "+1".into(),
-            &p,
-            &h,
-            now,
-        );
-        assert_eq!(
-            c.verify(&code, &h, now + Duration::minutes(11)),
-            Verdict::Expired
-        );
+        let (mut c, code) = OtpChallenge::issue("otp2".into(), Channel::Sms, Purpose::Login, "+1".into(), &p, &h, now);
+        assert_eq!(c.verify(&code, &h, now + Duration::minutes(11)), Verdict::Expired);
         for _ in 0..2 {
             c.verify(wrong, &h, now);
         }
         assert_eq!(c.verify(wrong, &h, now), Verdict::Exhausted);
-        assert_eq!(
-            c.verify(&code, &h, now),
-            Verdict::Exhausted,
-            "correct code after lockout still refused"
-        );
+        assert_eq!(c.verify(&code, &h, now), Verdict::Exhausted, "correct code after lockout still refused");
 
         // Hash is bound to the challenge id.
         assert_ne!(h.hash("a", "123456"), h.hash("b", "123456"));

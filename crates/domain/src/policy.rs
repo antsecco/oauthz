@@ -26,10 +26,7 @@ pub enum AuthMethod {
 impl AuthMethod {
     /// Does this method count as a second factor when combined with another?
     pub fn is_second_factor(self) -> bool {
-        matches!(
-            self,
-            Self::Totp | Self::SmsOtp | Self::EmailOtp | Self::Passkey | Self::RecoveryCode
-        )
+        matches!(self, Self::Totp | Self::SmsOtp | Self::EmailOtp | Self::Passkey | Self::RecoveryCode)
     }
 
     /// Phishing-resistant methods, which satisfy MFA on their own.
@@ -177,12 +174,8 @@ impl MembershipPolicy {
             sso_idps: intersect(&self.sso_idps, &child.sso_idps, |a, b| a == b),
             max_auth_age_secs: oauthz_logic::allow_list::min_bound(self.max_auth_age_secs, child.max_auth_age_secs),
             mfa_required: self.mfa_required || child.mfa_required,
-            allowed_methods: intersect(&self.allowed_methods, &child.allowed_methods, |a, b| {
-                a == b
-            }),
-            email_domains: intersect(&self.email_domains, &child.email_domains, |a, b| {
-                a.eq_ignore_ascii_case(b)
-            }),
+            allowed_methods: intersect(&self.allowed_methods, &child.allowed_methods, |a, b| a == b),
+            email_domains: intersect(&self.email_domains, &child.email_domains, |a, b| a.eq_ignore_ascii_case(b)),
             ip_allowlist: intersect_nets(&self.ip_allowlist, &child.ip_allowlist),
             // JIT is a convenience, not a restriction: the child decides.
             jit_provisioning: child.jit_provisioning,
@@ -190,9 +183,7 @@ impl MembershipPolicy {
     }
 
     /// Effective policy from a root→leaf chain of org policies.
-    pub fn effective<'a>(
-        chain: impl IntoIterator<Item = &'a MembershipPolicy>,
-    ) -> MembershipPolicy {
+    pub fn effective<'a>(chain: impl IntoIterator<Item = &'a MembershipPolicy>) -> MembershipPolicy {
         let mut iter = chain.into_iter();
         let Some(first) = iter.next() else {
             return MembershipPolicy::default();
@@ -206,60 +197,34 @@ impl MembershipPolicy {
 
         // Hard requirements.
         if let Some(nets) = &self.ip_allowlist
-            && !ctx
-                .ip
-                .is_some_and(|ip| nets.iter().any(|n| n.contains(&ip)))
+            && !ctx.ip.is_some_and(|ip| nets.iter().any(|n| n.contains(&ip)))
         {
             unmet.push(Unmet::IpNotAllowed);
         }
         if let Some(domains) = &self.email_domains {
             let ok = ctx.email_verified
-                && ctx
-                    .email
-                    .and_then(|e| e.rsplit_once('@'))
-                    .is_some_and(|(_, d)| {
-                        domains
-                            .iter()
-                            .any(|allowed| allowed.eq_ignore_ascii_case(d))
-                    });
+                && ctx.email.and_then(|e| e.rsplit_once('@')).is_some_and(|(_, d)| domains.iter().any(|allowed| allowed.eq_ignore_ascii_case(d)));
             if !ok {
-                unmet.push(Unmet::EmailDomain {
-                    allowed: domains.clone(),
-                });
+                unmet.push(Unmet::EmailDomain { allowed: domains.clone() });
             }
         }
 
         // Step-up requirements.
-        let max_age = self
-            .max_auth_age_secs
-            .map(|s| Duration::seconds(s.min(i64::MAX as u64) as i64));
+        let max_age = self.max_auth_age_secs.map(|s| Duration::seconds(s.min(i64::MAX as u64) as i64));
         let fresh = |e: &AuthEvent| max_age.is_none_or(|m| ctx.now - e.at <= m);
 
         if self.sso_required {
-            let qualifies = |e: &AuthEvent| {
-                e.method == AuthMethod::Federated
-                    && self
-                        .sso_idps
-                        .as_ref()
-                        .is_none_or(|ids| e.idp_id.is_some_and(|i| ids.contains(&i)))
-            };
+            let qualifies =
+                |e: &AuthEvent| e.method == AuthMethod::Federated && self.sso_idps.as_ref().is_none_or(|ids| e.idp_id.is_some_and(|i| ids.contains(&i)));
             if !ctx.events.iter().any(qualifies) {
-                unmet.push(Unmet::Sso {
-                    idps: self.sso_idps.clone(),
-                });
+                unmet.push(Unmet::Sso { idps: self.sso_idps.clone() });
             } else if !ctx.events.iter().any(|e| qualifies(e) && fresh(e)) {
-                unmet.push(Unmet::Reauthenticate {
-                    max_age_secs: self.max_auth_age_secs.unwrap_or(0),
-                    sso: true,
-                });
+                unmet.push(Unmet::Reauthenticate { max_age_secs: self.max_auth_age_secs.unwrap_or(0), sso: true });
             }
         } else if let Some(secs) = self.max_auth_age_secs
             && !ctx.events.iter().any(fresh)
         {
-            unmet.push(Unmet::Reauthenticate {
-                max_age_secs: secs,
-                sso: false,
-            });
+            unmet.push(Unmet::Reauthenticate { max_age_secs: secs, sso: false });
         }
 
         // MFA: a phishing-resistant method, or two distinct methods including
@@ -271,9 +236,7 @@ impl MembershipPolicy {
         if let Some(allowed) = &self.allowed_methods
             && !ctx.events.iter().any(|e| allowed.contains(&e.method))
         {
-            unmet.push(Unmet::Method {
-                allowed: allowed.clone(),
-            });
+            unmet.push(Unmet::Method { allowed: allowed.clone() });
         }
 
         unmet
@@ -292,87 +255,34 @@ mod tests {
         OffsetDateTime::from_unix_timestamp(1_800_000_000).unwrap()
     }
     fn ev(method: AuthMethod, idp_id: Option<IdpId>, ago_secs: i64) -> AuthEvent {
-        AuthEvent {
-            method,
-            idp_id,
-            at: now() - Duration::seconds(ago_secs),
-        }
+        AuthEvent { method, idp_id, at: now() - Duration::seconds(ago_secs) }
     }
     fn ctx(events: &[AuthEvent]) -> SessionContext<'_> {
-        SessionContext {
-            events,
-            email: Some("a@acme.com"),
-            email_verified: true,
-            ip: Some("10.0.0.5".parse().unwrap()),
-            now: now(),
-        }
+        SessionContext { events, email: Some("a@acme.com"), email_verified: true, ip: Some("10.0.0.5".parse().unwrap()), now: now() }
     }
 
     #[test]
     fn empty_policy_allows() {
-        assert!(
-            MembershipPolicy::default()
-                .evaluate(&ctx(&[ev(AuthMethod::Password, None, 10)]))
-                .is_empty()
-        );
+        assert!(MembershipPolicy::default().evaluate(&ctx(&[ev(AuthMethod::Password, None, 10)])).is_empty());
     }
 
     #[test]
     fn sso_and_freshness() {
         let okta = idp();
-        let p = MembershipPolicy {
-            sso_required: true,
-            sso_idps: Some(vec![okta]),
-            max_auth_age_secs: Some(3600),
-            ..Default::default()
-        };
+        let p = MembershipPolicy { sso_required: true, sso_idps: Some(vec![okta]), max_auth_age_secs: Some(3600), ..Default::default() };
 
-        assert_eq!(
-            p.evaluate(&ctx(&[ev(AuthMethod::Password, None, 10)])),
-            vec![Unmet::Sso {
-                idps: Some(vec![okta])
-            }]
-        );
-        assert_eq!(
-            p.evaluate(&ctx(&[ev(AuthMethod::Federated, Some(idp()), 10)])),
-            vec![Unmet::Sso {
-                idps: Some(vec![okta])
-            }]
-        );
-        assert_eq!(
-            p.evaluate(&ctx(&[ev(AuthMethod::Federated, Some(okta), 7200)])),
-            vec![Unmet::Reauthenticate {
-                max_age_secs: 3600,
-                sso: true
-            }]
-        );
-        assert!(
-            p.evaluate(&ctx(&[ev(AuthMethod::Federated, Some(okta), 60)]))
-                .is_empty()
-        );
+        assert_eq!(p.evaluate(&ctx(&[ev(AuthMethod::Password, None, 10)])), vec![Unmet::Sso { idps: Some(vec![okta]) }]);
+        assert_eq!(p.evaluate(&ctx(&[ev(AuthMethod::Federated, Some(idp()), 10)])), vec![Unmet::Sso { idps: Some(vec![okta]) }]);
+        assert_eq!(p.evaluate(&ctx(&[ev(AuthMethod::Federated, Some(okta), 7200)])), vec![Unmet::Reauthenticate { max_age_secs: 3600, sso: true }]);
+        assert!(p.evaluate(&ctx(&[ev(AuthMethod::Federated, Some(okta), 60)])).is_empty());
     }
 
     #[test]
     fn mfa() {
-        let p = MembershipPolicy {
-            mfa_required: true,
-            ..Default::default()
-        };
-        assert_eq!(
-            p.evaluate(&ctx(&[ev(AuthMethod::Password, None, 1)])),
-            vec![Unmet::Mfa]
-        );
-        assert!(
-            p.evaluate(&ctx(&[
-                ev(AuthMethod::Password, None, 2),
-                ev(AuthMethod::Totp, None, 1)
-            ]))
-            .is_empty()
-        );
-        assert!(
-            p.evaluate(&ctx(&[ev(AuthMethod::Passkey, None, 1)]))
-                .is_empty()
-        );
+        let p = MembershipPolicy { mfa_required: true, ..Default::default() };
+        assert_eq!(p.evaluate(&ctx(&[ev(AuthMethod::Password, None, 1)])), vec![Unmet::Mfa]);
+        assert!(p.evaluate(&ctx(&[ev(AuthMethod::Password, None, 2), ev(AuthMethod::Totp, None, 1)])).is_empty());
+        assert!(p.evaluate(&ctx(&[ev(AuthMethod::Passkey, None, 1)])).is_empty());
     }
 
     #[test]
@@ -402,39 +312,21 @@ mod tests {
             sso_idps: Some(vec![b]),
             max_auth_age_secs: Some(3600),
             mfa_required: true,
-            ip_allowlist: Some(vec![
-                "10.1.0.0/16".parse().unwrap(),
-                "172.16.0.0/12".parse().unwrap(),
-            ]),
+            ip_allowlist: Some(vec!["10.1.0.0/16".parse().unwrap(), "172.16.0.0/12".parse().unwrap()]),
             ..Default::default()
         };
         let eff = MembershipPolicy::effective([&parent, &child]);
         assert!(eff.sso_required && eff.mfa_required);
         assert_eq!(eff.sso_idps, Some(vec![b]));
         assert_eq!(eff.max_auth_age_secs, Some(3600));
-        assert_eq!(
-            eff.ip_allowlist,
-            Some(vec!["10.1.0.0/16".parse::<IpNet>().unwrap()])
-        );
+        assert_eq!(eff.ip_allowlist, Some(vec!["10.1.0.0/16".parse::<IpNet>().unwrap()]));
         // A child cannot loosen: an empty child policy inherits everything.
-        assert_eq!(
-            MembershipPolicy::effective([&parent, &MembershipPolicy::default()]),
-            parent
-        );
+        assert_eq!(MembershipPolicy::effective([&parent, &MembershipPolicy::default()]), parent);
         // Disjoint allow-lists deny everything rather than lifting the restriction.
-        let disjoint = MembershipPolicy {
-            email_domains: Some(vec!["b.com".into()]),
-            ..Default::default()
-        };
-        let base = MembershipPolicy {
-            email_domains: Some(vec!["acme.com".into()]),
-            ..Default::default()
-        };
+        let disjoint = MembershipPolicy { email_domains: Some(vec!["b.com".into()]), ..Default::default() };
+        let base = MembershipPolicy { email_domains: Some(vec!["acme.com".into()]), ..Default::default() };
         let eff = MembershipPolicy::effective([&base, &disjoint]);
         assert_eq!(eff.email_domains, Some(vec![]));
-        assert!(
-            !eff.evaluate(&ctx(&[ev(AuthMethod::Password, None, 1)]))
-                .is_empty()
-        );
+        assert!(!eff.evaluate(&ctx(&[ev(AuthMethod::Password, None, 1)])).is_empty());
     }
 }

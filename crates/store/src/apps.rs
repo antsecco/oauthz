@@ -53,10 +53,8 @@ pub struct AppRecord {
 impl TryFrom<Row> for AppRecord {
     type Error = StoreError;
     fn try_from(r: Row) -> Result<Self> {
-        let secret_hash = r
-            .client_secret_hash
-            .map(|h| <[u8; 32]>::try_from(h.as_slice()).map_err(|_| StoreError::Corrupt("secret hash".into())))
-            .transpose()?;
+        let secret_hash =
+            r.client_secret_hash.map(|h| <[u8; 32]>::try_from(h.as_slice()).map_err(|_| StoreError::Corrupt("secret hash".into()))).transpose()?;
         Ok(AppRecord {
             app: App {
                 id: id(&r.id)?,
@@ -154,14 +152,12 @@ pub async fn create(tx: &mut AuditedTx, new: NewApp) -> Result<(App, Option<Stri
 /// Replaces a confidential client's secret.
 pub async fn rotate_secret(tx: &mut AuditedTx, app_id: AppId) -> Result<String> {
     let s = generate_secret(SecretKind::Cs);
-    let done = sqlx::query(
-        "UPDATE apps SET client_secret_hash = $3 WHERE id = $1 AND tenant_id = $2 AND client_secret_hash IS NOT NULL",
-    )
-    .bind(app_id.to_string())
-    .bind(tx.ctx().tenant_id.to_string())
-    .bind(s.hash.to_vec())
-    .execute(tx.conn())
-    .await?;
+    let done = sqlx::query("UPDATE apps SET client_secret_hash = $3 WHERE id = $1 AND tenant_id = $2 AND client_secret_hash IS NOT NULL")
+        .bind(app_id.to_string())
+        .bind(tx.ctx().tenant_id.to_string())
+        .bind(s.hash.to_vec())
+        .execute(tx.conn())
+        .await?;
     if done.rows_affected() == 0 {
         return Err(StoreError::Invalid("not a confidential client".into()));
     }
@@ -230,12 +226,24 @@ pub async fn update(tx: &mut AuditedTx, app_id: AppId, p: AppPatch) -> Result<Ap
         }
         app.description = d;
     }
-    if let Some(v) = p.redirect_uris { app.redirect_uris = v; }
-    if let Some(v) = p.post_logout_redirect_uris { app.post_logout_redirect_uris = v; }
-    if let Some(v) = p.allowed_scopes { app.allowed_scopes = v; }
-    if let Some(v) = p.allowed_orgs { app.allowed_orgs = v; }
-    if let Some(v) = p.require_consent { app.require_consent = v; }
-    if let Some(v) = p.backchannel_logout_uri { app.backchannel_logout_uri = v; }
+    if let Some(v) = p.redirect_uris {
+        app.redirect_uris = v;
+    }
+    if let Some(v) = p.post_logout_redirect_uris {
+        app.post_logout_redirect_uris = v;
+    }
+    if let Some(v) = p.allowed_scopes {
+        app.allowed_scopes = v;
+    }
+    if let Some(v) = p.allowed_orgs {
+        app.allowed_orgs = v;
+    }
+    if let Some(v) = p.require_consent {
+        app.require_consent = v;
+    }
+    if let Some(v) = p.backchannel_logout_uri {
+        app.backchannel_logout_uri = v;
+    }
     if let Some(v) = p.grant_types {
         let confidential = is_confidential(app.app_type);
         for g in &v {
@@ -283,12 +291,8 @@ pub async fn update(tx: &mut AuditedTx, app_id: AppId, p: AppPatch) -> Result<Ap
 /// tuple naming it is removed.
 pub async fn delete(tx: &mut AuditedTx, app_id: AppId) -> Result<()> {
     let tenant_id = tx.ctx().tenant_id.to_string();
-    let n = sqlx::query("DELETE FROM apps WHERE id = $1 AND tenant_id = $2")
-        .bind(app_id.to_string())
-        .bind(&tenant_id)
-        .execute(tx.conn())
-        .await?
-        .rows_affected();
+    let n =
+        sqlx::query("DELETE FROM apps WHERE id = $1 AND tenant_id = $2").bind(app_id.to_string()).bind(&tenant_id).execute(tx.conn()).await?.rows_affected();
     if n == 0 {
         return Err(StoreError::NotFound);
     }

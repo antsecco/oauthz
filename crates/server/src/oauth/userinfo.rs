@@ -1,9 +1,9 @@
 //! UserInfo (OIDC Core §5.3), RP-initiated logout and JWKS.
 
+use axum::Json;
 use axum::extract::{Query, State};
 use axum::http::{HeaderMap, StatusCode, header};
 use axum::response::{Html, IntoResponse, Redirect, Response};
-use axum::Json;
 use oauthz_oidc::jwt::{self, Validation};
 use oauthz_oidc::scope;
 use oauthz_zid::{AppId, UserId};
@@ -30,10 +30,8 @@ fn bearer_error(code: &str, desc: &str) -> Response {
 }
 
 pub async fn userinfo(State(s): State<AppState>, t: Tenancy, headers: HeaderMap) -> Response {
-    let Some(token) = headers
-        .get(header::AUTHORIZATION)
-        .and_then(|v| v.to_str().ok())
-        .and_then(|v| v.strip_prefix("Bearer ").or_else(|| v.strip_prefix("bearer ")))
+    let Some(token) =
+        headers.get(header::AUTHORIZATION).and_then(|v| v.to_str().ok()).and_then(|v| v.strip_prefix("Bearer ").or_else(|| v.strip_prefix("bearer ")))
     else {
         return bearer_error("invalid_request", "missing bearer token");
     };

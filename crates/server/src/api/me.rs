@@ -64,18 +64,16 @@ pub(super) async fn require_recent_auth(s: &AppState, auth: &Auth) -> Result<(),
     let sess = oauthz_store::oauth::live_session(&mut conn, auth.tenancy.tenant_id, sid).await?.ok_or_else(|| ApiError::unauthorized("session expired"))?;
     let newest = sess.auth_events.iter().map(|e| e.at).max();
     let fresh = newest.is_some_and(|t| (time::OffsetDateTime::now_utc() - t).whole_seconds() <= RECENT_AUTH_SECS);
-    if fresh {
-        Ok(())
-    } else {
-        Err(ApiError::new(StatusCode::UNAUTHORIZED, "reauthentication_required", "sign in again to make this change"))
-    }
+    if fresh { Ok(()) } else { Err(ApiError::new(StatusCode::UNAUTHORIZED, "reauthentication_required", "sign in again to make this change")) }
 }
 
 fn credential_json(auth: &Auth) -> Value {
     match &auth.cred {
         crate::auth::Credential::Pat(p) => json!({"type": "pat", "id": p.pat_id, "scopes": p.scopes, "org_id": p.org_id}),
         crate::auth::Credential::Session { session_id } => json!({"type": "session", "id": session_id}),
-        crate::auth::Credential::AccessToken { jti, client_id } => json!({"type": "access_token", "jti": jti, "client_id": client_id, "org_id": auth.org_scope}),
+        crate::auth::Credential::AccessToken { jti, client_id } => {
+            json!({"type": "access_token", "jti": jti, "client_id": client_id, "org_id": auth.org_scope})
+        }
     }
 }
 
@@ -244,7 +242,9 @@ async fn totp_confirm(State(s): State<AppState>, auth: Auth, Path(id): Path<Cred
     }
     let totp = creds::open_totp(&s, &c)?;
     let now = time::OffsetDateTime::now_utc().unix_timestamp().max(0) as u64;
-    let step = totp.verify(req.code.trim(), now, None).ok_or_else(|| ApiError::new(StatusCode::BAD_REQUEST, "bad_code", "that code is not valid; check your device's clock"))?;
+    let step = totp
+        .verify(req.code.trim(), now, None)
+        .ok_or_else(|| ApiError::new(StatusCode::BAD_REQUEST, "bad_code", "that code is not valid; check your device's clock"))?;
     let mut tx = auth.begin(&s).await?;
     credentials::confirm(&mut tx, uid, id, Some(step as i64)).await?;
     let codes = maybe_recovery_codes(&s, &mut tx, &auth).await?;
@@ -283,8 +283,8 @@ async fn passkey_finish(State(s): State<AppState>, auth: Auth, Path(id): Path<Cr
     if c.user_id != uid || c.kind != Kind::Passkey || c.confirmed {
         return Err(ApiError::not_found("no pending passkey registration"));
     }
-    let state: PasskeyRegistration = serde_json::from_value(c.data.get("registration").cloned().unwrap_or_default())
-        .map_err(|e| ApiError::internal(format!("registration state: {e}")))?;
+    let state: PasskeyRegistration =
+        serde_json::from_value(c.data.get("registration").cloned().unwrap_or_default()).map_err(|e| ApiError::internal(format!("registration state: {e}")))?;
     let svc = creds::passkey_service(&s, &auth.tenancy).await?;
     let pk = svc.finish_registration(&req.credential, &state).map_err(|e| ApiError::bad_request(e.to_string()))?;
     let lookup = creds::passkey_lookup(pk.cred_id());
@@ -366,7 +366,10 @@ async fn sessions(State(s): State<AppState>, auth: Auth) -> Result<Json<Value>, 
 async fn end_session(State(s): State<AppState>, auth: Auth, Path(id): Path<SessionId>) -> Result<StatusCode, ApiError> {
     let uid = auth.user_id()?;
     let mut conn = s.db.acquire().await?;
-    let sess = oauthz_store::oauth::live_session(&mut conn, auth.tenancy.tenant_id, id).await?.filter(|x| x.user_id == uid).ok_or_else(|| ApiError::not_found("session not found"))?;
+    let sess = oauthz_store::oauth::live_session(&mut conn, auth.tenancy.tenant_id, id)
+        .await?
+        .filter(|x| x.user_id == uid)
+        .ok_or_else(|| ApiError::not_found("session not found"))?;
     drop(conn);
     crate::oauth::end_session(&s, &auth.tenancy, &sess, &auth.audit.meta).await?;
     Ok(StatusCode::NO_CONTENT)

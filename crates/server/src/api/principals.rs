@@ -1,8 +1,8 @@
 //! Service accounts and personal access tokens.
 
+use axum::extract::Query;
 use axum::extract::{Path, State};
 use axum::http::StatusCode;
-use axum::extract::Query;
 use axum::routing::{delete, get};
 use axum::{Json, Router};
 use oauthz_authz::ObjectRef;
@@ -41,25 +41,12 @@ struct CreateSa {
     org_id: Option<OrgId>,
 }
 
-async fn create_sa(
-    State(s): State<AppState>,
-    auth: Auth,
-    Json(req): Json<CreateSa>,
-) -> Result<(StatusCode, Json<Value>), ApiError> {
+async fn create_sa(State(s): State<AppState>, auth: Auth, Json(req): Json<CreateSa>) -> Result<(StatusCode, Json<Value>), ApiError> {
     require_scope(&s, &auth, req.org_id).await?;
     let mut tx = auth.begin(&s).await?;
-    let sa = principals::create_service_account(
-        &mut tx,
-        req.org_id,
-        &req.name,
-        req.description.as_deref(),
-    )
-    .await?;
+    let sa = principals::create_service_account(&mut tx, req.org_id, &req.name, req.description.as_deref()).await?;
     tx.commit().await?;
-    Ok((
-        StatusCode::CREATED,
-        Json(serde_json::to_value(sa).unwrap_or_default()),
-    ))
+    Ok((StatusCode::CREATED, Json(serde_json::to_value(sa).unwrap_or_default())))
 }
 
 #[derive(Deserialize)]
@@ -85,9 +72,7 @@ async fn create_token(
         (Some(owner), Some(requested)) => {
             let o = oauthz_store::orgs::get(&s.db, auth.tenancy.tenant_id, requested).await?;
             if requested != owner && !o.is_descendant_of(owner) {
-                return Err(ApiError::bad_request(
-                    "org_id must be the service account's org or a descendant",
-                ));
+                return Err(ApiError::bad_request("org_id must be the service account's org or a descendant"));
             }
             Some(requested)
         }
@@ -97,24 +82,13 @@ async fn create_token(
     let expires_at = match req.expires_in_days {
         Some(d) if (1..=3650).contains(&d) => Some(OffsetDateTime::now_utc() + Duration::days(d)),
         Some(_) => {
-            return Err(ApiError::bad_request(
-                "expires_in_days must be between 1 and 3650",
-            ));
+            return Err(ApiError::bad_request("expires_in_days must be between 1 and 3650"));
         }
         None => None,
     };
     let mut tx = auth.begin(&s).await?;
-    let (pat, secret) = principals::create_pat(
-        &mut tx,
-        NewPat {
-            owner: Principal::ServiceAccount(sa.id),
-            name: &req.name,
-            scopes: req.scopes,
-            org_id,
-            expires_at,
-        },
-    )
-    .await?;
+    let (pat, secret) =
+        principals::create_pat(&mut tx, NewPat { owner: Principal::ServiceAccount(sa.id), name: &req.name, scopes: req.scopes, org_id, expires_at }).await?;
     tx.commit().await?;
     let mut v = serde_json::to_value(pat).unwrap_or_default();
     v["token"] = json!(secret.plaintext);
@@ -149,12 +123,7 @@ async fn get_sa(State(s): State<AppState>, auth: Auth, Path(id): Path<ServiceAcc
     Ok(Json(serde_json::to_value(sa).unwrap_or_default()))
 }
 
-async fn update_sa(
-    State(s): State<AppState>,
-    auth: Auth,
-    Path(id): Path<ServiceAccountId>,
-    Json(req): Json<SaPatch>,
-) -> Result<Json<Value>, ApiError> {
+async fn update_sa(State(s): State<AppState>, auth: Auth, Path(id): Path<ServiceAccountId>, Json(req): Json<SaPatch>) -> Result<Json<Value>, ApiError> {
     let sa = principals::get_service_account(&s.db, auth.tenancy.tenant_id, id).await?;
     require_scope(&s, &auth, sa.org_id).await?;
     if auth.principal_zid() == id.untyped() && req.disabled == Some(true) {
@@ -184,11 +153,7 @@ async fn list_tokens(State(s): State<AppState>, auth: Auth, Path(id): Path<Servi
     Ok(Json(json!({"tokens": principals::list_pats(&s.db, auth.tenancy.tenant_id, Principal::ServiceAccount(id)).await?})))
 }
 
-async fn revoke_token(
-    State(s): State<AppState>,
-    auth: Auth,
-    Path((id, tid)): Path<(ServiceAccountId, PatId)>,
-) -> Result<StatusCode, ApiError> {
+async fn revoke_token(State(s): State<AppState>, auth: Auth, Path((id, tid)): Path<(ServiceAccountId, PatId)>) -> Result<StatusCode, ApiError> {
     let sa = principals::get_service_account(&s.db, auth.tenancy.tenant_id, id).await?;
     require_scope(&s, &auth, sa.org_id).await?;
     let mut tx = auth.begin(&s).await?;
@@ -203,11 +168,7 @@ async fn my_tokens(State(s): State<AppState>, auth: Auth) -> Result<Json<Value>,
 
 /// Users mint their own PATs (for CLIs and scripts). A PAT can never
 /// create another PAT, and creation needs a recent sign-in.
-async fn create_my_token(
-    State(s): State<AppState>,
-    auth: Auth,
-    Json(req): Json<CreateToken>,
-) -> Result<(StatusCode, Json<Value>), ApiError> {
+async fn create_my_token(State(s): State<AppState>, auth: Auth, Json(req): Json<CreateToken>) -> Result<(StatusCode, Json<Value>), ApiError> {
     let uid = auth.user_id()?;
     if matches!(auth.cred, crate::auth::Credential::Pat(_)) {
         return Err(ApiError::forbidden("a personal access token cannot create tokens"));
@@ -221,11 +182,8 @@ async fn create_my_token(
         _ => return Err(ApiError::bad_request("expires_in_days must be between 1 and 365")),
     };
     let mut tx = auth.begin(&s).await?;
-    let (pat, secret) = principals::create_pat(
-        &mut tx,
-        NewPat { owner: Principal::User(uid), name: &req.name, scopes: req.scopes, org_id: req.org_id, expires_at },
-    )
-    .await?;
+    let (pat, secret) =
+        principals::create_pat(&mut tx, NewPat { owner: Principal::User(uid), name: &req.name, scopes: req.scopes, org_id: req.org_id, expires_at }).await?;
     tx.commit().await?;
     let mut v = serde_json::to_value(pat).unwrap_or_default();
     v["token"] = json!(secret.plaintext);

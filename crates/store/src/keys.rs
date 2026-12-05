@@ -94,20 +94,10 @@ pub async fn list(pool: &PgPool, tenant_id: TenantId) -> Result<Vec<KeyInfo>> {
 /// Stores a freshly generated key as the active key for its algorithm.
 /// The previous active key (if any) is retired but stays published for
 /// `grace_secs` so outstanding tokens keep verifying.
-pub async fn install_active(
-    tx: &mut AuditedTx,
-    sealer: &Sealer,
-    alg: &str,
-    pkcs8: &[u8],
-    public_jwk: &Value,
-    grace_secs: i64,
-) -> Result<KeyInfo> {
+pub async fn install_active(tx: &mut AuditedTx, sealer: &Sealer, alg: &str, pkcs8: &[u8], public_jwk: &Value, grace_secs: i64) -> Result<KeyInfo> {
     let tenant_id = tx.ctx().tenant_id;
     // Serialize concurrent generation/rotation per tenant.
-    sqlx::query("SELECT pg_advisory_xact_lock(hashtext('oauthz.signing_keys:' || $1))")
-        .bind(tenant_id.to_string())
-        .execute(tx.conn())
-        .await?;
+    sqlx::query("SELECT pg_advisory_xact_lock(hashtext('oauthz.signing_keys:' || $1))").bind(tenant_id.to_string()).execute(tx.conn()).await?;
     let retired = sqlx::query(
         "UPDATE signing_keys SET status = 'retired', retire_after = now() + make_interval(secs => $3)
           WHERE tenant_id = $1 AND alg = $2 AND status = 'active'",
@@ -141,15 +131,11 @@ pub async fn install_active(
 /// after taking the lock for lazy generation).
 pub async fn has_active(tx: &mut AuditedTx, alg: &str) -> Result<bool> {
     let tenant_id = tx.ctx().tenant_id;
-    sqlx::query("SELECT pg_advisory_xact_lock(hashtext('oauthz.signing_keys:' || $1))")
+    sqlx::query("SELECT pg_advisory_xact_lock(hashtext('oauthz.signing_keys:' || $1))").bind(tenant_id.to_string()).execute(tx.conn()).await?;
+    let r: Option<(i32,)> = sqlx::query_as("SELECT 1 FROM signing_keys WHERE tenant_id = $1 AND alg = $2 AND status = 'active'")
         .bind(tenant_id.to_string())
-        .execute(tx.conn())
+        .bind(alg)
+        .fetch_optional(tx.conn())
         .await?;
-    let r: Option<(i32,)> =
-        sqlx::query_as("SELECT 1 FROM signing_keys WHERE tenant_id = $1 AND alg = $2 AND status = 'active'")
-            .bind(tenant_id.to_string())
-            .bind(alg)
-            .fetch_optional(tx.conn())
-            .await?;
     Ok(r.is_some())
 }

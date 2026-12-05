@@ -15,26 +15,15 @@ pub struct StoreError(pub String);
 /// Read/write access to relationship tuples.
 pub trait TupleStore: Send + Sync {
     /// All subjects `s` such that `object#relation@s` exists.
-    fn read(
-        &self,
-        object: &ObjectRef,
-        relation: &str,
-    ) -> impl Future<Output = Result<Vec<SubjectRef>, StoreError>> + Send;
+    fn read(&self, object: &ObjectRef, relation: &str) -> impl Future<Output = Result<Vec<SubjectRef>, StoreError>> + Send;
 
     /// All objects of a type that appear in at least one tuple.
     /// Used by the (naive) `list_objects` implementation.
-    fn objects_of_type(
-        &self,
-        object_type: &str,
-    ) -> impl Future<Output = Result<Vec<ObjectRef>, StoreError>> + Send;
+    fn objects_of_type(&self, object_type: &str) -> impl Future<Output = Result<Vec<ObjectRef>, StoreError>> + Send;
 
     /// Atomically applies writes and deletes. Writing an existing tuple and
     /// deleting a missing one are no-ops.
-    fn write(
-        &self,
-        writes: &[Tuple],
-        deletes: &[Tuple],
-    ) -> impl Future<Output = Result<(), StoreError>> + Send;
+    fn write(&self, writes: &[Tuple], deletes: &[Tuple]) -> impl Future<Output = Result<(), StoreError>> + Send;
 }
 
 #[derive(Default)]
@@ -49,24 +38,14 @@ impl MemoryStore {
 }
 
 impl TupleStore for MemoryStore {
-    async fn read(
-        &self,
-        object: &ObjectRef,
-        relation: &str,
-    ) -> Result<Vec<SubjectRef>, StoreError> {
+    async fn read(&self, object: &ObjectRef, relation: &str) -> Result<Vec<SubjectRef>, StoreError> {
         let g = self.inner.read().await;
-        Ok(g.get(&(object.clone(), relation.to_owned()))
-            .map(|s| s.iter().cloned().collect())
-            .unwrap_or_default())
+        Ok(g.get(&(object.clone(), relation.to_owned())).map(|s| s.iter().cloned().collect()).unwrap_or_default())
     }
 
     async fn objects_of_type(&self, object_type: &str) -> Result<Vec<ObjectRef>, StoreError> {
         let g = self.inner.read().await;
-        let set: BTreeSet<_> = g
-            .keys()
-            .filter(|(o, _)| o.object_type == object_type)
-            .map(|(o, _)| o.clone())
-            .collect();
+        let set: BTreeSet<_> = g.keys().filter(|(o, _)| o.object_type == object_type).map(|(o, _)| o.clone()).collect();
         Ok(set.into_iter().collect())
     }
 
@@ -82,9 +61,7 @@ impl TupleStore for MemoryStore {
             }
         }
         for t in writes {
-            g.entry((t.object.clone(), t.relation.clone()))
-                .or_default()
-                .insert(t.subject.clone());
+            g.entry((t.object.clone(), t.relation.clone())).or_default().insert(t.subject.clone());
         }
         Ok(())
     }

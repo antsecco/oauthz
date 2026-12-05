@@ -39,91 +39,33 @@ async fn nested_org_inheritance() {
     .await;
 
     // Owner of root org owns and administers every descendant.
-    assert!(
-        e.check(&o("org:de"), "owner", &s("user:alice"))
-            .await
-            .unwrap()
-    );
-    assert!(
-        e.check(&o("org:de"), "can_manage", &s("user:alice"))
-            .await
-            .unwrap()
-    );
+    assert!(e.check(&o("org:de"), "owner", &s("user:alice")).await.unwrap());
+    assert!(e.check(&o("org:de"), "can_manage", &s("user:alice")).await.unwrap());
     // Team-granted admin applies to emea and its children, not to the parent.
-    assert!(
-        e.check(&o("org:emea"), "admin", &s("user:bob"))
-            .await
-            .unwrap()
-    );
-    assert!(
-        e.check(&o("org:de"), "admin", &s("user:bob"))
-            .await
-            .unwrap()
-    );
-    assert!(
-        !e.check(&o("org:acme"), "admin", &s("user:bob"))
-            .await
-            .unwrap()
-    );
+    assert!(e.check(&o("org:emea"), "admin", &s("user:bob")).await.unwrap());
+    assert!(e.check(&o("org:de"), "admin", &s("user:bob")).await.unwrap());
+    assert!(!e.check(&o("org:acme"), "admin", &s("user:bob")).await.unwrap());
     // Plain membership doesn't propagate up.
-    assert!(
-        e.check(&o("org:de"), "can_view", &s("user:carol"))
-            .await
-            .unwrap()
-    );
-    assert!(
-        !e.check(&o("org:emea"), "can_view", &s("user:carol"))
-            .await
-            .unwrap()
-    );
+    assert!(e.check(&o("org:de"), "can_view", &s("user:carol")).await.unwrap());
+    assert!(!e.check(&o("org:emea"), "can_view", &s("user:carol")).await.unwrap());
     // Tenant admin administers orgs linked to the tenant.
-    assert!(
-        e.check(&o("org:acme"), "admin", &s("user:root"))
-            .await
-            .unwrap()
-    );
+    assert!(e.check(&o("org:acme"), "admin", &s("user:root")).await.unwrap());
     // Userset subject: the ops team's members as a group.
-    assert!(
-        e.check(&o("org:emea"), "admin", &s("team:ops#member"))
-            .await
-            .unwrap()
-    );
+    assert!(e.check(&o("org:emea"), "admin", &s("team:ops#member")).await.unwrap());
 
-    let mut managed = e
-        .list_objects("org", "can_manage", &s("user:bob"))
-        .await
-        .unwrap();
+    let mut managed = e.list_objects("org", "can_manage", &s("user:bob")).await.unwrap();
     managed.sort();
     assert_eq!(managed, vec![o("org:de"), o("org:emea")]);
 }
 
 #[tokio::test]
 async fn projects_and_apps() {
-    let e = engine(
-        platform_schema(),
-        &[
-            "org:acme#admin@user:alice",
-            "project:web#org@org:acme",
-            "project:web#viewer@user:dave",
-            "app:spa#project@project:web",
-        ],
-    )
-    .await;
-    assert!(
-        e.check(&o("app:spa"), "admin", &s("user:alice"))
-            .await
-            .unwrap()
-    );
-    assert!(
-        e.check(&o("app:spa"), "viewer", &s("user:dave"))
-            .await
-            .unwrap()
-    );
-    assert!(
-        !e.check(&o("app:spa"), "admin", &s("user:dave"))
-            .await
-            .unwrap()
-    );
+    let e =
+        engine(platform_schema(), &["org:acme#admin@user:alice", "project:web#org@org:acme", "project:web#viewer@user:dave", "app:spa#project@project:web"])
+            .await;
+    assert!(e.check(&o("app:spa"), "admin", &s("user:alice")).await.unwrap());
+    assert!(e.check(&o("app:spa"), "viewer", &s("user:dave")).await.unwrap());
+    assert!(!e.check(&o("app:spa"), "admin", &s("user:dave")).await.unwrap());
 }
 
 #[tokio::test]
@@ -141,58 +83,20 @@ async fn wildcard_intersection_exclusion() {
         "#,
     )
     .unwrap();
-    let e = engine(
-        schema,
-        &[
-            "doc:a#public@user:*",
-            "doc:a#banned@user:eve",
-            "doc:a#owner@user:ann",
-            "doc:a#approved@user:ann",
-            "doc:a#owner@user:max",
-        ],
-    )
-    .await;
-    assert!(
-        e.check(&o("doc:a"), "viewer", &s("user:anyone"))
-            .await
-            .unwrap()
-    );
-    assert!(
-        !e.check(&o("doc:a"), "viewer", &s("user:eve"))
-            .await
-            .unwrap()
-    );
-    assert!(
-        e.check(&o("doc:a"), "publisher", &s("user:ann"))
-            .await
-            .unwrap()
-    );
-    assert!(
-        !e.check(&o("doc:a"), "publisher", &s("user:max"))
-            .await
-            .unwrap()
-    );
+    let e = engine(schema, &["doc:a#public@user:*", "doc:a#banned@user:eve", "doc:a#owner@user:ann", "doc:a#approved@user:ann", "doc:a#owner@user:max"]).await;
+    assert!(e.check(&o("doc:a"), "viewer", &s("user:anyone")).await.unwrap());
+    assert!(!e.check(&o("doc:a"), "viewer", &s("user:eve")).await.unwrap());
+    assert!(e.check(&o("doc:a"), "publisher", &s("user:ann")).await.unwrap());
+    assert!(!e.check(&o("doc:a"), "publisher", &s("user:max")).await.unwrap());
 }
 
 #[tokio::test]
 async fn cycles_terminate() {
-    let e = engine(
-        platform_schema(),
-        &[
-            "team:a#member@team:b#member",
-            "team:b#member@team:a#member",
-            "team:b#member@user:x",
-        ],
-    )
-    .await;
+    let e = engine(platform_schema(), &["team:a#member@team:b#member", "team:b#member@team:a#member", "team:b#member@user:x"]).await;
     assert!(e.check(&o("team:a"), "member", &s("user:x")).await.unwrap());
     assert!(!e.check(&o("team:a"), "member", &s("user:y")).await.unwrap());
 
-    let e = engine(
-        platform_schema(),
-        &["org:a#parent@org:b", "org:b#parent@org:a"],
-    )
-    .await;
+    let e = engine(platform_schema(), &["org:a#parent@org:b", "org:b#parent@org:a"]).await;
     assert!(!e.check(&o("org:a"), "admin", &s("user:y")).await.unwrap());
 }
 

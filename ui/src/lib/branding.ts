@@ -1,0 +1,85 @@
+// Applies the tenant's / org's branding (resolved by the server from the
+// host name) to the page: theme variables, logo, favicon, custom CSS and
+// text overrides.
+
+export interface Theme {
+  primary_color?: string | null;
+  background_color?: string | null;
+  text_color?: string | null;
+  error_color?: string | null;
+  font_family?: string | null;
+  border_radius?: string | null;
+  dark?: Theme | null;
+}
+
+export interface Branding {
+  display_name?: string | null;
+  logo_url?: string | null;
+  logo_dark_url?: string | null;
+  favicon_url?: string | null;
+  theme?: Theme;
+  custom_css?: string | null;
+  texts?: Record<string, Record<string, string>>;
+  terms_url?: string | null;
+  privacy_url?: string | null;
+  support_email?: string | null;
+  hide_powered_by?: boolean | null;
+}
+
+let current: Branding = {};
+
+function vars(t: Theme | null | undefined): string {
+  if (!t) return "";
+  const m: [keyof Theme, string][] = [
+    ["primary_color", "--primary"],
+    ["background_color", "--bg"],
+    ["text_color", "--text"],
+    ["error_color", "--danger"],
+    ["font_family", "--font"],
+    ["border_radius", "--radius"],
+  ];
+  return m
+    .filter(([k]) => typeof t[k] === "string" && t[k])
+    .map(([k, v]) => `${v}: ${t[k] as string};`)
+    .join(" ");
+}
+
+export async function loadBranding(): Promise<Branding> {
+  try {
+    const res = await fetch("/api/v1/branding", { credentials: "same-origin" });
+    current = res.ok ? await res.json() : {};
+  } catch {
+    current = {};
+  }
+  apply(current);
+  return current;
+}
+
+export function apply(b: Branding) {
+  const style = document.getElementById("oauthz-theme") ?? document.head.appendChild(Object.assign(document.createElement("style"), { id: "oauthz-theme" }));
+  const light = vars(b.theme);
+  const dark = vars(b.theme?.dark);
+  // Values are validated server-side (no `;`, `{`, `}` or url()).
+  style.textContent = `:root { ${light} } ${dark ? `@media (prefers-color-scheme: dark) { :root { ${dark} } }` : ""}`;
+  const custom = document.getElementById("oauthz-custom") ?? document.head.appendChild(Object.assign(document.createElement("style"), { id: "oauthz-custom" }));
+  custom.textContent = b.custom_css ?? "";
+  if (b.favicon_url) {
+    const link = document.querySelector<HTMLLinkElement>("link[rel=icon]");
+    if (link) link.href = b.favicon_url;
+  }
+}
+
+export function branding(): Branding {
+  return current;
+}
+
+/** A text override for the user's language (`texts[lang][key]`), or the default. */
+export function t(key: string, fallback: string): string {
+  const texts = current.texts ?? {};
+  for (const lang of [...navigator.languages, "en"]) {
+    const short = lang.split("-")[0];
+    const hit = texts[lang]?.[key] ?? texts[short]?.[key];
+    if (hit) return hit;
+  }
+  return fallback;
+}

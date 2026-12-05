@@ -58,12 +58,7 @@ pub async fn create(tx: &mut AuditedTx, new: NewOrg<'_>) -> Result<Org> {
     let ancestors: Vec<String> = match new.parent_id {
         Some(p) => {
             let parent = get_conn(tx, tenant_id, p).await?;
-            parent
-                .ancestors
-                .iter()
-                .map(|a| a.to_string())
-                .chain([p.to_string()])
-                .collect()
+            parent.ancestors.iter().map(|a| a.to_string()).chain([p.to_string()]).collect()
         }
         None => Vec::new(),
     };
@@ -91,35 +86,26 @@ pub async fn create(tx: &mut AuditedTx, new: NewOrg<'_>) -> Result<Org> {
     };
     write_tuples(tx.conn(), &tenant_id.to_string(), &[link], &[]).await?;
 
-    tx.record(
-        Event::new(EventType::OrgCreated)
-            .resource(org.id)
-            .org(org.id)
-            .data(json!({"slug": org.slug, "name": org.name, "parent_id": org.parent_id})),
-    );
+    tx.record(Event::new(EventType::OrgCreated).resource(org.id).org(org.id).data(json!({"slug": org.slug, "name": org.name, "parent_id": org.parent_id})));
     Ok(org)
 }
 
 async fn get_conn(tx: &mut AuditedTx, tenant_id: TenantId, org_id: OrgId) -> Result<Org> {
-    sqlx::query_as::<_, Row>(sqlx::AssertSqlSafe(format!(
-        "SELECT {COLS} FROM orgs WHERE id = $1 AND tenant_id = $2"
-    )))
-    .bind(org_id.to_string())
-    .bind(tenant_id.to_string())
-    .fetch_one(tx.conn())
-    .await?
-    .try_into()
+    sqlx::query_as::<_, Row>(sqlx::AssertSqlSafe(format!("SELECT {COLS} FROM orgs WHERE id = $1 AND tenant_id = $2")))
+        .bind(org_id.to_string())
+        .bind(tenant_id.to_string())
+        .fetch_one(tx.conn())
+        .await?
+        .try_into()
 }
 
 pub async fn get(pool: &PgPool, tenant_id: TenantId, org_id: OrgId) -> Result<Org> {
-    sqlx::query_as::<_, Row>(sqlx::AssertSqlSafe(format!(
-        "SELECT {COLS} FROM orgs WHERE id = $1 AND tenant_id = $2"
-    )))
-    .bind(org_id.to_string())
-    .bind(tenant_id.to_string())
-    .fetch_one(pool)
-    .await?
-    .try_into()
+    sqlx::query_as::<_, Row>(sqlx::AssertSqlSafe(format!("SELECT {COLS} FROM orgs WHERE id = $1 AND tenant_id = $2")))
+        .bind(org_id.to_string())
+        .bind(tenant_id.to_string())
+        .fetch_one(pool)
+        .await?
+        .try_into()
 }
 
 /// Lists orgs of a tenant; with `parent`, only its direct children; with
@@ -167,10 +153,7 @@ pub async fn update(tx: &mut AuditedTx, org_id: OrgId, p: &OrgPatch) -> Result<O
     .await?;
     let org = Org::try_from(row)?;
     tx.record(
-        Event::new(EventType::OrgUpdated)
-            .resource(org.id)
-            .org(org.id)
-            .data(json!({"name": p.name, "branding": p.branding.is_some(), "policy": p.policy})),
+        Event::new(EventType::OrgUpdated).resource(org.id).org(org.id).data(json!({"name": p.name, "branding": p.branding.is_some(), "policy": p.policy})),
     );
     Ok(org)
 }
@@ -211,11 +194,7 @@ pub async fn delete(tx: &mut AuditedTx, org_id: OrgId) -> Result<u64> {
         .bind(&all)
         .execute(tx.conn())
         .await?;
-    sqlx::query("DELETE FROM orgs WHERE tenant_id = $1 AND id = $2")
-        .bind(tenant_id.to_string())
-        .bind(org_id.to_string())
-        .execute(tx.conn())
-        .await?;
+    sqlx::query("DELETE FROM orgs WHERE tenant_id = $1 AND id = $2").bind(tenant_id.to_string()).bind(org_id.to_string()).execute(tx.conn()).await?;
     tx.record(Event::new(EventType::OrgDeleted).resource(org_id).org(org_id).data(json!({"deleted_orgs": ids.len()})));
     Ok(ids.len() as u64)
 }

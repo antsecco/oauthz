@@ -10,17 +10,33 @@ use crate::state::AppState;
 use crate::tenancy::Tenancy;
 
 pub fn router(state: AppState) -> Router {
-    Router::new()
+    let ui = state.config.ui_dir.clone();
+    let mut r = Router::new()
         .route("/healthz", get(|| async { "ok" }))
+        .route("/metrics", get(crate::hardening::metrics))
         .route("/readyz", get(readyz))
+        .route("/tls/ask", get(tls_ask))
         .route("/.well-known/openid-configuration", get(discovery))
         .route("/api/v1/context", get(context))
         .route("/api/v1/branding", get(branding))
         .nest("/api/v1", crate::api::router())
         .merge(crate::oauth::router())
         .merge(crate::login::router())
-        .merge(crate::scim::router())
-        .with_state(state)
+        .merge(crate::scim::router());
+    if let Some(dir) = ui {
+        r = r.merge(crate::hardening::ui_service(&dir)).route("/", get(|| async { axum::response::Redirect::to("/ui/") }));
+    }
+    r.with_state(state)
+}
+
+#[derive(serde::Deserialize)]
+struct TlsAsk {
+    domain: String,
+}
+
+/// Caddy `on_demand_tls { ask … }`: 200 only for hosts this server serves.
+async fn tls_ask(State(s): State<AppState>, axum::extract::Query(q): axum::extract::Query<TlsAsk>) -> Result<axum::http::StatusCode, ApiError> {
+    Ok(if crate::tenancy::serves_host(&s, &q.domain).await? { axum::http::StatusCode::OK } else { axum::http::StatusCode::NOT_FOUND })
 }
 
 async fn readyz(State(s): State<AppState>) -> Result<&'static str, ApiError> {
@@ -41,7 +57,9 @@ async fn discovery(t: Tenancy) -> Json<Value> {
         "revocation_endpoint": format!("{i}/oauth/revoke"),
         "introspection_endpoint": format!("{i}/oauth/introspect"),
         "end_session_endpoint": format!("{i}/oauth/logout"),
-        "scopes_supported": ["openid", "profile", "email", "phone", "offline_access"],
+        "scopes_supported": ["openid", "profile", "email", "phone", "offline_access", crate::auth::API_SCOPE],
+        "backchannel_logout_supported": true,
+        "backchannel_logout_session_supported": true,
         "response_types_supported": ["code"],
         "response_modes_supported": ["query"],
         "grant_types_supported": ["authorization_code", "refresh_token", "client_credentials"],
@@ -75,12 +93,7 @@ struct ContextResponse {
 
 /// What the UI needs to know about the host it was loaded from.
 async fn context(t: Tenancy) -> Json<ContextResponse> {
-    Json(ContextResponse {
-        tenant_id: t.tenant_id.to_string(),
-        tenant_slug: t.tenant_slug,
-        org_id: t.org_id.map(|o| o.to_string()),
-        issuer: t.issuer,
-    })
+    Json(ContextResponse { tenant_id: t.tenant_id.to_string(), tenant_slug: t.tenant_slug, org_id: t.org_id.map(|o| o.to_string()), issuer: t.issuer })
 }
 
 #[derive(sqlx::FromRow)]
@@ -89,11 +102,7 @@ struct OrgBrandingRow {
 }
 
 /// Branding of every org from the root down to `org_id`.
-async fn org_branding_chain(
-    db: &sqlx::PgPool,
-    tenant_id: &str,
-    org_id: &str,
-) -> Result<Vec<OrgBrandingRow>, ApiError> {
+async fn org_branding_chain(db: &sqlx::PgPool, tenant_id: &str, org_id: &str) -> Result<Vec<OrgBrandingRow>, ApiError> {
     Ok(sqlx::query_as(
         "SELECT o.branding
            FROM orgs leaf
@@ -111,10 +120,7 @@ async fn org_branding_chain(
 pub async fn effective_branding(s: &AppState, t: &Tenancy) -> Result<Branding, ApiError> {
     let tenant_id = t.tenant_id.to_string();
     let (tenant_branding,): (sqlx::types::Json<Branding>,) =
-        sqlx::query_as("SELECT branding FROM tenants WHERE id = $1")
-            .bind(&tenant_id)
-            .fetch_one(&s.db)
-            .await?;
+        sqlx::query_as("SELECT branding FROM tenants WHERE id = $1").bind(&tenant_id).fetch_one(&s.db).await?;
     let chain = match t.org_id {
         Some(org) => org_branding_chain(&s.db, &tenant_id, &org.to_string()).await?,
         None => Vec::new(),

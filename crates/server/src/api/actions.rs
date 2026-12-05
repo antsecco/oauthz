@@ -18,15 +18,9 @@ pub fn router() -> Router<AppState> {
     Router::new()
         .route("/actions/events", get(catalog))
         .route("/actions/targets", get(list_targets).post(create_target))
-        .route(
-            "/actions/targets/{id}",
-            get(get_target).delete(delete_target),
-        )
+        .route("/actions/targets/{id}", get(get_target).delete(delete_target))
         .route("/actions/targets/{id}/deliveries", get(deliveries))
-        .route(
-            "/actions/executions",
-            get(list_executions).put(set_execution),
-        )
+        .route("/actions/executions", get(list_executions).put(set_execution))
 }
 
 /// Everything that can be used in an execution condition.
@@ -43,11 +37,7 @@ async fn catalog() -> Json<Value> {
     }))
 }
 
-async fn create_target(
-    State(s): State<AppState>,
-    auth: Auth,
-    Json(req): Json<NewTarget>,
-) -> Result<(StatusCode, Json<Value>), ApiError> {
+async fn create_target(State(s): State<AppState>, auth: Auth, Json(req): Json<NewTarget>) -> Result<(StatusCode, Json<Value>), ApiError> {
     auth.require_tenant(&s, "can_manage").await?;
     let mut tx = auth.begin(&s).await?;
     let (target, key) = actions::create_target(&mut tx, &s.sealer, &req).await?;
@@ -59,28 +49,15 @@ async fn create_target(
 
 async fn list_targets(State(s): State<AppState>, auth: Auth) -> Result<Json<Value>, ApiError> {
     auth.require_tenant(&s, "can_manage").await?;
-    Ok(Json(
-        json!({"targets": actions::list_targets(&s.db, auth.tenancy.tenant_id).await?}),
-    ))
+    Ok(Json(json!({"targets": actions::list_targets(&s.db, auth.tenancy.tenant_id).await?})))
 }
 
-async fn get_target(
-    State(s): State<AppState>,
-    auth: Auth,
-    Path(id): Path<TargetId>,
-) -> Result<Json<Value>, ApiError> {
+async fn get_target(State(s): State<AppState>, auth: Auth, Path(id): Path<TargetId>) -> Result<Json<Value>, ApiError> {
     auth.require_tenant(&s, "can_manage").await?;
-    Ok(Json(
-        serde_json::to_value(actions::get_target(&s.db, auth.tenancy.tenant_id, id).await?)
-            .unwrap_or_default(),
-    ))
+    Ok(Json(serde_json::to_value(actions::get_target(&s.db, auth.tenancy.tenant_id, id).await?).unwrap_or_default()))
 }
 
-async fn delete_target(
-    State(s): State<AppState>,
-    auth: Auth,
-    Path(id): Path<TargetId>,
-) -> Result<StatusCode, ApiError> {
+async fn delete_target(State(s): State<AppState>, auth: Auth, Path(id): Path<TargetId>) -> Result<StatusCode, ApiError> {
     auth.require_tenant(&s, "can_manage").await?;
     let mut tx = auth.begin(&s).await?;
     actions::delete_target(&mut tx, id).await?;
@@ -88,22 +65,14 @@ async fn delete_target(
     Ok(StatusCode::NO_CONTENT)
 }
 
-async fn deliveries(
-    State(s): State<AppState>,
-    auth: Auth,
-    Path(id): Path<TargetId>,
-) -> Result<Json<Value>, ApiError> {
+async fn deliveries(State(s): State<AppState>, auth: Auth, Path(id): Path<TargetId>) -> Result<Json<Value>, ApiError> {
     auth.require_tenant(&s, "can_manage").await?;
-    Ok(Json(
-        json!({"deliveries": actions::list_deliveries(&s.db, auth.tenancy.tenant_id, id, 100).await?}),
-    ))
+    Ok(Json(json!({"deliveries": actions::list_deliveries(&s.db, auth.tenancy.tenant_id, id, 100).await?})))
 }
 
 async fn list_executions(State(s): State<AppState>, auth: Auth) -> Result<Json<Value>, ApiError> {
     auth.require_tenant(&s, "can_manage").await?;
-    Ok(Json(
-        json!({"executions": actions::list_executions(&s.db, auth.tenancy.tenant_id).await?}),
-    ))
+    Ok(Json(json!({"executions": actions::list_executions(&s.db, auth.tenancy.tenant_id).await?})))
 }
 
 #[derive(Deserialize)]
@@ -113,11 +82,7 @@ struct SetExecution {
     target_ids: Vec<TargetId>,
 }
 
-async fn set_execution(
-    State(s): State<AppState>,
-    auth: Auth,
-    Json(req): Json<SetExecution>,
-) -> Result<StatusCode, ApiError> {
+async fn set_execution(State(s): State<AppState>, auth: Auth, Json(req): Json<SetExecution>) -> Result<StatusCode, ApiError> {
     auth.require_tenant(&s, "can_manage").await?;
     let mut tx = auth.begin(&s).await?;
     actions::set_execution(&mut tx, &req.condition, &req.target_ids).await?;

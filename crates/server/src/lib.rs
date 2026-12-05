@@ -8,6 +8,8 @@ pub mod config;
 pub mod credentials;
 pub mod dns;
 pub mod error;
+pub mod hardening;
+pub mod housekeeping;
 pub mod login;
 pub mod oauth;
 pub mod outbound;
@@ -30,11 +32,14 @@ pub static MIGRATOR: sqlx::migrate::Migrator = sqlx::migrate!("../../migrations"
 
 /// Connects, migrates and bootstraps; returns the ready-to-serve state.
 /// `dns` overrides the TXT resolver (tests); defaults to the system resolver.
-pub async fn init(
-    config: Config,
-    dns: Option<Arc<dyn dns::TxtResolver>>,
-) -> anyhow::Result<AppState> {
+pub async fn init(config: Config, dns: Option<Arc<dyn dns::TxtResolver>>) -> anyhow::Result<AppState> {
     oauthz_zid::init_region(&config.region)?;
+    if config.public_url.scheme() == "https" {
+        use oauthz_authn::sender::{EmailProvider, SmsProvider};
+        if matches!(config.email_provider, Some(EmailProvider::Log)) || matches!(config.sms_provider, Some(SmsProvider::Log)) {
+            tracing::warn!("the `log` email/SMS provider writes one-time codes to the log: development only");
+        }
+    }
     let sealer = Sealer::from_base64(&config.master_key)?;
     let db = PgPoolOptions::new()
         .max_connections(config.db_max_connections)
@@ -44,11 +49,12 @@ pub async fn init(
     MIGRATOR.run(&db).await?;
     let default_tenant = bootstrap::ensure_default_tenant(&db, &config).await?;
     bootstrap::ensure_super_admin(&db, &config, default_tenant).await?;
-    if config.redis_url.is_some() {
-        tracing::warn!(
-            "REDIS_URL is set but the Redis integration is not implemented yet; ignoring"
-        );
+    let limiter = hardening::Limiter::new(config.redis_url.as_deref()).await?;
+    if limiter.has_redis() {
+        tracing::info!("rate limits are shared through Redis");
     }
+    let metrics = hardening::Metrics::default();
+    metrics.start();
     let dns = match dns {
         Some(d) => d,
         None => Arc::new(dns::HickoryResolver::from_system()?),
@@ -69,9 +75,24 @@ pub async fn init(
         schema: Arc::new(oauthz_authz::platform_schema()),
         dns,
         outbox: Default::default(),
+        limiter: Arc::new(limiter),
+        metrics: Arc::new(metrics),
     })
 }
 
 pub fn app(state: AppState) -> axum::Router {
-    routes::router(state).layer(tower_http::trace::TraceLayer::new_for_http())
+    use axum::middleware::from_fn_with_state;
+    let c = state.config.clone();
+    // Outermost first: trace, metrics, headers, limits, CORS, rate limit.
+    routes::router(state.clone())
+        .layer(from_fn_with_state(state.clone(), hardening::rate_limit))
+        .layer(from_fn_with_state(state.clone(), hardening::cors))
+        .layer(tower_http::limit::RequestBodyLimitLayer::new(c.max_body_bytes))
+        .layer(tower_http::timeout::TimeoutLayer::with_status_code(
+            axum::http::StatusCode::REQUEST_TIMEOUT,
+            std::time::Duration::from_secs(c.request_timeout_secs),
+        ))
+        .layer(from_fn_with_state(state.clone(), hardening::security_headers))
+        .layer(from_fn_with_state(state, hardening::track))
+        .layer(tower_http::trace::TraceLayer::new_for_http())
 }

@@ -82,13 +82,7 @@ pub enum SmsProvider {
     Log,
 }
 
-async fn post_signed(
-    http: &reqwest::Client,
-    endpoint: &str,
-    key: &str,
-    kind: &str,
-    body: serde_json::Value,
-) -> Result<(), SendError> {
+async fn post_signed(http: &reqwest::Client, endpoint: &str, key: &str, kind: &str, body: serde_json::Value) -> Result<(), SendError> {
     let bytes = serde_json::to_vec(&body).map_err(|e| SendError::Invalid(e.to_string()))?;
     let ts = time::OffsetDateTime::now_utc().unix_timestamp();
     http.post(endpoint)
@@ -107,58 +101,30 @@ async fn post_signed(
 impl EmailProvider {
     pub async fn send(&self, http: &reqwest::Client, msg: &EmailMessage) -> Result<(), SendError> {
         match self {
-            Self::Smtp {
-                host,
-                port,
-                security,
-                username,
-                password,
-                from,
-            } => {
+            Self::Smtp { host, port, security, username, password, from } => {
                 let builder = Message::builder()
-                    .from(
-                        from.parse()
-                            .map_err(|e| SendError::Invalid(format!("from: {e}")))?,
-                    )
-                    .to(msg
-                        .to
-                        .parse()
-                        .map_err(|e| SendError::Invalid(format!("to: {e}")))?)
+                    .from(from.parse().map_err(|e| SendError::Invalid(format!("from: {e}")))?)
+                    .to(msg.to.parse().map_err(|e| SendError::Invalid(format!("to: {e}")))?)
                     .subject(&msg.subject);
                 let email = match &msg.html {
-                    Some(html) => builder.multipart(MultiPart::alternative_plain_html(
-                        msg.text.clone(),
-                        html.clone(),
-                    )),
-                    None => builder
-                        .header(ContentType::TEXT_PLAIN)
-                        .body(msg.text.clone()),
+                    Some(html) => builder.multipart(MultiPart::alternative_plain_html(msg.text.clone(), html.clone())),
+                    None => builder.header(ContentType::TEXT_PLAIN).body(msg.text.clone()),
                 }
                 .map_err(|e| SendError::Invalid(e.to_string()))?;
                 let mut t = match security {
                     SmtpSecurity::Tls => AsyncSmtpTransport::<Tokio1Executor>::relay(host),
-                    SmtpSecurity::StartTls => {
-                        AsyncSmtpTransport::<Tokio1Executor>::starttls_relay(host)
-                    }
-                    SmtpSecurity::None => Ok(
-                        AsyncSmtpTransport::<Tokio1Executor>::builder_dangerous(host),
-                    ),
+                    SmtpSecurity::StartTls => AsyncSmtpTransport::<Tokio1Executor>::starttls_relay(host),
+                    SmtpSecurity::None => Ok(AsyncSmtpTransport::<Tokio1Executor>::builder_dangerous(host)),
                 }
                 .map_err(|e| SendError::Provider(e.to_string()))?
                 .port(*port);
                 if let (Some(u), Some(p)) = (username, password) {
                     t = t.credentials(Credentials::new(u.clone(), p.clone()));
                 }
-                t.build()
-                    .send(email)
-                    .await
-                    .map_err(|e| SendError::Provider(e.to_string()))?;
+                t.build().send(email).await.map_err(|e| SendError::Provider(e.to_string()))?;
                 Ok(())
             }
-            Self::Http {
-                endpoint,
-                signing_key,
-            } => post_signed(http, endpoint, signing_key, "email", json!(msg)).await,
+            Self::Http { endpoint, signing_key } => post_signed(http, endpoint, signing_key, "email", json!(msg)).await,
             Self::Log => {
                 tracing::info!(to = %msg.to, subject = %msg.subject, body = %msg.text, "email (log provider)");
                 Ok(())
@@ -169,46 +135,25 @@ impl EmailProvider {
 
 impl SmsProvider {
     pub async fn send(&self, http: &reqwest::Client, msg: &SmsMessage) -> Result<(), SendError> {
-        if !msg.to.starts_with('+')
-            || msg.to.len() < 8
-            || !msg.to[1..].bytes().all(|b| b.is_ascii_digit())
-        {
-            return Err(SendError::Invalid(
-                "phone number must be E.164 (e.g. +14155550123)".into(),
-            ));
+        if !msg.to.starts_with('+') || msg.to.len() < 8 || !msg.to[1..].bytes().all(|b| b.is_ascii_digit()) {
+            return Err(SendError::Invalid("phone number must be E.164 (e.g. +14155550123)".into()));
         }
         match self {
-            Self::Twilio {
-                account_sid,
-                auth_token,
-                from,
-                api_base,
-            } => {
+            Self::Twilio { account_sid, auth_token, from, api_base } => {
                 let base = api_base.as_deref().unwrap_or("https://api.twilio.com");
                 let url = format!("{base}/2010-04-01/Accounts/{account_sid}/Messages.json");
-                let sender_key = if from.starts_with("MG") {
-                    "MessagingServiceSid"
-                } else {
-                    "From"
-                };
+                let sender_key = if from.starts_with("MG") { "MessagingServiceSid" } else { "From" };
                 http.post(url)
                     .timeout(std::time::Duration::from_secs(15))
                     .basic_auth(account_sid, Some(auth_token))
-                    .form(&[
-                        ("To", msg.to.as_str()),
-                        (sender_key, from.as_str()),
-                        ("Body", msg.text.as_str()),
-                    ])
+                    .form(&[("To", msg.to.as_str()), (sender_key, from.as_str()), ("Body", msg.text.as_str())])
                     .send()
                     .await
                     .and_then(|r| r.error_for_status())
                     .map_err(|e| SendError::Provider(e.to_string()))?;
                 Ok(())
             }
-            Self::Http {
-                endpoint,
-                signing_key,
-            } => post_signed(http, endpoint, signing_key, "sms", json!(msg)).await,
+            Self::Http { endpoint, signing_key } => post_signed(http, endpoint, signing_key, "sms", json!(msg)).await,
             Self::Log => {
                 tracing::info!(to = %msg.to, body = %msg.text, "sms (log provider)");
                 Ok(())
@@ -228,15 +173,13 @@ mod tests {
     async fn mock() -> (String, Seen) {
         let seen: Seen = Arc::default();
         let s = seen.clone();
-        let app = Router::new().fallback(post(
-            move |uri: axum::http::Uri, h: HeaderMap, body: String| {
-                let s = s.clone();
-                async move {
-                    s.lock().unwrap().push((uri.path().to_owned(), h, body));
-                    "{}"
-                }
-            },
-        ));
+        let app = Router::new().fallback(post(move |uri: axum::http::Uri, h: HeaderMap, body: String| {
+            let s = s.clone();
+            async move {
+                s.lock().unwrap().push((uri.path().to_owned(), h, body));
+                "{}"
+            }
+        }));
         let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = l.local_addr().unwrap();
         tokio::spawn(async move { axum::serve(l, app).await.unwrap() });
@@ -247,59 +190,17 @@ mod tests {
     async fn twilio_and_http() {
         let (base, seen) = mock().await;
         let http = reqwest::Client::new();
-        let tw = SmsProvider::Twilio {
-            account_sid: "AC1".into(),
-            auth_token: "t".into(),
-            from: "+15550001".into(),
-            api_base: Some(base.clone()),
-        };
-        tw.send(
-            &http,
-            &SmsMessage {
-                to: "+14155550123".into(),
-                text: "Your code is 123456".into(),
-            },
-        )
-        .await
-        .unwrap();
-        assert!(
-            tw.send(
-                &http,
-                &SmsMessage {
-                    to: "4155550123".into(),
-                    text: "x".into()
-                }
-            )
-            .await
-            .is_err()
-        );
+        let tw = SmsProvider::Twilio { account_sid: "AC1".into(), auth_token: "t".into(), from: "+15550001".into(), api_base: Some(base.clone()) };
+        tw.send(&http, &SmsMessage { to: "+14155550123".into(), text: "Your code is 123456".into() }).await.unwrap();
+        assert!(tw.send(&http, &SmsMessage { to: "4155550123".into(), text: "x".into() }).await.is_err());
 
-        let em = EmailProvider::Http {
-            endpoint: format!("{base}/email"),
-            signing_key: "k".into(),
-        };
-        em.send(
-            &http,
-            &EmailMessage {
-                to: "a@b.c".into(),
-                subject: "Code".into(),
-                text: "123456".into(),
-                html: None,
-            },
-        )
-        .await
-        .unwrap();
+        let em = EmailProvider::Http { endpoint: format!("{base}/email"), signing_key: "k".into() };
+        em.send(&http, &EmailMessage { to: "a@b.c".into(), subject: "Code".into(), text: "123456".into(), html: None }).await.unwrap();
 
         let seen = seen.lock().unwrap();
         let (path, h, body) = &seen[0];
         assert_eq!(path, "/2010-04-01/Accounts/AC1/Messages.json");
-        assert!(
-            h.get("authorization")
-                .unwrap()
-                .to_str()
-                .unwrap()
-                .starts_with("Basic ")
-        );
+        assert!(h.get("authorization").unwrap().to_str().unwrap().starts_with("Basic "));
         assert!(body.contains("To=%2B14155550123") && body.contains("From=%2B15550001"));
         let (_, h, body) = &seen[1];
         let sig = h.get("oauthz-signature").unwrap().to_str().unwrap();

@@ -1,0 +1,43 @@
+# Caddy in front of oauthz, with the stock caddy:2 image.
+#
+# Every host (the canonical host, tenant and org subdomains, verified custom
+# domains) gets a certificate on demand. oauthz's /tls/ask endpoint answers 200
+# only for hosts it serves, so Caddy never issues certificates for strangers.
+#
+# Alternative for many tenants: a wildcard certificate through a DNS challenge.
+# Build Caddy with your DNS plugin (e.g. caddy-dns/cloudflare) and use:
+#
+#   auth.example.com, *.auth.example.com {
+#   	tls {
+#   		dns cloudflare {env.CLOUDFLARE_API_TOKEN}
+#   	}
+#   	import oauthz
+#   }
+
+{
+	email ops@example.com
+	on_demand_tls {
+		ask http://oauthz-1:8080/tls/ask
+	}
+}
+
+(oauthz) {
+	reverse_proxy oauthz-1:8080 oauthz-2:8080 {
+		lb_policy round_robin
+		health_uri /readyz
+		health_interval 10s
+		header_up X-Forwarded-Proto {scheme}
+	}
+	encode zstd gzip
+}
+
+https:// {
+	tls {
+		on_demand
+	}
+	import oauthz
+}
+
+http:// {
+	redir https://{host}{uri} permanent
+}
