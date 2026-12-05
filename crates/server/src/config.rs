@@ -39,6 +39,10 @@ pub struct Config {
     /// `OAUTHZ_CACHE_TTL_SECS` (default 10): how long each instance caches
     /// host → tenant routing; 0 disables in-process caches.
     pub cache_ttl_secs: u64,
+    /// `OAUTHZ_ALLOW_LOG_PROVIDER` (default false): permit the `log`
+    /// email/SMS provider, which writes one-time codes to the log, on an
+    /// https deployment. Always allowed on http (development).
+    pub allow_log_provider: bool,
     /// `OAUTHZ_RUN_WORKERS` (default true): run background workers (webhook
     /// deliveries, purge, audit retention) in this process.
     pub run_workers: bool,
@@ -76,6 +80,11 @@ pub struct Config {
 }
 
 impl Config {
+    /// Whether the `log` email/SMS provider may deliver codes.
+    pub fn log_provider_allowed(&self) -> bool {
+        self.allow_log_provider || self.public_url.scheme() != "https"
+    }
+
     pub fn from_env() -> anyhow::Result<Self> {
         let var = |k: &str| std::env::var(k).ok().filter(|v| !v.is_empty());
         let public_url: Url = var("OAUTHZ_PUBLIC_URL").unwrap_or_else(|| "http://localhost:8080".into()).parse().context("OAUTHZ_PUBLIC_URL")?;
@@ -92,6 +101,7 @@ impl Config {
             trust_proxy_headers: var("OAUTHZ_TRUST_PROXY_HEADERS").is_some_and(|v| v == "true" || v == "1"),
             trusted_proxy_hops: num(var("OAUTHZ_TRUSTED_PROXY_HOPS"), 1, "OAUTHZ_TRUSTED_PROXY_HOPS")?,
             cache_ttl_secs: num(var("OAUTHZ_CACHE_TTL_SECS"), 10, "OAUTHZ_CACHE_TTL_SECS")?,
+            allow_log_provider: var("OAUTHZ_ALLOW_LOG_PROVIDER").is_some_and(|v| v == "true" || v == "1"),
             run_workers: var("OAUTHZ_RUN_WORKERS").is_none_or(|v| v == "true" || v == "1"),
             email_provider: var("OAUTHZ_EMAIL_PROVIDER")
                 .map(|v| serde_json::from_str(&v))
@@ -132,6 +142,7 @@ impl Config {
             trust_proxy_headers: false,
             trusted_proxy_hops: 1,
             cache_ttl_secs: 0,
+            allow_log_provider: true,
             run_workers: false,
             email_provider: None,
             sms_provider: None,

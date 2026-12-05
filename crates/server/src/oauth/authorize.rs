@@ -145,6 +145,7 @@ pub async fn authorize(State(s): State<AppState>, t: Tenancy, Meta(meta): Meta, 
         org_id: org_id.map(|o| o.to_string()),
         max_age,
         login_hint: p.login_hint.clone(),
+        force_consent: prompts.contains(&"consent"),
     };
 
     // 4. Existing session (SSO), unless re-authentication is forced.
@@ -200,7 +201,7 @@ pub async fn check_allowed_org(s: &AppState, t: &Tenancy, app: &AppRecord, org: 
 }
 
 pub async fn current_session(s: &AppState, t: &Tenancy, headers: &HeaderMap) -> Option<Session> {
-    let token = cookie(headers, SESSION_COOKIE)?;
+    let token = cookie(s, headers, SESSION_COOKIE, "/")?;
     store::session_by_token(&s.db, t.tenant_id, &hash(token)).await.ok().flatten()
 }
 
@@ -295,6 +296,9 @@ pub async fn finish(s: &AppState, t: &Tenancy, req: &AuthRequest, session: &Sess
 
 /// Does the client require consent for scopes the user has not granted?
 pub async fn needs_consent(s: &AppState, t: &Tenancy, req: &AuthRequest, user_id: oauthz_zid::UserId) -> Result<bool, ApiError> {
+    if req.force_consent {
+        return Ok(true);
+    }
     let (required,): (bool,) = sqlx::query_as("SELECT require_consent FROM apps WHERE id = $1 AND tenant_id = $2")
         .bind(&req.client_id)
         .bind(t.tenant_id.to_string())

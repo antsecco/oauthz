@@ -105,6 +105,9 @@ function SettingsForm({ value, onSaved }: { value: any; onSaved: () => void }) {
             <input type="number" min={1} value={s.audit_retention_days ?? ""} onChange={(e) => setS({ ...s, audit_retention_days: e.target.value ? Number(e.target.value) : null })} />
           </Field>
         </div>
+        <Field label="Shared passkey domain" hint="Optional. One host (this tenant's host or a verified domain) that passkeys bind to on all of your sign-in domains, via WebAuthn related origins. Changing it makes existing passkeys unusable.">
+          <input value={s.passkey_rp_id ?? ""} onChange={(e) => setS({ ...s, passkey_rp_id: e.target.value.trim() || null })} placeholder="login.example.com" />
+        </Field>
         <Field label="CORS origins" hint="Browser origins allowed to call the API with bearer tokens. One per line."><textarea rows={3} value={cors} onChange={(e) => setCors(e.target.value)} placeholder="https://app.example.com" /></Field>
         <ErrorText error={a.error} />
         {saved ? <Alert kind="success">Saved.</Alert> : null}

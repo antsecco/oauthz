@@ -37,9 +37,13 @@ pub static MIGRATOR: sqlx::migrate::Migrator = sqlx::migrate!("../../migrations"
 /// `dns` overrides the TXT resolver (tests); defaults to the system resolver.
 pub async fn init(config: Config, dns: Option<Arc<dyn dns::TxtResolver>>) -> anyhow::Result<AppState> {
     oauthz_zid::init_region(&config.region)?;
-    if config.public_url.scheme() == "https" {
+    {
         use oauthz_authn::sender::{EmailProvider, SmsProvider};
         if matches!(config.email_provider, Some(EmailProvider::Log)) || matches!(config.sms_provider, Some(SmsProvider::Log)) {
+            anyhow::ensure!(
+                config.log_provider_allowed(),
+                "the `log` email/SMS provider writes one-time codes to the log; configure a real provider, or set OAUTHZ_ALLOW_LOG_PROVIDER=true for a test deployment"
+            );
             tracing::warn!("the `log` email/SMS provider writes one-time codes to the log: development only");
         }
     }

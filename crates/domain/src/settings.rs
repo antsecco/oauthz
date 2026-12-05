@@ -70,6 +70,10 @@ pub struct TenantSettings {
     pub audit_retention_days: Option<u32>,
     /// Origins allowed to call the API from browsers (CORS) with bearer tokens.
     pub cors_origins: Vec<String>,
+    /// One passkey RP ID for all of the tenant's hosts (the tenant's own
+    /// host or a verified domain). None: passkeys bind to the host they were
+    /// created on. Changing it makes existing passkeys unusable.
+    pub passkey_rp_id: Option<String>,
 }
 
 pub const MIN_SESSION_TTL: i64 = 300;
@@ -86,6 +90,7 @@ impl Default for TenantSettings {
             refresh_token_ttl_secs: 30 * 24 * 3600,
             audit_retention_days: None,
             cors_origins: Vec::new(),
+            passkey_rp_id: None,
         }
     }
 }

@@ -486,7 +486,7 @@ async fn sign_in(app: &axum::Router, client_id: &str, org: &str, user: &str, pas
     let loc = r.location();
     assert_eq!(loc.path(), "/login");
     let flow = query(&loc, "flow").unwrap();
-    let flow_cookie = r.cookies().into_iter().find(|c| c.starts_with("oauthz_flow_")).unwrap();
+    let flow_cookie = r.cookies().into_iter().find(|c| c.starts_with("__Secure-oauthz_flow_")).unwrap();
     let res = raw(
         app,
         Method::POST,
@@ -495,7 +495,7 @@ async fn sign_in(app: &axum::Router, client_id: &str, org: &str, user: &str, pas
         Some(json!({"username": user, "password": password}).to_string()),
     )
     .await;
-    let session = res.cookies().into_iter().find(|c| c.starts_with("oauthz_session=") && c.len() > "oauthz_session=".len());
+    let session = res.cookies().into_iter().find(|c| c.starts_with("__Host-oauthz_session=") && c.len() > "__Host-oauthz_session=".len());
     (res, session)
 }
 
@@ -809,7 +809,7 @@ async fn local_flow(app: &axum::Router, extra: &[(&str, String)]) -> (String, St
     let r = raw(app, Method::GET, "/login/start?return_to=%2Fui%2Faccount", extra, None).await;
     assert_eq!(r.status, StatusCode::SEE_OTHER, "{}", String::from_utf8_lossy(&r.body));
     let flow = query(&r.location(), "flow").expect("flow id");
-    let cookie = r.cookies().into_iter().find(|c| c.starts_with("oauthz_flow_")).expect("flow cookie");
+    let cookie = r.cookies().into_iter().find(|c| c.starts_with("__Secure-oauthz_flow_")).expect("flow cookie");
     (flow, cookie)
 }
 
@@ -825,7 +825,7 @@ async fn step(app: &axum::Router, flow: &str, cookie: &str, path: &str, body: Va
 }
 
 fn session_cookie(r: &Raw) -> String {
-    r.cookies().into_iter().find(|c| c.starts_with("oauthz_session=") && c.len() > "oauthz_session=".len()).expect("session cookie")
+    r.cookies().into_iter().find(|c| c.starts_with("__Host-oauthz_session=") && c.len() > "__Host-oauthz_session=".len()).expect("session cookie")
 }
 
 /// The newest 6-digit code sent to `to` through the log provider.
@@ -1082,7 +1082,7 @@ async fn consent_and_self_registration() {
     let r = raw(&app, Method::GET, &authorize_url(&client_id, &org_id, ""), &[("cookie", session.clone())], None).await;
     assert_eq!(r.status, StatusCode::SEE_OTHER);
     let flow = query(&r.location(), "flow").expect("consent flow");
-    let fc = r.cookies().into_iter().find(|c| c.starts_with("oauthz_flow_")).unwrap();
+    let fc = r.cookies().into_iter().find(|c| c.starts_with("__Secure-oauthz_flow_")).unwrap();
     let f = raw(&app, Method::GET, &format!("/login/flows/{flow}"), &[("cookie", fc.clone())], None).await.json();
     assert_eq!(f["stage"], "consent", "{f}");
     assert!(f["scopes"].as_array().is_some_and(|s| s.iter().any(|x| x == "email")));
@@ -1095,6 +1095,14 @@ async fn consent_and_self_registration() {
     let r = raw(&app, Method::GET, &authorize_url(&client_id, &org_id, ""), &[("cookie", session.clone())], None).await;
     assert_eq!(r.location().host_str(), Some("app.example"));
     assert!(query(&r.location(), "code").is_some());
+    // prompt=consent asks again; approving completes without looping.
+    let r = raw(&app, Method::GET, &authorize_url(&client_id, &org_id, "&prompt=consent"), &[("cookie", session.clone())], None).await;
+    let flow = query(&r.location(), "flow").expect("consent asked again");
+    let fc = r.cookies().into_iter().find(|c| c.starts_with("__Secure-oauthz_flow_")).unwrap();
+    let f = raw(&app, Method::GET, &format!("/login/flows/{flow}"), &[("cookie", fc.clone())], None).await.json();
+    assert_eq!(f["stage"], "consent", "{f}");
+    let r = step(&app, &flow, &fc, "consent", json!({"approve": true})).await;
+    assert_eq!(r.json()["status"], "complete", "{}", r.json());
     // Revoking consent brings it back; prompt=none then fails with consent_required.
     let consents = raw(&app, Method::GET, "/api/v1/me/consents", &[("cookie", session.clone()), ("x-oauthz-csrf", "1".into())], None).await.json();
     assert_eq!(consents["consents"].as_array().map(Vec::len), Some(1), "{consents}");
@@ -1525,7 +1533,7 @@ async fn browser_sign_in(app: &axum::Router, host: &str, user: &str, password: &
     let r = hraw(app, Method::GET, host, "/login/start?return_to=%2Fui%2F", &[], None).await;
     assert_eq!(r.status, StatusCode::SEE_OTHER, "{}", String::from_utf8_lossy(&r.body));
     let flow = query(&r.location(), "flow").unwrap();
-    let flow_cookie = r.cookies().into_iter().find(|c| c.starts_with("oauthz_flow_")).unwrap();
+    let flow_cookie = r.cookies().into_iter().find(|c| c.starts_with("__Secure-oauthz_flow_")).unwrap();
     let res = hraw(
         app,
         Method::POST,
@@ -1684,8 +1692,8 @@ async fn custom_roles_and_impersonation() {
     let path = format!("{}?{}", url.path(), url.query().unwrap());
     let r = hraw(&app, Method::GET, BASE, &path, &[("cookie", sup_cookie.clone())], None).await;
     assert_eq!(r.status, StatusCode::SEE_OTHER, "{}", String::from_utf8_lossy(&r.body));
-    let imp_cookie = named_cookie(&r, "oauthz_session").unwrap();
-    let prev = named_cookie(&r, "oauthz_session_prev").expect("own session kept aside");
+    let imp_cookie = named_cookie(&r, "__Host-oauthz_session").unwrap();
+    let prev = named_cookie(&r, "__Host-oauthz_session_prev").expect("own session kept aside");
     assert_eq!(prev.split_once('=').unwrap().1, sup_cookie.split_once('=').unwrap().1);
     // The ticket is single-use.
     let again = hraw(&app, Method::GET, BASE, &path, &[], None).await;
@@ -1768,7 +1776,7 @@ async fn custom_roles_and_impersonation() {
     let r = ui_call(&app, BASE, Method::DELETE, "/api/v1/me/impersonation", &both, None).await;
     assert_eq!(r.status, StatusCode::OK, "{}", String::from_utf8_lossy(&r.body));
     assert_eq!(r.json()["redirect"], format!("https://{BASE}/ui/console/users/{alice}"));
-    let restored = named_cookie(&r, "oauthz_session").unwrap();
+    let restored = named_cookie(&r, "__Host-oauthz_session").unwrap();
     assert_eq!(restored, sup_cookie, "own session restored");
     let r = ui_call(&app, BASE, Method::GET, "/api/v1/me", &imp_cookie, None).await;
     assert_eq!(r.status, StatusCode::UNAUTHORIZED, "impersonation session is gone");
@@ -1788,7 +1796,7 @@ async fn custom_roles_and_impersonation() {
     let url = url::Url::parse(r.json()["url"].as_str().unwrap()).unwrap();
     let imp_id = r.json()["impersonation"]["id"].as_str().unwrap().to_owned();
     let r = hraw(&app, Method::GET, BASE, &format!("{}?{}", url.path(), url.query().unwrap()), &[("cookie", sup_cookie.clone())], None).await;
-    let both = format!("{}; {}", named_cookie(&r, "oauthz_session").unwrap(), named_cookie(&r, "oauthz_session_prev").unwrap());
+    let both = format!("{}; {}", named_cookie(&r, "__Host-oauthz_session").unwrap(), named_cookie(&r, "__Host-oauthz_session_prev").unwrap());
     let banner = hraw(&app, Method::GET, BASE, "/login/impersonation", &[("cookie", both.clone())], None).await.json();
     assert_eq!(banner["impersonation"]["actor"]["id"], support.as_str(), "{banner}");
     let restore = hraw(&app, Method::POST, BASE, "/login/impersonate/restore", &[("cookie", both.clone()), ("x-oauthz-csrf", "1".into())], None).await;
@@ -1801,7 +1809,7 @@ async fn custom_roles_and_impersonation() {
     let restore = hraw(&app, Method::POST, BASE, "/login/impersonate/restore", &[("cookie", both), ("x-oauthz-csrf", "1".into())], None).await;
     assert_eq!(restore.status, StatusCode::OK);
     assert_eq!(restore.json()["restored"], true);
-    assert_eq!(named_cookie(&restore, "oauthz_session").unwrap(), sup_cookie);
+    assert_eq!(named_cookie(&restore, "__Host-oauthz_session").unwrap(), sup_cookie);
 
     // --- Org level ---------------------------------------------------------
     let os_cookie = browser_sign_in(&app, BASE, "orgsup", "orgsup's long password").await;
@@ -1820,8 +1828,8 @@ async fn custom_roles_and_impersonation() {
     let start = r.json();
     let url = url::Url::parse(start["url"].as_str().unwrap()).unwrap();
     let r = hraw(&app, Method::GET, BASE, &format!("{}?{}", url.path(), url.query().unwrap()), &[], None).await;
-    let org_imp = named_cookie(&r, "oauthz_session").unwrap();
-    assert!(named_cookie(&r, "oauthz_session_prev").is_none(), "no own session on this request to keep");
+    let org_imp = named_cookie(&r, "__Host-oauthz_session").unwrap();
+    assert!(named_cookie(&r, "__Host-oauthz_session_prev").is_none(), "no own session on this request to keep");
     let (s, _) = req(Method::DELETE, format!("/api/v1/impersonations/{}", start["impersonation"]["id"].as_str().unwrap()), None).await;
     assert_eq!(s, StatusCode::NO_CONTENT);
     let r = ui_call(&app, BASE, Method::GET, "/api/v1/me", &org_imp, None).await;
@@ -1875,7 +1883,7 @@ async fn custom_roles_and_impersonation() {
     assert_eq!(wrong.status, StatusCode::GONE);
     let r = hraw(&app, Method::GET, acme, &format!("{}?{}", url.path(), url.query().unwrap()), &[], None).await;
     assert_eq!(r.status, StatusCode::SEE_OTHER, "{}", String::from_utf8_lossy(&r.body));
-    let erin_cookie = named_cookie(&r, "oauthz_session").unwrap();
+    let erin_cookie = named_cookie(&r, "__Host-oauthz_session").unwrap();
     let me = ui_call(&app, acme, Method::GET, "/api/v1/me", &erin_cookie, None).await.json();
     assert_eq!(me["user"]["id"], erin.as_str());
     assert_eq!(me["impersonation"]["via"], "platform");
@@ -1965,7 +1973,7 @@ async fn authorize_flow(app: &axum::Router, client_id: &str, org: &str) -> (Stri
     let r = raw(app, Method::GET, &authorize_url(client_id, org, ""), &[], None).await;
     assert_eq!(r.status, StatusCode::SEE_OTHER, "{}", String::from_utf8_lossy(&r.body));
     let flow = query(&r.location(), "flow").unwrap();
-    let cookie = r.cookies().into_iter().find(|c| c.starts_with("oauthz_flow_")).unwrap();
+    let cookie = r.cookies().into_iter().find(|c| c.starts_with("__Secure-oauthz_flow_")).unwrap();
     (flow, cookie)
 }
 
@@ -2150,7 +2158,7 @@ async fn org_admins_cannot_take_over_accounts_outside_their_org() {
     .await;
     let r = hraw(&app, Method::GET, BASE, "/login/start?return_to=%2Fui%2F", &[], None).await;
     let flow = query(&r.location(), "flow").unwrap();
-    let fc = r.cookies().into_iter().find(|c| c.starts_with("oauthz_flow_")).unwrap();
+    let fc = r.cookies().into_iter().find(|c| c.starts_with("__Secure-oauthz_flow_")).unwrap();
     let r = idp.sign_in(&app, &flow, &fc, &wide_idp, "victim-google", "victim@example.com").await;
     let err = login_error(&r).unwrap_or_default();
     assert!(err.contains("already exists"), "{err:?}");
@@ -2350,4 +2358,20 @@ async fn org_policy_applies_to_management_api() {
     call(&app, Method::PATCH, BASE, &path, su, Some(json!({"policy": {}}))).await;
     assert_eq!(from("203.0.113.7").await.status, StatusCode::OK);
     assert_eq!(call(&app, Method::GET, BASE, &path, Some(&pat), None).await.0, StatusCode::OK);
+}
+
+#[tokio::test]
+async fn shared_passkey_rp_id_publishes_related_origins() {
+    let Ctx { app, super_token, _guard: _g, .. } = skip_without_db!();
+    let su = Some(super_token.as_str());
+    assert_eq!(get(&app, BASE, "/.well-known/webauthn").await.0, StatusCode::NOT_FOUND, "off by default");
+    let (_, mut settings) = call(&app, Method::GET, BASE, "/api/v1/tenant/settings", su, None).await;
+    settings["passkey_rp_id"] = json!("evil.example");
+    assert_eq!(call(&app, Method::PUT, BASE, "/api/v1/tenant/settings", su, Some(settings.clone())).await.0, StatusCode::BAD_REQUEST);
+    settings["passkey_rp_id"] = json!(BASE);
+    let (s, b) = call(&app, Method::PUT, BASE, "/api/v1/tenant/settings", su, Some(settings)).await;
+    assert_eq!(s, StatusCode::OK, "{b}");
+    let (s, w) = get(&app, BASE, "/.well-known/webauthn").await;
+    assert_eq!(s, StatusCode::OK, "{w}");
+    assert!(w["origins"].as_array().unwrap().iter().any(|o| o == &format!("https://{BASE}")), "{w}");
 }

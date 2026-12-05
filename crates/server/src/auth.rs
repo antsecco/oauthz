@@ -370,7 +370,7 @@ impl FromRequestParts<AppState> for Auth {
             }
             Some(_) => return Err(ApiError::unauthorized("unsupported or malformed token")),
             None => {
-                let Some(raw) = crate::oauth::cookie(&parts.headers, crate::oauth::SESSION_COOKIE) else {
+                let Some(raw) = crate::oauth::cookie(state, &parts.headers, crate::oauth::SESSION_COOKIE, "/") else {
                     return Err(ApiError::unauthorized("missing bearer token"));
                 };
                 if !has_csrf_header(&parts.headers) {

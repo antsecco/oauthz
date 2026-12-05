@@ -53,6 +53,12 @@ async fn get_settings(State(s): State<AppState>, auth: Auth) -> Result<Json<Tena
 
 async fn put_settings(State(s): State<AppState>, auth: Auth, Json(settings): Json<TenantSettings>) -> Result<Json<TenantSettings>, ApiError> {
     auth.require_tenant(&s, "can_manage").await?;
+    if let Some(rp) = &settings.passkey_rp_id {
+        let hosts = crate::credentials::tenant_origins(&s, auth.tenancy.tenant_id, &auth.tenancy.tenant_slug).await?;
+        if !hosts.iter().any(|(h, _)| h == rp) {
+            return Err(ApiError::bad_request("passkey_rp_id must be this tenant's host or one of its verified domains"));
+        }
+    }
     let mut tx = auth.begin(&s).await?;
     oauthz_store::tenants::set_settings(&mut tx, auth.tenancy.tenant_id, &settings).await?;
     tx.commit().await?;
@@ -93,6 +99,9 @@ async fn put_provider(State(s): State<AppState>, auth: Auth, Path(kind): Path<St
                 *v = prev.clone();
             }
         }
+    }
+    if config.get("provider").and_then(Value::as_str) == Some("log") && !s.config.log_provider_allowed() {
+        return Err(ApiError::bad_request("the log provider writes codes to the server log and is disabled on this deployment"));
     }
     let provider = crate::providers::validate(&kind, &config)?;
     let plain = serde_json::to_vec(&config).map_err(|e| ApiError::internal(e.to_string()))?;

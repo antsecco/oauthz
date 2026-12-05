@@ -56,7 +56,7 @@ Unless a section header says otherwise, every requirement in it is
 | PAT | Personal access token: `oaz_pat_` followed by 43 base64url characters |
 | AuditedTx | Database transaction that must record at least one audit event before it can commit |
 | Flow | Interactive login started by `/oauth/authorize` |
-| Session | Browser sign-in session (cookie `oauthz_session`) |
+| Session | Browser sign-in session (cookie `__Host-oauthz_session` on https, `oauthz_session` on http) |
 | Family | The chain of refresh tokens produced by rotating one grant |
 
 ---
@@ -447,6 +447,11 @@ Unless a section header says otherwise, every requirement in it is
 | REQ-PRIV-013 | Every audit event shall carry `prev_hash` and `hash` chaining it to the previous event of its tenant. `GET /api/v1/audit/verify` shall report events whose content or link no longer matches, and `GET /api/v1/audit/export` shall stream the events with their hashes. | T: `http::audit_chain_detects_tampering_and_exports` |
 | REQ-PRIV-014 | **When** a user's management-API request reaches an object owned by an org, the system shall require that org's effective membership policy to be met by the credential (session events for sessions and access tokens; hard requirements only for org-scoped PATs; nothing for unscoped PATs), unless the user administers the tenant. Otherwise it shall respond 403 `org_policy_unmet`. | T: `http::org_policy_applies_to_management_api` |
 | REQ-PRIV-015 | The client IP shall be read from all `X-Forwarded-For` lines joined in order. | T: `http::org_policy_applies_to_management_api` |
+| REQ-PRIV-016 | On https deployments, session cookies shall use the `__Host-` prefix and flow cookies the `__Secure-` prefix, and only the prefixed names shall be read. | T: every `http::` test (cookie names) |
+| REQ-PRIV-017 | **Unless** private outbound targets are allowed, outbound calls (webhooks, IdPs, HTTP email/SMS, back-channel logout) shall use https. | R: `outbound::check_url` |
+| REQ-PRIV-018 | On https deployments, the `log` email/SMS provider shall be refused at start-up, when configured for a tenant, and at delivery, unless `OAUTHZ_ALLOW_LOG_PROVIDER` is set. | R: `init`, `api::tenant::put_provider`, `providers` |
+| REQ-PRIV-019 | **When** an authorization request has `prompt=consent`, the system shall ask for consent even if the scopes were granted before, and approving it shall complete the flow. | T: `http::consent_and_self_registration` |
+| REQ-PRIV-020 | **Where** a tenant sets `passkey_rp_id` (its own host or a verified domain), passkeys shall bind to it on all of the tenant's hosts, and `https://{rp_id}/.well-known/webauthn` shall list the tenant's origins. | T: `http::shared_passkey_rp_id_publishes_related_origins` |
 
 ### 25.8 Planned
 
@@ -653,6 +658,7 @@ under proof.
 | `http::session_idle_timeout_and_token_lifetimes` | PRIV-012 |
 | `http::audit_chain_detects_tampering_and_exports` | PRIV-013 |
 | `http::org_policy_applies_to_management_api` | PRIV-014, -015 |
+| `http::shared_passkey_rp_id_publishes_related_origins` | PRIV-020 |
 
 ## 28. Known gaps
 

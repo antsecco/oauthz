@@ -43,10 +43,13 @@
       secrets, provider credentials) cannot be decrypted.
 - [ ] `OAUTHZ_REGION` chosen once; it is part of every identifier.
 - [ ] Postgres over TLS (`sslmode=verify-full`), point-in-time recovery enabled.
-- [ ] A real email provider (SMTP or HTTP), and SMS if SMS codes are enabled. Never `log`.
+- [ ] A real email provider (SMTP or HTTP), and SMS if SMS codes are enabled. Never `log`
+      (it is refused on https unless `OAUTHZ_ALLOW_LOG_PROVIDER=true`).
 - [ ] `OAUTHZ_METRICS_TOKEN` set, or `/metrics` blocked at the proxy.
 - [ ] `OAUTHZ_ALLOW_PRIVATE_OUTBOUND=false` (default): webhooks and IdPs cannot reach
-      internal addresses.
+      internal addresses, and every outbound call must use https.
+- [ ] Tenants with custom domains and passkeys: set *Shared passkey domain* before users
+      enrol passkeys, so one passkey works on every sign-in domain.
 - [ ] The bootstrap token file read, stored in your vault, and deleted from the volume.
       Create named admin users and, if you like, revoke the bootstrap token.
 - [ ] Rate limits sized for your traffic (`OAUTHZ_RATE_LIMIT_PER_MINUTE`, per client IP;

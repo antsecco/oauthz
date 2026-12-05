@@ -17,6 +17,7 @@ pub fn router(state: AppState) -> Router {
         .route("/readyz", get(readyz))
         .route("/tls/ask", get(tls_ask))
         .route("/.well-known/openid-configuration", get(discovery))
+        .route("/.well-known/webauthn", get(webauthn_origins))
         .route("/api/v1/context", get(context))
         .route("/api/v1/branding", get(branding))
         .nest("/api/v1", crate::api::router())
@@ -133,6 +134,19 @@ pub async fn effective_branding(s: &AppState, t: &Tenancy) -> Result<Branding, A
         b.custom_css = None;
     }
     Ok(b)
+}
+
+/// WebAuthn Related Origin Requests: on the tenant's shared passkey RP
+/// host, the other origins that may use its passkeys.
+async fn webauthn_origins(State(s): State<AppState>, t: Tenancy) -> Result<axum::response::Response, ApiError> {
+    use axum::response::IntoResponse;
+    let rp = oauthz_store::tenants::settings(&s.db, t.tenant_id).await?.passkey_rp_id;
+    let host = url::Url::parse(&t.issuer).ok().and_then(|u| u.host_str().map(str::to_owned));
+    if rp.is_none() || rp != host {
+        return Err(ApiError::not_found("no related origins on this host"));
+    }
+    let origins: Vec<String> = crate::credentials::tenant_origins(&s, t.tenant_id, &t.tenant_slug).await?.into_iter().map(|(_, o)| o).collect();
+    Ok(([(axum::http::header::CACHE_CONTROL, "public, max-age=300")], Json(serde_json::json!({"origins": origins}))).into_response())
 }
 
 async fn branding(State(s): State<AppState>, t: Tenancy) -> Result<Json<Branding>, ApiError> {

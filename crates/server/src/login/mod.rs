@@ -180,7 +180,7 @@ async fn start_local(State(s): State<AppState>, t: Tenancy, headers: HeaderMap, 
 pub async fn load(s: &AppState, t: &Tenancy, headers: &HeaderMap, id: &str) -> Result<FlowCtx, ApiError> {
     let fid: FlowId = id.parse().map_err(|_| ApiError::not_found("unknown login flow"))?;
     let flow = store::get_flow(&s.db, t.tenant_id, fid).await.map_err(|_| ApiError::not_found("unknown login flow"))?;
-    let bound = cookie(headers, &flow_cookie_name(id)).is_some_and(|c| oauthz_logic::pkce::ct_eq(&hash(c), &flow.binding_hash));
+    let bound = cookie(s, headers, &flow_cookie_name(id), "/login").is_some_and(|c| oauthz_logic::pkce::ct_eq(&hash(c), &flow.binding_hash));
     if !bound {
         return Err(ApiError::forbidden("this login flow was started in another browser"));
     }
@@ -384,7 +384,10 @@ pub async fn assess(s: &AppState, t: &Tenancy, ctx: &FlowCtx, meta: &RequestMeta
             })
         }
         Stage::Complete => {
+            // Consent given in this flow settles it (also for prompt=consent).
+            let consented = ctx.flow.state.get("consented").and_then(Value::as_bool) == Some(true);
             if let Target::Authorize(req) = &ctx.target
+                && !consented
                 && crate::oauth::authorize::needs_consent(s, t, req, user.id).await?
             {
                 return Ok(Assessment { stage: StageName::Consent, methods: vec![], idps: vec![], reasons, message: None });
@@ -766,6 +769,9 @@ async fn consent(State(s): State<AppState>, t: Tenancy, Meta(meta): Meta, header
         .await?;
         tx.record(Event::new(EventType::ConsentGranted).resource(user.id).data(json!({"client_id": req.client_id, "scopes": req.scopes})));
         tx.commit().await?;
+        let mut state = ctx.flow.state.clone();
+        state["consented"] = json!(true);
+        store::set_flow_state(&s.db, ctx.flow.id, &state).await?;
         Ok::<_, ApiError>(None)
     }
     .await;

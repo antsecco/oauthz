@@ -60,6 +60,9 @@ pub struct AuthRequest {
     pub org_id: Option<String>,
     pub max_age: Option<i64>,
     pub login_hint: Option<String>,
+    /// `prompt=consent`: ask even if the scopes were granted before.
+    #[serde(default)]
+    pub force_consent: bool,
 }
 
 /// 256 random bits, base64url.
@@ -73,7 +76,21 @@ pub fn hash(s: &str) -> [u8; 32] {
     oauthz_domain::token::hash_secret(s)
 }
 
-pub fn cookie<'a>(headers: &'a HeaderMap, name: &str) -> Option<&'a str> {
+/// The name a cookie is stored under. On https, `__Host-` (Path=/) or
+/// `__Secure-` (other paths) prefixes make browsers refuse the cookie unless
+/// it is Secure and, for `__Host-`, host-only: a sibling subdomain cannot
+/// plant a session or flow cookie (session fixation).
+pub fn cookie_name(state: &AppState, name: &str, path: &str) -> String {
+    match (state.config.public_url.scheme() == "https", path == "/") {
+        (true, true) => format!("__Host-{name}"),
+        (true, false) => format!("__Secure-{name}"),
+        (false, _) => name.to_owned(),
+    }
+}
+
+/// Reads the cookie `name` (set with `path`), under its prefixed name.
+pub fn cookie<'a>(state: &AppState, headers: &'a HeaderMap, name: &str, path: &str) -> Option<&'a str> {
+    let name = cookie_name(state, name, path);
     headers
         .get_all(COOKIE)
         .iter()
@@ -84,9 +101,11 @@ pub fn cookie<'a>(headers: &'a HeaderMap, name: &str) -> Option<&'a str> {
         .map(|(_, v)| v)
 }
 
-/// A `Set-Cookie` value: host-only, HttpOnly, SameSite=Lax, Secure on https.
+/// A `Set-Cookie` value: host-only, HttpOnly, SameSite=Lax, Secure (and
+/// prefixed) on https.
 pub fn set_cookie(state: &AppState, name: &str, value: &str, path: &str, max_age: i64) -> String {
     let secure = if state.config.public_url.scheme() == "https" { "; Secure" } else { "" };
+    let name = cookie_name(state, name, path);
     format!("{name}={value}; Path={path}; Max-Age={max_age}; HttpOnly; SameSite=Lax{secure}")
 }
 

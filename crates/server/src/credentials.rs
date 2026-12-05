@@ -94,9 +94,43 @@ pub fn new_recovery_codes(s: &AppState, user_id: UserId) -> (Vec<String>, Value)
 /// The relying party for the host the user is on (its issuer origin).
 pub async fn passkey_service(s: &AppState, t: &Tenancy) -> Result<PasskeyService, ApiError> {
     let origin = url::Url::parse(&t.issuer).map_err(|e| ApiError::internal(e.to_string()))?;
-    let rp_id = origin.host_str().unwrap_or_default().to_owned();
+    let host = origin.host_str().unwrap_or_default().to_owned();
     let name = oauthz_store::tenants::get(&s.db, t.tenant_id).await.map(|t| t.name).unwrap_or_else(|_| "oauthz".into());
-    PasskeyService::new(&rp_id, &t.issuer, &name).map_err(|e| ApiError::internal(e.to_string()))
+    let shared = oauthz_store::tenants::settings(&s.db, t.tenant_id).await?.passkey_rp_id;
+    match shared {
+        // One RP ID across the tenant's hosts (related origins).
+        Some(rp) if rp != host => PasskeyService::with_related_origin(&rp, &t.issuer, &name),
+        _ => PasskeyService::new(&host, &t.issuer, &name),
+    }
+    .map_err(|e| ApiError::internal(e.to_string()))
+}
+
+/// Every origin a tenant is served on: its own host, its root orgs' hosts
+/// and its verified custom domains, as `(host, origin)`.
+pub async fn tenant_origins(s: &AppState, tenant_id: TenantId, tenant_slug: &str) -> Result<Vec<(String, String)>, ApiError> {
+    let u = &s.config.public_url;
+    let port = u.port().map(|p| format!(":{p}")).unwrap_or_default();
+    let base = s.config.base_domain();
+    let host = format!("{tenant_slug}.{base}");
+    let mut out = vec![(host.clone(), format!("{}://{host}{port}", u.scheme()))];
+    // The default tenant is also served on the public URL's own host.
+    if tenant_slug == s.config.default_tenant_slug
+        && let Some(h) = u.host_str()
+    {
+        out.insert(0, (h.to_owned(), format!("{}://{h}{port}", u.scheme())));
+    }
+    for o in oauthz_store::orgs::list(&s.db, tenant_id, None).await? {
+        if o.parent_id.is_none() {
+            let h = format!("{}.{host}", o.slug);
+            out.push((h.clone(), format!("{}://{h}{port}", u.scheme())));
+        }
+    }
+    for d in oauthz_store::domains::list(&s.db, tenant_id, None).await? {
+        if d.status == oauthz_domain::DomainStatus::Verified {
+            out.push((d.hostname.clone(), format!("https://{}", d.hostname)));
+        }
+    }
+    Ok(out)
 }
 
 pub fn passkey_of(c: &Credential) -> Result<Passkey, ApiError> {

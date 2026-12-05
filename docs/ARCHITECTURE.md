@@ -174,7 +174,7 @@ Implemented in `crates/authz`. Zanzibar-style:
    single-use ticket (120 s) for the target tenant's host.
 2. `GET /login/impersonate?ticket=` creates a session for the target with
    `sessions.impersonation_id` set, moves the impersonator's cookie to
-   `oauthz_session_prev`, and records `impersonation.started`.
+   `__Host-oauthz_session_prev` (no prefix on http), and records `impersonation.started`.
 3. While it runs, `Auth` carries the impersonation: audit actors get
    `impersonator`, tokens get `act` {sub, impersonation_id, name, email,
    tenant_id}, and `forbid_impersonation()` blocks credential, MFA, consent,
