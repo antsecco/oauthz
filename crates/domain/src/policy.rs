@@ -37,6 +37,25 @@ impl AuthMethod {
         matches!(self, Self::Passkey)
     }
 
+    /// Bit of this method in [`oauthz_logic::mfa`].
+    pub fn mfa_bit(self) -> u16 {
+        use oauthz_logic::mfa;
+        match self {
+            Self::Password => mfa::PASSWORD,
+            Self::Passkey => mfa::PASSKEY,
+            Self::Totp => mfa::TOTP,
+            Self::EmailOtp | Self::MagicLink => mfa::EMAIL,
+            Self::SmsOtp => mfa::SMS,
+            Self::RecoveryCode => mfa::RECOVERY,
+            Self::Federated => mfa::FEDERATED,
+        }
+    }
+
+    /// Bit set of the methods in `events`.
+    pub fn bits<'a>(events: impl IntoIterator<Item = &'a AuthEvent>) -> u16 {
+        events.into_iter().fold(0, |acc, e| acc | e.method.mfa_bit())
+    }
+
     /// RFC 8176 `amr` value.
     pub fn amr(self) -> &'static str {
         match self {
@@ -243,15 +262,10 @@ impl MembershipPolicy {
             });
         }
 
-        // MFA: a phishing-resistant method, or two distinct methods including a second factor.
-        if self.mfa_required {
-            let distinct: std::collections::HashSet<_> =
-                ctx.events.iter().map(|e| e.method).collect();
-            let ok = distinct.iter().any(|m| m.is_phishing_resistant_mfa())
-                || (distinct.iter().any(|m| m.is_second_factor()) && distinct.len() >= 2);
-            if !ok {
-                unmet.push(Unmet::Mfa);
-            }
+        // MFA: a phishing-resistant method, or two distinct methods including
+        // a second factor (proven in oauthz_logic::mfa).
+        if self.mfa_required && !oauthz_logic::mfa::satisfied(AuthMethod::bits(ctx.events)) {
+            unmet.push(Unmet::Mfa);
         }
 
         if let Some(allowed) = &self.allowed_methods

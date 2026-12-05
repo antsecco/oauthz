@@ -4,9 +4,11 @@ pub mod branding;
 pub mod crypto;
 pub mod entities;
 pub mod policy;
+pub mod settings;
 pub mod token;
 pub mod webhook;
 
 pub use branding::{Branding, Theme};
 pub use entities::*;
+pub use settings::{LoginSettings, MfaMode, TenantSettings};
 pub use policy::{AuthEvent, AuthMethod, MembershipPolicy, SessionContext, Unmet};

@@ -1,5 +1,12 @@
-//! Request authentication (bearer PATs for now; OAuth access tokens later)
-//! and authorization helpers.
+//! Request authentication and authorization helpers.
+//!
+//! The management API accepts three credentials:
+//! * personal access tokens (`Authorization: Bearer oaz_pat_…`),
+//! * OAuth access tokens issued by this tenant with the `oauthz:api` scope
+//!   (`Authorization: Bearer <JWT>`), acting as the token's user,
+//! * the browser session cookie of the hosted UI, only together with the
+//!   `X-OAuthz-CSRF` header (which cross-site requests cannot set without
+//!   a CORS preflight the server never grants for credentials).
 
 use std::net::{IpAddr, SocketAddr};
 
@@ -62,21 +69,61 @@ impl FromRequestParts<AppState> for Meta {
     }
 }
 
+/// Scope an OAuth access token needs to call the management API.
+pub const API_SCOPE: &str = "oauthz:api";
+
+/// Header the hosted UI sends with cookie-authenticated API calls.
+pub const CSRF_HEADER: &str = "x-oauthz-csrf";
+
+pub fn has_csrf_header(h: &axum::http::HeaderMap) -> bool {
+    h.get(CSRF_HEADER).is_some_and(|v| !v.is_empty())
+}
+
+/// How the caller authenticated.
+#[derive(Debug, Clone)]
+pub enum Credential {
+    Pat(PatAuth),
+    Session { session_id: oauthz_zid::SessionId },
+    AccessToken { jti: String, client_id: String },
+}
+
 /// An authenticated caller within the request's tenant.
 #[derive(Debug, Clone)]
 pub struct Auth {
     pub tenancy: Tenancy,
-    pub pat: PatAuth,
+    pub principal: Principal,
+    /// Org restriction of the credential (org-scoped PAT or org token).
+    pub org_scope: Option<OrgId>,
+    pub cred: Credential,
     pub audit: AuditCtx,
 }
 
 impl Auth {
     pub fn principal(&self) -> Principal {
-        self.pat.owner
+        self.principal
     }
 
     pub fn principal_zid(&self) -> Zid {
-        self.pat.owner_zid()
+        match self.principal {
+            Principal::User(u) => u.into(),
+            Principal::ServiceAccount(s) => s.into(),
+        }
+    }
+
+    /// The calling user (self-service endpoints).
+    pub fn user_id(&self) -> Result<oauthz_zid::UserId, ApiError> {
+        match self.principal {
+            Principal::User(u) => Ok(u),
+            Principal::ServiceAccount(_) => Err(ApiError::forbidden("this endpoint is for users")),
+        }
+    }
+
+    /// The browser session behind the request, if cookie-authenticated.
+    pub fn session_id(&self) -> Option<oauthz_zid::SessionId> {
+        match &self.cred {
+            Credential::Session { session_id } => Some(*session_id),
+            _ => None,
+        }
     }
 
     /// The caller as an authorization subject (`sa:zid…` / `user:zid…`).
@@ -96,7 +143,7 @@ impl Auth {
         object: &ObjectRef,
         relation: &str,
     ) -> Result<bool, ApiError> {
-        if let Some(scope) = self.pat.org_id
+        if let Some(scope) = self.org_scope
             && !self.within_org_scope(state, scope, object).await?
         {
             return Ok(false);
@@ -159,7 +206,7 @@ impl Auth {
     pub async fn require_super_admin(&self, state: &AppState) -> Result<(), ApiError> {
         let default = oauthz_store::tenants::default_tenant(&state.db).await?;
         let ok = self.tenancy.tenant_id == default.id
-            && self.pat.org_id.is_none()
+            && self.org_scope.is_none()
             && state
                 .authz(default.id)
                 .check(
@@ -181,46 +228,87 @@ impl FromRequestParts<AppState> for Auth {
 
     async fn from_request_parts(parts: &mut Parts, state: &AppState) -> Result<Self, ApiError> {
         let tenancy = Tenancy::from_request_parts(parts, state).await?;
-        let token = parts
+        let meta = request_meta(parts, state);
+        let bearer = parts
             .headers
             .get(AUTHORIZATION)
             .and_then(|v| v.to_str().ok())
-            .and_then(|v| {
-                v.strip_prefix("Bearer ")
-                    .or_else(|| v.strip_prefix("bearer "))
-            })
-            .map(str::trim)
-            .ok_or_else(|| ApiError::unauthorized("missing bearer token"))?;
-        if parse_secret_kind(token) != Some(SecretKind::Pat) {
-            return Err(ApiError::unauthorized("unsupported or malformed token"));
+            .and_then(|v| v.strip_prefix("Bearer ").or_else(|| v.strip_prefix("bearer ")))
+            .map(str::trim);
+        let (principal, org_scope, cred) = match bearer {
+            Some(token) if parse_secret_kind(token) == Some(SecretKind::Pat) => {
+                let pat = authenticate_pat(&state.db, token).await?.ok_or_else(|| {
+                    tracing::warn!(tenant = %tenancy.tenant_id, "rejected invalid, expired or revoked token");
+                    ApiError::unauthorized("invalid token")
+                })?;
+                // Tokens only work on hosts of their own tenant.
+                if pat.tenant_id != tenancy.tenant_id {
+                    return Err(ApiError::unauthorized("token does not belong to this tenant"));
+                }
+                (pat.owner, pat.org_id, Credential::Pat(pat))
+            }
+            Some(token) if token.matches('.').count() == 2 => {
+                let claims = crate::signing::verify_access_token(state, tenancy.tenant_id, &tenancy.issuer, token)
+                    .await
+                    .map_err(|_| ApiError::unauthorized("invalid access token"))?;
+                if !crate::oauth::access_token_is_live(state, &tenancy, &claims).await {
+                    return Err(ApiError::unauthorized("access token revoked or expired"));
+                }
+                let scopes = claims.get("scope").and_then(serde_json::Value::as_str).unwrap_or_default();
+                if !scopes.split(' ').any(|x| x == API_SCOPE) {
+                    return Err(ApiError::forbidden(format!("access token lacks the {API_SCOPE} scope")));
+                }
+                let uid = claims
+                    .get("sub")
+                    .and_then(serde_json::Value::as_str)
+                    .and_then(|s| s.parse::<oauthz_zid::UserId>().ok())
+                    .ok_or_else(|| ApiError::unauthorized("access token has no user subject"))?;
+                let org = claims.get("org_id").and_then(serde_json::Value::as_str).and_then(|o| o.parse().ok());
+                let jti = claims.get("jti").and_then(serde_json::Value::as_str).unwrap_or_default().to_owned();
+                let client_id = claims.get("client_id").and_then(serde_json::Value::as_str).unwrap_or_default().to_owned();
+                (Principal::User(uid), org, Credential::AccessToken { jti, client_id })
+            }
+            Some(_) => return Err(ApiError::unauthorized("unsupported or malformed token")),
+            None => {
+                let Some(raw) = crate::oauth::cookie(&parts.headers, crate::oauth::SESSION_COOKIE) else {
+                    return Err(ApiError::unauthorized("missing bearer token"));
+                };
+                if !has_csrf_header(&parts.headers) {
+                    return Err(ApiError::forbidden("cookie-authenticated requests need the X-OAuthz-CSRF header"));
+                }
+                let session = oauthz_store::oauth::session_by_token(&state.db, tenancy.tenant_id, &crate::oauth::hash(raw))
+                    .await?
+                    .ok_or_else(|| ApiError::unauthorized("session expired"))?;
+                let user = oauthz_store::users::get(&state.db, tenancy.tenant_id, session.user_id).await?;
+                if user.state != oauthz_domain::UserState::Active {
+                    return Err(ApiError::unauthorized("account is not active"));
+                }
+                (Principal::User(session.user_id), None, Credential::Session { session_id: session.id })
+            }
+        };
+        // Users must be active whatever the credential.
+        if let Principal::User(u) = principal
+            && !matches!(cred, Credential::Session { .. })
+        {
+            let user = oauthz_store::users::get(&state.db, tenancy.tenant_id, u).await.map_err(|_| ApiError::unauthorized("unknown user"))?;
+            if user.state != oauthz_domain::UserState::Active {
+                return Err(ApiError::unauthorized("account is not active"));
+            }
         }
-        let pat = authenticate_pat(&state.db, token).await?.ok_or_else(|| {
-            tracing::warn!(tenant = %tenancy.tenant_id, "rejected invalid, expired or revoked token");
-            ApiError::unauthorized("invalid token")
-        })?;
-        // Tokens only work on hosts of their own tenant.
-        if pat.tenant_id != tenancy.tenant_id {
-            return Err(ApiError::unauthorized(
-                "token does not belong to this tenant",
-            ));
-        }
-        let kind = match pat.owner {
+        let kind = match principal {
             Principal::User(_) => ActorKind::User,
             Principal::ServiceAccount(_) => ActorKind::Sa,
         };
-        let audit = AuditCtx {
-            tenant_id: tenancy.tenant_id,
-            actor: Actor {
-                kind,
-                id: Some(pat.owner_zid()),
-                cred_id: Some(pat.pat_id.into()),
-            },
-            meta: request_meta(parts, state),
+        let cred_id: Option<Zid> = match &cred {
+            Credential::Pat(p) => Some(p.pat_id.into()),
+            Credential::Session { session_id } => Some((*session_id).into()),
+            Credential::AccessToken { .. } => None,
         };
-        Ok(Self {
-            tenancy,
-            pat,
-            audit,
-        })
+        let principal_zid: Zid = match principal {
+            Principal::User(u) => u.into(),
+            Principal::ServiceAccount(s) => s.into(),
+        };
+        let audit = AuditCtx { tenant_id: tenancy.tenant_id, actor: Actor { kind, id: Some(principal_zid), cred_id }, meta };
+        Ok(Self { tenancy, principal, org_scope, cred, audit })
     }
 }

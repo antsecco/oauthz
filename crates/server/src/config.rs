@@ -32,8 +32,38 @@ pub struct Config {
     /// `X-Forwarded-For` (only behind a trusted reverse proxy).
     pub trust_proxy_headers: bool,
     /// `OAUTHZ_RUN_WORKERS` (default true): run background workers (webhook
-    /// deliveries) in this process.
+    /// deliveries, purge, audit retention) in this process.
     pub run_workers: bool,
+    /// `OAUTHZ_EMAIL_PROVIDER` (optional JSON, e.g.
+    /// `{"provider":"smtp","host":"smtp.example.com","port":587,"security":"start_tls","username":"…","password":"…","from":"Auth <no-reply@example.com>"}`):
+    /// deployment-wide default for tenants without their own.
+    pub email_provider: Option<oauthz_authn::sender::EmailProvider>,
+    /// `OAUTHZ_SMS_PROVIDER` (optional JSON, e.g. `{"provider":"twilio",…}`).
+    pub sms_provider: Option<oauthz_authn::sender::SmsProvider>,
+    /// `OAUTHZ_CAPTCHA_VERIFY_URL` (optional): override the CAPTCHA
+    /// verification endpoint (self-hosted / enterprise endpoints, tests).
+    pub captcha_endpoint: Option<String>,
+    /// `OAUTHZ_UI_DIR` (default `./ui/dist` if it exists): built hosted UI,
+    /// served at `/ui/`.
+    pub ui_dir: Option<std::path::PathBuf>,
+    /// `OAUTHZ_LOG_FORMAT` (`text` or `json`, default `text`).
+    pub log_json: bool,
+    /// `OAUTHZ_DB_MAX_CONNECTIONS` (default 20).
+    pub db_max_connections: u32,
+    /// `OAUTHZ_REQUEST_TIMEOUT_SECS` (default 30).
+    pub request_timeout_secs: u64,
+    /// `OAUTHZ_MAX_BODY_BYTES` (default 1 MiB).
+    pub max_body_bytes: usize,
+    /// `OAUTHZ_RATE_LIMIT_PER_MINUTE` (default 60): sign-in and token
+    /// requests per client IP per minute (0 disables).
+    pub rate_limit_per_minute: u32,
+    /// `OAUTHZ_ALLOW_PRIVATE_OUTBOUND` (default false): allow webhooks, IdPs
+    /// and delivery providers on private / loopback addresses.
+    pub allow_private_outbound: bool,
+    /// `OAUTHZ_METRICS` (default true): expose Prometheus metrics at `/metrics`.
+    pub metrics: bool,
+    /// `OAUTHZ_METRICS_TOKEN` (optional): require `Authorization: Bearer <token>` on `/metrics`.
+    pub metrics_token: Option<String>,
 }
 
 impl Config {
@@ -64,7 +94,57 @@ impl Config {
             trust_proxy_headers: var("OAUTHZ_TRUST_PROXY_HEADERS")
                 .is_some_and(|v| v == "true" || v == "1"),
             run_workers: var("OAUTHZ_RUN_WORKERS").is_none_or(|v| v == "true" || v == "1"),
+            email_provider: var("OAUTHZ_EMAIL_PROVIDER")
+                .map(|v| serde_json::from_str(&v))
+                .transpose()
+                .context("OAUTHZ_EMAIL_PROVIDER must be a provider JSON object")?,
+            sms_provider: var("OAUTHZ_SMS_PROVIDER")
+                .map(|v| serde_json::from_str(&v))
+                .transpose()
+                .context("OAUTHZ_SMS_PROVIDER must be a provider JSON object")?,
+            captcha_endpoint: var("OAUTHZ_CAPTCHA_VERIFY_URL"),
+            ui_dir: var("OAUTHZ_UI_DIR").map(Into::into).or_else(|| {
+                let d = std::path::PathBuf::from("./ui/dist");
+                d.join("index.html").exists().then_some(d)
+            }),
+            log_json: var("OAUTHZ_LOG_FORMAT").is_some_and(|v| v == "json"),
+            db_max_connections: num(var("OAUTHZ_DB_MAX_CONNECTIONS"), 20, "OAUTHZ_DB_MAX_CONNECTIONS")?,
+            request_timeout_secs: num(var("OAUTHZ_REQUEST_TIMEOUT_SECS"), 30, "OAUTHZ_REQUEST_TIMEOUT_SECS")?,
+            max_body_bytes: num(var("OAUTHZ_MAX_BODY_BYTES"), 1 << 20, "OAUTHZ_MAX_BODY_BYTES")?,
+            rate_limit_per_minute: num(var("OAUTHZ_RATE_LIMIT_PER_MINUTE"), 60, "OAUTHZ_RATE_LIMIT_PER_MINUTE")?,
+            allow_private_outbound: var("OAUTHZ_ALLOW_PRIVATE_OUTBOUND").is_some_and(|v| v == "true" || v == "1"),
+            metrics: var("OAUTHZ_METRICS").is_none_or(|v| v == "true" || v == "1"),
+            metrics_token: var("OAUTHZ_METRICS_TOKEN"),
         })
+    }
+
+    /// A configuration for tests and embedding: everything defaulted except
+    /// the required values.
+    pub fn for_tests(database_url: &str, master_key: &str, public_url: &str) -> Self {
+        Self {
+            region: "test".into(),
+            database_url: database_url.into(),
+            redis_url: None,
+            listen: "127.0.0.1:0".parse().expect("valid"),
+            public_url: public_url.parse().expect("valid public url"),
+            default_tenant_slug: "default".into(),
+            master_key: master_key.into(),
+            bootstrap_pat_file: std::env::temp_dir().join(format!("oauthz-test-{}.pat", uuid::Uuid::new_v4())),
+            trust_proxy_headers: false,
+            run_workers: false,
+            email_provider: None,
+            sms_provider: None,
+            captcha_endpoint: None,
+            ui_dir: None,
+            log_json: false,
+            db_max_connections: 5,
+            request_timeout_secs: 30,
+            max_body_bytes: 1 << 20,
+            rate_limit_per_minute: 0,
+            allow_private_outbound: true,
+            metrics: true,
+            metrics_token: None,
+        }
     }
 
     pub fn validate_public_url(u: &Url) -> anyhow::Result<()> {
@@ -85,5 +165,12 @@ impl Config {
             .host_str()
             .unwrap_or_default()
             .to_ascii_lowercase()
+    }
+}
+
+fn num<T: std::str::FromStr>(v: Option<String>, default: T, name: &str) -> anyhow::Result<T> {
+    match v {
+        None => Ok(default),
+        Some(v) => v.parse().map_err(|_| anyhow::anyhow!("{name} must be a number")),
     }
 }

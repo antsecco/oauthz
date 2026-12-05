@@ -6,8 +6,6 @@ use axum::response::{Html, IntoResponse, Redirect, Response};
 use axum::Json;
 use oauthz_oidc::jwt::{self, Validation};
 use oauthz_oidc::scope;
-use oauthz_store::oauth as store;
-use oauthz_store::{Actor, ActorKind, AuditCtx, AuditedTx, Event, EventType};
 use oauthz_zid::{AppId, UserId};
 use serde::Deserialize;
 use serde_json::{Value, json};
@@ -118,23 +116,10 @@ pub async fn logout(State(s): State<AppState>, t: Tenancy, Meta(meta): Meta, hea
         _ => None,
     };
 
-    if let Some(session) = current_session(&s, &t, &headers).await {
-        let ctx = AuditCtx {
-            tenant_id: t.tenant_id,
-            actor: Actor { kind: ActorKind::User, id: Some(session.user_id.into()), cred_id: Some(session.id.into()) },
-            meta,
-        };
-        let r: Result<(), ApiError> = async {
-            let mut tx = AuditedTx::begin(&s.db, ctx).await?;
-            store::revoke_session(tx.conn(), t.tenant_id, session.id).await?;
-            tx.record(Event::new(EventType::LoggedOut).resource(session.user_id).data(json!({"session_id": session.id, "client_id": client_id})));
-            tx.commit().await?;
-            Ok(())
-        }
-        .await;
-        if let Err(e) = r {
-            return e.into_response();
-        }
+    if let Some(session) = current_session(&s, &t, &headers).await
+        && let Err(e) = super::end_session(&s, &t, &session, &meta).await
+    {
+        return e.into_response();
     }
     let clear = set_cookie(&s, SESSION_COOKIE, "", "/", 0);
     match redirect {

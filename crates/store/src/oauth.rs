@@ -90,6 +90,84 @@ pub async fn live_session(conn: &mut PgConnection, tenant_id: TenantId, sid: Ses
     r.map(session).transpose()
 }
 
+/// Step-up: appends authentication events to a live session.
+pub async fn add_session_events(conn: &mut PgConnection, sid: SessionId, events: &[AuthEvent]) -> Result<Option<Session>> {
+    let r: Option<SessionRow> = sqlx::query_as(sqlx::AssertSqlSafe(format!(
+        "UPDATE sessions SET auth_events = auth_events || $2::jsonb, last_seen_at = now()
+          WHERE id = $1 AND {SESSION_LIVE} RETURNING {SESSION_COLS}"
+    )))
+    .bind(sid.to_string())
+    .bind(sqlx::types::Json(events))
+    .fetch_optional(conn)
+    .await?;
+    r.map(session).transpose()
+}
+
+/// A session as shown to its owner.
+#[derive(Debug, Clone, serde::Serialize)]
+pub struct SessionInfo {
+    pub id: SessionId,
+    pub user_agent: Option<String>,
+    pub ip: Option<String>,
+    pub auth_events: Vec<AuthEvent>,
+    #[serde(with = "time::serde::rfc3339")]
+    pub created_at: OffsetDateTime,
+    #[serde(with = "time::serde::rfc3339")]
+    pub last_seen_at: OffsetDateTime,
+    #[serde(with = "time::serde::rfc3339")]
+    pub expires_at: OffsetDateTime,
+}
+
+pub async fn user_sessions(pool: &PgPool, tenant_id: TenantId, user_id: UserId) -> Result<Vec<SessionInfo>> {
+    type R = (String, Option<String>, Option<String>, sqlx::types::Json<Vec<AuthEvent>>, OffsetDateTime, OffsetDateTime, OffsetDateTime);
+    let rows: Vec<R> = sqlx::query_as(sqlx::AssertSqlSafe(format!(
+        "SELECT id, user_agent, host(ip), auth_events, created_at, last_seen_at, expires_at FROM sessions
+          WHERE tenant_id = $1 AND user_id = $2 AND {SESSION_LIVE} ORDER BY last_seen_at DESC"
+    )))
+    .bind(tenant_id.to_string())
+    .bind(user_id.to_string())
+    .fetch_all(pool)
+    .await?;
+    rows.into_iter()
+        .map(|r| {
+            Ok(SessionInfo { id: id(&r.0)?, user_agent: r.1, ip: r.2, auth_events: r.3.0, created_at: r.4, last_seen_at: r.5, expires_at: r.6 })
+        })
+        .collect()
+}
+
+/// Ids of a user's live sessions (to end them all).
+pub async fn user_session_ids(conn: &mut PgConnection, tenant_id: TenantId, user_id: UserId) -> Result<Vec<SessionId>> {
+    let rows: Vec<(String,)> = sqlx::query_as(sqlx::AssertSqlSafe(format!(
+        "SELECT id FROM sessions WHERE tenant_id = $1 AND user_id = $2 AND {SESSION_LIVE}"
+    )))
+    .bind(tenant_id.to_string())
+    .bind(user_id.to_string())
+    .fetch_all(conn)
+    .await?;
+    rows.iter().map(|(s,)| id(s)).collect()
+}
+
+/// Records that `app_id` obtained tokens through session `sid`.
+pub async fn note_session_client(conn: &mut PgConnection, sid: &str, app_id: &str) -> Result<()> {
+    sqlx::query("INSERT INTO session_clients (session_id, app_id) VALUES ($1, $2) ON CONFLICT DO NOTHING")
+        .bind(sid)
+        .bind(app_id)
+        .execute(conn)
+        .await?;
+    Ok(())
+}
+
+/// Clients with a back-channel logout URI that used session `sid`.
+pub async fn backchannel_targets(conn: &mut PgConnection, sid: SessionId) -> Result<Vec<(String, String)>> {
+    Ok(sqlx::query_as(
+        "SELECT a.id, a.backchannel_logout_uri FROM session_clients sc JOIN apps a ON a.id = sc.app_id
+          WHERE sc.session_id = $1 AND a.backchannel_logout_uri IS NOT NULL",
+    )
+    .bind(sid.to_string())
+    .fetch_all(conn)
+    .await?)
+}
+
 /// Ends a session and revokes every refresh token bound to it.
 pub async fn revoke_session(conn: &mut PgConnection, tenant_id: TenantId, sid: SessionId) -> Result<bool> {
     let n = sqlx::query("UPDATE sessions SET revoked_at = now() WHERE id = $1 AND tenant_id = $2 AND revoked_at IS NULL")
@@ -113,56 +191,107 @@ pub async fn revoke_session(conn: &mut PgConnection, tenant_id: TenantId, sid: S
 pub struct Flow {
     pub id: FlowId,
     pub tenant_id: TenantId,
+    pub kind: String,
     pub binding_hash: [u8; 32],
     pub request: Value,
     pub attempts: i32,
     pub completed: bool,
     pub expired: bool,
+    pub user_id: Option<UserId>,
+    pub events: Vec<AuthEvent>,
+    pub session_id: Option<SessionId>,
+    pub state: Value,
 }
 
-pub async fn create_flow(
-    pool: &PgPool,
-    tenant_id: TenantId,
-    org_id: Option<String>,
-    binding_hash: &[u8; 32],
-    request: &Value,
-    ttl_secs: i64,
-) -> Result<FlowId> {
+pub struct NewFlow<'a> {
+    pub tenant_id: TenantId,
+    pub kind: &'a str,
+    pub org_id: Option<String>,
+    pub binding_hash: &'a [u8; 32],
+    pub request: &'a Value,
+    pub ttl_secs: i64,
+    /// Step-up of an existing session: its user and id.
+    pub user_id: Option<UserId>,
+    pub session_id: Option<SessionId>,
+}
+
+pub async fn create_flow(pool: &PgPool, n: NewFlow<'_>) -> Result<FlowId> {
     let fid = FlowId::generate();
     sqlx::query(
-        "INSERT INTO login_flows (id, tenant_id, org_id, binding_hash, request, expires_at)
-         VALUES ($1, $2, $3, $4, $5, now() + make_interval(secs => $6))",
+        "INSERT INTO login_flows (id, tenant_id, kind, org_id, binding_hash, request, expires_at, user_id, session_id)
+         VALUES ($1, $2, $3, $4, $5, $6, now() + make_interval(secs => $7), $8, $9)",
     )
     .bind(fid.to_string())
-    .bind(tenant_id.to_string())
-    .bind(org_id)
-    .bind(binding_hash.as_slice())
-    .bind(request)
-    .bind(ttl_secs as f64)
+    .bind(n.tenant_id.to_string())
+    .bind(n.kind)
+    .bind(n.org_id)
+    .bind(n.binding_hash.as_slice())
+    .bind(n.request)
+    .bind(n.ttl_secs as f64)
+    .bind(n.user_id.map(|u| u.to_string()))
+    .bind(n.session_id.map(|s| s.to_string()))
     .execute(pool)
     .await?;
     Ok(fid)
 }
 
+type FlowRow = (
+    String, String, String, Vec<u8>, Value, i32, bool, bool,
+    Option<String>, sqlx::types::Json<Vec<AuthEvent>>, Option<String>, Value,
+);
+
 pub async fn get_flow(pool: &PgPool, tenant_id: TenantId, fid: FlowId) -> Result<Flow> {
-    let (fid_s, tid, binding, request, attempts, completed, expired): (String, String, Vec<u8>, Value, i32, bool, bool) =
-        sqlx::query_as(
-            "SELECT id, tenant_id, binding_hash, request, attempts, completed_at IS NOT NULL, expires_at <= now()
-               FROM login_flows WHERE id = $1 AND tenant_id = $2",
-        )
-        .bind(fid.to_string())
-        .bind(tenant_id.to_string())
-        .fetch_one(pool)
-        .await?;
+    let r: FlowRow = sqlx::query_as(
+        "SELECT id, tenant_id, kind, binding_hash, request, attempts, completed_at IS NOT NULL, expires_at <= now(),
+                user_id, events, session_id, state
+           FROM login_flows WHERE id = $1 AND tenant_id = $2",
+    )
+    .bind(fid.to_string())
+    .bind(tenant_id.to_string())
+    .fetch_one(pool)
+    .await?;
     Ok(Flow {
-        id: id(&fid_s)?,
-        tenant_id: id(&tid)?,
-        binding_hash: binding.try_into().map_err(|_| StoreError::Corrupt("binding hash".into()))?,
-        request,
-        attempts,
-        completed,
-        expired,
+        id: id(&r.0)?,
+        tenant_id: id(&r.1)?,
+        kind: r.2,
+        binding_hash: r.3.try_into().map_err(|_| StoreError::Corrupt("binding hash".into()))?,
+        request: r.4,
+        attempts: r.5,
+        completed: r.6,
+        expired: r.7,
+        user_id: r.8.as_deref().map(id).transpose()?,
+        events: r.9.0,
+        session_id: r.10.as_deref().map(id).transpose()?,
+        state: r.11,
     })
+}
+
+/// Records a completed authentication step: binds the user (first factor
+/// only: a flow never switches users), appends the event and clears the
+/// ceremony state. Returns false if the flow belongs to another user.
+pub async fn flow_step_done(pool: &PgPool, fid: FlowId, user_id: UserId, event: &AuthEvent) -> Result<bool> {
+    let n = sqlx::query(
+        "UPDATE login_flows
+            SET user_id = $2, events = events || $3::jsonb, state = '{}', attempts = GREATEST(attempts - 1, 0)
+          WHERE id = $1 AND (user_id IS NULL OR user_id = $2) AND completed_at IS NULL AND expires_at > now()",
+    )
+    .bind(fid.to_string())
+    .bind(user_id.to_string())
+    .bind(sqlx::types::Json(vec![event]))
+    .execute(pool)
+    .await?
+    .rows_affected();
+    Ok(n > 0)
+}
+
+/// Replaces the flow's ceremony state.
+pub async fn set_flow_state(pool: &PgPool, fid: FlowId, state: &Value) -> Result<()> {
+    sqlx::query("UPDATE login_flows SET state = $2 WHERE id = $1")
+        .bind(fid.to_string())
+        .bind(state)
+        .execute(pool)
+        .await?;
+    Ok(())
 }
 
 /// Counts a credential attempt against the flow; returns the new count.
@@ -359,6 +488,10 @@ pub async fn purge_expired(pool: &PgPool) -> Result<u64> {
         "DELETE FROM login_flows WHERE expires_at < now() - interval '1 day'",
         "DELETE FROM revoked_tokens WHERE expires_at < now()",
         "DELETE FROM refresh_tokens WHERE expires_at < now() - interval '1 day'",
+        "DELETE FROM sessions WHERE expires_at < now() - interval '1 day' OR revoked_at < now() - interval '1 day'",
+        "DELETE FROM otp_challenges WHERE expires_at < now() - interval '1 day'",
+        "DELETE FROM federation_states WHERE expires_at < now() - interval '1 day'",
+        "DELETE FROM credentials WHERE NOT confirmed AND created_at < now() - interval '1 day'",
     ] {
         n += sqlx::query(q).execute(pool).await?.rows_affected();
     }

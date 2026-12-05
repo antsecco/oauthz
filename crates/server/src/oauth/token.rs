@@ -186,6 +186,7 @@ async fn code_grant(s: &AppState, t: &Tenancy, ctx: AuditCtx, app: &AppRecord, f
             })
             .await?;
             store::consume_code(tx.conn(), &code_hash, Some(&family), &issued.access_jti).await.map_err(db_error)?;
+            store::note_session_client(tx.conn(), &row.session_id, &row.app_id).await.map_err(db_error)?;
             tx.commit().await.map_err(db_error)?;
             Ok(issued.body)
         }

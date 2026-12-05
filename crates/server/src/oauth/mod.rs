@@ -1,7 +1,7 @@
 //! OAuth 2.1 / OpenID Connect provider endpoints.
 //!
 //! * `/oauth/authorize`: authorization code + PKCE (S256 only)
-//! * `/login…`: the interactive login flow it starts (password step)
+//! * the interactive login flow it starts lives in [`crate::login`]
 //! * `/oauth/token`: `authorization_code`, `refresh_token` (rotating, with
 //!   reuse detection), `client_credentials`
 //! * `/oauth/userinfo`, `/oauth/introspect`, `/oauth/revoke`,
@@ -10,9 +10,8 @@
 //! Security decisions with a proof live in `oauthz_logic` (redirect
 //! matching, PKCE syntax, code/refresh redemption, token time windows).
 
-mod authorize;
+pub mod authorize;
 mod issue;
-mod login;
 mod token;
 mod userinfo;
 
@@ -26,6 +25,8 @@ use rand::RngCore;
 use serde::{Deserialize, Serialize};
 
 use crate::state::AppState;
+
+pub use token::access_token_live as access_token_is_live;
 
 pub const CODE_TTL_SECS: i64 = 60;
 pub const ACCESS_TTL_SECS: i64 = 900;
@@ -46,9 +47,6 @@ pub fn router() -> Router<AppState> {
         .route("/oauth/userinfo", get(userinfo::userinfo).post(userinfo::userinfo))
         .route("/oauth/logout", get(userinfo::logout))
         .route("/oauth/jwks", get(userinfo::jwks))
-        .route("/login", get(login::page))
-        .route("/login/flows/{id}", get(login::get_flow))
-        .route("/login/flows/{id}/password", post(login::password))
 }
 
 /// The authorization request, validated and frozen into a login flow.
@@ -95,4 +93,67 @@ pub fn set_cookie(state: &AppState, name: &str, value: &str, path: &str, max_age
 
 pub fn now() -> time::OffsetDateTime {
     time::OffsetDateTime::now_utc()
+}
+
+/// Ends a browser session: revokes it and its refresh tokens (audited) and
+/// notifies clients registered for OIDC Back-Channel Logout.
+pub async fn end_session(
+    s: &AppState,
+    t: &crate::tenancy::Tenancy,
+    session: &oauthz_store::oauth::Session,
+    meta: &oauthz_store::RequestMeta,
+) -> Result<(), crate::error::ApiError> {
+    use oauthz_store::{Actor, ActorKind, AuditCtx, AuditedTx, Event, EventType};
+    let ctx = AuditCtx {
+        tenant_id: t.tenant_id,
+        actor: Actor { kind: ActorKind::User, id: Some(session.user_id.into()), cred_id: Some(session.id.into()) },
+        meta: meta.clone(),
+    };
+    let mut tx = AuditedTx::begin(&s.db, ctx).await?;
+    let targets = oauthz_store::oauth::backchannel_targets(tx.conn(), session.id).await?;
+    oauthz_store::oauth::revoke_session(tx.conn(), t.tenant_id, session.id).await?;
+    tx.record(Event::new(EventType::LoggedOut).resource(session.user_id).data(serde_json::json!({"session_id": session.id})));
+    tx.commit().await?;
+    backchannel_logout(s, t, session.user_id, session.id, targets).await;
+    Ok(())
+}
+
+/// Sends OIDC Back-Channel Logout tokens (fire and forget, bounded time).
+pub async fn backchannel_logout(
+    s: &AppState,
+    t: &crate::tenancy::Tenancy,
+    user_id: oauthz_zid::UserId,
+    sid: oauthz_zid::SessionId,
+    targets: Vec<(String, String)>,
+) {
+    if targets.is_empty() {
+        return;
+    }
+    let Ok(key) = crate::signing::signing_key(s, t.tenant_id, crate::signing::DEFAULT_ALG).await else { return };
+    for (client_id, uri) in targets {
+        let iat = now().unix_timestamp();
+        let claims = serde_json::json!({
+            "iss": t.issuer, "aud": client_id, "iat": iat, "exp": iat + 120, "jti": random_token(),
+            "sub": user_id, "sid": sid,
+            "events": {"http://schemas.openid.net/event/backchannel-logout": {}}
+        });
+        let Ok(token) = oauthz_oidc::jwt::encode(&key, "logout+jwt", &claims) else { continue };
+        let s2 = s.clone();
+        tokio::spawn(async move {
+            if crate::outbound::check_url(&s2.config, &uri).await.is_err() {
+                tracing::warn!(%uri, "back-channel logout URI refused by outbound policy");
+                return;
+            }
+            let r = s2
+                .http
+                .post(&uri)
+                .timeout(std::time::Duration::from_secs(5))
+                .form(&[("logout_token", token)])
+                .send()
+                .await;
+            if let Err(e) = r.and_then(|r| r.error_for_status()) {
+                tracing::warn!(%uri, error = %e, "back-channel logout delivery failed");
+            }
+        });
+    }
 }

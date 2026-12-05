@@ -25,6 +25,8 @@ pub enum CryptoError {
 #[derive(Clone)]
 pub struct Sealer {
     cipher: Aes256Gcm,
+    /// Key for deriving purpose-specific keys (never used for encryption).
+    kdf: [u8; 32],
 }
 
 impl std::fmt::Debug for Sealer {
@@ -45,8 +47,11 @@ impl Sealer {
         if key.len() != 32 {
             return Err(CryptoError::BadKey);
         }
+        let mut m = <hmac::Hmac<sha2::Sha256> as hmac::Mac>::new_from_slice(key).map_err(|_| CryptoError::BadKey)?;
+        hmac::Mac::update(&mut m, b"oauthz/kdf/v1");
         Ok(Self {
             cipher: Aes256Gcm::new_from_slice(key).map_err(|_| CryptoError::BadKey)?,
+            kdf: hmac::Mac::finalize(m).into_bytes().into(),
         })
     }
 
@@ -55,6 +60,14 @@ impl Sealer {
         let mut k = [0u8; 32];
         rand::rng().fill_bytes(&mut k);
         STANDARD.encode(k)
+    }
+
+    /// A 32-byte key for `label` (e.g. `otp-codes`), derived from the master
+    /// key with HMAC-SHA256. Stable across restarts; distinct per label.
+    pub fn derive_key(&self, label: &str) -> [u8; 32] {
+        let mut m = <hmac::Hmac<sha2::Sha256> as hmac::Mac>::new_from_slice(&self.kdf).expect("any key length");
+        hmac::Mac::update(&mut m, label.as_bytes());
+        hmac::Mac::finalize(m).into_bytes().into()
     }
 
     pub fn seal(&self, context: &str, plaintext: &[u8]) -> Vec<u8> {
@@ -107,5 +120,8 @@ mod tests {
         let other = Sealer::from_base64(&Sealer::generate_key()).unwrap();
         assert!(other.open("ctx:a", &sealed).is_err());
         assert!(Sealer::from_base64("c2hvcnQ=").is_err());
+        assert_eq!(s.derive_key("a"), s.derive_key("a"));
+        assert_ne!(s.derive_key("a"), s.derive_key("b"));
+        assert_ne!(s.derive_key("a"), other.derive_key("a"));
     }
 }

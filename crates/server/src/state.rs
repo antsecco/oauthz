@@ -17,6 +17,17 @@ pub struct AppState {
     pub http: reqwest::Client,
     pub schema: Arc<Schema>,
     pub dns: Arc<dyn TxtResolver>,
+    /// Messages "sent" through the `log` email/SMS provider (development
+    /// and tests): the newest 100, also written to the log.
+    pub outbox: Arc<std::sync::Mutex<std::collections::VecDeque<Outgoing>>>,
+}
+
+/// A message delivered by the `log` provider.
+#[derive(Debug, Clone)]
+pub struct Outgoing {
+    pub to: String,
+    pub subject: Option<String>,
+    pub text: String,
 }
 
 impl AppState {

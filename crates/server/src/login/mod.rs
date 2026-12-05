@@ -1,0 +1,823 @@
+//! The interactive, multi-step login flow.
+//!
+//! A flow is started by `/oauth/authorize` (target: an authorization
+//! request) or by `/login/start` (target: a page of the hosted UI). It is
+//! bound to the browser that started it by a random cookie (only its hash
+//! is stored), which also defeats cross-site form posts: the cookie is
+//! `SameSite=Lax` and scoped to `/login`.
+//!
+//! Each step (password, passkey, one-time code, TOTP, recovery code,
+//! federated login) appends an [`AuthEvent`] to the flow. After every step
+//! the flow is assessed ([`assess`]): which stage it is in is decided by the
+//! model-checked [`oauthz_logic::login::stage`], from the tenant's MFA mode,
+//! the org's membership policy and the client's `max_age`. When nothing is
+//! outstanding, the flow completes: a session is created (or, for step-up,
+//! the existing session gains the new events) and the user is sent on.
+//!
+//! The JSON endpoints drive the hosted UI; the built-in HTML page
+//! ([`page`]) is a no-JavaScript fallback for password, TOTP, recovery and
+//! email codes.
+
+mod factors;
+pub mod federation;
+mod page;
+mod register;
+
+use axum::Router;
+use axum::extract::{Path, Query, State};
+use axum::http::{HeaderMap, StatusCode, header};
+use axum::response::{IntoResponse, Redirect, Response};
+use axum::routing::{get, post};
+use oauthz_authz::ObjectRef;
+use oauthz_domain::{AuthEvent, AuthMethod, MfaMode, SessionContext, TenantSettings, Unmet, User, UserState};
+use oauthz_logic::login::{Facts, Stage};
+use oauthz_logic::mfa;
+use oauthz_oidc::{OAuthError, OAuthErrorCode};
+use oauthz_store::credentials::{self, Kind};
+use oauthz_store::oauth::{self as store, Flow, NewFlow, NewSession, Session};
+use oauthz_store::{Actor, ActorKind, AuditCtx, AuditedTx, Event, EventType, RequestMeta};
+use oauthz_zid::{FlowId, OrgId};
+use serde::{Deserialize, Serialize};
+use serde_json::{Value, json};
+
+use crate::auth::Meta;
+use crate::error::ApiError;
+use crate::oauth::authorize::{Finish, error_redirect, finish};
+use crate::oauth::{AuthRequest, FLOW_TTL_SECS, MAX_FLOW_ATTEMPTS, SESSION_COOKIE, cookie, hash, now, random_token, set_cookie};
+use crate::state::AppState;
+use crate::tenancy::Tenancy;
+
+pub fn router() -> Router<AppState> {
+    Router::new()
+        .route("/login", get(page::page))
+        .route("/login/start", get(start_local))
+        .route("/login/logout", post(logout))
+        .route("/login/flows/{id}", get(describe_flow))
+        .route("/login/flows/{id}/password", post(factors::password))
+        .route("/login/flows/{id}/otp/send", post(factors::otp_send))
+        .route("/login/flows/{id}/otp/verify", post(factors::otp_verify))
+        .route("/login/flows/{id}/totp", post(factors::totp))
+        .route("/login/flows/{id}/totp/enroll", post(factors::totp_enroll))
+        .route("/login/flows/{id}/recovery", post(factors::recovery))
+        .route("/login/flows/{id}/passkey/options", post(factors::passkey_options))
+        .route("/login/flows/{id}/passkey", post(factors::passkey))
+        .route("/login/flows/{id}/register", post(register::register))
+        .route("/login/flows/{id}/cancel", post(cancel))
+        .route("/login/flows/{id}/continue", post(continue_flow))
+        .route("/login/flows/{id}/consent", post(consent))
+        .route("/login/flows/{id}/idp/{idp}", get(federation::start))
+        .route("/login/callback", get(federation::callback))
+}
+
+/// Where a completed flow sends the user.
+#[derive(Debug, Clone)]
+pub enum Target {
+    Authorize(AuthRequest),
+    /// A same-origin path of the hosted UI (validated: starts with `/`,
+    /// not `//`, no backslashes).
+    Local { return_to: String },
+}
+
+impl Target {
+    pub fn org_id(&self) -> Option<OrgId> {
+        match self {
+            Target::Authorize(r) => r.org_id.as_deref().and_then(|o| o.parse().ok()),
+            Target::Local { .. } => None,
+        }
+    }
+}
+
+/// A flow loaded for a request, with everything assessment needs.
+pub struct FlowCtx {
+    pub flow: Flow,
+    pub target: Target,
+    pub settings: TenantSettings,
+    pub user: Option<User>,
+    /// Events of the session being stepped up (if any).
+    pub session_events: Vec<AuthEvent>,
+}
+
+impl FlowCtx {
+    pub fn id(&self) -> String {
+        self.flow.id.to_string()
+    }
+
+    pub fn all_events(&self) -> Vec<AuthEvent> {
+        self.session_events.iter().chain(self.flow.events.iter()).cloned().collect()
+    }
+
+    pub fn attempts_remaining(&self) -> i32 {
+        (MAX_FLOW_ATTEMPTS - self.flow.attempts).max(0)
+    }
+}
+
+pub fn flow_cookie_name(flow_id: &str) -> String {
+    // zids contain ':' which is not a valid cookie-name character.
+    format!("oauthz_flow_{}", flow_id.rsplit(':').next().unwrap_or_default())
+}
+
+/// Validates a same-origin return path (open-redirect protection).
+pub fn safe_return_to(p: &str) -> Option<String> {
+    let ok = p.starts_with('/')
+        && !p.starts_with("//")
+        && !p.contains('\\')
+        && !p.chars().any(|c| c.is_control())
+        && p.len() <= 1024;
+    ok.then(|| p.to_owned())
+}
+
+/// Starts a flow and returns the response that sends the browser to the
+/// login page with the binding cookie set.
+pub async fn start_flow(s: &AppState, t: &Tenancy, target: Target, step_up: Option<&Session>) -> Response {
+    let binding = random_token();
+    let (kind, request, org) = match &target {
+        Target::Authorize(r) => ("authorize", serde_json::to_value(r).unwrap_or_default(), r.org_id.clone()),
+        Target::Local { return_to } => ("local", json!({"return_to": return_to}), None),
+    };
+    let flow = match store::create_flow(
+        &s.db,
+        NewFlow {
+            tenant_id: t.tenant_id,
+            kind,
+            org_id: org,
+            binding_hash: &hash(&binding),
+            request: &request,
+            ttl_secs: FLOW_TTL_SECS,
+            user_id: step_up.map(|s| s.user_id),
+            session_id: step_up.map(|s| s.id),
+        },
+    )
+    .await
+    {
+        Ok(f) => f,
+        Err(e) => return ApiError::from(e).into_response(),
+    };
+    let cookie = set_cookie(s, &flow_cookie_name(&flow.to_string()), &binding, "/login", FLOW_TTL_SECS);
+    ([(header::SET_COOKIE, cookie)], Redirect::to(&login_page_url(s, &flow.to_string()))).into_response()
+}
+
+/// The hosted UI's login page if it is installed, else the built-in page.
+pub fn login_page_url(s: &AppState, flow: &str) -> String {
+    let flow = url::form_urlencoded::byte_serialize(flow.as_bytes()).collect::<String>();
+    if s.config.ui_dir.is_some() { format!("/ui/login?flow={flow}") } else { format!("/login?flow={flow}") }
+}
+
+#[derive(Deserialize)]
+pub struct StartQuery {
+    return_to: Option<String>,
+    /// `login` forces a fresh sign-in even with a session.
+    prompt: Option<String>,
+}
+
+/// First-party sign-in to the hosted UI (console, account pages).
+async fn start_local(State(s): State<AppState>, t: Tenancy, headers: HeaderMap, Query(q): Query<StartQuery>) -> Response {
+    let return_to = q.return_to.as_deref().and_then(safe_return_to).unwrap_or_else(|| "/ui/account".into());
+    if q.prompt.as_deref() != Some("login") && crate::oauth::authorize::current_session(&s, &t, &headers).await.is_some() {
+        return Redirect::to(&return_to).into_response();
+    }
+    start_flow(&s, &t, Target::Local { return_to }, None).await
+}
+
+/// Loads a flow bound to this browser, still open.
+pub async fn load(s: &AppState, t: &Tenancy, headers: &HeaderMap, id: &str) -> Result<FlowCtx, ApiError> {
+    let fid: FlowId = id.parse().map_err(|_| ApiError::not_found("unknown login flow"))?;
+    let flow = store::get_flow(&s.db, t.tenant_id, fid).await.map_err(|_| ApiError::not_found("unknown login flow"))?;
+    let bound = cookie(headers, &flow_cookie_name(id)).is_some_and(|c| oauthz_logic::pkce::ct_eq(&hash(c), &flow.binding_hash));
+    if !bound {
+        return Err(ApiError::forbidden("this login flow was started in another browser"));
+    }
+    if flow.completed || flow.expired {
+        return Err(ApiError::new(StatusCode::GONE, "flow_expired", "this login flow has expired; start again"));
+    }
+    let target = if flow.kind == "local" {
+        let rt = flow.request.get("return_to").and_then(Value::as_str).and_then(safe_return_to).unwrap_or_else(|| "/ui/account".into());
+        Target::Local { return_to: rt }
+    } else {
+        Target::Authorize(serde_json::from_value(flow.request.clone()).map_err(|e| ApiError::internal(e.to_string()))?)
+    };
+    let settings = oauthz_store::tenants::settings(&s.db, t.tenant_id).await?;
+    let user = match flow.user_id {
+        Some(u) => Some(oauthz_store::users::get(&s.db, t.tenant_id, u).await?),
+        None => None,
+    };
+    let session_events = match flow.session_id {
+        Some(sid) => {
+            let mut conn = s.db.acquire().await?;
+            match store::live_session(&mut conn, t.tenant_id, sid).await? {
+                Some(sess) => sess.auth_events,
+                None => return Err(ApiError::new(StatusCode::GONE, "flow_expired", "the session being re-verified has ended; sign in again")),
+            }
+        }
+        None => Vec::new(),
+    };
+    Ok(FlowCtx { flow, target, settings, user, session_events })
+}
+
+/// Login methods, as named in the API.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Method {
+    Password,
+    Passkey,
+    EmailOtp,
+    SmsOtp,
+    Totp,
+    RecoveryCode,
+}
+
+impl Method {
+    fn bit(self) -> u16 {
+        match self {
+            Method::Password => mfa::PASSWORD,
+            Method::Passkey => mfa::PASSKEY,
+            Method::EmailOtp => mfa::EMAIL,
+            Method::SmsOtp => mfa::SMS,
+            Method::Totp => mfa::TOTP,
+            Method::RecoveryCode => mfa::RECOVERY,
+        }
+    }
+    const ALL: [Method; 6] = [Method::Password, Method::Passkey, Method::EmailOtp, Method::SmsOtp, Method::Totp, Method::RecoveryCode];
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum StageName {
+    Identify,
+    StepUp,
+    EnrollTotp,
+    VerifyEmail,
+    /// The client requires the user to grant the requested scopes.
+    Consent,
+    Denied,
+    Complete,
+}
+
+/// The result of assessing a flow.
+#[derive(Debug, Clone, Serialize)]
+pub struct Assessment {
+    pub stage: StageName,
+    pub methods: Vec<Method>,
+    /// Federation is offered (identify, or SSO step-up).
+    pub idps: Vec<federation::IdpInfo>,
+    pub reasons: Vec<Unmet>,
+    pub message: Option<String>,
+}
+
+/// Methods this user can complete in this tenant (bits).
+async fn available_for_user(s: &AppState, settings: &TenantSettings, user: &User) -> Result<u16, ApiError> {
+    let kinds = credentials::kinds(&s.db, user.id).await?;
+    let l = &settings.login;
+    let mut bits = 0;
+    if l.password && kinds.contains(&Kind::Password) {
+        bits |= mfa::PASSWORD;
+    }
+    if l.passkey && kinds.contains(&Kind::Passkey) {
+        bits |= mfa::PASSKEY;
+    }
+    if l.totp && kinds.contains(&Kind::Totp) {
+        bits |= mfa::TOTP;
+    }
+    if l.recovery_codes && kinds.contains(&Kind::RecoveryCodes) {
+        bits |= mfa::RECOVERY;
+    }
+    if l.email_otp && user.email.is_some() && user.email_verified {
+        bits |= mfa::EMAIL;
+    }
+    if l.sms_otp && user.phone.is_some() && user.phone_verified {
+        bits |= mfa::SMS;
+    }
+    Ok(bits)
+}
+
+fn methods_of(bits: u16) -> Vec<Method> {
+    Method::ALL.into_iter().filter(|m| bits & m.bit() != 0).collect()
+}
+
+/// Has the user enrolled a second factor (TOTP or passkey)?
+fn has_enrolled_mfa(available: u16) -> bool {
+    available & (mfa::TOTP | mfa::PASSKEY) != 0
+}
+
+/// Decides what the flow needs next.
+pub async fn assess(s: &AppState, t: &Tenancy, ctx: &FlowCtx, meta: &RequestMeta) -> Result<Assessment, ApiError> {
+    let l = &ctx.settings.login;
+    let deny = |msg: &str| Assessment { stage: StageName::Denied, methods: vec![], idps: vec![], reasons: vec![], message: Some(msg.into()) };
+
+    let Some(user) = &ctx.user else {
+        // Identify: every enabled first factor.
+        let mut bits = 0;
+        if l.password {
+            bits |= mfa::PASSWORD;
+        }
+        if l.passkey {
+            bits |= mfa::PASSKEY;
+        }
+        if l.email_otp {
+            bits |= mfa::EMAIL;
+        }
+        if l.sms_otp {
+            bits |= mfa::SMS;
+        }
+        let idps = federation::offered(s, t, ctx.target.org_id(), None).await?;
+        return Ok(Assessment { stage: StageName::Identify, methods: methods_of(bits), idps, reasons: vec![], message: None });
+    };
+    if user.state != UserState::Active {
+        return Ok(deny("this account is not active"));
+    }
+    if ctx.flow.state.get("verify_email").and_then(Value::as_bool) == Some(true) && !user.email_verified {
+        return Ok(Assessment {
+            stage: StageName::VerifyEmail,
+            methods: vec![Method::EmailOtp],
+            idps: vec![],
+            reasons: vec![],
+            message: Some("enter the code we sent to your email address".into()),
+        });
+    }
+
+    let events = ctx.all_events();
+    let now = now();
+    let available = available_for_user(s, &ctx.settings, user).await?;
+    let methods_done = AuthMethod::bits(&events);
+
+    // Org requirements: membership and the effective membership policy.
+    let mut reasons = Vec::new();
+    let mut fatal = false;
+    if let Some(org) = ctx.target.org_id() {
+        let member = s
+            .authz(t.tenant_id)
+            .check(&ObjectRef::from_zid(org), "member", &ObjectRef::from_zid(user.id).subject())
+            .await?;
+        if !member {
+            return Ok(deny("you are not a member of this organization"));
+        }
+        let policy = crate::oauth::authorize::effective_policy(s, t, org).await?;
+        reasons = policy.evaluate(&SessionContext {
+            events: &events,
+            email: user.email.as_deref(),
+            email_verified: user.email_verified,
+            ip: meta.ip,
+            now,
+        });
+        fatal = reasons.iter().any(|u| !u.is_step_up());
+    }
+    // The client's max_age: some step must be recent enough.
+    if let Target::Authorize(req) = &ctx.target
+        && let Some(max_age) = req.max_age
+        && !events.iter().any(|e| oauthz_logic::time_window::not_expired(now.unix_timestamp(), e.at.unix_timestamp().saturating_add(max_age), 0))
+    {
+        reasons.push(Unmet::Reauthenticate { max_age_secs: max_age.max(0) as u64, sso: false });
+    }
+
+    let tenant_mfa = match l.mfa {
+        MfaMode::Off => false,
+        MfaMode::Enrolled => has_enrolled_mfa(available),
+        MfaMode::Required => true,
+    };
+    let policy_mfa = reasons.iter().any(|u| matches!(u, Unmet::Mfa));
+    let step_up_reasons: Vec<&Unmet> = reasons.iter().filter(|u| u.is_step_up() && !matches!(u, Unmet::Mfa)).collect();
+    let facts = Facts {
+        identified: true,
+        mfa_required: tenant_mfa || policy_mfa,
+        methods: methods_done,
+        policy_fatal: fatal,
+        policy_step_up: !step_up_reasons.is_empty(),
+    };
+    match oauthz_logic::login::stage(facts) {
+        Stage::Identify => unreachable!("identified"),
+        Stage::Denied => {
+            let detail = serde_json::to_string(&reasons).unwrap_or_default();
+            Ok(Assessment { stage: StageName::Denied, methods: vec![], idps: vec![], message: Some(format!("organization policy not satisfied: {detail}")), reasons })
+        }
+        Stage::Complete => {
+            if let Target::Authorize(req) = &ctx.target
+                && crate::oauth::authorize::needs_consent(s, t, req, user.id).await?
+            {
+                return Ok(Assessment { stage: StageName::Consent, methods: vec![], idps: vec![], reasons, message: None });
+            }
+            Ok(Assessment { stage: StageName::Complete, methods: vec![], idps: vec![], reasons, message: None })
+        }
+        Stage::StepUp => {
+            let mut offer = 0u16;
+            let mut idps = Vec::new();
+            if facts.mfa_required && !mfa::satisfied(methods_done) {
+                offer |= mfa::completing(methods_done, available);
+            }
+            for r in &step_up_reasons {
+                match r {
+                    Unmet::Method { allowed } => {
+                        offer |= available & allowed.iter().fold(0, |a, m| a | m.mfa_bit());
+                    }
+                    Unmet::Reauthenticate { sso: false, .. } => offer |= available,
+                    Unmet::Sso { idps: only } => {
+                        idps = federation::offered(s, t, ctx.target.org_id(), only.as_deref()).await?;
+                    }
+                    Unmet::Reauthenticate { sso: true, .. } => {
+                        idps = federation::offered(s, t, ctx.target.org_id(), None).await?;
+                    }
+                    _ => {}
+                }
+            }
+            let methods = methods_of(offer);
+            if methods.is_empty() && idps.is_empty() {
+                // MFA demanded but nothing enrolled: enroll TOTP in-flow.
+                if facts.mfa_required && l.totp && !has_enrolled_mfa(available) && step_up_reasons.is_empty() {
+                    return Ok(Assessment {
+                        stage: StageName::EnrollTotp,
+                        methods: vec![Method::Totp],
+                        idps,
+                        reasons,
+                        message: Some("set up an authenticator app to continue".into()),
+                    });
+                }
+                return Ok(Assessment {
+                    stage: StageName::Denied,
+                    methods: vec![],
+                    idps,
+                    message: Some("additional verification is required but no suitable method is available; contact your administrator".into()),
+                    reasons,
+                });
+            }
+            Ok(Assessment { stage: StageName::StepUp, methods, idps, reasons, message: None })
+        }
+    }
+}
+
+/// A short, privacy-preserving label for the identified user.
+fn mask_user(u: &User) -> String {
+    if let Some(e) = &u.email
+        && let Some((l, d)) = e.split_once('@')
+    {
+        let first: String = l.chars().take(1).collect();
+        return format!("{first}***@{d}");
+    }
+    u.username.clone().unwrap_or_else(|| "your account".into())
+}
+
+/// Flow description for the hosted UI.
+pub async fn describe(s: &AppState, t: &Tenancy, ctx: &FlowCtx, meta: &RequestMeta) -> Result<Value, ApiError> {
+    let a = assess(s, t, ctx, meta).await?;
+    let (client, org) = match &ctx.target {
+        Target::Authorize(req) => {
+            let app = match req.client_id.parse() {
+                Ok(a) => oauthz_store::apps::get(&s.db, t.tenant_id, a).await.ok(),
+                Err(_) => None,
+            };
+            let org = match ctx.target.org_id() {
+                Some(o) => oauthz_store::orgs::get(&s.db, t.tenant_id, o).await.ok().map(|o| json!({"id": o.id, "name": o.name})),
+                None => None,
+            };
+            (app.map(|a| json!({"id": a.app.id, "name": a.app.name})), org)
+        }
+        Target::Local { .. } => (None, None),
+    };
+    let captcha = if ctx.settings.login.captcha && ctx.user.is_none() {
+        crate::providers::captcha(s, t.tenant_id).await?.map(|c| {
+            let v = serde_json::to_value(&c).unwrap_or_default();
+            json!({"provider": v.get("provider"), "site_key": c.site_key()})
+        })
+    } else {
+        None
+    };
+    let login_hint = match &ctx.target {
+        Target::Authorize(r) => r.login_hint.clone(),
+        _ => None,
+    };
+    Ok(json!({
+        "id": ctx.flow.id,
+        "kind": ctx.flow.kind,
+        "client": client,
+        "org": org,
+        "stage": a.stage,
+        "methods": a.methods,
+        "idps": a.idps,
+        "reasons": a.reasons,
+        "message": a.message,
+        "user": ctx.user.as_ref().map(|u| json!({"display": mask_user(u)})),
+        "step_up": ctx.flow.session_id.is_some(),
+        "captcha": captcha,
+        "registration": ctx.settings.login.registration && ctx.user.is_none(),
+        "login_hint": login_hint,
+        "attempts_remaining": ctx.attempts_remaining(),
+        "otp_sent": ctx.flow.state.get("otp").is_some(),
+        "scopes": match &ctx.target {
+            Target::Authorize(r) if a.stage == StageName::Consent => json!(r.scopes),
+            _ => Value::Null,
+        },
+    }))
+}
+
+async fn describe_flow(State(s): State<AppState>, t: Tenancy, Meta(meta): Meta, headers: HeaderMap, Path(id): Path<String>) -> Result<axum::Json<Value>, ApiError> {
+    let ctx = load(&s, &t, &headers, &id).await?;
+    Ok(axum::Json(describe(&s, &t, &ctx, &meta).await?))
+}
+
+/// How a step's outcome is returned: JSON for the hosted UI, a redirect for
+/// the built-in form page.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum Reply {
+    Json,
+    Form,
+}
+
+impl Reply {
+    pub fn from_headers(h: &HeaderMap) -> Self {
+        let form = h
+            .get(header::CONTENT_TYPE)
+            .and_then(|v| v.to_str().ok())
+            .is_some_and(|c| c.starts_with("application/x-www-form-urlencoded"));
+        if form { Reply::Form } else { Reply::Json }
+    }
+
+    /// Parses a step body (form or JSON).
+    pub fn parse<T: serde::de::DeserializeOwned>(self, body: &[u8]) -> Result<T, ApiError> {
+        match self {
+            Reply::Form => serde_urlencoded::from_bytes(body).map_err(|e| ApiError::bad_request(e.to_string())),
+            Reply::Json if body.is_empty() => serde_json::from_slice(b"{}").map_err(|e| ApiError::bad_request(e.to_string())),
+            Reply::Json => serde_json::from_slice(body).map_err(|e| ApiError::bad_request(e.to_string())),
+        }
+    }
+
+    pub fn error(self, flow_id: &str, e: ApiError) -> Response {
+        match self {
+            Reply::Json => e.into_response(),
+            Reply::Form => {
+                let msg = url::form_urlencoded::byte_serialize(e.detail.as_bytes()).collect::<String>();
+                let id = url::form_urlencoded::byte_serialize(flow_id.as_bytes()).collect::<String>();
+                Redirect::to(&format!("/login?flow={id}&error={msg}")).into_response()
+            }
+        }
+    }
+}
+
+/// After a successful step: complete the flow if nothing is outstanding,
+/// else describe what comes next.
+pub async fn advance(s: &AppState, t: &Tenancy, id: &str, headers: &HeaderMap, meta: &RequestMeta, reply: Reply, extra: Option<Value>) -> Response {
+    let ctx = match load(s, t, headers, id).await {
+        Ok(c) => c,
+        Err(e) => return reply.error(id, e),
+    };
+    let a = match assess(s, t, &ctx, meta).await {
+        Ok(a) => a,
+        Err(e) => return reply.error(id, e),
+    };
+    match a.stage {
+        StageName::Complete => complete(s, t, ctx, meta, reply, extra).await,
+        StageName::Denied => deny(s, t, &ctx, reply, a.message.as_deref().unwrap_or("access denied")).await,
+        _ => match reply {
+            Reply::Form => Redirect::to(&format!("/login?flow={}", url::form_urlencoded::byte_serialize(id.as_bytes()).collect::<String>())).into_response(),
+            Reply::Json => match describe(s, t, &ctx, meta).await {
+                Ok(mut d) => {
+                    if let Some(x) = extra {
+                        d["extra"] = x;
+                    }
+                    axum::Json(json!({"status": "continue", "flow": d})).into_response()
+                }
+                Err(e) => e.into_response(),
+            },
+        },
+    }
+}
+
+fn redirect_reply(reply: Reply, url: &str, cookies: Vec<String>, extra: Option<Value>) -> Response {
+    let mut headers = HeaderMap::new();
+    for c in cookies {
+        if let Ok(v) = c.parse() {
+            headers.append(header::SET_COOKIE, v);
+        }
+    }
+    match reply {
+        Reply::Form => (headers, Redirect::to(url)).into_response(),
+        Reply::Json => (headers, axum::Json(json!({"status": "complete", "redirect_to": url, "extra": extra}))).into_response(),
+    }
+}
+
+/// Ends a flow the user cannot complete: back to the client with an error.
+async fn deny(s: &AppState, t: &Tenancy, ctx: &FlowCtx, reply: Reply, message: &str) -> Response {
+    let mut conn = match s.db.acquire().await {
+        Ok(c) => c,
+        Err(e) => return ApiError::from(e).into_response(),
+    };
+    let _ = store::complete_flow(&mut conn, ctx.flow.id).await;
+    let clear = set_cookie(s, &flow_cookie_name(&ctx.id()), "", "/login", 0);
+    match &ctx.target {
+        Target::Authorize(req) => {
+            let r = error_redirect(&req.redirect_uri, req.state.as_deref(), &t.issuer, &OAuthError::new(OAuthErrorCode::AccessDenied, message));
+            redirect_reply(reply, &location(&r), vec![clear], None)
+        }
+        Target::Local { .. } => match reply {
+            Reply::Json => ([(header::SET_COOKIE, clear)], ApiError::forbidden(message)).into_response(),
+            Reply::Form => ([(header::SET_COOKIE, clear)], crate::oauth::authorize::error_page(StatusCode::FORBIDDEN, &OAuthError::new(OAuthErrorCode::AccessDenied, message))).into_response(),
+        },
+    }
+}
+
+/// Creates (or steps up) the session and sends the user on.
+async fn complete(s: &AppState, t: &Tenancy, ctx: FlowCtx, meta: &RequestMeta, reply: Reply, extra: Option<Value>) -> Response {
+    let Some(user) = ctx.user.clone() else { return ApiError::internal("complete without user").into_response() };
+    let audit = AuditCtx {
+        tenant_id: t.tenant_id,
+        actor: Actor { kind: ActorKind::User, id: Some(user.id.into()), cred_id: None },
+        meta: meta.clone(),
+    };
+    let ttl = ctx.settings.session_ttl_secs;
+    let methods: Vec<&str> = ctx.flow.events.iter().map(|e| e.method.amr()).collect();
+    let result = async {
+        let mut tx = AuditedTx::begin(&s.db, audit).await?;
+        if !store::complete_flow(tx.conn(), ctx.flow.id).await? {
+            return Err(ApiError::new(StatusCode::GONE, "flow_expired", "this login flow was already used"));
+        }
+        let (session, token) = match ctx.flow.session_id {
+            Some(sid) => {
+                let sess = store::add_session_events(tx.conn(), sid, &ctx.flow.events)
+                    .await?
+                    .ok_or_else(|| ApiError::new(StatusCode::GONE, "flow_expired", "the session being re-verified has ended"))?;
+                (sess, None)
+            }
+            None => {
+                let token = random_token();
+                let expires_at = now() + time::Duration::seconds(ttl);
+                let sid = store::create_session(
+                    tx.conn(),
+                    NewSession {
+                        tenant_id: t.tenant_id,
+                        user_id: user.id,
+                        token_hash: &hash(&token),
+                        auth_events: &ctx.flow.events,
+                        ip: meta.ip,
+                        user_agent: meta.user_agent.as_deref(),
+                        expires_at,
+                    },
+                )
+                .await?;
+                (Session { id: sid, tenant_id: t.tenant_id, user_id: user.id, auth_events: ctx.flow.events.clone(), expires_at }, Some(token))
+            }
+        };
+        oauthz_store::users::record_success(tx.conn(), user.id).await?;
+        let client_id = match &ctx.target {
+            Target::Authorize(r) => Some(r.client_id.clone()),
+            Target::Local { .. } => None,
+        };
+        tx.record(
+            Event::new(EventType::LoginSucceeded)
+                .resource(user.id)
+                .org_opt(ctx.target.org_id())
+                .data(json!({"session_id": session.id, "methods": methods, "client_id": client_id, "step_up": ctx.flow.session_id.is_some()})),
+        );
+        tx.commit().await?;
+        Ok::<_, ApiError>((session, token))
+    }
+    .await;
+    let (session, token) = match result {
+        Ok(v) => v,
+        Err(e) => return reply.error(&ctx.id(), e),
+    };
+    let mut cookies = vec![set_cookie(s, &flow_cookie_name(&ctx.id()), "", "/login", 0)];
+    if let Some(token) = &token {
+        cookies.push(set_cookie(s, SESSION_COOKIE, token, "/", ttl));
+    }
+    let url = match &ctx.target {
+        Target::Local { return_to } => return_to.clone(),
+        Target::Authorize(req) => match finish(s, t, req, &session, meta).await {
+            Ok(url) => url,
+            Err(Finish::Internal(e)) => return e.into_response(),
+            Err(Finish::Denied(e)) => location(&error_redirect(&req.redirect_uri, req.state.as_deref(), &t.issuer, &e)),
+            Err(Finish::Reauthenticate | Finish::StepUp(_) | Finish::Consent) => location(&error_redirect(
+                &req.redirect_uri,
+                req.state.as_deref(),
+                &t.issuer,
+                &OAuthError::new(OAuthErrorCode::AccessDenied, "authentication does not satisfy requirements"),
+            )),
+        },
+    };
+    redirect_reply(reply, &url, cookies, extra)
+}
+
+pub fn location(r: &Response) -> String {
+    r.headers().get(header::LOCATION).and_then(|v| v.to_str().ok()).unwrap_or_default().to_owned()
+}
+
+/// The user abandons the flow: back to the client with `access_denied`.
+async fn cancel(State(s): State<AppState>, t: Tenancy, headers: HeaderMap, Path(id): Path<String>) -> Response {
+    let reply = Reply::from_headers(&headers);
+    match load(&s, &t, &headers, &id).await {
+        Ok(ctx) => deny(&s, &t, &ctx, reply, "the user cancelled the sign-in").await,
+        Err(e) => reply.error(&id, e),
+    }
+}
+
+/// Completes a flow that needs no further step (e.g. after consent on the
+/// built-in page).
+async fn continue_flow(State(s): State<AppState>, t: Tenancy, Meta(meta): Meta, headers: HeaderMap, Path(id): Path<String>) -> Response {
+    let reply = Reply::from_headers(&headers);
+    advance(&s, &t, &id, &headers, &meta, reply, None).await
+}
+
+#[derive(Deserialize)]
+struct ConsentDecision {
+    #[serde(default, deserialize_with = "bool_or_string")]
+    approve: bool,
+}
+
+fn bool_or_string<'de, D: serde::Deserializer<'de>>(d: D) -> Result<bool, D::Error> {
+    Ok(match Value::deserialize(d)? {
+        Value::Bool(b) => b,
+        Value::String(s) => s == "true" || s == "on" || s == "1",
+        _ => false,
+    })
+}
+
+/// The user grants (or refuses) the requested scopes to the client.
+async fn consent(State(s): State<AppState>, t: Tenancy, Meta(meta): Meta, headers: HeaderMap, Path(id): Path<String>, body: axum::body::Bytes) -> Response {
+    let reply = Reply::from_headers(&headers);
+    let r = async {
+        let d: ConsentDecision = reply.parse(&body)?;
+        let ctx = load(&s, &t, &headers, &id).await?;
+        let a = assess(&s, &t, &ctx, &meta).await?;
+        let (Target::Authorize(req), Some(user)) = (&ctx.target, &ctx.user) else {
+            return Err(ApiError::bad_request("no consent is pending"));
+        };
+        if a.stage != StageName::Consent {
+            return Err(ApiError::bad_request("no consent is pending"));
+        }
+        if !d.approve {
+            return Ok(Some(ctx));
+        }
+        let audit = AuditCtx { tenant_id: t.tenant_id, actor: Actor { kind: ActorKind::User, id: Some(user.id.into()), cred_id: None }, meta: meta.clone() };
+        let mut tx = AuditedTx::begin(&s.db, audit).await?;
+        sqlx::query(
+            "INSERT INTO consents (tenant_id, user_id, app_id, scopes) VALUES ($1, $2, $3, $4)
+             ON CONFLICT (user_id, app_id) DO UPDATE SET scopes = (SELECT array_agg(DISTINCT x) FROM unnest(consents.scopes || EXCLUDED.scopes) x), granted_at = now()",
+        )
+        .bind(t.tenant_id.to_string())
+        .bind(user.id.to_string())
+        .bind(&req.client_id)
+        .bind(&req.scopes)
+        .execute(tx.conn())
+        .await?;
+        tx.record(Event::new(EventType::ConsentGranted).resource(user.id).data(json!({"client_id": req.client_id, "scopes": req.scopes})));
+        tx.commit().await?;
+        Ok::<_, ApiError>(None)
+    }
+    .await;
+    match r {
+        Ok(None) => advance(&s, &t, &id, &headers, &meta, reply, None).await,
+        Ok(Some(ctx)) => deny(&s, &t, &ctx, reply, "the user denied access").await,
+        Err(e) => reply.error(&id, e),
+    }
+}
+
+/// Ends the browser session (hosted UI sign-out). Requires the CSRF header.
+async fn logout(State(s): State<AppState>, t: Tenancy, Meta(meta): Meta, headers: HeaderMap) -> Response {
+    if !crate::auth::has_csrf_header(&headers) {
+        return ApiError::forbidden("missing CSRF header").into_response();
+    }
+    if let Some(sess) = crate::oauth::authorize::current_session(&s, &t, &headers).await
+        && let Err(e) = crate::oauth::end_session(&s, &t, &sess, &meta).await
+    {
+        return e.into_response();
+    }
+    ([(header::SET_COOKIE, set_cookie(&s, SESSION_COOKIE, "", "/", 0))], StatusCode::NO_CONTENT).into_response()
+}
+
+/// Shared failure handling for a credential step: counts the attempt on
+/// the flow and (for an identified user) towards account lockout, and
+/// audits the failure.
+pub async fn fail_step(s: &AppState, t: &Tenancy, ctx: &FlowCtx, meta: &RequestMeta, user: Option<&User>, method: &str, reason: &str) -> ApiError {
+    if let Some(u) = user {
+        let _ = oauthz_store::users::record_failure(&s.db, u.id, oauthz_logic::lockout::lock_secs).await;
+    }
+    let audit = AuditCtx { tenant_id: t.tenant_id, actor: Actor::anonymous(), meta: meta.clone() };
+    let mut ev = Event::new(EventType::LoginFailed).data(json!({"reason": reason, "flow_id": ctx.flow.id, "method": method}));
+    if let Some(u) = user {
+        ev = ev.resource(u.id);
+    }
+    if let Err(e) = oauthz_store::audit::record(&s.db, audit, [ev]).await {
+        return e.into();
+    }
+    let left = (ctx.attempts_remaining() - 1).max(0);
+    ApiError::new(StatusCode::UNAUTHORIZED, "login_failed", format!("verification failed ({left} attempts left)"))
+}
+
+/// Gate before any credential check: flow attempt budget and account lock.
+pub async fn begin_attempt(s: &AppState, ctx: &FlowCtx, user: Option<&User>) -> Result<(), ApiError> {
+    if ctx.flow.attempts >= MAX_FLOW_ATTEMPTS {
+        return Err(ApiError::new(StatusCode::TOO_MANY_REQUESTS, "too_many_attempts", "too many attempts; start again"));
+    }
+    store::flow_attempt(&s.db, ctx.flow.id).await?;
+    if let Some(u) = user {
+        let (_, locked_until) = oauthz_store::users::lockout_state(&s.db, u.id).await?;
+        if !oauthz_logic::lockout::may_attempt(now().unix_timestamp(), locked_until.map(|l| l.unix_timestamp())) {
+            return Err(ApiError::new(StatusCode::TOO_MANY_REQUESTS, "account_locked", "too many failed sign-ins; try again later"));
+        }
+    }
+    Ok(())
+}
+
+/// Records a completed step on the flow.
+pub async fn step_done(s: &AppState, ctx: &FlowCtx, user: &User, method: AuthMethod, idp: Option<oauthz_zid::IdpId>) -> Result<(), ApiError> {
+    let ev = AuthEvent { method, idp_id: idp, at: now() };
+    if !store::flow_step_done(&s.db, ctx.flow.id, user.id, &ev).await? {
+        return Err(ApiError::forbidden("this sign-in belongs to another account"));
+    }
+    Ok(())
+}

@@ -103,3 +103,62 @@ pub async fn list(pool: &PgPool) -> Result<Vec<Tenant>> {
         .map(Tenant::try_from)
         .collect()
 }
+
+pub async fn settings(pool: &PgPool, tenant_id: TenantId) -> Result<oauthz_domain::TenantSettings> {
+    let (s,): (sqlx::types::Json<oauthz_domain::TenantSettings>,) = sqlx::query_as("SELECT settings FROM tenants WHERE id = $1")
+        .bind(tenant_id.to_string())
+        .fetch_one(pool)
+        .await?;
+    Ok(s.0)
+}
+
+pub async fn set_settings(tx: &mut AuditedTx, tenant_id: TenantId, s: &oauthz_domain::TenantSettings) -> Result<()> {
+    s.validate().map_err(StoreError::Invalid)?;
+    let n = sqlx::query("UPDATE tenants SET settings = $2, updated_at = now() WHERE id = $1")
+        .bind(tenant_id.to_string())
+        .bind(sqlx::types::Json(s))
+        .execute(tx.conn())
+        .await?
+        .rows_affected();
+    if n == 0 {
+        return Err(StoreError::NotFound);
+    }
+    tx.record(Event::new(EventType::TenantUpdated).resource(tenant_id).data(json!({"settings": s})));
+    Ok(())
+}
+
+pub async fn update(tx: &mut AuditedTx, tenant_id: TenantId, name: Option<&str>, branding: Option<&Branding>) -> Result<Tenant> {
+    if let Some(n) = name
+        && (n.trim().is_empty() || n.len() > 200)
+    {
+        return Err(StoreError::Invalid("name must be 1-200 characters".into()));
+    }
+    let row: Row = sqlx::query_as(sqlx::AssertSqlSafe(format!(
+        "UPDATE tenants SET name = COALESCE($2, name), branding = COALESCE($3, branding), updated_at = now()
+          WHERE id = $1 RETURNING {COLS}"
+    )))
+    .bind(tenant_id.to_string())
+    .bind(name)
+    .bind(branding.map(sqlx::types::Json))
+    .fetch_one(tx.conn())
+    .await?;
+    let t = Tenant::try_from(row)?;
+    tx.record(Event::new(EventType::TenantUpdated).resource(t.id).data(json!({"name": name, "branding": branding.is_some()})));
+    Ok(t)
+}
+
+/// Deletes a tenant and everything in it. The default tenant cannot be deleted.
+pub async fn delete(tx: &mut AuditedTx, tenant_id: TenantId) -> Result<()> {
+    let r: Option<(bool,)> = sqlx::query_as("SELECT is_default FROM tenants WHERE id = $1 FOR UPDATE")
+        .bind(tenant_id.to_string())
+        .fetch_optional(tx.conn())
+        .await?;
+    match r {
+        None => return Err(StoreError::NotFound),
+        Some((true,)) => return Err(StoreError::Invalid("the default tenant cannot be deleted".into())),
+        Some((false,)) => {}
+    }
+    sqlx::query("DELETE FROM tenants WHERE id = $1").bind(tenant_id.to_string()).execute(tx.conn()).await?;
+    tx.record(Event::new(EventType::TenantDeleted).resource(tenant_id));
+    Ok(())
+}

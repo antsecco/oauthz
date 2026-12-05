@@ -27,7 +27,11 @@ async fn me(auth: Auth) -> Json<Value> {
     Json(json!({
         "principal": auth.principal(),
         "tenant_id": auth.tenancy.tenant_id,
-        "token": {"id": auth.pat.pat_id, "scopes": auth.pat.scopes, "org_id": auth.pat.org_id},
+        "token": match &auth.cred {
+            crate::auth::Credential::Pat(p) => json!({"type": "pat", "id": p.pat_id, "scopes": p.scopes, "org_id": p.org_id}),
+            crate::auth::Credential::Session { session_id } => json!({"type": "session", "id": session_id}),
+            crate::auth::Credential::AccessToken { jti, client_id } => json!({"type": "access_token", "jti": jti, "client_id": client_id, "org_id": auth.org_scope}),
+        },
     }))
 }
 

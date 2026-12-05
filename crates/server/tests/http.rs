@@ -67,18 +67,16 @@ async fn setup() -> Option<Ctx> {
     let dir = std::env::temp_dir().join(&name);
     std::fs::create_dir_all(&dir).unwrap();
 
-    let config = oauthz_server::Config {
-        region: "test1".into(),
-        database_url: db_url.to_string(),
-        redis_url: None,
-        listen: "127.0.0.1:0".parse().unwrap(),
-        public_url: format!("https://{BASE}").parse().unwrap(),
-        default_tenant_slug: "default".into(),
-        master_key: oauthz_domain::crypto::Sealer::generate_key(),
-        bootstrap_pat_file: dir.join("bootstrap.pat"),
-        trust_proxy_headers: true,
-        run_workers: false,
-    };
+    let mut config = oauthz_server::Config::for_tests(
+        db_url.as_str(),
+        &oauthz_domain::crypto::Sealer::generate_key(),
+        &format!("https://{BASE}"),
+    );
+    config.region = "test1".into();
+    config.bootstrap_pat_file = dir.join("bootstrap.pat");
+    config.trust_proxy_headers = true;
+    config.email_provider = Some(oauthz_authn::sender::EmailProvider::Log);
+    config.sms_provider = Some(oauthz_authn::sender::SmsProvider::Log);
     let pat_file = config.bootstrap_pat_file.clone();
     let dns = Arc::new(StaticResolver::default());
     let state = oauthz_server::init(config, Some(dns.clone()))

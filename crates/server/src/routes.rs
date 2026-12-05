@@ -18,6 +18,7 @@ pub fn router(state: AppState) -> Router {
         .route("/api/v1/branding", get(branding))
         .nest("/api/v1", crate::api::router())
         .merge(crate::oauth::router())
+        .merge(crate::login::router())
         .with_state(state)
 }
 
@@ -106,7 +107,7 @@ async fn org_branding_chain(
 }
 
 /// Effective branding for this host: defaults ← tenant ← org chain.
-async fn branding(State(s): State<AppState>, t: Tenancy) -> Result<Json<Branding>, ApiError> {
+pub async fn effective_branding(s: &AppState, t: &Tenancy) -> Result<Branding, ApiError> {
     let tenant_id = t.tenant_id.to_string();
     let (tenant_branding,): (sqlx::types::Json<Branding>,) =
         sqlx::query_as("SELECT branding FROM tenants WHERE id = $1")
@@ -118,5 +119,9 @@ async fn branding(State(s): State<AppState>, t: Tenancy) -> Result<Json<Branding
         None => Vec::new(),
     };
     let layers = std::iter::once(&tenant_branding.0).chain(chain.iter().map(|r| &r.branding.0));
-    Ok(Json(Branding::resolve(layers)))
+    Ok(Branding::resolve(layers))
+}
+
+async fn branding(State(s): State<AppState>, t: Tenancy) -> Result<Json<Branding>, ApiError> {
+    Ok(Json(effective_branding(&s, &t).await?))
 }

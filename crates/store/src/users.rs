@@ -191,3 +191,278 @@ pub async fn find_for_login(pool: &PgPool, tenant_id: TenantId, login: &str) -> 
     let phc = phc.and_then(|(d,)| d.get("phc").and_then(Value::as_str).map(str::to_owned));
     Ok(Some((user, phc)))
 }
+
+/// Partial update of a user's profile. `None` leaves a field unchanged;
+/// `Some(None)` clears it.
+#[derive(Debug, Default, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct UserPatch {
+    #[serde(default, deserialize_with = "crate::double_option")]
+    pub username: Option<Option<String>>,
+    #[serde(default, deserialize_with = "crate::double_option")]
+    pub email: Option<Option<String>>,
+    pub email_verified: Option<bool>,
+    #[serde(default, deserialize_with = "crate::double_option")]
+    pub phone: Option<Option<String>>,
+    pub phone_verified: Option<bool>,
+    #[serde(default, deserialize_with = "crate::double_option")]
+    pub display_name: Option<Option<String>>,
+    #[serde(default, deserialize_with = "crate::double_option")]
+    pub given_name: Option<Option<String>>,
+    #[serde(default, deserialize_with = "crate::double_option")]
+    pub family_name: Option<Option<String>>,
+    #[serde(default, deserialize_with = "crate::double_option")]
+    pub locale: Option<Option<String>>,
+    #[serde(default, deserialize_with = "crate::double_option")]
+    pub picture: Option<Option<String>>,
+    pub metadata: Option<Value>,
+}
+
+impl UserPatch {
+    /// Only the fields a user may change about themselves.
+    pub fn self_service(&self) -> bool {
+        self.username.is_none()
+            && self.email.is_none()
+            && self.email_verified.is_none()
+            && self.phone.is_none()
+            && self.phone_verified.is_none()
+            && self.metadata.is_none()
+    }
+}
+
+pub async fn update(tx: &mut AuditedTx, user_id: UserId, p: &UserPatch) -> Result<User> {
+    let tenant_id = tx.ctx().tenant_id;
+    let cur = get_conn(tx.conn(), tenant_id, user_id).await?;
+    let pick = |patch: &Option<Option<String>>, cur: &Option<String>| match patch {
+        Some(v) => v.clone().filter(|s| !s.trim().is_empty()),
+        None => cur.clone(),
+    };
+    let new = NewUser {
+        username: pick(&p.username, &cur.username),
+        email: pick(&p.email, &cur.email),
+        email_verified: p.email_verified.unwrap_or(cur.email_verified),
+        phone: pick(&p.phone, &cur.phone),
+        display_name: pick(&p.display_name, &cur.display_name),
+        given_name: pick(&p.given_name, &cur.given_name),
+        family_name: pick(&p.family_name, &cur.family_name),
+        locale: pick(&p.locale, &cur.locale),
+        metadata: Some(p.metadata.clone().unwrap_or(cur.metadata.clone())),
+    };
+    validate(&new)?;
+    // Changing the address un-verifies it unless the caller says otherwise.
+    let email_verified = if new.email != cur.email && p.email_verified.is_none() { false } else { new.email_verified };
+    let phone_verified = match p.phone_verified {
+        Some(v) => v,
+        None if new.phone != cur.phone => false,
+        None => cur.phone_verified,
+    };
+    let picture = pick(&p.picture, &cur.picture);
+    let row: Row = sqlx::query_as(sqlx::AssertSqlSafe(format!(
+        "UPDATE users SET username = $3, email = $4, email_verified = $5, phone = $6, phone_verified = $7,
+                display_name = $8, given_name = $9, family_name = $10, locale = $11, picture = $12, metadata = $13,
+                updated_at = now()
+          WHERE id = $1 AND tenant_id = $2 RETURNING {COLS}"
+    )))
+    .bind(user_id.to_string())
+    .bind(tenant_id.to_string())
+    .bind(&new.username)
+    .bind(&new.email)
+    .bind(email_verified)
+    .bind(&new.phone)
+    .bind(phone_verified)
+    .bind(&new.display_name)
+    .bind(&new.given_name)
+    .bind(&new.family_name)
+    .bind(&new.locale)
+    .bind(&picture)
+    .bind(new.metadata.clone().unwrap_or_else(|| json!({})))
+    .fetch_one(tx.conn())
+    .await?;
+    let user = User::try_from(row)?;
+    let changed: Vec<&str> = [
+        ("username", p.username.is_some()),
+        ("email", p.email.is_some() || p.email_verified.is_some()),
+        ("phone", p.phone.is_some() || p.phone_verified.is_some()),
+        ("profile", p.display_name.is_some() || p.given_name.is_some() || p.family_name.is_some() || p.locale.is_some() || p.picture.is_some()),
+        ("metadata", p.metadata.is_some()),
+    ]
+    .into_iter()
+    .filter_map(|(k, c)| c.then_some(k))
+    .collect();
+    tx.record(Event::new(EventType::UserUpdated).resource(user.id).data(json!({"changed": changed})));
+    Ok(user)
+}
+
+async fn get_conn(conn: &mut sqlx::PgConnection, tenant_id: TenantId, user_id: UserId) -> Result<User> {
+    sqlx::query_as::<_, Row>(sqlx::AssertSqlSafe(format!("SELECT {COLS} FROM users WHERE id = $1 AND tenant_id = $2 FOR UPDATE")))
+        .bind(user_id.to_string())
+        .bind(tenant_id.to_string())
+        .fetch_one(conn)
+        .await?
+        .try_into()
+}
+
+pub fn state_str(s: UserState) -> &'static str {
+    match s {
+        UserState::Active => "active",
+        UserState::Locked => "locked",
+        UserState::Disabled => "disabled",
+        UserState::Pending => "pending",
+    }
+}
+
+/// Changes a user's state; leaving `active` ends all their sessions.
+pub async fn set_state(tx: &mut AuditedTx, user_id: UserId, state: UserState) -> Result<()> {
+    let tenant_id = tx.ctx().tenant_id;
+    let n = sqlx::query("UPDATE users SET state = $3, failed_logins = 0, locked_until = NULL, updated_at = now() WHERE id = $1 AND tenant_id = $2")
+        .bind(user_id.to_string())
+        .bind(tenant_id.to_string())
+        .bind(state_str(state))
+        .execute(tx.conn())
+        .await?
+        .rows_affected();
+    if n == 0 {
+        return Err(StoreError::NotFound);
+    }
+    if state != UserState::Active {
+        end_all_sessions(tx, user_id).await?;
+    }
+    let ty = if state == UserState::Locked { EventType::UserLocked } else { EventType::UserUpdated };
+    tx.record(Event::new(ty).resource(user_id).data(json!({"state": state_str(state)})));
+    Ok(())
+}
+
+/// Revokes every live session (and refresh token bound to one) of a user.
+pub async fn end_all_sessions(tx: &mut AuditedTx, user_id: UserId) -> Result<u64> {
+    let tenant_id = tx.ctx().tenant_id;
+    let ids = crate::oauth::user_session_ids(tx.conn(), tenant_id, user_id).await?;
+    for sid in &ids {
+        crate::oauth::revoke_session(tx.conn(), tenant_id, *sid).await?;
+    }
+    // Also refresh tokens issued without a session (should not exist for users).
+    sqlx::query("UPDATE refresh_tokens SET revoked_at = now() WHERE tenant_id = $1 AND subject_id = $2 AND revoked_at IS NULL")
+        .bind(tenant_id.to_string())
+        .bind(user_id.to_string())
+        .execute(tx.conn())
+        .await?;
+    if !ids.is_empty() {
+        tx.record(Event::new(EventType::LoggedOut).resource(user_id).data(json!({"sessions": ids.len(), "reason": "all_sessions_ended"})));
+    }
+    Ok(ids.len() as u64)
+}
+
+pub async fn delete(tx: &mut AuditedTx, user_id: UserId) -> Result<()> {
+    let tenant_id = tx.ctx().tenant_id;
+    let n = sqlx::query("DELETE FROM users WHERE id = $1 AND tenant_id = $2")
+        .bind(user_id.to_string())
+        .bind(tenant_id.to_string())
+        .execute(tx.conn())
+        .await?
+        .rows_affected();
+    if n == 0 {
+        return Err(StoreError::NotFound);
+    }
+    // Relationships and memberships naming the user.
+    sqlx::query("DELETE FROM relation_tuples WHERE tenant_id = $1 AND ((subject_type = 'user' AND subject_id = $2) OR (object_type = 'user' AND object_id = $2))")
+        .bind(tenant_id.to_string())
+        .bind(user_id.to_string())
+        .execute(tx.conn())
+        .await?;
+    sqlx::query("DELETE FROM memberships WHERE tenant_id = $1 AND principal_id = $2")
+        .bind(tenant_id.to_string())
+        .bind(user_id.to_string())
+        .execute(tx.conn())
+        .await?;
+    sqlx::query("DELETE FROM personal_access_tokens WHERE tenant_id = $1 AND owner_id = $2")
+        .bind(tenant_id.to_string())
+        .bind(user_id.to_string())
+        .execute(tx.conn())
+        .await?;
+    tx.record(Event::new(EventType::UserDeleted).resource(user_id));
+    Ok(())
+}
+
+/// Lockout state for a user (failed attempts, lock deadline).
+pub async fn lockout_state(pool: &PgPool, user_id: UserId) -> Result<(i32, Option<OffsetDateTime>)> {
+    Ok(sqlx::query_as("SELECT failed_logins, locked_until FROM users WHERE id = $1")
+        .bind(user_id.to_string())
+        .fetch_one(pool)
+        .await?)
+}
+
+/// Counts a failed sign-in; locks the account for `lock_secs(failures)`
+/// (decided by the caller via `oauthz_logic::lockout`). Returns the new count.
+pub async fn record_failure(pool: &PgPool, user_id: UserId, lock: impl Fn(i32) -> i64) -> Result<i32> {
+    let mut tx = pool.begin().await?;
+    let (n,): (i32,) = sqlx::query_as("UPDATE users SET failed_logins = failed_logins + 1 WHERE id = $1 RETURNING failed_logins")
+        .bind(user_id.to_string())
+        .fetch_one(&mut *tx)
+        .await?;
+    let secs = lock(n);
+    if secs > 0 {
+        sqlx::query("UPDATE users SET locked_until = now() + make_interval(secs => $2) WHERE id = $1")
+            .bind(user_id.to_string())
+            .bind(secs as f64)
+            .execute(&mut *tx)
+            .await?;
+    }
+    tx.commit().await?;
+    Ok(n)
+}
+
+pub async fn record_success(conn: &mut sqlx::PgConnection, user_id: UserId) -> Result<()> {
+    sqlx::query("UPDATE users SET failed_logins = 0, locked_until = NULL, last_login_at = now() WHERE id = $1")
+        .bind(user_id.to_string())
+        .execute(conn)
+        .await?;
+    Ok(())
+}
+
+/// Finds a user by login name (username or verified email), without the password.
+pub async fn find_by_login(pool: &PgPool, tenant_id: TenantId, login: &str) -> Result<Option<User>> {
+    Ok(find_for_login(pool, tenant_id, login).await?.map(|(u, _)| u))
+}
+
+/// The current password hash, if any.
+pub async fn password_hash(pool: &PgPool, user_id: UserId) -> Result<Option<String>> {
+    let r: Option<(Value,)> = sqlx::query_as("SELECT data FROM credentials WHERE user_id = $1 AND kind = 'password'")
+        .bind(user_id.to_string())
+        .fetch_optional(pool)
+        .await?;
+    Ok(r.and_then(|(d,)| d.get("phc").and_then(Value::as_str).map(str::to_owned)))
+}
+
+pub async fn set_verified(tx: &mut AuditedTx, user_id: UserId, email: bool, phone: bool) -> Result<()> {
+    sqlx::query("UPDATE users SET email_verified = email_verified OR $2, phone_verified = phone_verified OR $3, updated_at = now() WHERE id = $1")
+        .bind(user_id.to_string())
+        .bind(email)
+        .bind(phone)
+        .execute(tx.conn())
+        .await?;
+    tx.record(Event::new(EventType::UserUpdated).resource(user_id).data(json!({"verified": if email {"email"} else {"phone"}})));
+    Ok(())
+}
+
+/// Users of the tenant matching `q` (username, email or name), paginated.
+pub async fn search(pool: &PgPool, tenant_id: TenantId, q: Option<&str>, limit: i64, offset: i64) -> Result<(Vec<User>, i64)> {
+    let pat = q.map(|q| format!("%{}%", q.replace('\\', "\\\\").replace('%', "\\%").replace('_', "\\_")));
+    let filter = "tenant_id = $1 AND ($2::text IS NULL OR username::text ILIKE $2 OR email::text ILIKE $2 OR display_name ILIKE $2)";
+    let (total,): (i64,) = sqlx::query_as(sqlx::AssertSqlSafe(format!("SELECT count(*) FROM users WHERE {filter}")))
+        .bind(tenant_id.to_string())
+        .bind(&pat)
+        .fetch_one(pool)
+        .await?;
+    let users = sqlx::query_as::<_, Row>(sqlx::AssertSqlSafe(format!(
+        "SELECT {COLS} FROM users WHERE {filter} ORDER BY created_at LIMIT $3 OFFSET $4"
+    )))
+    .bind(tenant_id.to_string())
+    .bind(&pat)
+    .bind(limit.clamp(1, 500))
+    .bind(offset.max(0))
+    .fetch_all(pool)
+    .await?
+    .into_iter()
+    .map(User::try_from)
+    .collect::<Result<_>>()?;
+    Ok((users, total))
+}

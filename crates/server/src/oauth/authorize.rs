@@ -1,7 +1,7 @@
 //! The authorization endpoint (RFC 6749 §4.1, OIDC Core §3.1.2).
 
 use axum::extract::{Query, State};
-use axum::http::{HeaderMap, StatusCode, header};
+use axum::http::{HeaderMap, StatusCode};
 use axum::response::{Html, IntoResponse, Redirect, Response};
 use oauthz_authz::ObjectRef;
 use oauthz_domain::{AuthEvent, MembershipPolicy, SessionContext, Unmet, UserState};
@@ -12,7 +12,7 @@ use oauthz_store::RequestMeta;
 use oauthz_zid::{AppId, OrgId};
 use serde::Deserialize;
 
-use super::{AuthRequest, CODE_TTL_SECS, FLOW_TTL_SECS, SESSION_COOKIE, cookie, hash, now, random_token, set_cookie};
+use super::{AuthRequest, CODE_TTL_SECS, SESSION_COOKIE, cookie, hash, now, random_token};
 use crate::auth::Meta;
 use crate::error::ApiError;
 use crate::state::AppState;
@@ -161,33 +161,24 @@ pub async fn authorize(
                 Ok(url) => return Redirect::to(&url).into_response(),
                 Err(Finish::Denied(e)) => return fail(e),
                 Err(Finish::Internal(e)) => return e.into_response(),
-                Err(Finish::Reauthenticate) if prompts.contains(&"none") => {
-                    return fail(OAuthError::new(OAuthErrorCode::InteractionRequired, "re-authentication required"));
+                Err(Finish::Consent) if prompts.contains(&"none") => {
+                    return fail(OAuthError::new(OAuthErrorCode::ConsentRequired, "the user has not granted these scopes"));
                 }
-                Err(Finish::Reauthenticate) => {}
+                Err(Finish::Reauthenticate | Finish::StepUp(_)) if prompts.contains(&"none") => {
+                    return fail(OAuthError::new(OAuthErrorCode::InteractionRequired, "additional authentication required"));
+                }
+                // Step-up (or consent) on top of the existing session.
+                Err(Finish::Reauthenticate | Finish::StepUp(_) | Finish::Consent) => {
+                    return crate::login::start_flow(&s, &t, crate::login::Target::Authorize(req), Some(&session)).await;
+                }
             }
         } else if prompts.contains(&"none") {
             return fail(OAuthError::new(OAuthErrorCode::LoginRequired, "no active session"));
         }
     }
 
-    // 5. Interactive login: bind the flow to this browser.
-    let binding = random_token();
-    let request = match serde_json::to_value(&req) {
-        Ok(v) => v,
-        Err(e) => return ApiError::internal(e.to_string()).into_response(),
-    };
-    let flow = match store::create_flow(&s.db, t.tenant_id, req.org_id.clone(), &hash(&binding), &request, FLOW_TTL_SECS).await {
-        Ok(f) => f,
-        Err(e) => return ApiError::from(e).into_response(),
-    };
-    let cookie = set_cookie(&s, &flow_cookie_name(&flow.to_string()), &binding, "/login", FLOW_TTL_SECS);
-    ([(header::SET_COOKIE, cookie)], Redirect::to(&format!("/login?flow={flow}"))).into_response()
-}
-
-pub fn flow_cookie_name(flow_id: &str) -> String {
-    // zids contain ':' which is not a valid cookie-name character.
-    format!("oauthz_flow_{}", flow_id.rsplit(':').next().unwrap_or_default())
+    // 5. Interactive login, bound to this browser.
+    crate::login::start_flow(&s, &t, crate::login::Target::Authorize(req), None).await
 }
 
 async fn load_client(s: &AppState, t: &Tenancy, client_id: Option<&str>) -> Option<AppRecord> {
@@ -223,6 +214,10 @@ pub async fn current_session(s: &AppState, t: &Tenancy, headers: &HeaderMap) -> 
 pub enum Finish {
     /// The session does not satisfy freshness requirements: log in again.
     Reauthenticate,
+    /// The org policy needs further steps the login flow can collect.
+    StepUp(Vec<Unmet>),
+    /// The client requires consent the user has not given yet.
+    Consent,
     Denied(OAuthError),
     Internal(ApiError),
 }
@@ -274,12 +269,19 @@ pub async fn finish(s: &AppState, t: &Tenancy, req: &AuthRequest, session: &Sess
             if unmet.iter().all(|u| matches!(u, Unmet::Reauthenticate { sso: false, .. })) {
                 return Err(Finish::Reauthenticate);
             }
+            if unmet.iter().all(Unmet::is_step_up) {
+                return Err(Finish::StepUp(unmet));
+            }
             let detail = serde_json::to_string(&unmet).unwrap_or_default();
             return Err(Finish::Denied(OAuthError::new(
                 OAuthErrorCode::AccessDenied,
                 format!("organization policy not satisfied: {detail}"),
             )));
         }
+    }
+
+    if needs_consent(s, t, req, user.id).await? {
+        return Err(Finish::Consent);
     }
 
     let code = random_token();
@@ -302,6 +304,25 @@ pub async fn finish(s: &AppState, t: &Tenancy, req: &AuthRequest, session: &Sess
     let mut conn = s.db.acquire().await?;
     store::insert_code(&mut conn, t.tenant_id, &hash(&code), &row).await?;
     Ok(client_redirect(&req.redirect_uri, &[("code", &code)], req.state.as_deref(), &t.issuer))
+}
+
+/// Does the client require consent for scopes the user has not granted?
+pub async fn needs_consent(s: &AppState, t: &Tenancy, req: &AuthRequest, user_id: oauthz_zid::UserId) -> Result<bool, ApiError> {
+    let (required,): (bool,) = sqlx::query_as("SELECT require_consent FROM apps WHERE id = $1 AND tenant_id = $2")
+        .bind(&req.client_id)
+        .bind(t.tenant_id.to_string())
+        .fetch_one(&s.db)
+        .await?;
+    if !required {
+        return Ok(false);
+    }
+    let granted: Option<(Vec<String>,)> = sqlx::query_as("SELECT scopes FROM consents WHERE user_id = $1 AND app_id = $2")
+        .bind(user_id.to_string())
+        .bind(&req.client_id)
+        .fetch_optional(&s.db)
+        .await?;
+    let granted = granted.map(|(g,)| g).unwrap_or_default();
+    Ok(!scope::is_subset(&req.scopes, &granted))
 }
 
 /// Root→leaf effective membership policy of an org.

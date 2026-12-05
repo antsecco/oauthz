@@ -1,0 +1,700 @@
+//! Federated sign-in through external identity providers: social logins
+//! and enterprise SSO.
+//!
+//! Supported kinds: any OpenID Connect provider (`oidc`, discovered from
+//! its issuer), presets for Google, Microsoft (Entra ID), GitLab (OIDC) and
+//! GitHub (OAuth 2.0 + REST profile), and generic OAuth 2.0 (`oauth2`, with
+//! a userinfo endpoint and a claim mapping).
+//!
+//! The redirect to the IdP carries a random `state` (stored hashed, single
+//! use, bound to the login flow and its browser cookie), an OIDC `nonce`
+//! and a PKCE S256 challenge. ID tokens are verified against the IdP's JWKS
+//! (signature, `iss`, `aud`, `azp`, `exp`, `nonce`).
+
+use axum::extract::{Path, Query, State};
+use axum::http::HeaderMap;
+use axum::response::{IntoResponse, Redirect, Response};
+use base64::Engine as _;
+use base64::engine::general_purpose::URL_SAFE_NO_PAD as B64;
+use oauthz_domain::{AuthMethod, User, UserState};
+use oauthz_store::{Actor, ActorKind, AuditCtx, AuditedTx, Event, EventType};
+use oauthz_zid::{IdpId, OrgId, TenantId};
+use serde::{Deserialize, Serialize};
+use serde_json::{Value, json};
+
+use super::{Reply, advance, load, step_done};
+use crate::auth::Meta;
+use crate::error::ApiError;
+use crate::oauth::{hash, now, random_token};
+use crate::state::AppState;
+use crate::tenancy::Tenancy;
+
+pub const KINDS: [&str; 6] = ["oidc", "oauth2", "google", "microsoft", "github", "gitlab"];
+
+const STATE_TTL_SECS: i64 = 600;
+
+/// Public configuration of an IdP (`identity_providers.config`).
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(default)]
+pub struct IdpConfig {
+    pub client_id: String,
+    /// OIDC issuer (discovery). Presets fill it in.
+    pub issuer: Option<String>,
+    pub authorization_endpoint: Option<String>,
+    pub token_endpoint: Option<String>,
+    pub userinfo_endpoint: Option<String>,
+    pub jwks_uri: Option<String>,
+    pub scopes: Vec<String>,
+    /// Claim names for generic OAuth 2.0 userinfo responses.
+    pub claim_mapping: ClaimMapping,
+    /// Create a user on first sign-in if none is linked.
+    pub jit_users: bool,
+    /// Link to an existing user with the same verified email (only when the
+    /// IdP asserts the email is verified).
+    pub link_by_email: bool,
+    /// Text of the sign-in button.
+    pub button_label: Option<String>,
+    /// Microsoft: directory (tenant) id, or `common` / `organizations`.
+    pub microsoft_tenant: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default)]
+pub struct ClaimMapping {
+    pub sub: String,
+    pub email: String,
+    pub email_verified: String,
+    pub name: String,
+    pub given_name: String,
+    pub family_name: String,
+    pub picture: String,
+    pub username: String,
+}
+
+impl Default for ClaimMapping {
+    fn default() -> Self {
+        Self {
+            sub: "sub".into(),
+            email: "email".into(),
+            email_verified: "email_verified".into(),
+            name: "name".into(),
+            given_name: "given_name".into(),
+            family_name: "family_name".into(),
+            picture: "picture".into(),
+            username: "preferred_username".into(),
+        }
+    }
+}
+
+/// Endpoints after applying presets and discovery.
+#[derive(Debug, Clone)]
+struct Endpoints {
+    issuer: Option<String>,
+    authorization: String,
+    token: String,
+    userinfo: Option<String>,
+    jwks: Option<String>,
+    scopes: Vec<String>,
+    oidc: bool,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct IdpInfo {
+    pub id: IdpId,
+    pub kind: String,
+    pub name: String,
+    pub label: String,
+    pub org_id: Option<String>,
+    pub email_domains: Vec<String>,
+}
+
+#[derive(Debug, Clone)]
+pub struct Idp {
+    pub id: IdpId,
+    pub tenant_id: TenantId,
+    pub org_id: Option<OrgId>,
+    pub kind: String,
+    pub name: String,
+    pub config: IdpConfig,
+    pub email_domains: Vec<String>,
+    pub enabled: bool,
+    pub client_secret_sealed: Option<Vec<u8>>,
+}
+
+type IdpRow = (String, String, Option<String>, String, String, Value, Vec<String>, bool, Option<Vec<u8>>);
+pub const IDP_COLS: &str = "id, tenant_id, org_id, kind, name, config, email_domains, enabled, client_secret_sealed";
+
+pub fn idp_from_row(r: IdpRow) -> Result<Idp, ApiError> {
+    Ok(Idp {
+        id: r.0.parse().map_err(|_| ApiError::internal("bad idp id"))?,
+        tenant_id: r.1.parse().map_err(|_| ApiError::internal("bad tenant id"))?,
+        org_id: r.2.as_deref().map(str::parse).transpose().map_err(|_| ApiError::internal("bad org id"))?,
+        kind: r.3,
+        name: r.4,
+        config: serde_json::from_value(r.5).map_err(|e| ApiError::internal(format!("idp config: {e}")))?,
+        email_domains: r.6,
+        enabled: r.7,
+        client_secret_sealed: r.8,
+    })
+}
+
+pub fn secret_context(id: IdpId) -> String {
+    format!("idp_secret:{id}")
+}
+
+pub async fn get_idp(s: &AppState, tenant_id: TenantId, id: IdpId) -> Result<Idp, ApiError> {
+    let r: IdpRow = sqlx::query_as(sqlx::AssertSqlSafe(format!("SELECT {IDP_COLS} FROM identity_providers WHERE id = $1 AND tenant_id = $2")))
+        .bind(id.to_string())
+        .bind(tenant_id.to_string())
+        .fetch_optional(&s.db)
+        .await?
+        .ok_or_else(|| ApiError::not_found("identity provider not found"))?;
+    idp_from_row(r)
+}
+
+pub fn info(i: &Idp) -> IdpInfo {
+    let label = i.config.button_label.clone().unwrap_or_else(|| format!("Continue with {}", i.name));
+    IdpInfo { id: i.id, kind: i.kind.clone(), name: i.name.clone(), label, org_id: i.org_id.map(|o| o.to_string()), email_domains: i.email_domains.clone() }
+}
+
+/// IdPs offered on this login: enabled tenant-wide IdPs plus those of the
+/// org (and its ancestors). `only` restricts to a policy's allowed IdPs.
+pub async fn offered(s: &AppState, t: &Tenancy, org: Option<OrgId>, only: Option<&[IdpId]>) -> Result<Vec<IdpInfo>, ApiError> {
+    let rows: Vec<IdpRow> = sqlx::query_as(sqlx::AssertSqlSafe(format!(
+        "SELECT {IDP_COLS} FROM identity_providers i
+          WHERE i.tenant_id = $1 AND i.enabled
+            AND (i.org_id IS NULL OR i.org_id IN (SELECT unnest(o.ancestors || o.id) FROM orgs o WHERE o.id = $2))
+          ORDER BY i.created_at"
+    )))
+    .bind(t.tenant_id.to_string())
+    .bind(org.map(|o| o.to_string()))
+    .fetch_all(&s.db)
+    .await?;
+    let mut out = Vec::new();
+    for r in rows {
+        let i = idp_from_row(r)?;
+        if only.is_none_or(|ids| ids.contains(&i.id)) {
+            out.push(info(&i));
+        }
+    }
+    Ok(out)
+}
+
+fn preset(kind: &str, cfg: &IdpConfig) -> Result<(Option<String>, Vec<String>), ApiError> {
+    let std = || vec!["openid".to_owned(), "email".to_owned(), "profile".to_owned()];
+    Ok(match kind {
+        "google" => (Some("https://accounts.google.com".into()), std()),
+        "gitlab" => (Some(cfg.issuer.clone().unwrap_or_else(|| "https://gitlab.com".into())), std()),
+        "microsoft" => {
+            let tenant = cfg.microsoft_tenant.clone().unwrap_or_else(|| "common".into());
+            (Some(format!("https://login.microsoftonline.com/{tenant}/v2.0")), std())
+        }
+        "oidc" => (Some(cfg.issuer.clone().ok_or_else(|| ApiError::bad_request("oidc providers need an issuer"))?), std()),
+        "github" | "oauth2" => (None, vec![]),
+        other => return Err(ApiError::bad_request(format!("unknown identity provider kind {other:?}"))),
+    })
+}
+
+async fn fetch_json(s: &AppState, url: &str) -> Result<Value, ApiError> {
+    crate::outbound::check_url(&s.config, url).await?;
+    let r = s
+        .http
+        .get(url)
+        .header("accept", "application/json")
+        .timeout(std::time::Duration::from_secs(10))
+        .send()
+        .await
+        .and_then(|r| r.error_for_status())
+        .map_err(|e| ApiError::new(axum::http::StatusCode::BAD_GATEWAY, "idp_unavailable", e.to_string()))?;
+    r.json().await.map_err(|e| ApiError::new(axum::http::StatusCode::BAD_GATEWAY, "idp_unavailable", e.to_string()))
+}
+
+async fn endpoints(s: &AppState, idp: &Idp) -> Result<Endpoints, ApiError> {
+    let cfg = &idp.config;
+    let (issuer, default_scopes) = preset(&idp.kind, cfg)?;
+    let scopes = if cfg.scopes.is_empty() {
+        if idp.kind == "github" { vec!["read:user".into(), "user:email".into()] } else { default_scopes }
+    } else {
+        cfg.scopes.clone()
+    };
+    if idp.kind == "github" {
+        return Ok(Endpoints {
+            issuer: None,
+            authorization: "https://github.com/login/oauth/authorize".into(),
+            token: "https://github.com/login/oauth/access_token".into(),
+            userinfo: Some("https://api.github.com/user".into()),
+            jwks: None,
+            scopes,
+            oidc: false,
+        });
+    }
+    match issuer {
+        Some(iss) => {
+            let d = fetch_json(s, &format!("{}/.well-known/openid-configuration", iss.trim_end_matches('/'))).await?;
+            let get = |k: &str, o: &Option<String>| o.clone().or_else(|| d.get(k).and_then(Value::as_str).map(str::to_owned));
+            Ok(Endpoints {
+                issuer: d.get("issuer").and_then(Value::as_str).map(str::to_owned).or(Some(iss)),
+                authorization: get("authorization_endpoint", &cfg.authorization_endpoint).ok_or_else(|| ApiError::bad_request("IdP has no authorization endpoint"))?,
+                token: get("token_endpoint", &cfg.token_endpoint).ok_or_else(|| ApiError::bad_request("IdP has no token endpoint"))?,
+                userinfo: get("userinfo_endpoint", &cfg.userinfo_endpoint),
+                jwks: get("jwks_uri", &cfg.jwks_uri),
+                scopes,
+                oidc: true,
+            })
+        }
+        None => Ok(Endpoints {
+            issuer: None,
+            authorization: cfg.authorization_endpoint.clone().ok_or_else(|| ApiError::bad_request("oauth2 providers need authorization_endpoint"))?,
+            token: cfg.token_endpoint.clone().ok_or_else(|| ApiError::bad_request("oauth2 providers need token_endpoint"))?,
+            userinfo: Some(cfg.userinfo_endpoint.clone().ok_or_else(|| ApiError::bad_request("oauth2 providers need userinfo_endpoint"))?),
+            jwks: None,
+            scopes,
+            oidc: false,
+        }),
+    }
+}
+
+/// Validates an IdP configuration (kind, required fields, URLs).
+pub fn validate_config(kind: &str, cfg: &IdpConfig) -> Result<(), ApiError> {
+    if !KINDS.contains(&kind) {
+        return Err(ApiError::bad_request(format!("kind must be one of {KINDS:?}")));
+    }
+    if cfg.client_id.trim().is_empty() {
+        return Err(ApiError::bad_request("client_id is required"));
+    }
+    preset(kind, cfg)?;
+    if kind == "oauth2" && (cfg.authorization_endpoint.is_none() || cfg.token_endpoint.is_none() || cfg.userinfo_endpoint.is_none()) {
+        return Err(ApiError::bad_request("oauth2 providers need authorization_endpoint, token_endpoint and userinfo_endpoint"));
+    }
+    for u in [&cfg.issuer, &cfg.authorization_endpoint, &cfg.token_endpoint, &cfg.userinfo_endpoint, &cfg.jwks_uri].into_iter().flatten() {
+        let ok = url::Url::parse(u).is_ok_and(|p| p.scheme() == "https" || (p.scheme() == "http" && matches!(p.host_str(), Some("localhost" | "127.0.0.1"))));
+        if !ok {
+            return Err(ApiError::bad_request(format!("{u:?} must be an https URL")));
+        }
+    }
+    Ok(())
+}
+
+fn pkce_pair() -> (String, String) {
+    let verifier = random_token();
+    let challenge = oauthz_oidc::pkce::s256(&verifier);
+    (verifier, challenge)
+}
+
+/// Redirects the browser to the IdP.
+pub async fn start(State(s): State<AppState>, t: Tenancy, headers: HeaderMap, Path((id, idp_id)): Path<(String, String)>) -> Response {
+    let reply = Reply::Form;
+    let r = async {
+        let ctx = load(&s, &t, &headers, &id).await?;
+        let idp_id: IdpId = idp_id.parse().map_err(|_| ApiError::not_found("identity provider not found"))?;
+        let allowed = offered(&s, &t, ctx.target.org_id(), None).await?;
+        if !allowed.iter().any(|i| i.id == idp_id) {
+            return Err(ApiError::not_found("identity provider not available here"));
+        }
+        let idp = get_idp(&s, t.tenant_id, idp_id).await?;
+        let ep = endpoints(&s, &idp).await?;
+        let state = random_token();
+        let nonce = random_token();
+        let (verifier, challenge) = pkce_pair();
+        let redirect_uri = format!("{}/login/callback", t.issuer);
+        sqlx::query(
+            "INSERT INTO federation_states (state_hash, tenant_id, flow_id, idp_id, nonce, pkce_verifier, redirect_uri, expires_at)
+             VALUES ($1, $2, $3, $4, $5, $6, $7, now() + make_interval(secs => $8))",
+        )
+        .bind(hash(&state).as_slice())
+        .bind(t.tenant_id.to_string())
+        .bind(ctx.flow.id.to_string())
+        .bind(idp.id.to_string())
+        .bind(&nonce)
+        .bind(&verifier)
+        .bind(&redirect_uri)
+        .bind(STATE_TTL_SECS as f64)
+        .execute(&s.db)
+        .await?;
+        let mut u = url::Url::parse(&ep.authorization).map_err(|e| ApiError::bad_request(e.to_string()))?;
+        {
+            let mut q = u.query_pairs_mut();
+            q.append_pair("response_type", "code")
+                .append_pair("client_id", &idp.config.client_id)
+                .append_pair("redirect_uri", &redirect_uri)
+                .append_pair("scope", &ep.scopes.join(" "))
+                .append_pair("state", &state)
+                .append_pair("code_challenge", &challenge)
+                .append_pair("code_challenge_method", "S256");
+            if ep.oidc {
+                q.append_pair("nonce", &nonce);
+            }
+            if let Some(hint) = ctx.user.as_ref().and_then(|u| u.email.clone()) {
+                q.append_pair("login_hint", &hint);
+            }
+        }
+        Ok::<_, ApiError>(u.to_string())
+    }
+    .await;
+    match r {
+        Ok(url) => Redirect::to(&url).into_response(),
+        Err(e) => reply.error(&id, e),
+    }
+}
+
+#[derive(Deserialize)]
+pub struct CallbackQuery {
+    state: Option<String>,
+    code: Option<String>,
+    error: Option<String>,
+    error_description: Option<String>,
+}
+
+/// Normalized identity asserted by the IdP.
+#[derive(Debug, Clone, Default)]
+pub struct External {
+    pub sub: String,
+    pub email: Option<String>,
+    pub email_verified: bool,
+    pub name: Option<String>,
+    pub given_name: Option<String>,
+    pub family_name: Option<String>,
+    pub picture: Option<String>,
+    pub username: Option<String>,
+    pub raw: Value,
+}
+
+fn claim_str(v: &Value, k: &str) -> Option<String> {
+    match v.get(k)? {
+        Value::String(s) if !s.is_empty() => Some(s.clone()),
+        Value::Number(n) => Some(n.to_string()),
+        _ => None,
+    }
+}
+
+fn map_claims(v: &Value, m: &ClaimMapping) -> External {
+    External {
+        sub: claim_str(v, &m.sub).unwrap_or_default(),
+        email: claim_str(v, &m.email),
+        email_verified: match v.get(&m.email_verified) {
+            Some(Value::Bool(b)) => *b,
+            Some(Value::String(s)) => s == "true",
+            _ => false,
+        },
+        name: claim_str(v, &m.name),
+        given_name: claim_str(v, &m.given_name),
+        family_name: claim_str(v, &m.family_name),
+        picture: claim_str(v, &m.picture),
+        username: claim_str(v, &m.username),
+        raw: v.clone(),
+    }
+}
+
+async fn exchange(s: &AppState, idp: &Idp, ep: &Endpoints, code: &str, verifier: &str, redirect_uri: &str, nonce: &str) -> Result<External, ApiError> {
+    let secret = match &idp.client_secret_sealed {
+        Some(sealed) => Some(
+            String::from_utf8(s.sealer.open(&secret_context(idp.id), sealed).map_err(|e| ApiError::internal(e.to_string()))?)
+                .map_err(|e| ApiError::internal(e.to_string()))?,
+        ),
+        None => None,
+    };
+    let mut form = vec![
+        ("grant_type", "authorization_code".to_owned()),
+        ("code", code.to_owned()),
+        ("redirect_uri", redirect_uri.to_owned()),
+        ("client_id", idp.config.client_id.clone()),
+        ("code_verifier", verifier.to_owned()),
+    ];
+    if let Some(sec) = &secret {
+        form.push(("client_secret", sec.clone()));
+    }
+    crate::outbound::check_url(&s.config, &ep.token).await?;
+    let gateway = |e: String| ApiError::new(axum::http::StatusCode::BAD_GATEWAY, "idp_error", e);
+    let tok: Value = s
+        .http
+        .post(&ep.token)
+        .header("accept", "application/json")
+        .timeout(std::time::Duration::from_secs(10))
+        .form(&form)
+        .send()
+        .await
+        .map_err(|e| gateway(e.to_string()))?
+        .json()
+        .await
+        .map_err(|e| gateway(e.to_string()))?;
+    if let Some(err) = tok.get("error").and_then(Value::as_str) {
+        return Err(gateway(format!("token endpoint: {err}")));
+    }
+    let access = tok.get("access_token").and_then(Value::as_str).map(str::to_owned);
+
+    let mut ext = if ep.oidc {
+        let idt = tok.get("id_token").and_then(Value::as_str).ok_or_else(|| gateway("no id_token in response".into()))?;
+        let jwks_uri = ep.jwks.clone().ok_or_else(|| gateway("IdP publishes no jwks_uri".into()))?;
+        let jwks = fetch_json(s, &jwks_uri).await?;
+        let keys = jwks.get("keys").and_then(Value::as_array).cloned().unwrap_or_default();
+        let mut issuer = ep.issuer.clone().unwrap_or_default();
+        if issuer.contains("{tenantid}") {
+            // Microsoft multi-tenant: the issuer names the user's directory.
+            let tid = idt
+                .split('.')
+                .nth(1)
+                .and_then(|p| B64.decode(p).ok())
+                .and_then(|b| serde_json::from_slice::<Value>(&b).ok())
+                .and_then(|c| c.get("tid").and_then(Value::as_str).map(str::to_owned))
+                .ok_or_else(|| gateway("id_token without tid".into()))?;
+            issuer = issuer.replace("{tenantid}", &tid);
+        }
+        let claims = oauthz_oidc::jwt::verify(
+            idt,
+            &keys,
+            &oauthz_oidc::jwt::Validation { issuer: &issuer, typ: None, now: now().unix_timestamp(), leeway: 60 },
+        )
+        .map_err(|e| gateway(format!("id_token: {e}")))?;
+        let aud_ok = match claims.get("aud") {
+            Some(Value::String(a)) => *a == idp.config.client_id,
+            Some(Value::Array(a)) => {
+                a.iter().any(|x| x.as_str() == Some(&idp.config.client_id))
+                    && (a.len() == 1 || claims.get("azp").and_then(Value::as_str) == Some(&idp.config.client_id))
+            }
+            _ => false,
+        };
+        if !aud_ok {
+            return Err(gateway("id_token audience mismatch".into()));
+        }
+        if claims.get("nonce").and_then(Value::as_str) != Some(nonce) {
+            return Err(gateway("id_token nonce mismatch".into()));
+        }
+        let mut ext = map_claims(&claims, &ClaimMapping::default());
+        // Fill gaps (some IdPs keep email in userinfo only).
+        if ext.email.is_none()
+            && let (Some(ui), Some(at)) = (&ep.userinfo, &access)
+            && let Ok(v) = get_with_token(s, ui, at).await
+            && claim_str(&v, "sub").as_deref() == Some(ext.sub.as_str())
+        {
+            ext.email = claim_str(&v, "email");
+            ext.email_verified = v.get("email_verified").and_then(Value::as_bool).unwrap_or(false);
+        }
+        ext
+    } else {
+        let at = access.ok_or_else(|| gateway("no access_token in response".into()))?;
+        let ui = ep.userinfo.clone().ok_or_else(|| gateway("no userinfo endpoint".into()))?;
+        let v = get_with_token(s, &ui, &at).await?;
+        if idp.kind == "github" {
+            let mut ext = External {
+                sub: claim_str(&v, "id").unwrap_or_default(),
+                name: claim_str(&v, "name"),
+                picture: claim_str(&v, "avatar_url"),
+                username: claim_str(&v, "login"),
+                raw: v.clone(),
+                ..Default::default()
+            };
+            if let Ok(Value::Array(emails)) = get_with_token(s, "https://api.github.com/user/emails", &at).await
+                && let Some(e) = emails.iter().find(|e| e.get("primary").and_then(Value::as_bool) == Some(true))
+            {
+                ext.email = claim_str(e, "email");
+                ext.email_verified = e.get("verified").and_then(Value::as_bool) == Some(true);
+            }
+            ext
+        } else {
+            map_claims(&v, &idp.config.claim_mapping)
+        }
+    };
+    if ext.sub.is_empty() {
+        return Err(gateway("IdP did not return a subject".into()));
+    }
+    ext.email = ext.email.map(|e| e.to_ascii_lowercase());
+    Ok(ext)
+}
+
+async fn get_with_token(s: &AppState, url: &str, token: &str) -> Result<Value, ApiError> {
+    crate::outbound::check_url(&s.config, url).await?;
+    s.http
+        .get(url)
+        .bearer_auth(token)
+        .header("accept", "application/json")
+        .header("user-agent", "oauthz")
+        .timeout(std::time::Duration::from_secs(10))
+        .send()
+        .await
+        .and_then(|r| r.error_for_status())
+        .map_err(|e| ApiError::new(axum::http::StatusCode::BAD_GATEWAY, "idp_error", e.to_string()))?
+        .json()
+        .await
+        .map_err(|e| ApiError::new(axum::http::StatusCode::BAD_GATEWAY, "idp_error", e.to_string()))
+}
+
+/// Finds or provisions the local user for an external identity.
+async fn resolve_user(s: &AppState, t: &Tenancy, idp: &Idp, ext: &External, flow_user: Option<&User>, meta: &oauthz_store::RequestMeta) -> Result<User, ApiError> {
+    let linked: Option<(String,)> = sqlx::query_as("SELECT user_id FROM user_identities WHERE idp_id = $1 AND external_sub = $2")
+        .bind(idp.id.to_string())
+        .bind(&ext.sub)
+        .fetch_optional(&s.db)
+        .await?;
+    if let Some((uid,)) = linked {
+        let user = oauthz_store::users::get(&s.db, t.tenant_id, uid.parse().map_err(|_| ApiError::internal("bad user id"))?).await?;
+        if flow_user.is_some_and(|f| f.id != user.id) {
+            return Err(ApiError::forbidden("this external account is linked to a different user"));
+        }
+        sqlx::query("UPDATE user_identities SET claims = $3 WHERE idp_id = $1 AND external_sub = $2")
+            .bind(idp.id.to_string())
+            .bind(&ext.sub)
+            .bind(&ext.raw)
+            .execute(&s.db)
+            .await?;
+        return Ok(user);
+    }
+    // Not linked yet: the step-up user, a verified-email match, or JIT.
+    let target = match flow_user {
+        Some(u) => Some(u.clone()),
+        None if idp.config.link_by_email && ext.email_verified => match &ext.email {
+            Some(e) => oauthz_store::users::find_by_login(&s.db, t.tenant_id, e).await?,
+            None => None,
+        },
+        None => None,
+    };
+    let actor_meta = meta.clone();
+    let audit = |uid: Option<oauthz_zid::Zid>| AuditCtx {
+        tenant_id: t.tenant_id,
+        actor: Actor { kind: if uid.is_some() { ActorKind::User } else { ActorKind::System }, id: uid, cred_id: None },
+        meta: actor_meta.clone(),
+    };
+    let user = match target {
+        Some(u) => u,
+        None if idp.config.jit_users => {
+            let mut tx = AuditedTx::begin(&s.db, audit(None)).await?;
+            let username = ext.username.clone().filter(|u| !u.contains('@') && !u.contains(char::is_whitespace));
+            // Avoid username collisions: fall back to email-only accounts.
+            let username = match &username {
+                Some(un) if oauthz_store::users::find_by_login(&s.db, t.tenant_id, un).await?.is_some() => None,
+                _ => username,
+            };
+            // Neither a free username nor an email: derive a unique one.
+            let username = match (&username, &ext.email) {
+                (None, None) => Some(format!("{}_{}", idp.kind, ext.sub.chars().filter(|c| c.is_ascii_alphanumeric()).take(64).collect::<String>())),
+                _ => username,
+            };
+            let email_taken = match &ext.email {
+                Some(e) if ext.email_verified => oauthz_store::users::find_by_login(&s.db, t.tenant_id, e).await?.is_some(),
+                _ => false,
+            };
+            if email_taken {
+                return Err(ApiError::new(
+                    axum::http::StatusCode::CONFLICT,
+                    "account_exists",
+                    "an account with this email already exists; sign in with it first to link this provider",
+                ));
+            }
+            let new = oauthz_store::users::NewUser {
+                username: username.clone(),
+                email: ext.email.clone(),
+                email_verified: ext.email_verified,
+                display_name: ext.name.clone(),
+                given_name: ext.given_name.clone(),
+                family_name: ext.family_name.clone(),
+                ..Default::default()
+            };
+            let user = oauthz_store::users::create(&mut tx, &new, None).await?;
+            tx.commit().await?;
+            user
+        }
+        None => return Err(ApiError::forbidden("no account is linked to this external identity")),
+    };
+    let mut tx = AuditedTx::begin(&s.db, audit(Some(user.id.into()))).await?;
+    sqlx::query("INSERT INTO user_identities (tenant_id, idp_id, external_sub, user_id, claims) VALUES ($1, $2, $3, $4, $5)")
+        .bind(t.tenant_id.to_string())
+        .bind(idp.id.to_string())
+        .bind(&ext.sub)
+        .bind(user.id.to_string())
+        .bind(&ext.raw)
+        .execute(tx.conn())
+        .await?;
+    tx.record(Event::new(EventType::IdentityLinked).resource(user.id).data(json!({"idp_id": idp.id, "kind": idp.kind})));
+    tx.commit().await?;
+    Ok(user)
+}
+
+/// JIT membership: an org whose policy enables it gains users who sign in
+/// through one of its (or its ancestors') IdPs.
+async fn jit_membership(s: &AppState, t: &Tenancy, idp: &Idp, org: OrgId, user: &User, meta: &oauthz_store::RequestMeta) -> Result<(), ApiError> {
+    let policy = crate::oauth::authorize::effective_policy(s, t, org).await?;
+    if !policy.jit_provisioning {
+        return Ok(());
+    }
+    let o = oauthz_store::orgs::get(&s.db, t.tenant_id, org).await?;
+    let idp_ok = match idp.org_id {
+        Some(io) => io == org || o.is_descendant_of(io),
+        None => policy.sso_idps.as_ref().is_some_and(|ids| ids.contains(&idp.id)),
+    };
+    if !idp_ok {
+        return Ok(());
+    }
+    let already = s
+        .authz(t.tenant_id)
+        .check(&oauthz_authz::ObjectRef::from_zid(org), "member", &oauthz_authz::ObjectRef::from_zid(user.id).subject())
+        .await?;
+    if already {
+        return Ok(());
+    }
+    let audit = AuditCtx { tenant_id: t.tenant_id, actor: Actor::system(), meta: meta.clone() };
+    let mut tx = AuditedTx::begin(&s.db, audit).await?;
+    oauthz_store::members::add(&mut tx, org, oauthz_domain::Principal::User(user.id), "member", "jit").await?;
+    tx.commit().await?;
+    Ok(())
+}
+
+pub async fn callback(State(s): State<AppState>, t: Tenancy, Meta(meta): Meta, headers: HeaderMap, Query(q): Query<CallbackQuery>) -> Response {
+    let Some(state) = q.state.as_deref() else {
+        return ApiError::bad_request("missing state").into_response();
+    };
+    // Single use: consume the state row atomically.
+    let row: Option<(String, String, String, String, String)> = match sqlx::query_as(
+        "UPDATE federation_states SET consumed_at = now()
+          WHERE state_hash = $1 AND tenant_id = $2 AND consumed_at IS NULL AND expires_at > now()
+          RETURNING flow_id, idp_id, nonce, pkce_verifier, redirect_uri",
+    )
+    .bind(hash(state).as_slice())
+    .bind(t.tenant_id.to_string())
+    .fetch_optional(&s.db)
+    .await
+    {
+        Ok(r) => r,
+        Err(e) => return ApiError::from(e).into_response(),
+    };
+    let Some((flow_id, idp_id, nonce, verifier, redirect_uri)) = row else {
+        return ApiError::bad_request("unknown or expired state; start the sign-in again").into_response();
+    };
+    let reply = Reply::Form;
+    let r = async {
+        let ctx = load(&s, &t, &headers, &flow_id).await?;
+        if let Some(err) = q.error.as_deref() {
+            return Err(ApiError::new(
+                axum::http::StatusCode::UNAUTHORIZED,
+                "idp_error",
+                format!("the identity provider returned {err}: {}", q.error_description.as_deref().unwrap_or_default()),
+            ));
+        }
+        let code = q.code.as_deref().ok_or_else(|| ApiError::bad_request("missing code"))?;
+        let idp = get_idp(&s, t.tenant_id, idp_id.parse().map_err(|_| ApiError::internal("bad idp id"))?).await?;
+        if !idp.enabled {
+            return Err(ApiError::forbidden("identity provider is disabled"));
+        }
+        let ep = endpoints(&s, &idp).await?;
+        let ext = exchange(&s, &idp, &ep, code, &verifier, &redirect_uri, &nonce).await?;
+        if !idp.email_domains.is_empty() {
+            let dom_ok = ext.email_verified
+                && ext.email.as_deref().and_then(|e| e.rsplit_once('@')).is_some_and(|(_, d)| idp.email_domains.iter().any(|x| x.eq_ignore_ascii_case(d)));
+            if !dom_ok {
+                return Err(ApiError::forbidden("your email domain is not allowed for this identity provider"));
+            }
+        }
+        let user = resolve_user(&s, &t, &idp, &ext, ctx.user.as_ref(), &meta).await?;
+        if user.state != UserState::Active {
+            return Err(ApiError::forbidden("this account is not active"));
+        }
+        if let Some(org) = ctx.target.org_id() {
+            jit_membership(&s, &t, &idp, org, &user, &meta).await?;
+        }
+        step_done(&s, &ctx, &user, AuthMethod::Federated, Some(idp.id)).await?;
+        Ok::<_, ApiError>(())
+    }
+    .await;
+    match r {
+        Ok(()) => advance(&s, &t, &flow_id, &headers, &meta, reply, None).await,
+        Err(e) => reply.error(&flow_id, e),
+    }
+}

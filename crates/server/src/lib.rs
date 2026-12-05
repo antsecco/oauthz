@@ -5,9 +5,13 @@ pub mod api;
 pub mod auth;
 pub mod bootstrap;
 pub mod config;
+pub mod credentials;
 pub mod dns;
 pub mod error;
+pub mod login;
 pub mod oauth;
+pub mod outbound;
+pub mod providers;
 pub mod routes;
 pub mod signing;
 pub mod state;
@@ -32,7 +36,8 @@ pub async fn init(
     oauthz_zid::init_region(&config.region)?;
     let sealer = Sealer::from_base64(&config.master_key)?;
     let db = PgPoolOptions::new()
-        .max_connections(20)
+        .max_connections(config.db_max_connections)
+        .acquire_timeout(std::time::Duration::from_secs(10))
         .connect(&config.database_url)
         .await?;
     MIGRATOR.run(&db).await?;
@@ -47,9 +52,14 @@ pub async fn init(
         Some(d) => d,
         None => Arc::new(dns::HickoryResolver::from_system()?),
     };
-    let http = reqwest::Client::builder()
+    let mut http = reqwest::Client::builder()
         .redirect(reqwest::redirect::Policy::none())
-        .build()?;
+        .user_agent(concat!("oauthz/", env!("CARGO_PKG_VERSION")))
+        .connect_timeout(std::time::Duration::from_secs(5));
+    if !config.allow_private_outbound {
+        http = http.dns_resolver(Arc::new(outbound::PublicResolver));
+    }
+    let http = http.build()?;
     Ok(AppState {
         config: Arc::new(config),
         db,
@@ -57,6 +67,7 @@ pub async fn init(
         http,
         schema: Arc::new(oauthz_authz::platform_schema()),
         dns,
+        outbox: Default::default(),
     })
 }
 
