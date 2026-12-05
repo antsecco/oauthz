@@ -4,40 +4,60 @@
 //! RFC 8252 §7.3 exception: for loopback IP redirect URIs of native apps the
 //! port may vary. Fragments are never allowed.
 
-/// Splits a loopback redirect URI into (host, path-and-query), dropping the
-/// port. Returns `None` for anything that is not `http://127.0.0.1[:port]…`
-/// or `http://[::1][:port]…`.
-pub fn loopback_parts(uri: &str) -> Option<(&str, &str)> {
-    let rest = uri.strip_prefix("http://")?;
-    let (host, after) = match rest.strip_prefix("127.0.0.1") {
-        Some(a) => ("127.0.0.1", a),
-        None => ("[::1]", rest.strip_prefix("[::1]")?),
+/// Byte-level split of a loopback redirect URI into (host, path-and-query)
+/// ranges, dropping the port. `None` for anything that is not
+/// `http://127.0.0.1[:port]…` or `http://[::1][:port]…`.
+pub fn loopback_spans(uri: &[u8]) -> Option<((usize, usize), usize)> {
+    const SCHEME: &[u8] = b"http://";
+    if !uri.starts_with(SCHEME) {
+        return None;
+    }
+    let h = SCHEME.len();
+    let host_len = if uri[h..].starts_with(b"127.0.0.1") {
+        9
+    } else if uri[h..].starts_with(b"[::1]") {
+        5
+    } else {
+        return None;
     };
-    let path = match after.strip_prefix(':') {
-        Some(p) => {
-            let digits = p.bytes().take_while(u8::is_ascii_digit).count();
-            if !(1..=5).contains(&digits) {
-                return None;
-            }
-            &p[digits..]
+    let mut i = h + host_len;
+    if i < uri.len() && uri[i] == b':' {
+        let start = i + 1;
+        let mut j = start;
+        while j < uri.len() && uri[j].is_ascii_digit() {
+            j += 1;
         }
-        None => after,
-    };
-    (path.is_empty() || path.starts_with('/') || path.starts_with('?')).then_some((host, path))
+        if !(1..=5).contains(&(j - start)) {
+            return None;
+        }
+        i = j;
+    }
+    (i == uri.len() || uri[i] == b'/' || uri[i] == b'?').then_some(((h, h + host_len), i))
 }
 
-/// Does the `requested` redirect URI match the `registered` one?
-pub fn matches(registered: &str, requested: &str) -> bool {
-    if requested.contains('#') || registered.contains('#') {
+/// Splits a loopback redirect URI into (host, path-and-query).
+pub fn loopback_parts(uri: &str) -> Option<(&str, &str)> {
+    // Spans fall on ASCII bytes, hence on char boundaries.
+    loopback_spans(uri.as_bytes()).map(|((a, b), p)| (&uri[a..b], &uri[p..]))
+}
+
+/// Byte-level [`matches`].
+pub fn matches_bytes(registered: &[u8], requested: &[u8]) -> bool {
+    if requested.contains(&b'#') || registered.contains(&b'#') {
         return false;
     }
     if registered == requested {
         return true;
     }
-    match (loopback_parts(registered), loopback_parts(requested)) {
-        (Some(a), Some(b)) => a == b,
+    match (loopback_spans(registered), loopback_spans(requested)) {
+        (Some(((a, b), p)), Some(((c, d), q))) => registered[a..b] == requested[c..d] && registered[p..] == requested[q..],
         _ => false,
     }
+}
+
+/// Does the `requested` redirect URI match the `registered` one?
+pub fn matches(registered: &str, requested: &str) -> bool {
+    matches_bytes(registered.as_bytes(), requested.as_bytes())
 }
 
 /// Matches against any of a client's registered URIs.
@@ -71,62 +91,53 @@ mod tests {
 mod proofs {
     use super::*;
 
-    const N: usize = 6;
+    const TAIL: usize = 5;
 
-    fn any_ascii(buf: &mut [u8; N]) -> &str {
-        for b in buf.iter_mut() {
-            *b = kani::any();
-            kani::assume(b.is_ascii());
+    /// `prefix` followed by up to TAIL symbolic bytes.
+    fn uri<const L: usize>(prefix: &[u8]) -> ([u8; L], usize) {
+        let mut buf = [0u8; L];
+        buf[..prefix.len()].copy_from_slice(prefix);
+        let tail: usize = kani::any();
+        kani::assume(tail <= TAIL);
+        for i in 0..TAIL {
+            buf[prefix.len() + i] = kani::any();
         }
-        let len: usize = kani::any();
-        kani::assume(len <= N);
-        std::str::from_utf8(&buf[..len]).unwrap()
+        (buf, prefix.len() + tail)
     }
 
-    /// For a non-loopback registered URI, only the identical string matches,
-    /// whatever is appended to the scheme+host prefix of the request.
+    /// For a non-loopback registered URI only the identical string matches,
+    /// and fragments never match.
     #[kani::proof]
-    #[kani::unwind(24)]
+    #[kani::unwind(16)]
     fn non_loopback_requires_exact_match() {
-        let mut b1 = [0u8; N];
-        let mut b2 = [0u8; N];
-        let suffix_reg = any_ascii(&mut b1);
-        let suffix_req = any_ascii(&mut b2);
-        let reg = format!("https://a{suffix_reg}");
-        let req = format!("https://a{suffix_req}");
-        if matches(&reg, &req) {
-            assert_eq!(reg, req);
-            assert!(!req.contains('#'));
+        let (r, rl) = uri::<14>(b"https://a");
+        let (q, ql) = uri::<14>(b"https://a");
+        let (reg, req) = (&r[..rl], &q[..ql]);
+        if matches_bytes(reg, req) {
+            assert!(reg == req);
+            assert!(!req.contains(&b'#'));
         }
     }
 
-    /// For loopback URIs, a match implies the same host and the same
-    /// path/query: only the port may differ, and the host cannot be
-    /// extended (no `127.0.0.1.evil` or userinfo tricks).
+    /// For loopback URIs a non-exact match implies the same host and the
+    /// same path/query; only `:digits` may differ and the authority cannot
+    /// be extended (no `127.0.0.1.evil`, no userinfo).
     #[kani::proof]
     #[kani::unwind(24)]
     fn loopback_only_port_varies() {
-        let mut b1 = [0u8; N];
-        let mut b2 = [0u8; N];
-        let tail_reg = any_ascii(&mut b1);
-        let tail_req = any_ascii(&mut b2);
-        let reg = format!("http://127.0.0.1{tail_reg}");
-        let req = format!("http://127.0.0.1{tail_req}");
-        if matches(&reg, &req) && reg != req {
-            // A non-exact match only happens between two loopback URIs ...
-            let (h1, p1) = loopback_parts(&reg).unwrap();
-            let (h2, p2) = loopback_parts(&req).unwrap();
-            // ... with the same host and the same path/query.
-            assert_eq!(h1, h2);
-            assert_eq!(p1, p2);
-            // The request's authority ends at the port: only ':' digits may
-            // follow the host, so it cannot be extended (127.0.0.1.evil,
-            // userinfo tricks).
-            let after = &req["http://127.0.0.1".len()..];
-            let first = after.bytes().next();
-            assert!(first.is_none() || matches!(first, Some(b':' | b'/' | b'?')));
-            let port_len = after.len() - p2.len();
-            assert!(after.as_bytes()[..port_len].iter().all(|&b| b == b':' || b.is_ascii_digit()));
+        let (r, rl) = uri::<21>(b"http://127.0.0.1");
+        let (q, ql) = uri::<21>(b"http://127.0.0.1");
+        let (reg, req) = (&r[..rl], &q[..ql]);
+        if matches_bytes(reg, req) && reg != req {
+            let Some(((a, b), p)) = loopback_spans(reg) else { panic!() };
+            let Some(((c, d), q2)) = loopback_spans(req) else { panic!() };
+            assert!(reg[a..b] == req[c..d] && reg[p..] == req[q2..]);
+            assert!(!req.contains(&b'#'));
+            // Between host and path only ':' followed by 1-5 digits.
+            let port = &req[d..q2];
+            assert!(port.is_empty() || (port[0] == b':' && port.len() >= 2 && port[1..].iter().all(u8::is_ascii_digit)));
+            // The authority ends right after the port.
+            assert!(q2 == req.len() || req[q2] == b'/' || req[q2] == b'?');
         }
     }
 }

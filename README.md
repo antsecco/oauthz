@@ -12,7 +12,10 @@ platform, written in Rust, in the spirit of Zitadel and Keycloak.
 - **Custom domains** per tenant or org, each a standards-compliant issuer.
 - A **React UI** that can be customized per tenant and per org.
 
-See [`docs/ARCHITECTURE.md`](docs/ARCHITECTURE.md) for the full design.
+See [`docs/ARCHITECTURE.md`](docs/ARCHITECTURE.md) for the design and
+[`docs/SPECIFICATION.md`](docs/SPECIFICATION.md) for the requirements: written in EARS,
+with one section per flow, sections for where flows combine, and
+traceability to tests and Kani proofs.
 
 ## Identifiers
 
@@ -29,10 +32,23 @@ are time-ordered.
 | `oauthz-authz`: ReBAC schema DSL and check engine, platform schema (system, tenant, org tree, team, project, app) | ✅ |
 | `oauthz-domain`: entities, membership policies with step-up, branding inheritance, secrets, AES-GCM sealing, webhook signatures | ✅ |
 | `oauthz-store`: Postgres repositories; **audited transactions** (no commit without an audit event); append-only audit table; Actions outbox | ✅ |
-| `oauthz-authn`: TOTP, email/SMS OTP, reCAPTCHA v2/v3, hCaptcha, Turnstile, passkeys, SMTP/Twilio/HTTP senders | ✅ building blocks (not yet wired into login) |
+| `oauthz-authn`: Argon2id passwords, TOTP, email/SMS OTP, reCAPTCHA v2/v3, hCaptcha, Turnstile, passkeys, SMTP/Twilio/HTTP senders | ✅ (passwords wired into login; the rest are building blocks) |
+| `oauthz-logic`: dependency-free security decisions **proven with Kani** (redirect matching, PKCE, code/refresh redemption, OTP/TOTP, policy tightening, host routing, token windows, backoff) | ✅ |
+| `oauthz-oidc`: RS256/ES256/EdDSA keys (aws-lc-rs), JWKS, JWS/JWT, PKCE, redirect and scope rules | ✅ |
 | Server: Host → tenant/org routing, OIDC discovery, branding | ✅ |
 | Server: bootstrap super admin, PAT auth, management API | ✅ (see below) |
 | Actions v2: targets, executions, signed webhook delivery worker, sync `call` invoker | ✅ |
+| OAuth 2.1 / OIDC: authorize (PKCE S256), browser-bound login flow (password), token (code, rotating refresh with reuse detection, client credentials), userinfo, introspect, revoke, logout, JWKS, discovery; `function:pre_access_token` / `pre_id_token` / `pre_userinfo` hooks | ✅ |
+
+### OAuth / OIDC endpoints (per issuer host)
+
+| Endpoint | Notes |
+|---|---|
+| `GET /.well-known/openid-configuration` | advertises only what is implemented |
+| `GET /oauth/authorize` | `response_type=code`, PKCE S256 required, `prompt=none\|login`, `max_age`, `org_id` (or the org host) |
+| `GET /login?flow=…`, `GET /login/flows/{id}`, `POST /login/flows/{id}/password` | built-in page plus a JSON API for the hosted UI |
+| `POST /oauth/token` | `authorization_code`, `refresh_token`, `client_credentials`; `client_secret_basic\|post`, `none` |
+| `GET/POST /oauth/userinfo`, `POST /oauth/introspect`, `POST /oauth/revoke`, `GET /oauth/logout`, `GET /oauth/jwks` | |
 
 ### Management API (bearer PAT)
 
@@ -46,16 +62,19 @@ are time-ordered.
 | `GET /api/v1/audit` | tenant admins (org admins with `org_id`) |
 | `GET /api/v1/actions/events`, `/actions/targets[/{id}[/deliveries]]`, `GET/PUT /actions/executions` | tenant admins |
 | `GET /api/v1/me` | any principal |
+| `GET/POST /api/v1/users`, `GET /api/v1/users/{id}`, `PUT /api/v1/users/{id}/password` | tenant admins (users can read themselves) |
+| `GET/POST /api/v1/orgs/{id}/members`, `DELETE /api/v1/orgs/{id}/members/{principal}` | org admins (owners grant `owner`) |
+| `GET/POST /api/v1/projects`, `GET /api/v1/projects/{id}`, `GET/POST /api/v1/projects/{id}/apps` | org admins / project editors |
+| `GET /api/v1/apps/{id}`, `POST /api/v1/apps/{id}/secret` | app viewers / admins |
+| `GET /api/v1/keys`, `POST /api/v1/keys/rotate` | tenant admins |
 
 ### Roadmap
 
-The discovery document already advertises the OAuth endpoints below; they **do not exist yet**.
-
-1. Signing keys and JWKS; OAuth endpoints (authorize + PKCE, token, userinfo, revoke, introspect, logout, PAR, device, token exchange, client credentials). Wire in the `function:pre_*` Actions hooks.
-2. Login flow API: identify → password / passkey / OTP / TOTP → CAPTCHA → step-up from membership policies → consent → org picker. Users, credentials and sessions APIs.
-3. SCIM 2.0 server (Users, Groups → teams).
-4. React UI (Vite + React Router): hosted login with per-org theming, and the admin console.
-5. Social and SSO connectors (OIDC, OAuth2 presets, SAML).
+1. Login flow: passkey / OTP / TOTP / CAPTCHA steps, in-flow step-up from membership policies, consent, org picker.
+2. SCIM 2.0 server (Users, Groups → teams).
+3. React UI (Vite + React Router): hosted login with per-org theming, and the admin console.
+4. Social and SSO connectors (OIDC, OAuth2 presets, SAML).
+5. More OAuth: PAR, device grant, token exchange, `private_key_jwt`, DPoP, back-channel logout.
 6. Request/response Actions interception middleware; OpenAPI spec.
 7. Reverse index for `list_objects`; Redis integration; audit retention scheduler and export.
 
@@ -78,6 +97,14 @@ Tests (the HTTP tests need a Postgres server and create a throwaway database):
 OAUTHZ_TEST_DATABASE_URL=postgres://oauthz:oauthz@localhost:5432/postgres cargo test --workspace
 ```
 
+Formal verification with [Kani](https://model-checking.github.io/kani/)
+(`cargo install --locked kani-verifier && cargo kani setup`):
+
+```bash
+cargo kani -p oauthz-logic   # security decision procedures
+cargo kani -p oauthz-zid     # identifier encoding
+```
+
 ## Layout
 
 ```
@@ -85,7 +112,9 @@ crates/zid      zid identifiers
 crates/authz    ReBAC engine
 crates/domain   entities and domain logic
 crates/store    Postgres persistence, audited transactions, outbox
-crates/authn    TOTP, OTP, CAPTCHA, passkeys, email/SMS
+crates/authn    passwords, TOTP, OTP, CAPTCHA, passkeys, email/SMS
+crates/logic    Kani-verified security decisions (no dependencies)
+crates/oidc     keys, JWKS, JWT, PKCE, redirect/scope rules
 crates/server   HTTP server (binary `oauthz`)
 migrations/     Postgres migrations
 docs/           design documents

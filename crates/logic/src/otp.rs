@@ -35,7 +35,9 @@ pub fn submit(s: State, expired: bool, code_ok: bool) -> (Verdict, State) {
     if s.attempts >= s.max_attempts {
         return (Verdict::Exhausted, s);
     }
-    let attempts = s.attempts + 1;
+    // `attempts < max_attempts` here, so this never saturates; saturating
+    // anyway keeps the function total for arbitrary (unreachable) states.
+    let attempts = s.attempts.saturating_add(1);
     if code_ok {
         (Verdict::Accepted, State { attempts, consumed: true, ..s })
     } else {
@@ -89,7 +91,7 @@ mod proofs {
             assert!(n.consumed);
         }
         assert!(n.attempts <= n.max_attempts);
-        assert!(n.attempts >= s.attempts && n.attempts <= s.attempts + 1);
+        assert!(n.attempts >= s.attempts && u64::from(n.attempts) <= u64::from(s.attempts) + 1);
         assert_eq!(n.max_attempts, s.max_attempts);
         if s.consumed {
             assert_eq!(v, Verdict::AlreadyUsed);

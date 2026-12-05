@@ -12,23 +12,49 @@ pub enum HostClass<'a> {
     Other,
 }
 
+/// Byte-level classification: returns label ranges into `host`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Spans {
+    Base,
+    Tenant(usize, usize),
+    Org((usize, usize), (usize, usize)),
+    Other,
+}
+
+fn label_ok(l: &[u8]) -> bool {
+    !l.is_empty() && !l.contains(&b'.')
+}
+
+/// Classifies `host` relative to `base` on raw bytes (see [`classify`]).
+pub fn classify_bytes(host: &[u8], base: &[u8]) -> Spans {
+    if base.is_empty() {
+        return Spans::Other;
+    }
+    if host == base {
+        return Spans::Base;
+    }
+    // host = prefix '.' base
+    if host.len() < base.len() + 2 || !host.ends_with(base) || host[host.len() - base.len() - 1] != b'.' {
+        return Spans::Other;
+    }
+    let plen = host.len() - base.len() - 1;
+    let prefix = &host[..plen];
+    match prefix.iter().position(|&b| b == b'.') {
+        None if label_ok(prefix) => Spans::Tenant(0, plen),
+        Some(i) if label_ok(&prefix[..i]) && label_ok(&prefix[i + 1..]) => Spans::Org((0, i), (i + 1, plen)),
+        _ => Spans::Other,
+    }
+}
+
 /// Classifies `host` relative to `base`. Labels must be non-empty and
 /// contain no dots; deeper nesting is `Other`.
 pub fn classify<'a>(host: &'a str, base: &str) -> HostClass<'a> {
-    if base.is_empty() {
-        return HostClass::Other;
-    }
-    if host == base {
-        return HostClass::Base;
-    }
-    let Some(prefix) = host.strip_suffix(base).and_then(|p| p.strip_suffix('.')) else {
-        return HostClass::Other;
-    };
-    let label_ok = |l: &str| !l.is_empty() && !l.contains('.');
-    match prefix.split_once('.') {
-        None if label_ok(prefix) => HostClass::Tenant { tenant: prefix },
-        Some((org, tenant)) if label_ok(org) && label_ok(tenant) => HostClass::Org { org, tenant },
-        _ => HostClass::Other,
+    // Spans always fall on '.' boundaries (ASCII), hence on char boundaries.
+    match classify_bytes(host.as_bytes(), base.as_bytes()) {
+        Spans::Base => HostClass::Base,
+        Spans::Tenant(a, b) => HostClass::Tenant { tenant: &host[a..b] },
+        Spans::Org((a, b), (c, d)) => HostClass::Org { org: &host[a..b], tenant: &host[c..d] },
+        Spans::Other => HostClass::Other,
     }
 }
 
@@ -54,36 +80,55 @@ mod tests {
 mod proofs {
     use super::*;
 
-    const N: usize = 5;
+    const N: usize = 7;
 
-    /// A tenant/org classification is exact: reassembling the labels with
-    /// the base yields the original host, labels are non-empty and dot-free.
-    /// Hence a host that merely ends with the base string (e.g.
-    /// `evilbase`) can never be attributed to a tenant.
+    /// Every tenant/org classification is exact: the labels are non-empty
+    /// and dot-free and `host == labels ++ "." ++ base` byte for byte.
+    /// Hence a host that merely ends with the base text (`evilbase`) or has
+    /// empty/extra labels is never attributed to a tenant or org.
     #[kani::proof]
-    #[kani::unwind(12)]
+    #[kani::unwind(9)]
     fn classification_reconstructs_host() {
-        let mut buf = [0u8; N];
-        for b in buf.iter_mut() {
-            *b = kani::any();
-            kani::assume(*b == b'.' || *b == b'a' || *b == b'b');
-        }
+        let host: [u8; N] = kani::any();
         let len: usize = kani::any();
         kani::assume(len <= N);
-        let host = std::str::from_utf8(&buf[..len]).unwrap();
-        let base = "b";
-        match classify(host, base) {
-            HostClass::Base => assert_eq!(host, base),
-            HostClass::Tenant { tenant } => {
-                assert!(!tenant.is_empty() && !tenant.contains('.'));
-                assert_eq!(format!("{tenant}.{base}"), host);
+        let host = &host[..len];
+        let base: &[u8] = b"b.c";
+        let label = |r: (usize, usize)| {
+            let l = &host[r.0..r.1];
+            assert!(!l.is_empty() && !l.contains(&b'.'));
+        };
+        let base_at = |start: usize| {
+            assert!(host[start - 1] == b'.');
+            assert!(&host[start..] == base);
+        };
+        match classify_bytes(host, base) {
+            Spans::Base => assert!(host == base),
+            Spans::Tenant(a, b) => {
+                assert!(a == 0);
+                label((a, b));
+                base_at(b + 1);
             }
-            HostClass::Org { org, tenant } => {
-                assert!(!org.is_empty() && !org.contains('.'));
-                assert!(!tenant.is_empty() && !tenant.contains('.'));
-                assert_eq!(format!("{org}.{tenant}.{base}"), host);
+            Spans::Org((a, b), (c, d)) => {
+                assert!(a == 0 && c == b + 1 && host[b] == b'.');
+                label((a, b));
+                label((c, d));
+                base_at(d + 1);
             }
-            HostClass::Other => {}
+            Spans::Other => {}
         }
+    }
+
+    /// Completeness: well-formed `t.base` / `o.t.base` hosts are recognised.
+    #[kani::proof]
+    #[kani::unwind(9)]
+    fn well_formed_hosts_are_recognised() {
+        let t: u8 = kani::any();
+        let o: u8 = kani::any();
+        kani::assume(t != b'.' && o != b'.');
+        let tenant_host = [t, b'.', b'b'];
+        assert!(classify_bytes(&tenant_host, b"b") == Spans::Tenant(0, 1));
+        let org_host = [o, b'.', t, b'.', b'b'];
+        assert!(classify_bytes(&org_host, b"b") == Spans::Org((0, 1), (2, 3)));
     }
 }

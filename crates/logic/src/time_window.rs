@@ -14,12 +14,6 @@ pub fn not_before_ok(now: i64, nbf: i64, leeway: i64) -> bool {
     now.saturating_add(leeway) >= nbf
 }
 
-/// Whether an artifact issued at `issued_at` with a lifetime of `ttl`
-/// seconds has expired at `now` (no leeway: server-side state).
-pub fn expired(now: i64, issued_at: i64, ttl: i64) -> bool {
-    now >= issued_at.saturating_add(ttl.max(0))
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -74,15 +68,6 @@ mod proofs {
         let later: i64 = kani::any();
         if later >= now && not_before_ok(now, nbf, leeway) {
             assert!(not_before_ok(later, nbf, leeway));
-        }
-    }
-
-    #[kani::proof]
-    fn server_expiry() {
-        let (now, iat, ttl): (i64, i64, i64) = (kani::any(), kani::any(), kani::any());
-        if !expired(now, iat, ttl) {
-            assert!((now as i128) < (iat as i128) + (ttl.max(0) as i128));
-            assert!(now < iat || ttl > 0);
         }
     }
 }

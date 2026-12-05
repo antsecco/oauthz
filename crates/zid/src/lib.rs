@@ -57,13 +57,14 @@ pub struct Region {
     buf: [u8; MAX_REGION_LEN],
 }
 
+/// Region syntax: 1-16 bytes of `[a-z0-9-]`.
+fn region_ok(s: &[u8]) -> bool {
+    !s.is_empty() && s.len() <= MAX_REGION_LEN && s.iter().all(|&b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
+}
+
 impl Region {
     pub fn new(s: &str) -> Result<Self, ZidError> {
-        let valid = !s.is_empty()
-            && s.len() <= MAX_REGION_LEN
-            && s.bytes()
-                .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-');
-        if !valid {
+        if !region_ok(s.as_bytes()) {
             return Err(ZidError::Region(s.to_owned()));
         }
         let mut buf = [0u8; MAX_REGION_LEN];
@@ -429,8 +430,22 @@ fn decode(s: &str) -> Result<u128, ZidError> {
     Ok(v)
 }
 
+/// Inverse of `ALPHABET` (0xff = not in the alphabet).
+const DECODE: [u8; 256] = {
+    let mut t = [0xffu8; 256];
+    let mut i = 0;
+    while i < 32 {
+        t[ALPHABET[i] as usize] = i as u8;
+        i += 1;
+    }
+    t
+};
+
 fn decode_char(b: u8) -> Option<u8> {
-    ALPHABET.iter().position(|&c| c == b).map(|p| p as u8)
+    match DECODE[b as usize] {
+        0xff => None,
+        v => Some(v),
+    }
 }
 
 #[cfg(test)]
@@ -512,5 +527,77 @@ mod tests {
         for k in Kind::ALL {
             assert_eq!(k.as_str().parse::<Kind>().unwrap(), *k);
         }
+    }
+}
+
+#[cfg(kani)]
+mod proofs {
+    use super::*;
+
+    /// Every 128-bit id encodes to 26 alphabet characters and decodes back.
+    #[kani::proof]
+    #[kani::unwind(34)]
+    fn crockford_roundtrip() {
+        let v: u128 = kani::any();
+        let e = encode(v);
+        assert!(e.0.iter().all(|&c| decode_char(c).is_some()));
+        assert!(decode(e.as_str()).ok() == Some(v));
+    }
+
+    /// Encoding is canonical: any string that decodes is the encoding of its
+    /// value, so two distinct id strings never denote the same entity.
+    #[kani::proof]
+    #[kani::unwind(34)]
+    fn crockford_canonical() {
+        let mut s = [0u8; ID_LEN];
+        for b in s.iter_mut() {
+            let i: usize = kani::any();
+            kani::assume(i < 32);
+            *b = ALPHABET[i];
+        }
+        let Ok(text) = std::str::from_utf8(&s) else { unreachable!() };
+        if let Ok(v) = decode(text) {
+            assert!(encode(v).0 == s);
+        } else {
+            // Only overflowing strings (first char above '7') are rejected.
+            assert!(s[0] > b'7');
+        }
+    }
+
+    /// Accepted regions are 1-16 chars of [a-z0-9-] (so never contain the
+    /// zid separator ':'), and accepted regions round-trip through Region.
+    #[kani::proof]
+    #[kani::unwind(18)]
+    fn region_validation() {
+        let buf: [u8; MAX_REGION_LEN + 1] = kani::any();
+        let len: usize = kani::any();
+        kani::assume(len <= MAX_REGION_LEN + 1);
+        let s = &buf[..len];
+        if region_ok(s) {
+            assert!((1..=MAX_REGION_LEN).contains(&len));
+            assert!(!s.contains(&b':'));
+            let i: usize = kani::any();
+            kani::assume(i < len);
+            assert!(s[i].is_ascii_lowercase() || s[i].is_ascii_digit() || s[i] == b'-');
+        } else {
+            assert!(len == 0 || len > MAX_REGION_LEN || s.iter().any(|&b| !(b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')));
+        }
+    }
+
+    /// Accepted region strings are stored and returned unchanged.
+    #[kani::proof]
+    #[kani::unwind(18)]
+    fn region_roundtrip() {
+        let mut buf = [b'a'; 4];
+        for b in buf.iter_mut() {
+            let c: u8 = kani::any();
+            kani::assume(c.is_ascii_lowercase() || c.is_ascii_digit() || c == b'-');
+            *b = c;
+        }
+        let len: usize = kani::any();
+        kani::assume((1..=4).contains(&len));
+        let Ok(s) = std::str::from_utf8(&buf[..len]) else { unreachable!() };
+        let Ok(r) = Region::new(s) else { panic!("valid region rejected") };
+        assert!(r.as_str().as_bytes() == s.as_bytes());
     }
 }

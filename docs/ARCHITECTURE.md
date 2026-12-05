@@ -195,10 +195,27 @@ Implemented in `crates/authz`. Zanzibar-style:
 
 ## 9. Tokens and keys
 
-- Signing keys per tenant (EdDSA/ES256/RS256), with rotation. JWKS is
-  published per issuer.
-- Access tokens: JWT (RFC 9068 profile) or opaque, configurable per app.
-- Refresh tokens: opaque, rotating, with reuse detection.
+- Signing keys per tenant (RS256 default; ES256 and EdDSA available),
+  generated lazily on first use, sealed at rest, with rotation. Rotated
+  keys stay published for 24 h. JWKS is published per issuer. `kid` is the
+  RFC 7638 thumbprint.
+- Access tokens: JWT, RFC 9068 profile (`typ: at+jwt`), 15 min, with
+  `tenant_id`, `org_id` and `sid`. Revocation deny-lists the `jti`, and
+  tokens bound to an ended session are rejected.
+- ID tokens: 1 h, with `nonce`, `at_hash`, `auth_time`, `amr`
+  (RFC 8176), `sid` and `org_id`.
+- Refresh tokens: opaque (`oaz_rt_…`, stored hashed), rotating within a
+  family, with reuse detection that revokes the family. Bound to the
+  session and org, and re-checked on every use: user active, session
+  live, still a member.
+- Authorization codes: 60 s, single use, bound to client, redirect URI,
+  PKCE challenge, session and org. Replaying a code revokes what it
+  produced.
+- Login flows are bound to the browser by a random `SameSite=Lax` cookie
+  scoped to `/login`. Only its hash is stored.
+- Actions `function:pre_access_token` / `pre_id_token` / `pre_userinfo`
+  may add claims. Protected claims (`iss`, `sub`, `aud`, `exp`, …) cannot
+  be changed.
 
 ## 10. API
 
@@ -252,8 +269,10 @@ Implemented in `crates/authz`. Zanzibar-style:
 | `oauthz-domain`  | entities, policies, domain logic (storage-agnostic)   |
 | `oauthz-store`   | Postgres repositories, audited transactions, outbox   |
 | `oauthz-authn`   | TOTP, OTP, CAPTCHA, passkeys, email/SMS delivery      |
+| `oauthz-logic`   | dependency-free security decisions, Kani-verified     |
+| `oauthz-oidc`    | keys/JWKS (aws-lc-rs), JWS/JWT, PKCE, redirect/scope  |
 | `oauthz-server`  | axum HTTP server, OIDC endpoints, API, config         |
-| *(planned)* `oauthz-oidc`, `oauthz-flows`, `oauthz-scim`, `oauthz-cli` |
+| *(planned)* `oauthz-scim`, `oauthz-cli` |
 
 ## 14. Decisions log
 
@@ -262,6 +281,13 @@ Implemented in `crates/authz`. Zanzibar-style:
 - Core model: CRUD plus a transactional audit log, not event sourcing.
 - UI: Vite + React Router.
 - SCIM 2.0 inbound provisioning is required (planned, §17).
+- JOSE: implemented directly on aws-lc-rs (no JWT crate), for control over
+  algorithm confusion and key formats.
+- Verification: security decisions live in `oauthz-logic`, which has no
+  dependencies and is proven with Kani. Other crates delegate to it, so
+  the proofs cover production paths (see SPECIFICATION.md §27).
+- Requirements are written in EARS in `docs/SPECIFICATION.md`, per flow
+  and per flow combination.
 
 ## 15. Auditing
 
