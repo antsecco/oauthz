@@ -25,3 +25,25 @@ CREATE FUNCTION audit_event_digest(
         (extract(epoch FROM created_at) * 1000000)::bigint
     )::text, 'UTF8'))
 $$;
+
+-- Email invitations: a single-use link to set a password.
+CREATE TABLE invitations (
+    id           TEXT PRIMARY KEY,
+    tenant_id    TEXT NOT NULL REFERENCES tenants (id) ON DELETE CASCADE,
+    user_id      TEXT NOT NULL REFERENCES users (id) ON DELETE CASCADE,
+    token_hash   BYTEA NOT NULL UNIQUE,
+    expires_at   TIMESTAMPTZ NOT NULL,
+    accepted_at  TIMESTAMPTZ,
+    revoked_at   TIMESTAMPTZ,
+    created_at   TIMESTAMPTZ NOT NULL DEFAULT now()
+);
+CREATE INDEX invitations_user ON invitations (user_id);
+
+-- Deployment-wide secrets, sealed with the master keyring. `kdf` is the
+-- secret purpose-specific keys (OTP and recovery-code hashing) derive from,
+-- so rotating master keys does not invalidate those hashes.
+CREATE TABLE deployment_secrets (
+    name       TEXT PRIMARY KEY,
+    sealed     BYTEA NOT NULL,
+    created_at TIMESTAMPTZ NOT NULL DEFAULT now()
+);

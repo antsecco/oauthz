@@ -31,7 +31,7 @@ function SecretModal({ label, value, extra, onClose }: { label: string; value: s
 
 export function TeamsPanel({ orgId }: { orgId: string }) {
   const nav = useNavigate();
-  const t = useLoad(() => api.get("/api/v1/teams" + qs({ org_id: orgId })).then((d) => items<any>(d, "teams")), [orgId]);
+  const t = useLoad(() => api.list<any>("/api/v1/teams" + qs({ org_id: orgId }), "teams"), [orgId]);
   const [f, setF] = useState({ name: "", slug: "", description: "", touched: false });
   return (
     <>
@@ -121,7 +121,7 @@ export function TeamDetail() {
 
 export function SaPanel({ orgId }: { orgId?: string }) {
   const nav = useNavigate();
-  const sa = useLoad(() => api.get("/api/v1/service-accounts" + qs({ org_id: orgId })).then((d) => items<any>(d, "service_accounts")), [orgId]);
+  const sa = useLoad(() => api.list<any>("/api/v1/service-accounts" + qs({ org_id: orgId }), "service_accounts"), [orgId]);
   const [f, setF] = useState({ name: "", description: "", org_id: orgId ?? "" });
   return (
     <>

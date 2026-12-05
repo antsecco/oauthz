@@ -119,7 +119,7 @@ pub async fn tenant_origins(s: &AppState, tenant_id: TenantId, tenant_slug: &str
     {
         out.insert(0, (h.to_owned(), format!("{}://{h}{port}", u.scheme())));
     }
-    for o in oauthz_store::orgs::list(&s.db, tenant_id, None).await? {
+    for o in oauthz_store::orgs::list(&s.db, tenant_id, None, oauthz_store::Keyset::ALL).await? {
         if o.parent_id.is_none() {
             let h = format!("{}.{host}", o.slug);
             out.push((h.clone(), format!("{}://{h}{port}", u.scheme())));

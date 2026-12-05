@@ -74,6 +74,11 @@ pub struct TenantSettings {
     /// host or a verified domain). None: passkeys bind to the host they were
     /// created on. Changing it makes existing passkeys unusable.
     pub passkey_rp_id: Option<String>,
+    /// Minimum password length (8–128).
+    pub password_min_length: u32,
+    /// Refuse passwords found in public breach corpora (Have I Been Pwned,
+    /// k-anonymity range queries: the password never leaves the server).
+    pub password_check_breached: bool,
 }
 
 pub const MIN_SESSION_TTL: i64 = 300;
@@ -91,6 +96,8 @@ impl Default for TenantSettings {
             audit_retention_days: None,
             cors_origins: Vec::new(),
             passkey_rp_id: None,
+            password_min_length: 8,
+            password_check_breached: false,
         }
     }
 }
@@ -113,6 +120,9 @@ impl TenantSettings {
         }
         if !(300..=365 * 24 * 3600).contains(&self.refresh_token_ttl_secs) {
             return Err("refresh_token_ttl_secs must be within 300..=31536000".into());
+        }
+        if !(8..=128).contains(&self.password_min_length) {
+            return Err("password_min_length must be within 8..=128".into());
         }
         if self.audit_retention_days == Some(0) {
             return Err("audit_retention_days must be at least 1".into());

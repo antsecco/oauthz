@@ -16,6 +16,7 @@ pub mod impersonation;
 pub mod login;
 pub mod oauth;
 pub mod outbound;
+pub mod passwords;
 pub mod providers;
 pub mod routes;
 pub mod scim;
@@ -47,13 +48,14 @@ pub async fn init(config: Config, dns: Option<Arc<dyn dns::TxtResolver>>) -> any
             tracing::warn!("the `log` email/SMS provider writes one-time codes to the log: development only");
         }
     }
-    let sealer = Sealer::from_base64(&config.master_key)?;
+    let mut sealer = Sealer::from_base64(&config.master_key)?;
     let db = PgPoolOptions::new()
         .max_connections(config.db_max_connections)
         .acquire_timeout(std::time::Duration::from_secs(10))
         .connect(&config.database_url)
         .await?;
     MIGRATOR.run(&db).await?;
+    oauthz_store::deployment::load_kdf(&db, &mut sealer).await?;
     let default_tenant = bootstrap::ensure_default_tenant(&db, &config).await?;
     bootstrap::ensure_super_admin(&db, &config, default_tenant).await?;
     let limiter = hardening::Limiter::new(config.redis_url.as_deref()).await?;
@@ -88,6 +90,18 @@ pub async fn init(config: Config, dns: Option<Arc<dyn dns::TxtResolver>>) -> any
         caches: Arc::new(cache::Caches::new(config_cache_ttl)),
         hash_permits: Arc::new(tokio::sync::Semaphore::new(std::thread::available_parallelism().map(|n| n.get()).unwrap_or(2).max(2))),
     })
+}
+
+/// `oauthz rekey`: re-seals every secret at rest under the primary master
+/// key, so older keys can then be removed from `OAUTHZ_MASTER_KEYS`.
+pub async fn rekey(config: &Config) -> anyhow::Result<oauthz_store::deployment::RekeyReport> {
+    let mut sealer = Sealer::from_base64(&config.master_key)?;
+    let db = PgPoolOptions::new().max_connections(2).connect(&config.database_url).await?;
+    MIGRATOR.run(&db).await?;
+    oauthz_store::deployment::load_kdf(&db, &mut sealer).await?;
+    let report = oauthz_store::deployment::rekey(&db, &sealer).await?;
+    db.close().await;
+    Ok(report)
 }
 
 pub fn app(state: AppState) -> axum::Router {

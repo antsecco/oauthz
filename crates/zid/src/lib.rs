@@ -172,6 +172,7 @@ kinds! {
     System         => "system",  SystemId,         SystemM;
     Scim           => "scim",    ScimTokenId,      ScimM;
     Impersonation  => "imp",     ImpersonationId,  ImpersonationM;
+    Invitation     => "invite",  InvitationId,     InvitationM;
 }
 
 impl fmt::Display for Kind {

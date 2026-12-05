@@ -5,11 +5,17 @@ async fn main() -> anyhow::Result<()> {
     match std::env::args().nth(1).as_deref() {
         None | Some("serve") => {}
         Some("healthcheck") => return healthcheck().await,
+        Some("rekey") => {
+            tracing_subscriber::fmt().with_env_filter(EnvFilter::new("warn")).init();
+            let report = oauthz_server::rekey(&oauthz_server::Config::from_env()?).await?;
+            println!("{}", serde_json::to_string_pretty(&report)?);
+            return Ok(());
+        }
         Some("version" | "--version" | "-V") => {
             println!("oauthz {}", env!("CARGO_PKG_VERSION"));
             return Ok(());
         }
-        Some(other) => anyhow::bail!("unknown command {other:?} (expected: serve, healthcheck, version)"),
+        Some(other) => anyhow::bail!("unknown command {other:?} (expected: serve, healthcheck, rekey, version)"),
     }
     let config = oauthz_server::Config::from_env()?;
     let filter = EnvFilter::try_from_default_env().unwrap_or_else(|_| "info,sqlx=warn,tower_http=info".into());

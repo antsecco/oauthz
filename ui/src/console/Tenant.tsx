@@ -105,6 +105,14 @@ function SettingsForm({ value, onSaved }: { value: any; onSaved: () => void }) {
             <input type="number" min={1} value={s.audit_retention_days ?? ""} onChange={(e) => setS({ ...s, audit_retention_days: e.target.value ? Number(e.target.value) : null })} />
           </Field>
         </div>
+        <div className="grid2">
+          <Field label="Minimum password length" hint="8 to 128 characters.">
+            <input type="number" min={8} max={128} value={s.password_min_length ?? 8} onChange={(e) => setS({ ...s, password_min_length: Number(e.target.value) })} />
+          </Field>
+          <div style={{ alignSelf: "end" }}>
+            <Check label="Refuse passwords found in known breaches (Have I Been Pwned, k-anonymity)" checked={!!s.password_check_breached} onChange={(v) => setS({ ...s, password_check_breached: v })} />
+          </div>
+        </div>
         <Field label="Shared passkey domain" hint="Optional. One host (this tenant's host or a verified domain) that passkeys bind to on all of your sign-in domains, via WebAuthn related origins. Changing it makes existing passkeys unusable.">
           <input value={s.passkey_rp_id ?? ""} onChange={(e) => setS({ ...s, passkey_rp_id: e.target.value.trim() || null })} placeholder="login.example.com" />
         </Field>
@@ -463,7 +471,7 @@ export function SystemTenants() {
   const { me } = useMe();
   const sa = me.permissions.super_admin;
   const support = !!me.permissions.platform_impersonate;
-  const t = useLoad(() => (sa || support ? api.get("/api/v1/system/tenants").then((d) => items<any>(d, "tenants")) : Promise.resolve([])), [sa, support]);
+  const t = useLoad(() => (sa || support ? api.list<any>("/api/v1/system/tenants", "tenants") : Promise.resolve([])), [sa, support]);
   const [f, setF] = useState({ name: "", slug: "", create_admin: true });
   const [created, setCreated] = useState<any | null>(null);
   const [edit, setEdit] = useState<any | null>(null);

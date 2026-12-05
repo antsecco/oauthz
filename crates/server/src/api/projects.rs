@@ -50,16 +50,25 @@ async fn get_project(State(s): State<AppState>, auth: Auth, Path(id): Path<Proje
 #[derive(Deserialize)]
 struct ListProjects {
     org_id: Option<OrgId>,
+    #[serde(flatten)]
+    page: super::Page,
 }
 
 async fn list_projects(State(s): State<AppState>, auth: Auth, Query(q): Query<ListProjects>) -> Result<Json<Value>, ApiError> {
-    let mut out = Vec::new();
-    for p in projects::list(&s.db, auth.tenancy.tenant_id, q.org_id).await? {
-        if auth.can(&s, &ObjectRef::from_zid(p.id), "can_view").await? {
-            out.push(p);
+    let mut pager = q.page.pager();
+    while pager.more() {
+        let rows = projects::list(&s.db, auth.tenancy.tenant_id, q.org_id, pager.keyset()).await?;
+        let n = rows.len();
+        for p in rows {
+            let visible = auth.can(&s, &ObjectRef::from_zid(p.id), "can_view").await?;
+            if !pager.push(p.id.to_string(), p, visible) {
+                break;
+            }
         }
+        pager.fetched(n);
     }
-    Ok(Json(json!({"projects": out})))
+    let (out, next) = pager.finish();
+    Ok(Json(json!({"projects": out, "next": next})))
 }
 
 #[derive(Deserialize)]
@@ -161,10 +170,10 @@ fn render(app: &oauthz_domain::App) -> Value {
     v
 }
 
-async fn list_apps(State(s): State<AppState>, auth: Auth, Path(project_id): Path<ProjectId>) -> Result<Json<Value>, ApiError> {
+async fn list_apps(State(s): State<AppState>, auth: Auth, Path(project_id): Path<ProjectId>, Query(page): Query<super::Page>) -> Result<Json<Value>, ApiError> {
     auth.require(&s, &ObjectRef::from_zid(project_id), "can_view").await?;
-    let apps = apps::list(&s.db, auth.tenancy.tenant_id, Some(project_id)).await?;
-    Ok(Json(json!({"apps": apps.iter().map(render).collect::<Vec<_>>()})))
+    let (apps, next) = page.plain(apps::list(&s.db, auth.tenancy.tenant_id, Some(project_id), page.keyset()).await?, |a| a.id.to_string());
+    Ok(Json(json!({"apps": apps.iter().map(render).collect::<Vec<_>>(), "next": next})))
 }
 
 async fn get_app(State(s): State<AppState>, auth: Auth, Path(id): Path<AppId>) -> Result<Json<Value>, ApiError> {
@@ -255,12 +264,19 @@ async fn delete_app(State(s): State<AppState>, auth: Auth, Path(id): Path<AppId>
 }
 
 /// Every app the caller can view, across projects (console overview).
-async fn list_all_apps(State(s): State<AppState>, auth: Auth) -> Result<Json<Value>, ApiError> {
-    let mut out = Vec::new();
-    for a in apps::list(&s.db, auth.tenancy.tenant_id, None).await? {
-        if auth.can(&s, &ObjectRef::from_zid(a.id), "viewer").await? {
-            out.push(render(&a));
+async fn list_all_apps(State(s): State<AppState>, auth: Auth, Query(page): Query<super::Page>) -> Result<Json<Value>, ApiError> {
+    let mut p = page.pager();
+    while p.more() {
+        let rows = apps::list(&s.db, auth.tenancy.tenant_id, None, p.keyset()).await?;
+        let n = rows.len();
+        for a in rows {
+            let visible = auth.can(&s, &ObjectRef::from_zid(a.id), "viewer").await?;
+            if !p.push(a.id.to_string(), a, visible) {
+                break;
+            }
         }
+        p.fetched(n);
     }
-    Ok(Json(json!({"apps": out})))
+    let (apps, next) = p.finish();
+    Ok(Json(json!({"apps": apps.iter().map(render).collect::<Vec<_>>(), "next": next})))
 }

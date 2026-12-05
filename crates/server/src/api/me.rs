@@ -168,7 +168,7 @@ async fn change_password(State(s): State<AppState>, auth: Auth, Json(req): Json<
             return Err(ApiError::new(StatusCode::UNAUTHORIZED, "bad_password", "the current password is wrong"));
         }
     }
-    oauthz_authn::password::check_policy(&req.new_password).map_err(|e| ApiError::bad_request(e.to_string()))?;
+    crate::passwords::check(&s, auth.tenancy.tenant_id, &req.new_password).await?;
     let pw = req.new_password.clone();
     let phc = s.hash_password(pw).await?;
     let mut tx = auth.begin(&s).await?;

@@ -2318,6 +2318,7 @@ dependencies = [
 name = "oauthz-store"
 version = "0.1.0"
 dependencies = [
+ "base64 0.22.1",
  "ipnet",
  "oauthz-authz",
  "oauthz-domain",

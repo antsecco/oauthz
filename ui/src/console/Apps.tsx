@@ -1,7 +1,6 @@
 import { useState } from "react";
 import { Link, useNavigate, useParams } from "react-router";
 import { api, enc, qs } from "../lib/api";
-import { items } from "../lib/me";
 import { Badge, Button, Card, Check, Confirm, Copy, ErrorText, Field, Id, Loading, Modal, PageHead, SecretOnce, Table, lines, useAction, useLoad } from "../components/ui";
 import { FormModal, slugify } from "./forms";
 import { OrgSelect, useOrgs } from "./Orgs";
@@ -17,7 +16,7 @@ const GRANTS = ["authorization_code", "refresh_token", "client_credentials"];
 export function ProjectsPanel({ orgId }: { orgId?: string }) {
   const nav = useNavigate();
   const orgs = useOrgs();
-  const p = useLoad(() => api.get("/api/v1/projects" + qs({ org_id: orgId })).then((d) => items<any>(d, "projects")), [orgId]);
+  const p = useLoad(() => api.list<any>("/api/v1/projects" + qs({ org_id: orgId }), "projects"), [orgId]);
   const [f, setF] = useState({ name: "", slug: "", org_id: orgId ?? "", touched: false });
   const orgName = (id: string) => orgs.data?.find((o) => o.id === id)?.name ?? id;
   return (
@@ -60,7 +59,7 @@ export function ProjectDetail() {
   const { id = "" } = useParams();
   const nav = useNavigate();
   const p = useLoad(() => api.get(`/api/v1/projects/${enc(id)}`), [id]);
-  const apps = useLoad(() => api.get(`/api/v1/projects/${enc(id)}/apps`).then((d) => items<any>(d, "apps")), [id]);
+  const apps = useLoad(() => api.list<any>(`/api/v1/projects/${enc(id)}/apps`, "apps"), [id]);
   const [name, setName] = useState<string | null>(null);
   const a = useAction();
   if (p.error) return <ErrorText error={p.error} />;

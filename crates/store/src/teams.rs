@@ -96,14 +96,17 @@ pub async fn by_external_id(pool: &PgPool, tenant_id: TenantId, external_id: &st
 
 /// Teams of an org (or of the whole tenant), optionally filtered by a
 /// case-insensitive name prefix.
-pub async fn list(pool: &PgPool, tenant_id: TenantId, org_id: Option<OrgId>, name_prefix: Option<&str>) -> Result<Vec<Team>> {
+pub async fn list(pool: &PgPool, tenant_id: TenantId, org_id: Option<OrgId>, name_prefix: Option<&str>, page: crate::Keyset<'_>) -> Result<Vec<Team>> {
     let rows: Vec<Row> = sqlx::query_as(sqlx::AssertSqlSafe(format!(
         "SELECT {COLS} FROM teams WHERE tenant_id = $1 AND ($2::text IS NULL OR org_id = $2)
-           AND ($3::text IS NULL OR lower(name) LIKE lower($3) || '%') ORDER BY name"
+           AND ($3::text IS NULL OR lower(name) LIKE lower($3) || '%') AND ($4::text IS NULL OR id COLLATE \"C\" > $4)
+         ORDER BY id COLLATE \"C\" LIMIT $5"
     )))
     .bind(tenant_id.to_string())
     .bind(org_id.map(|o| o.to_string()))
     .bind(name_prefix.map(|p| p.replace(['%', '_'], "")))
+    .bind(page.after)
+    .bind(page.limit)
     .fetch_all(pool)
     .await?;
     rows.into_iter().map(team).collect()

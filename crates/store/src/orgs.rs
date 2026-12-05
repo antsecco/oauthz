@@ -110,14 +110,16 @@ pub async fn get(pool: &PgPool, tenant_id: TenantId, org_id: OrgId) -> Result<Or
 
 /// Lists orgs of a tenant; with `parent`, only its direct children; with
 /// `root_only`, only top-level orgs.
-pub async fn list(pool: &PgPool, tenant_id: TenantId, parent: Option<OrgId>) -> Result<Vec<Org>> {
+pub async fn list(pool: &PgPool, tenant_id: TenantId, parent: Option<OrgId>, page: crate::Keyset<'_>) -> Result<Vec<Org>> {
     sqlx::query_as::<_, Row>(sqlx::AssertSqlSafe(format!(
         "SELECT {COLS} FROM orgs
-          WHERE tenant_id = $1 AND ($2::text IS NULL OR parent_id = $2)
-          ORDER BY cardinality(ancestors), created_at"
+          WHERE tenant_id = $1 AND ($2::text IS NULL OR parent_id = $2) AND ($3::text IS NULL OR id COLLATE \"C\" > $3)
+          ORDER BY id COLLATE \"C\" LIMIT $4"
     )))
     .bind(tenant_id.to_string())
     .bind(parent.map(|p| p.to_string()))
+    .bind(page.after)
+    .bind(page.limit)
     .fetch_all(pool)
     .await?
     .into_iter()

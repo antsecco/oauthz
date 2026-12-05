@@ -20,6 +20,7 @@
 
 mod factors;
 pub mod federation;
+mod invite;
 mod page;
 mod register;
 
@@ -62,11 +63,14 @@ pub fn router() -> Router<AppState> {
         .route("/login/flows/{id}/passkey/options", post(factors::passkey_options))
         .route("/login/flows/{id}/passkey", post(factors::passkey))
         .route("/login/flows/{id}/register", post(register::register))
+        .route("/login/flows/{id}/password/forgot", post(factors::password_forgot))
+        .route("/login/flows/{id}/password/reset", post(factors::password_reset))
         .route("/login/flows/{id}/cancel", post(cancel))
         .route("/login/flows/{id}/continue", post(continue_flow))
         .route("/login/flows/{id}/consent", post(consent))
         .route("/login/flows/{id}/idp/{idp}", get(federation::start))
         .route("/login/callback", get(federation::callback))
+        .route("/login/invitations/accept", post(invite::accept))
 }
 
 /// Where a completed flow sends the user.

@@ -131,6 +131,9 @@ pub struct Auth {
     pub impersonation: Option<Impersonation>,
     /// Org policy decisions made during this request.
     policy_checked: std::sync::Arc<std::sync::Mutex<std::collections::HashMap<OrgId, bool>>>,
+    /// Permission checks answered during this request (list endpoints ask
+    /// the same question for many rows). Cleared when a write begins.
+    checks: std::sync::Arc<std::sync::Mutex<std::collections::HashMap<(ObjectRef, String), bool>>>,
 }
 
 impl Auth {
@@ -167,6 +170,7 @@ impl Auth {
     }
 
     pub async fn begin(&self, state: &AppState) -> Result<AuditedTx, ApiError> {
+        self.checks.lock().unwrap_or_else(|e| e.into_inner()).clear();
         Ok(AuditedTx::begin(&state.db, self.audit.clone()).await?)
     }
 
@@ -178,7 +182,17 @@ impl Auth {
         {
             return Ok(false);
         }
-        if !state.authz(self.tenancy.tenant_id).check(object, relation, &self.subject()).await? {
+        let key = (object.clone(), relation.to_owned());
+        let cached = self.checks.lock().unwrap_or_else(|e| e.into_inner()).get(&key).copied();
+        let allowed = match cached {
+            Some(v) => v,
+            None => {
+                let v = state.authz(self.tenancy.tenant_id).check(object, relation, &self.subject()).await?;
+                self.checks.lock().unwrap_or_else(|e| e.into_inner()).insert(key, v);
+                v
+            }
+        };
+        if !allowed {
             return Ok(false);
         }
         self.require_org_policy(state, object).await?;
@@ -428,7 +442,7 @@ impl FromRequestParts<AppState> for Auth {
         };
         let impersonator = impersonation.as_ref().and_then(|i| i.actor_id.parse::<Zid>().ok());
         let audit = AuditCtx { tenant_id: tenancy.tenant_id, actor: Actor { kind, id: Some(principal_zid), cred_id, impersonator }, meta };
-        Ok(Self { tenancy, principal, org_scope, cred, audit, impersonation, policy_checked: Default::default() })
+        Ok(Self { tenancy, principal, org_scope, cred, audit, impersonation, policy_checked: Default::default(), checks: Default::default() })
     }
 }
 

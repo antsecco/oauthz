@@ -21,6 +21,7 @@ pub fn router() -> Router<AppState> {
         .route("/users", get(list).post(create))
         .route("/users/{id}", get(get_one).patch(update).delete(remove))
         .route("/users/{id}/password", put(set_password))
+        .route("/users/{id}/invite", post(invite))
         .route("/users/{id}/state", put(set_state))
         .route("/users/{id}/sessions", get(sessions).delete(end_sessions))
         .route("/users/{id}/sessions/{sid}", delete(end_session))
@@ -41,8 +42,8 @@ struct CreateUser {
     password: Option<String>,
 }
 
-pub(crate) async fn hash_password(s: &AppState, password: String) -> Result<String, ApiError> {
-    oauthz_authn::password::check_policy(&password).map_err(|e| ApiError::bad_request(e.to_string()))?;
+pub(crate) async fn hash_password(s: &AppState, tenant_id: oauthz_zid::TenantId, password: String) -> Result<String, ApiError> {
+    crate::passwords::check(s, tenant_id, &password).await?;
     s.hash_password(password).await
 }
 
@@ -75,7 +76,7 @@ async fn protect_platform_principal(s: &AppState, auth: &Auth, id: UserId) -> Re
 async fn create(State(s): State<AppState>, auth: Auth, Json(req): Json<CreateUser>) -> Result<(StatusCode, Json<User>), ApiError> {
     auth.require_tenant(&s, "can_manage").await?;
     let phc = match req.password {
-        Some(p) => Some(hash_password(&s, p).await?),
+        Some(p) => Some(hash_password(&s, auth.tenancy.tenant_id, p).await?),
         None => None,
     };
     let mut tx = auth.begin(&s).await?;
@@ -99,7 +100,7 @@ fn yes() -> bool {
 async fn set_password(State(s): State<AppState>, auth: Auth, Path(id): Path<UserId>, Json(req): Json<SetPassword>) -> Result<StatusCode, ApiError> {
     auth.forbid_impersonation("setting passwords")?;
     admin(&s, &auth, id).await?;
-    let phc = hash_password(&s, req.password).await?;
+    let phc = hash_password(&s, auth.tenancy.tenant_id, req.password).await?;
     let targets = if req.end_sessions { crate::oauth::logout_targets(&s, auth.tenancy.tenant_id, id).await? } else { vec![] };
     let mut tx = auth.begin(&s).await?;
     users::set_password(&mut tx, id, &phc).await?;
@@ -109,6 +110,42 @@ async fn set_password(State(s): State<AppState>, auth: Auth, Path(id): Path<User
     tx.commit().await?;
     crate::oauth::notify_logouts(&s, &auth.tenancy, id, targets).await;
     Ok(StatusCode::NO_CONTENT)
+}
+
+/// How long an invitation link stays valid.
+const INVITE_TTL: time::Duration = time::Duration::days(7);
+
+/// Emails the user a single-use link to set their password. A new invitation
+/// revokes earlier pending ones.
+async fn invite(State(s): State<AppState>, auth: Auth, Path(id): Path<UserId>) -> Result<Json<Value>, ApiError> {
+    auth.forbid_impersonation("inviting users")?;
+    let user = admin(&s, &auth, id).await?;
+    if user.state != UserState::Active {
+        return Err(ApiError::bad_request("only active users can be invited"));
+    }
+    let Some(email) = user.email.clone() else {
+        return Err(ApiError::bad_request("the user has no email address"));
+    };
+    let token = crate::oauth::random_token();
+    let expires_at = time::OffsetDateTime::now_utc() + INVITE_TTL;
+    let mut tx = auth.begin(&s).await?;
+    let iid = oauthz_store::invitations::create(&mut tx, id, &crate::oauth::hash(&token), expires_at).await?;
+    let link = format!("{}/ui/invite?token={token}", auth.tenancy.issuer.trim_end_matches('/'));
+    let tenant = oauthz_store::tenants::get(&s.db, auth.tenancy.tenant_id).await?;
+    // Send before committing: if delivery fails, no invitation is left behind.
+    crate::providers::send_email(
+        &s,
+        auth.tenancy.tenant_id,
+        &oauthz_authn::sender::EmailMessage {
+            to: email,
+            subject: format!("You're invited to {}", tenant.name),
+            text: format!("You have been invited to {}. Set your password here (the link expires in 7 days):\n\n{link}\n", tenant.name),
+            html: None,
+        },
+    )
+    .await?;
+    tx.commit().await?;
+    Ok(Json(json!({"invitation_id": iid, "expires_at": expires_at.format(&time::format_description::well_known::Rfc3339).ok()})))
 }
 
 async fn get_one(State(s): State<AppState>, auth: Auth, Path(id): Path<UserId>) -> Result<Json<Value>, ApiError> {

@@ -200,7 +200,7 @@ pub async fn otp_verify(State(s): State<AppState>, t: Tenancy, Meta(meta): Meta,
     };
     tri!(reply, id, begin_attempt(&s, &t, &ctx, &meta, ctx.user.as_ref(), "email_otp").await);
     let verified = tri!(reply, id, creds::verify_code(&s, &t, oid, &step.code).await);
-    let Some((Some(uid), purpose, channel)) = verified else {
+    let Some((Some(uid), purpose, channel)) = verified.filter(|(_, p, _)| p == "login" || p == "verify_email") else {
         let e = fail_step(&s, &t, &ctx, &meta, ctx.user.as_ref(), "otp", "bad_code").await;
         return reply.error(&id, e);
     };
@@ -456,4 +456,85 @@ pub async fn passkey(State(s): State<AppState>, t: Tenancy, Meta(meta): Meta, he
     drop(conn);
     tri!(reply, id, step_done(&s, &ctx, &user, AuthMethod::Passkey, None).await);
     advance(&s, &t, &id, &headers, &meta, reply, None).await
+}
+
+// ---------------------------------------------------------------------------
+// Forgotten password: a code to the verified email, then a new password
+// ---------------------------------------------------------------------------
+
+#[derive(Deserialize)]
+struct ForgotStep {
+    login: String,
+    captcha_token: Option<String>,
+}
+
+/// Sends a reset code to the account's verified email. Answers the same
+/// whether or not the account exists.
+pub async fn password_forgot(State(s): State<AppState>, t: Tenancy, Meta(meta): Meta, headers: HeaderMap, Path(id): Path<String>, body: Bytes) -> Response {
+    let reply = Reply::Json;
+    let step: ForgotStep = tri!(reply, id, reply.parse(&body));
+    let ctx = tri!(reply, id, load(&s, &t, &headers, &id).await);
+    tri!(reply, id, method_enabled(&ctx, ctx.settings.login.password));
+    tri!(reply, id, captcha(&s, &t, &ctx, step.captcha_token.as_deref(), &meta, "login").await);
+    let login = step.login.trim();
+    let user = tri!(reply, id, oauthz_store::users::find_by_login(&s.db, t.tenant_id, login).await)
+        .filter(|u| u.state == UserState::Active && u.email_verified && u.email.is_some());
+    let dest = user.as_ref().and_then(|u| u.email.clone()).unwrap_or_else(|| login.to_owned());
+    let oid = tri!(reply, id, creds::send_code(&s, &t, user.as_ref(), Channel::Email, Purpose::Recovery, &dest, Some(ctx.flow.id)).await);
+    let mut state = ctx.flow.state.clone();
+    state["reset_otp"] = json!(oid);
+    tri!(reply, id, oauthz_store::oauth::set_flow_state(&s.db, ctx.flow.id, &state).await);
+    axum::Json(json!({"status": "code_sent"})).into_response()
+}
+
+#[derive(Deserialize)]
+struct ResetStep {
+    code: String,
+    password: String,
+}
+
+/// Sets a new password with a reset code. Every session and refresh token
+/// of the account ends, the lock is cleared, and the user then signs in
+/// with the new password (second factors still apply).
+pub async fn password_reset(State(s): State<AppState>, t: Tenancy, Meta(meta): Meta, headers: HeaderMap, Path(id): Path<String>, body: Bytes) -> Response {
+    let reply = Reply::Json;
+    let step: ResetStep = tri!(reply, id, reply.parse(&body));
+    let ctx = tri!(reply, id, load(&s, &t, &headers, &id).await);
+    tri!(reply, id, method_enabled(&ctx, ctx.settings.login.password));
+    let Some(oid) = ctx.flow.state.get("reset_otp").and_then(Value::as_str).and_then(|o| o.parse::<OtpId>().ok()) else {
+        return reply.error(&id, ApiError::bad_request("request a reset code first"));
+    };
+    tri!(reply, id, crate::passwords::check(&s, t.tenant_id, &step.password).await);
+    tri!(reply, id, begin_attempt(&s, &t, &ctx, &meta, None, "password_reset").await);
+    let verified = tri!(reply, id, creds::verify_code(&s, &t, oid, &step.code).await);
+    let Some((Some(uid), _, _)) = verified.filter(|(_, p, _)| p == "recovery") else {
+        return reply.error(&id, fail_step(&s, &t, &ctx, &meta, None, "password_reset", "bad_code").await);
+    };
+    let user = tri!(reply, id, oauthz_store::users::get(&s.db, t.tenant_id, uid).await);
+    if user.state != UserState::Active {
+        return reply.error(&id, fail_step(&s, &t, &ctx, &meta, None, "password_reset", "inactive_user").await);
+    }
+    let phc = tri!(reply, id, s.hash_password(step.password).await);
+    let audit = AuditCtx {
+        tenant_id: t.tenant_id,
+        actor: Actor { kind: ActorKind::User, id: Some(user.id.into()), cred_id: None, impersonator: None },
+        meta: meta.clone(),
+    };
+    let r = async {
+        let mut tx = AuditedTx::begin(&s.db, audit).await?;
+        oauthz_store::users::set_password(&mut tx, user.id, &phc).await?;
+        oauthz_store::users::end_all_sessions(&mut tx, user.id).await?;
+        sqlx::query("UPDATE users SET failed_logins = 0, locked_until = NULL WHERE id = $1").bind(user.id.to_string()).execute(tx.conn()).await?;
+        tx.record(oauthz_store::Event::new(oauthz_store::EventType::PasswordReset).resource(user.id).data(json!({"flow_id": ctx.flow.id})));
+        tx.commit().await?;
+        Ok::<_, oauthz_store::StoreError>(())
+    }
+    .await;
+    tri!(reply, id, r);
+    let mut state = ctx.flow.state.clone();
+    if let Some(m) = state.as_object_mut() {
+        m.remove("reset_otp");
+    }
+    tri!(reply, id, oauthz_store::oauth::set_flow_state(&s.db, ctx.flow.id, &state).await);
+    axum::Json(json!({"status": "password_reset"})).into_response()
 }

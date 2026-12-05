@@ -2375,3 +2375,238 @@ async fn shared_passkey_rp_id_publishes_related_origins() {
     assert_eq!(s, StatusCode::OK, "{w}");
     assert!(w["origins"].as_array().unwrap().iter().any(|o| o == &format!("https://{BASE}")), "{w}");
 }
+
+/// A stand-in for the breached-password range API, listing `listed`.
+async fn mock_breach_api(listed: &str) -> String {
+    let (prefix, suffix) = oauthz_authn::password::breach_query(listed);
+    let app = axum::Router::new().route(
+        "/range/{prefix}",
+        axum::routing::get(move |axum::extract::Path(p): axum::extract::Path<String>| {
+            let (prefix, suffix) = (prefix.clone(), suffix.clone());
+            async move {
+                // Padding entries (count 0) must be ignored.
+                let mut body = String::from("0000000000000000000000000000000000A:0\r\n");
+                if p == prefix {
+                    body.push_str(&format!("{suffix}:42\r\n"));
+                }
+                body
+            }
+        }),
+    );
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+    format!("http://{addr}/range/")
+}
+
+fn last_message(state: &oauthz_server::AppState, to: &str) -> Option<String> {
+    state.outbox.lock().unwrap().iter().rev().find(|m| m.to == to).map(|m| m.text.clone())
+}
+
+#[tokio::test]
+async fn password_policy_reset_and_invitations() {
+    let Some(_) = std::env::var("OAUTHZ_TEST_DATABASE_URL").ok() else { return };
+    let breach = mock_breach_api("correct horse battery").await;
+    let Ctx { app, state, super_token, _guard: _g, .. } = setup_with(|c| c.breach_range_url = breach).await.unwrap();
+    let su = Some(super_token.as_str());
+    let (_, mut settings) = call(&app, Method::GET, BASE, "/api/v1/tenant/settings", su, None).await;
+    settings["login"]["mfa"] = json!("off");
+    settings["password_min_length"] = json!(12);
+    settings["password_check_breached"] = json!(true);
+    let (s, b) = call(&app, Method::PUT, BASE, "/api/v1/tenant/settings", su, Some(settings)).await;
+    assert_eq!(s, StatusCode::OK, "{b}");
+
+    // --- Policy: length and breach list ------------------------------------
+    let user = |pw: &str| json!({"username": "dana", "email": "dana@example.com", "email_verified": true, "password": pw});
+    let (s, b) = call(&app, Method::POST, BASE, "/api/v1/users", su, Some(user("short pass"))).await;
+    assert_eq!(s, StatusCode::BAD_REQUEST, "below the tenant's minimum length: {b}");
+    let (s, b) = call(&app, Method::POST, BASE, "/api/v1/users", su, Some(user("correct horse battery"))).await;
+    assert_eq!(s, StatusCode::BAD_REQUEST, "{b}");
+    assert!(b["type"].as_str().unwrap_or_default().ends_with("breached_password"), "{b}");
+    let (s, dana) = call(&app, Method::POST, BASE, "/api/v1/users", su, Some(user("dana's first password"))).await;
+    assert_eq!(s, StatusCode::CREATED, "{dana}");
+    let old_session = browser_sign_in(&app, BASE, "dana", "dana's first password").await;
+
+    // --- Forgot password ---------------------------------------------------
+    let (flow, fc) = local_flow(&app, &[]).await;
+    let r = step(&app, &flow, &fc, "password/reset", json!({"code": "000000", "password": "dana's new password"})).await;
+    assert_eq!(r.status, StatusCode::BAD_REQUEST, "a code must be requested first");
+    let r = step(&app, &flow, &fc, "password/forgot", json!({"login": "dana"})).await;
+    assert_eq!(r.status, StatusCode::OK, "{}", String::from_utf8_lossy(&r.body));
+    let code = last_code(&state, "dana@example.com");
+    let r = step(&app, &flow, &fc, "password/reset", json!({"code": code, "password": "correct horse battery"})).await;
+    assert_eq!(r.status, StatusCode::BAD_REQUEST, "the new password meets the policy too");
+    let wrong = if code == "123456" { "654321" } else { "123456" };
+    let r = step(&app, &flow, &fc, "password/reset", json!({"code": wrong, "password": "dana's new password"})).await;
+    assert!(!r.status.is_success(), "a wrong code is refused");
+    let r = step(&app, &flow, &fc, "password/reset", json!({"code": code, "password": "dana's new password"})).await;
+    assert_eq!(r.status, StatusCode::OK, "{}", String::from_utf8_lossy(&r.body));
+    assert_eq!(r.json()["status"], "password_reset");
+    assert_eq!(ui_call(&app, BASE, Method::GET, "/api/v1/me", &old_session, None).await.status, StatusCode::UNAUTHORIZED, "a reset ends every session");
+    browser_sign_in(&app, BASE, "dana", "dana's new password").await;
+    let r = step(&app, &flow, &fc, "password/reset", json!({"code": code, "password": "dana's third password"})).await;
+    assert!(!r.status.is_success(), "a reset code works once");
+
+    // Unknown accounts look the same, but nothing is sent.
+    let (flow, fc) = local_flow(&app, &[]).await;
+    let r = step(&app, &flow, &fc, "password/forgot", json!({"login": "nobody@example.com"})).await;
+    assert_eq!(r.status, StatusCode::OK);
+    assert_eq!(r.json()["status"], "code_sent");
+    assert!(last_message(&state, "nobody@example.com").is_none());
+
+    // --- Invitations -------------------------------------------------------
+    let (_, erin) = call(&app, Method::POST, BASE, "/api/v1/users", su, Some(json!({"username": "erin", "email": "erin@example.com"}))).await;
+    let erin_id = erin["id"].as_str().unwrap().to_owned();
+    let invite = format!("/api/v1/users/{erin_id}/invite");
+    let token_of = |text: String| text.split("token=").nth(1).unwrap().split_whitespace().next().unwrap().to_owned();
+    let (s, b) = call(&app, Method::POST, BASE, &invite, su, None).await;
+    assert_eq!(s, StatusCode::OK, "{b}");
+    let first = token_of(last_message(&state, "erin@example.com").expect("invitation emailed"));
+    assert!(last_message(&state, "erin@example.com").unwrap().contains(&format!("https://{BASE}/ui/invite?token=")));
+    call(&app, Method::POST, BASE, &invite, su, None).await;
+    let second = token_of(last_message(&state, "erin@example.com").unwrap());
+    assert_ne!(first, second);
+    let accept = |token: &str, pw: &str| call(&app, Method::POST, BASE, "/login/invitations/accept", None, Some(json!({"token": token, "password": pw})));
+    assert_eq!(accept(&first, "erin's long password").await.0, StatusCode::BAD_REQUEST, "a new invitation revokes the earlier one");
+    assert_eq!(accept(&second, "short").await.0, StatusCode::BAD_REQUEST, "the policy applies");
+    let (s, b) = accept(&second, "erin's long password").await;
+    assert_eq!(s, StatusCode::OK, "a refused password does not use up the invitation: {b}");
+    assert_eq!(b["login"], "erin@example.com");
+    assert_eq!(accept(&second, "erin's other password").await.0, StatusCode::BAD_REQUEST, "invitations work once");
+    let (_, erin) = call(&app, Method::GET, BASE, &format!("/api/v1/users/{erin_id}"), su, None).await;
+    assert_eq!(erin["email_verified"], true, "accepting proves the email address");
+    browser_sign_in(&app, BASE, "erin@example.com", "erin's long password").await;
+
+    // Expired invitations do not work; users without email cannot be invited.
+    call(&app, Method::POST, BASE, &invite, su, None).await;
+    let third = token_of(last_message(&state, "erin@example.com").unwrap());
+    sqlx::query("UPDATE invitations SET expires_at = now() - interval '1 second' WHERE accepted_at IS NULL AND revoked_at IS NULL")
+        .execute(&state.db)
+        .await
+        .unwrap();
+    assert_eq!(accept(&third, "erin's newer password").await.0, StatusCode::BAD_REQUEST);
+    let (_, frank) = call(&app, Method::POST, BASE, "/api/v1/users", su, Some(json!({"username": "frank"}))).await;
+    let (s, _) = call(&app, Method::POST, BASE, &format!("/api/v1/users/{}/invite", frank["id"].as_str().unwrap()), su, None).await;
+    assert_eq!(s, StatusCode::BAD_REQUEST);
+}
+
+#[tokio::test]
+async fn master_key_rotation_reseals_secrets() {
+    let Ctx { app, state, super_token, _guard: _g, .. } = skip_without_db!();
+    let su = Some(super_token.as_str());
+    // Secrets of several kinds, sealed under the original key.
+    let (url, _) = receiver(json!({})).await;
+    let (s, b) =
+        call(&app, Method::PUT, BASE, "/api/v1/tenant/providers/email", su, Some(json!({"provider": "http", "endpoint": url, "signing_key": "k".repeat(32)})))
+            .await;
+    assert_eq!(s, StatusCode::OK, "{b}");
+    let (_, o) = call(&app, Method::POST, BASE, "/api/v1/orgs", su, Some(json!({"slug": "rot", "name": "Rot"}))).await;
+    let (_, p) = call(&app, Method::POST, BASE, "/api/v1/projects", su, Some(json!({"org_id": o["id"], "slug": "rot", "name": "Rot"}))).await;
+    let (_, svc) = call(
+        &app,
+        Method::POST,
+        BASE,
+        &format!("/api/v1/projects/{}/apps", p["id"].as_str().unwrap()),
+        su,
+        Some(json!({"name": "svc", "app_type": "service"})),
+    )
+    .await;
+    let token = |app: axum::Router| {
+        let svc = svc.clone();
+        async move {
+            let form = enc(&[
+                ("grant_type", "client_credentials"),
+                ("client_id", svc["client_id"].as_str().unwrap()),
+                ("client_secret", svc["client_secret"].as_str().unwrap()),
+            ]);
+            raw(&app, Method::POST, "/oauth/token", &[("content-type", FORM.into())], Some(form)).await.status
+        }
+    };
+    assert_eq!(token(app.clone()).await, StatusCode::OK, "signing key created and sealed");
+    let derived = state.sealer.derive_key("otp-codes");
+
+    // Rotate: new key first, re-seal, then run with the new key alone.
+    let new_key = oauthz_domain::crypto::Sealer::generate_key();
+    let mut config = (*state.config).clone();
+    config.master_key = format!("{new_key},{}", state.config.master_key);
+    let report = oauthz_server::rekey(&config).await.unwrap();
+    for kind in ["signing_keys", "tenant_providers", "deployment_secrets"] {
+        assert!(report.resealed.get(kind).copied().unwrap_or(0) >= 1, "{kind}: {report:?}");
+    }
+    let again = oauthz_server::rekey(&config).await.unwrap();
+    assert!(again.resealed.is_empty(), "a second run has nothing to do: {again:?}");
+
+    config.master_key = new_key;
+    let rotated = oauthz_server::init(config, Some(Arc::new(StaticResolver::default()))).await.unwrap();
+    assert_eq!(rotated.sealer.derive_key("otp-codes"), derived, "OTP and recovery-code hashes stay valid");
+    let app2 = oauthz_server::app(rotated);
+    assert_eq!(token(app2.clone()).await, StatusCode::OK, "the re-sealed signing key opens with the new key");
+    let (s, b) = call(&app2, Method::GET, BASE, "/api/v1/tenant/providers", su, None).await;
+    assert_eq!(s, StatusCode::OK, "{b}");
+    assert_eq!(b["email"]["config"]["signing_key"], "***", "{b}");
+}
+
+/// Follows `next` cursors; every row of a paginated list.
+async fn all_pages(app: &axum::Router, token: &str, path: &str, key: &str, limit: usize) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut after: Option<String> = None;
+    loop {
+        let sep = if path.contains('?') { '&' } else { '?' };
+        let url = format!("{path}{sep}limit={limit}{}", after.as_ref().map(|a| format!("&after={}", urlencoding(a))).unwrap_or_default());
+        let (s, b) = call(app, Method::GET, BASE, &url, Some(token), None).await;
+        assert_eq!(s, StatusCode::OK, "{b}");
+        let rows = b[key].as_array().unwrap();
+        assert!(rows.len() <= limit);
+        out.extend(rows.iter().map(|r| r["id"].as_str().or(r["principal_id"].as_str()).unwrap().to_owned()));
+        match b["next"].as_str() {
+            Some(n) => {
+                assert_eq!(rows.len(), limit, "only full pages have a next page");
+                after = Some(n.to_owned());
+            }
+            None => return out,
+        }
+    }
+}
+
+fn urlencoding(s: &str) -> String {
+    url::form_urlencoded::byte_serialize(s.as_bytes()).collect()
+}
+
+#[tokio::test]
+async fn list_endpoints_paginate_with_cursors() {
+    let Ctx { app, super_token, _guard: _g, .. } = skip_without_db!();
+    let su = Some(super_token.as_str());
+    let mut ids = Vec::new();
+    for i in 0..7 {
+        let (_, o) = call(&app, Method::POST, BASE, "/api/v1/orgs", su, Some(json!({"slug": format!("page{i}"), "name": "Page"}))).await;
+        ids.push(o["id"].as_str().unwrap().to_owned());
+    }
+    let all = all_pages(&app, &super_token, "/api/v1/orgs", "orgs", 3).await;
+    assert_eq!(all.len(), 7, "{all:?}");
+    assert_eq!(all, ids, "creation order, no duplicates");
+    assert_eq!(all_pages(&app, &super_token, "/api/v1/orgs", "orgs", 7).await.len(), 7);
+
+    // Filtered lists page over what the caller can see.
+    let (_, sa) = call(&app, Method::POST, BASE, "/api/v1/service-accounts", su, Some(json!({"name": "pager"}))).await;
+    let sa_id = sa["id"].as_str().unwrap().to_owned();
+    for org in [&ids[1], &ids[4], &ids[6]] {
+        let (s, _) = call(&app, Method::POST, BASE, "/api/v1/authz/tuples", su, Some(json!({"writes": [format!("org:{org}#admin@sa:{sa_id}")]}))).await;
+        assert_eq!(s, StatusCode::OK);
+    }
+    let (_, tok) = call(&app, Method::POST, BASE, &format!("/api/v1/service-accounts/{sa_id}/tokens"), su, Some(json!({"name": "t"}))).await;
+    let token = tok["token"].as_str().unwrap().to_owned();
+    let seen = all_pages(&app, &token, "/api/v1/orgs", "orgs", 1).await;
+    assert_eq!(seen, vec![ids[1].clone(), ids[4].clone(), ids[6].clone()]);
+
+    // Members page by principal.
+    for i in 0..5 {
+        let (_, u) = call(&app, Method::POST, BASE, "/api/v1/users", su, Some(json!({"username": format!("member{i}")}))).await;
+        let (s, b) =
+            call(&app, Method::POST, BASE, &format!("/api/v1/orgs/{}/members", ids[0]), su, Some(json!({"principal_id": u["id"], "roles": ["member"]}))).await;
+        assert!(s.is_success(), "{b}");
+    }
+    let members = all_pages(&app, &super_token, &format!("/api/v1/orgs/{}/members", ids[0]), "members", 2).await;
+    assert_eq!(members.len(), 5);
+    let (s, b) = call(&app, Method::GET, BASE, "/api/v1/orgs?limit=100000", su, None).await;
+    assert_eq!(s, StatusCode::OK, "limits are clamped: {b}");
+}

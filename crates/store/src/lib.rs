@@ -7,9 +7,11 @@ pub mod actions;
 pub mod apps;
 pub mod audit;
 pub mod credentials;
+pub mod deployment;
 pub mod domains;
 pub mod error;
 pub mod impersonation;
+pub mod invitations;
 pub mod keys;
 pub mod members;
 pub mod oauth;
@@ -24,6 +26,19 @@ pub mod teams;
 pub mod tenants;
 pub mod tuples;
 pub mod users;
+
+/// Keyset pagination by id: rows after `after` in id order (byte order, so
+/// ids sort by creation time), at most `limit`.
+#[derive(Debug, Clone, Copy)]
+pub struct Keyset<'a> {
+    pub after: Option<&'a str>,
+    pub limit: i64,
+}
+
+impl Keyset<'_> {
+    /// Every row.
+    pub const ALL: Keyset<'static> = Keyset { after: None, limit: i64::MAX };
+}
 
 pub use audit::{Actor, ActorKind, AuditCtx, AuditedTx, Event, EventType, RequestMeta};
 pub use error::{Result, StoreError};

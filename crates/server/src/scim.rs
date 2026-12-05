@@ -693,7 +693,7 @@ async fn delete_user(State(s): State<AppState>, a: ScimAuth, Path(id): Path<Stri
         }
         Some(org) => {
             let mut tx = a.begin(&s).await?;
-            for t in teams::list(&s.db, a.tenancy.tenant_id, Some(org), None).await? {
+            for t in teams::list(&s.db, a.tenancy.tenant_id, Some(org), None, oauthz_store::Keyset::ALL).await? {
                 teams::remove_member(&mut tx, &t, Principal::User(user.id)).await?;
             }
             members::remove(&mut tx, org, Principal::User(user.id)).await?;
@@ -726,7 +726,8 @@ async fn team_slug(s: &AppState, a: &ScimAuth, org: OrgId, name: &str) -> Result
     if base.len() < 2 {
         base = "group".into();
     }
-    let existing: Vec<String> = teams::list(&s.db, a.tenancy.tenant_id, Some(org), None).await?.into_iter().map(|t| t.slug).collect();
+    let existing: Vec<String> =
+        teams::list(&s.db, a.tenancy.tenant_id, Some(org), None, oauthz_store::Keyset::ALL).await?.into_iter().map(|t| t.slug).collect();
     if !existing.contains(&base) {
         return Ok(base);
     }
@@ -755,7 +756,7 @@ async fn member_users(s: &AppState, a: &ScimAuth, v: &Value) -> Result<Vec<Princ
 
 async fn list_groups(State(s): State<AppState>, a: ScimAuth, Query(q): Query<ListQuery>) -> Res {
     let org = require_org(&a)?;
-    let mut all = teams::list(&s.db, a.tenancy.tenant_id, Some(org), None).await?;
+    let mut all = teams::list(&s.db, a.tenancy.tenant_id, Some(org), None, oauthz_store::Keyset::ALL).await?;
     if let Some(f) = q.filter.as_deref() {
         let (attr, value) = parse_eq(f)?;
         match attr.as_str() {

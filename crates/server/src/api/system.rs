@@ -1,6 +1,6 @@
 //! System API: tenant management, restricted to super admins.
 
-use axum::extract::{Path, State};
+use axum::extract::{Path, Query, State};
 use axum::http::StatusCode;
 use axum::routing::get;
 use axum::{Json, Router};
@@ -64,13 +64,13 @@ fn with_urls(s: &AppState, t: &Tenant) -> Value {
     v
 }
 
-async fn list(State(s): State<AppState>, auth: Auth) -> Result<Json<Value>, ApiError> {
+async fn list(State(s): State<AppState>, auth: Auth, Query(page): Query<super::Page>) -> Result<Json<Value>, ApiError> {
     // Platform support (impersonators) need the list to pick a tenant.
     if !crate::impersonation::platform_impersonator(&s, &auth).await? {
         auth.require_super_admin(&s).await?;
     }
-    let ts = tenants::list(&s.db).await?;
-    Ok(Json(json!({"tenants": ts.iter().map(|t| with_urls(&s, t)).collect::<Vec<_>>()})))
+    let (ts, next) = page.plain(tenants::list(&s.db, page.keyset()).await?, |t| t.id.to_string());
+    Ok(Json(json!({"tenants": ts.iter().map(|t| with_urls(&s, t)).collect::<Vec<_>>(), "next": next})))
 }
 
 async fn get_one(State(s): State<AppState>, auth: Auth, Path(id): Path<TenantId>) -> Result<Json<Value>, ApiError> {

@@ -114,23 +114,38 @@ async fn create_token(
 #[derive(Deserialize)]
 struct ListSa {
     org_id: Option<OrgId>,
+    #[serde(flatten)]
+    page: super::Page,
 }
 
 async fn list_sa(State(s): State<AppState>, auth: Auth, Query(q): Query<ListSa>) -> Result<Json<Value>, ApiError> {
-    let all = principals::list_service_accounts(&s.db, auth.tenancy.tenant_id, q.org_id.map(Some)).await?;
     let tenant_admin = auth.can_tenant(&s, "can_manage").await?;
-    let mut out = Vec::new();
-    for sa in all {
-        let ok = match sa.org_id {
-            _ if tenant_admin => true,
-            Some(o) => auth.can(&s, &ObjectRef::from_zid(o), "can_manage").await?,
-            None => false,
-        };
-        if ok {
-            out.push(sa);
+    let mut seen = std::collections::HashMap::new();
+    let mut p = q.page.pager();
+    while p.more() {
+        let rows = principals::list_service_accounts(&s.db, auth.tenancy.tenant_id, q.org_id.map(Some), p.keyset()).await?;
+        let n = rows.len();
+        for sa in rows {
+            let visible = match sa.org_id {
+                _ if tenant_admin => true,
+                Some(o) => match seen.get(&o) {
+                    Some(v) => *v,
+                    None => {
+                        let v = auth.can(&s, &ObjectRef::from_zid(o), "can_manage").await?;
+                        seen.insert(o, v);
+                        v
+                    }
+                },
+                None => false,
+            };
+            if !p.push(sa.id.to_string(), sa, visible) {
+                break;
+            }
         }
+        p.fetched(n);
     }
-    Ok(Json(json!({"service_accounts": out})))
+    let (out, next) = p.finish();
+    Ok(Json(json!({"service_accounts": out, "next": next})))
 }
 
 async fn get_sa(State(s): State<AppState>, auth: Auth, Path(id): Path<ServiceAccountId>) -> Result<Json<Value>, ApiError> {

@@ -22,7 +22,10 @@ pub struct Config {
     /// `OAUTHZ_DEFAULT_TENANT_SLUG` (default `default`): slug used when
     /// bootstrapping the default tenant on first start.
     pub default_tenant_slug: String,
-    /// `OAUTHZ_MASTER_KEY` (required): 32 bytes, base64. Seals secrets at rest.
+    /// `OAUTHZ_MASTER_KEYS` or `OAUTHZ_MASTER_KEY` (required; or `_FILE`):
+    /// 32-byte keys, base64, comma-separated, newest first. The first seals
+    /// secrets at rest; all open them. Rotate by prepending a key, running
+    /// `oauthz rekey`, then removing the old one.
     /// Generate one with `openssl rand -base64 32`.
     pub master_key: String,
     /// `OAUTHZ_BOOTSTRAP_PAT_FILE` (default `./bootstrap-admin.pat`): where the
@@ -43,6 +46,9 @@ pub struct Config {
     /// email/SMS provider, which writes one-time codes to the log, on an
     /// https deployment. Always allowed on http (development).
     pub allow_log_provider: bool,
+    /// `OAUTHZ_BREACH_RANGE_URL` (default the Have I Been Pwned range API):
+    /// where breached-password range queries go (`{url}{prefix}`).
+    pub breach_range_url: String,
     /// `OAUTHZ_RUN_WORKERS` (default true): run background workers (webhook
     /// deliveries, purge, audit retention) in this process.
     pub run_workers: bool,
@@ -79,6 +85,8 @@ pub struct Config {
     pub metrics_token: Option<String>,
 }
 
+pub const DEFAULT_BREACH_RANGE_URL: &str = "https://api.pwnedpasswords.com/range/";
+
 impl Config {
     /// Whether the `log` email/SMS provider may deliver codes.
     pub fn log_provider_allowed(&self) -> bool {
@@ -87,27 +95,41 @@ impl Config {
 
     pub fn from_env() -> anyhow::Result<Self> {
         let var = |k: &str| std::env::var(k).ok().filter(|v| !v.is_empty());
+        // Secrets may also come from a file (`<NAME>_FILE`), e.g. a mounted
+        // container secret, so they stay out of the process environment.
+        let secret = |k: &str| -> anyhow::Result<Option<String>> {
+            match var(&format!("{k}_FILE")) {
+                Some(path) => {
+                    let v = std::fs::read_to_string(&path).with_context(|| format!("{k}_FILE: cannot read {path}"))?;
+                    Ok(Some(v.trim().to_owned()).filter(|v| !v.is_empty()))
+                }
+                None => Ok(var(k)),
+            }
+        };
         let public_url: Url = var("OAUTHZ_PUBLIC_URL").unwrap_or_else(|| "http://localhost:8080".into()).parse().context("OAUTHZ_PUBLIC_URL")?;
         Self::validate_public_url(&public_url)?;
         Ok(Self {
             region: var("OAUTHZ_REGION").context("OAUTHZ_REGION is required (e.g. eu1)")?,
-            database_url: var("DATABASE_URL").context("DATABASE_URL is required")?,
-            redis_url: var("REDIS_URL"),
+            database_url: secret("DATABASE_URL")?.context("DATABASE_URL is required")?,
+            redis_url: secret("REDIS_URL")?,
             listen: var("OAUTHZ_LISTEN").unwrap_or_else(|| "0.0.0.0:8080".into()).parse().context("OAUTHZ_LISTEN")?,
             public_url,
             default_tenant_slug: var("OAUTHZ_DEFAULT_TENANT_SLUG").unwrap_or_else(|| "default".into()),
-            master_key: var("OAUTHZ_MASTER_KEY").context("OAUTHZ_MASTER_KEY is required (generate with: openssl rand -base64 32)")?,
+            master_key: secret("OAUTHZ_MASTER_KEYS")?
+                .or(secret("OAUTHZ_MASTER_KEY")?)
+                .context("OAUTHZ_MASTER_KEY (or OAUTHZ_MASTER_KEYS) is required (generate with: openssl rand -base64 32)")?,
             bootstrap_pat_file: var("OAUTHZ_BOOTSTRAP_PAT_FILE").unwrap_or_else(|| "./bootstrap-admin.pat".into()).into(),
             trust_proxy_headers: var("OAUTHZ_TRUST_PROXY_HEADERS").is_some_and(|v| v == "true" || v == "1"),
             trusted_proxy_hops: num(var("OAUTHZ_TRUSTED_PROXY_HOPS"), 1, "OAUTHZ_TRUSTED_PROXY_HOPS")?,
             cache_ttl_secs: num(var("OAUTHZ_CACHE_TTL_SECS"), 10, "OAUTHZ_CACHE_TTL_SECS")?,
             allow_log_provider: var("OAUTHZ_ALLOW_LOG_PROVIDER").is_some_and(|v| v == "true" || v == "1"),
+            breach_range_url: var("OAUTHZ_BREACH_RANGE_URL").unwrap_or_else(|| DEFAULT_BREACH_RANGE_URL.into()),
             run_workers: var("OAUTHZ_RUN_WORKERS").is_none_or(|v| v == "true" || v == "1"),
-            email_provider: var("OAUTHZ_EMAIL_PROVIDER")
+            email_provider: secret("OAUTHZ_EMAIL_PROVIDER")?
                 .map(|v| serde_json::from_str(&v))
                 .transpose()
                 .context("OAUTHZ_EMAIL_PROVIDER must be a provider JSON object")?,
-            sms_provider: var("OAUTHZ_SMS_PROVIDER")
+            sms_provider: secret("OAUTHZ_SMS_PROVIDER")?
                 .map(|v| serde_json::from_str(&v))
                 .transpose()
                 .context("OAUTHZ_SMS_PROVIDER must be a provider JSON object")?,
@@ -123,7 +145,7 @@ impl Config {
             rate_limit_per_minute: num(var("OAUTHZ_RATE_LIMIT_PER_MINUTE"), 300, "OAUTHZ_RATE_LIMIT_PER_MINUTE")?,
             allow_private_outbound: var("OAUTHZ_ALLOW_PRIVATE_OUTBOUND").is_some_and(|v| v == "true" || v == "1"),
             metrics: var("OAUTHZ_METRICS").is_none_or(|v| v == "true" || v == "1"),
-            metrics_token: var("OAUTHZ_METRICS_TOKEN"),
+            metrics_token: secret("OAUTHZ_METRICS_TOKEN")?,
         })
     }
 
@@ -143,6 +165,7 @@ impl Config {
             trusted_proxy_hops: 1,
             cache_ttl_secs: 0,
             allow_log_provider: true,
+            breach_range_url: DEFAULT_BREACH_RANGE_URL.into(),
             run_workers: false,
             email_provider: None,
             sms_provider: None,

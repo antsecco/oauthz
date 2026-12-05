@@ -173,16 +173,19 @@ fn sa_from(tenant_id: TenantId, r: SaRow) -> Result<ServiceAccount> {
 
 /// Service accounts of the tenant; `org` = `Some(None)` lists tenant-level
 /// ones only, `Some(Some(o))` those of one org, `None` all.
-pub async fn list_service_accounts(pool: &PgPool, tenant_id: TenantId, org: Option<Option<OrgId>>) -> Result<Vec<ServiceAccount>> {
+pub async fn list_service_accounts(pool: &PgPool, tenant_id: TenantId, org: Option<Option<OrgId>>, page: crate::Keyset<'_>) -> Result<Vec<ServiceAccount>> {
     let rows: Vec<SaRow> = sqlx::query_as(
         "SELECT id, org_id, name, description, disabled, created_at FROM service_accounts
           WHERE tenant_id = $1
             AND (NOT $2 OR ($3::text IS NULL AND org_id IS NULL) OR org_id = $3)
-          ORDER BY name",
+            AND ($4::text IS NULL OR id COLLATE \"C\" > $4)
+          ORDER BY id COLLATE \"C\" LIMIT $5",
     )
     .bind(tenant_id.to_string())
     .bind(org.is_some())
     .bind(org.flatten().map(|o| o.to_string()))
+    .bind(page.after)
+    .bind(page.limit)
     .fetch_all(pool)
     .await?;
     rows.into_iter().map(|r| sa_from(tenant_id, r)).collect()

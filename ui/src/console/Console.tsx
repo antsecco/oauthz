@@ -94,9 +94,9 @@ function Overview() {
   const t = useLoad(async () => {
     const [tenant, orgs, users, apps] = await Promise.all([
       admin ? api.get("/api/v1/tenant") : Promise.resolve(null),
-      api.get("/api/v1/orgs").then((d) => items(d, "orgs")),
+      api.list("/api/v1/orgs", "orgs"),
       admin ? api.get("/api/v1/users?limit=1").then((d) => d?.total ?? items(d, "users").length) : Promise.resolve(null),
-      api.get("/api/v1/apps").then((d) => items(d, "apps").length).catch(() => null),
+      api.list("/api/v1/apps", "apps").then((a) => a.length).catch(() => null),
     ]);
     return { tenant, orgs, users, apps };
   }, [admin]);

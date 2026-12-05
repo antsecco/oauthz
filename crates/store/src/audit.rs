@@ -68,6 +68,9 @@ event_types! {
     ConsentRevoked         => "user.consent_revoked",      "A user revoked an application's access";
     UserRegistered         => "user.registered",           "A user signed up";
     MfaReset               => "user.mfa_reset",            "An administrator removed a user's second factors";
+    PasswordReset          => "user.password_reset",       "A user reset a forgotten password with an emailed code";
+    UserInvited            => "user.invited",              "A user was invited by email";
+    InvitationAccepted     => "user.invitation_accepted",  "An invited user set their password and signed in";
     TeamUpdated            => "team.updated",              "A team was updated";
     TeamMemberAdded        => "team.member_added",         "A user was added to a team";
     TeamMemberRemoved      => "team.member_removed",       "A user was removed from a team";
