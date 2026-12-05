@@ -10,8 +10,10 @@ use crate::state::AppState;
 use crate::tenancy::Tenancy;
 
 pub fn router(state: AppState) -> Router {
-    Router::new()
+    let ui = state.config.ui_dir.clone();
+    let mut r = Router::new()
         .route("/healthz", get(|| async { "ok" }))
+        .route("/metrics", get(crate::hardening::metrics))
         .route("/readyz", get(readyz))
         .route("/.well-known/openid-configuration", get(discovery))
         .route("/api/v1/context", get(context))
@@ -19,8 +21,11 @@ pub fn router(state: AppState) -> Router {
         .nest("/api/v1", crate::api::router())
         .merge(crate::oauth::router())
         .merge(crate::login::router())
-        .merge(crate::scim::router())
-        .with_state(state)
+        .merge(crate::scim::router());
+    if let Some(dir) = ui {
+        r = r.merge(crate::hardening::ui_service(&dir));
+    }
+    r.with_state(state)
 }
 
 async fn readyz(State(s): State<AppState>) -> Result<&'static str, ApiError> {
@@ -41,7 +46,9 @@ async fn discovery(t: Tenancy) -> Json<Value> {
         "revocation_endpoint": format!("{i}/oauth/revoke"),
         "introspection_endpoint": format!("{i}/oauth/introspect"),
         "end_session_endpoint": format!("{i}/oauth/logout"),
-        "scopes_supported": ["openid", "profile", "email", "phone", "offline_access"],
+        "scopes_supported": ["openid", "profile", "email", "phone", "offline_access", crate::auth::API_SCOPE],
+        "backchannel_logout_supported": true,
+        "backchannel_logout_session_supported": true,
         "response_types_supported": ["code"],
         "response_modes_supported": ["query"],
         "grant_types_supported": ["authorization_code", "refresh_token", "client_credentials"],

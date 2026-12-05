@@ -20,6 +20,8 @@ pub struct AppState {
     /// Messages "sent" through the `log` email/SMS provider (development
     /// and tests): the newest 100, also written to the log.
     pub outbox: Arc<std::sync::Mutex<std::collections::VecDeque<Outgoing>>>,
+    pub limiter: Arc<crate::hardening::Limiter>,
+    pub metrics: Arc<crate::hardening::Metrics>,
 }
 
 /// A message delivered by the `log` provider.

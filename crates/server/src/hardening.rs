@@ -1,0 +1,406 @@
+//! Production middleware: security headers, per-IP rate limiting (in memory,
+//! or shared through Redis), Prometheus metrics, per-tenant CORS and the
+//! static hosted UI.
+
+use std::collections::HashMap;
+use std::net::IpAddr;
+use std::sync::Mutex;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::{Duration, Instant};
+
+use axum::body::Body;
+use axum::extract::{FromRequestParts, Request, State};
+use axum::http::{HeaderMap, HeaderValue, Method, StatusCode, header};
+use axum::middleware::Next;
+use axum::response::{IntoResponse, Response};
+
+use crate::state::AppState;
+use crate::tenancy::Tenancy;
+
+// ---------------------------------------------------------------------------
+// Security headers
+// ---------------------------------------------------------------------------
+
+/// CAPTCHA widgets load scripts and frames from their vendors.
+const CAPTCHA_SOURCES: &str =
+    "https://www.google.com https://www.gstatic.com https://www.recaptcha.net https://js.hcaptcha.com https://*.hcaptcha.com https://challenges.cloudflare.com";
+
+pub async fn security_headers(State(s): State<AppState>, req: Request, next: Next) -> Response {
+    let mut res = next.run(req).await;
+    let h = res.headers_mut();
+    let set = |h: &mut HeaderMap, k: header::HeaderName, v: &'static str| {
+        h.entry(k).or_insert(HeaderValue::from_static(v));
+    };
+    set(h, header::X_CONTENT_TYPE_OPTIONS, "nosniff");
+    set(h, header::REFERRER_POLICY, "strict-origin-when-cross-origin");
+    set(h, header::X_FRAME_OPTIONS, "DENY");
+    set(h, header::HeaderName::from_static("cross-origin-opener-policy"), "same-origin");
+    set(h, header::HeaderName::from_static("permissions-policy"), "camera=(), microphone=(), geolocation=(), payment=()");
+    if s.config.public_url.scheme() == "https" {
+        set(h, header::STRICT_TRANSPORT_SECURITY, "max-age=63072000; includeSubDomains");
+    }
+    let is_html = h
+        .get(header::CONTENT_TYPE)
+        .and_then(|v| v.to_str().ok())
+        .is_some_and(|c| c.starts_with("text/html"));
+    if is_html && !h.contains_key(header::CONTENT_SECURITY_POLICY) {
+        let csp = format!(
+            "default-src 'self'; script-src 'self' {CAPTCHA_SOURCES}; frame-src {CAPTCHA_SOURCES}; \
+             style-src 'self' 'unsafe-inline'; img-src 'self' https: data:; font-src 'self' https: data:; \
+             connect-src 'self'; form-action 'self' https:; frame-ancestors 'none'; base-uri 'none'; object-src 'none'"
+        );
+        if let Ok(v) = HeaderValue::from_str(&csp) {
+            h.insert(header::CONTENT_SECURITY_POLICY, v);
+        }
+    }
+    res
+}
+
+// ---------------------------------------------------------------------------
+// Rate limiting
+// ---------------------------------------------------------------------------
+
+/// Which budget a request draws from. Credential-handling endpoints get a
+/// stricter budget than reads.
+fn bucket(path: &str, method: &Method) -> Option<(&'static str, u32)> {
+    if path.starts_with("/login/flows/") && method == Method::POST {
+        return Some(("login", 2));
+    }
+    if path == "/oauth/token" || path == "/oauth/introspect" || path == "/oauth/revoke" {
+        return Some(("token", 1));
+    }
+    if path.starts_with("/api/") || path.starts_with("/scim/") || path.starts_with("/oauth/") || path.starts_with("/login") {
+        return Some(("api", 1));
+    }
+    None
+}
+
+/// Fixed one-minute windows per (bucket, client IP).
+#[derive(Default)]
+pub struct Limiter {
+    windows: Mutex<HashMap<(&'static str, IpAddr), (u64, u32)>>,
+    redis: Option<redis::aio::ConnectionManager>,
+}
+
+impl Limiter {
+    pub async fn new(redis_url: Option<&str>) -> anyhow::Result<Self> {
+        let redis = match redis_url {
+            Some(u) => {
+                let client = redis::Client::open(u)?;
+                Some(redis::aio::ConnectionManager::new(client).await?)
+            }
+            None => None,
+        };
+        Ok(Self { windows: Mutex::default(), redis })
+    }
+
+    pub fn has_redis(&self) -> bool {
+        self.redis.is_some()
+    }
+
+    fn minute() -> u64 {
+        (time::OffsetDateTime::now_utc().unix_timestamp() / 60) as u64
+    }
+
+    /// Counts a hit; returns the count in the current window.
+    async fn hit(&self, b: &'static str, ip: IpAddr) -> u32 {
+        let minute = Self::minute();
+        if let Some(r) = &self.redis {
+            let key = format!("oauthz:rl:{b}:{ip}:{minute}");
+            let mut c = r.clone();
+            let res: redis::RedisResult<(u32,)> = redis::pipe().atomic().incr(&key, 1u32).expire(&key, 120).ignore().query_async(&mut c).await;
+            match res {
+                Ok((n,)) => return n,
+                // Fail open to the local limiter: Redis is an optimization.
+                Err(e) => tracing::warn!(error = %e, "redis rate limiter unavailable; using local limits"),
+            }
+        }
+        let mut w = self.windows.lock().unwrap_or_else(|p| p.into_inner());
+        if w.len() > 100_000 {
+            w.retain(|_, (m, _)| *m == minute);
+        }
+        let e = w.entry((b, ip)).or_insert((minute, 0));
+        if e.0 != minute {
+            *e = (minute, 0);
+        }
+        e.1 = e.1.saturating_add(1);
+        e.1
+    }
+
+    /// Drops expired windows (called by the housekeeping worker).
+    pub fn sweep(&self) {
+        let minute = Self::minute();
+        self.windows.lock().unwrap_or_else(|p| p.into_inner()).retain(|_, (m, _)| *m == minute);
+    }
+}
+
+pub async fn rate_limit(State(s): State<AppState>, req: Request, next: Next) -> Response {
+    let per_minute = s.config.rate_limit_per_minute;
+    if per_minute == 0 {
+        return next.run(req).await;
+    }
+    let Some((b, divisor)) = bucket(req.uri().path(), req.method()) else {
+        return next.run(req).await;
+    };
+    let (parts, body) = req.into_parts();
+    let ip = crate::auth::request_meta(&parts, &s).ip;
+    let req = Request::from_parts(parts, body);
+    let Some(ip) = ip else { return next.run(req).await };
+    let limit = (per_minute / divisor).max(1);
+    let n = s.limiter.hit(b, ip).await;
+    if n > limit {
+        s.metrics.rate_limited.fetch_add(1, Ordering::Relaxed);
+        let secs = 60 - (time::OffsetDateTime::now_utc().unix_timestamp() % 60);
+        let mut r = crate::error::ApiError::new(StatusCode::TOO_MANY_REQUESTS, "rate_limited", "too many requests; slow down").into_response();
+        if let Ok(v) = HeaderValue::from_str(&secs.to_string()) {
+            r.headers_mut().insert(header::RETRY_AFTER, v);
+        }
+        return r;
+    }
+    next.run(req).await
+}
+
+// ---------------------------------------------------------------------------
+// Metrics
+// ---------------------------------------------------------------------------
+
+const BUCKETS_MS: [u64; 10] = [5, 10, 25, 50, 100, 250, 500, 1000, 2500, 10000];
+const CLASSES: [&str; 5] = ["1xx", "2xx", "3xx", "4xx", "5xx"];
+const GROUPS: [&str; 7] = ["oauth", "login", "api", "scim", "ui", "wellknown", "other"];
+
+#[derive(Default)]
+pub struct Metrics {
+    /// requests[group][status class]
+    requests: [[AtomicU64; 5]; 7],
+    /// Cumulative latency histogram per group (Prometheus `le` buckets).
+    hist: [[AtomicU64; 10]; 7],
+    count: [AtomicU64; 7],
+    sum_us: [AtomicU64; 7],
+    pub rate_limited: AtomicU64,
+    started: std::sync::OnceLock<Instant>,
+}
+
+fn group(path: &str) -> usize {
+    if path.starts_with("/oauth/") {
+        0
+    } else if path.starts_with("/login") {
+        1
+    } else if path.starts_with("/api/") {
+        2
+    } else if path.starts_with("/scim/") {
+        3
+    } else if path.starts_with("/ui") {
+        4
+    } else if path.starts_with("/.well-known/") {
+        5
+    } else {
+        6
+    }
+}
+
+impl Metrics {
+    fn observe(&self, g: usize, status: u16, took: Duration) {
+        let class = (status / 100).clamp(1, 5) as usize - 1;
+        self.requests[g][class].fetch_add(1, Ordering::Relaxed);
+        let ms = took.as_millis() as u64;
+        for (i, b) in BUCKETS_MS.iter().enumerate() {
+            if ms <= *b {
+                self.hist[g][i].fetch_add(1, Ordering::Relaxed);
+            }
+        }
+        self.count[g].fetch_add(1, Ordering::Relaxed);
+        self.sum_us[g].fetch_add(took.as_micros() as u64, Ordering::Relaxed);
+    }
+
+    pub fn render(&self, pool: &sqlx::PgPool) -> String {
+        use std::fmt::Write;
+        let mut o = String::with_capacity(4096);
+        let _ = writeln!(o, "# HELP oauthz_http_requests_total HTTP requests by route group and status class.");
+        let _ = writeln!(o, "# TYPE oauthz_http_requests_total counter");
+        for (g, gname) in GROUPS.iter().enumerate() {
+            for (c, cname) in CLASSES.iter().enumerate() {
+                let v = self.requests[g][c].load(Ordering::Relaxed);
+                if v > 0 {
+                    let _ = writeln!(o, "oauthz_http_requests_total{{group=\"{gname}\",status=\"{cname}\"}} {v}");
+                }
+            }
+        }
+        let _ = writeln!(o, "# HELP oauthz_http_request_duration_seconds Request latency by route group.");
+        let _ = writeln!(o, "# TYPE oauthz_http_request_duration_seconds histogram");
+        for (g, gname) in GROUPS.iter().enumerate() {
+            let count = self.count[g].load(Ordering::Relaxed);
+            if count == 0 {
+                continue;
+            }
+            for (i, b) in BUCKETS_MS.iter().enumerate() {
+                let _ = writeln!(
+                    o,
+                    "oauthz_http_request_duration_seconds_bucket{{group=\"{gname}\",le=\"{}\"}} {}",
+                    *b as f64 / 1000.0,
+                    self.hist[g][i].load(Ordering::Relaxed)
+                );
+            }
+            let _ = writeln!(o, "oauthz_http_request_duration_seconds_bucket{{group=\"{gname}\",le=\"+Inf\"}} {count}");
+            let _ = writeln!(o, "oauthz_http_request_duration_seconds_sum{{group=\"{gname}\"}} {}", self.sum_us[g].load(Ordering::Relaxed) as f64 / 1e6);
+            let _ = writeln!(o, "oauthz_http_request_duration_seconds_count{{group=\"{gname}\"}} {count}");
+        }
+        let _ = writeln!(o, "# HELP oauthz_rate_limited_total Requests refused by the rate limiter.");
+        let _ = writeln!(o, "# TYPE oauthz_rate_limited_total counter");
+        let _ = writeln!(o, "oauthz_rate_limited_total {}", self.rate_limited.load(Ordering::Relaxed));
+        let _ = writeln!(o, "# HELP oauthz_db_pool_connections Database pool connections.");
+        let _ = writeln!(o, "# TYPE oauthz_db_pool_connections gauge");
+        let _ = writeln!(o, "oauthz_db_pool_connections{{state=\"open\"}} {}", pool.size());
+        let _ = writeln!(o, "oauthz_db_pool_connections{{state=\"idle\"}} {}", pool.num_idle());
+        let _ = writeln!(o, "# HELP oauthz_uptime_seconds Seconds since the process started.");
+        let _ = writeln!(o, "# TYPE oauthz_uptime_seconds gauge");
+        let up = self.started.get_or_init(Instant::now).elapsed().as_secs();
+        let _ = writeln!(o, "oauthz_uptime_seconds {up}");
+        let _ = writeln!(o, "# HELP oauthz_build_info Build information.");
+        let _ = writeln!(o, "# TYPE oauthz_build_info gauge");
+        let _ = writeln!(o, "oauthz_build_info{{version=\"{}\"}} 1", env!("CARGO_PKG_VERSION"));
+        o
+    }
+
+    pub fn start(&self) {
+        self.started.get_or_init(Instant::now);
+    }
+}
+
+pub async fn track(State(s): State<AppState>, req: Request, next: Next) -> Response {
+    let g = group(req.uri().path());
+    let t0 = Instant::now();
+    let res = next.run(req).await;
+    s.metrics.observe(g, res.status().as_u16(), t0.elapsed());
+    res
+}
+
+/// `GET /metrics` (when enabled). With `OAUTHZ_METRICS_TOKEN` set, a
+/// matching bearer token is required.
+pub async fn metrics(State(s): State<AppState>, headers: HeaderMap) -> Response {
+    if !s.config.metrics {
+        return StatusCode::NOT_FOUND.into_response();
+    }
+    if let Some(want) = &s.config.metrics_token {
+        let got = headers.get(header::AUTHORIZATION).and_then(|v| v.to_str().ok()).and_then(|v| v.strip_prefix("Bearer "));
+        let ok = got.is_some_and(|g| { use sha2::Digest; sha2::Sha256::digest(g.as_bytes()) == sha2::Sha256::digest(want.as_bytes()) });
+        if !ok {
+            return StatusCode::UNAUTHORIZED.into_response();
+        }
+    }
+    ([(header::CONTENT_TYPE, "text/plain; version=0.0.4")], s.metrics.render(&s.db)).into_response()
+}
+
+// ---------------------------------------------------------------------------
+// CORS
+// ---------------------------------------------------------------------------
+
+/// Endpoints browsers may call cross-origin with bearer tokens. Never with
+/// cookies: credentials are not allowed, so the session cookie is unusable
+/// cross-origin.
+fn cors_path(path: &str) -> bool {
+    path.starts_with("/api/v1/")
+        || matches!(path, "/oauth/token" | "/oauth/userinfo" | "/oauth/revoke" | "/oauth/introspect" | "/oauth/jwks")
+        || path == "/.well-known/openid-configuration"
+}
+
+/// Public metadata is readable from any origin.
+fn public_path(path: &str) -> bool {
+    matches!(path, "/oauth/jwks" | "/.well-known/openid-configuration")
+}
+
+pub async fn cors(State(s): State<AppState>, req: Request, next: Next) -> Response {
+    let path = req.uri().path().to_owned();
+    let Some(origin) = req.headers().get(header::ORIGIN).cloned() else { return next.run(req).await };
+    if !cors_path(&path) {
+        return next.run(req).await;
+    }
+    let preflight = req.method() == Method::OPTIONS && req.headers().contains_key(header::ACCESS_CONTROL_REQUEST_METHOD);
+    let (mut parts, body) = req.into_parts();
+    let allowed = if public_path(&path) {
+        Some(HeaderValue::from_static("*"))
+    } else {
+        let ok = match Tenancy::from_request_parts(&mut parts, &s).await {
+            Ok(t) => match oauthz_store::tenants::settings(&s.db, t.tenant_id).await {
+                Ok(settings) => origin.to_str().is_ok_and(|o| settings.cors_origins.iter().any(|a| a == o)),
+                Err(_) => false,
+            },
+            Err(_) => false,
+        };
+        ok.then_some(origin)
+    };
+    if preflight {
+        let Some(allow) = allowed else {
+            return Response::builder().status(StatusCode::FORBIDDEN).header(header::VARY, "Origin").body(Body::empty()).unwrap_or_default();
+        };
+        return Response::builder()
+            .status(StatusCode::NO_CONTENT)
+            .header(header::ACCESS_CONTROL_ALLOW_ORIGIN, allow)
+            .header(header::ACCESS_CONTROL_ALLOW_METHODS, "GET, POST, PUT, PATCH, DELETE")
+            .header(header::ACCESS_CONTROL_ALLOW_HEADERS, "authorization, content-type, dpop")
+            .header(header::ACCESS_CONTROL_MAX_AGE, "600")
+            .header(header::VARY, "Origin")
+            .body(Body::empty())
+            .unwrap_or_default();
+    }
+    let mut res = next.run(Request::from_parts(parts, body)).await;
+    let h = res.headers_mut();
+    h.append(header::VARY, HeaderValue::from_static("Origin"));
+    if let Some(a) = allowed {
+        h.insert(header::ACCESS_CONTROL_ALLOW_ORIGIN, a);
+        h.insert(header::ACCESS_CONTROL_EXPOSE_HEADERS, HeaderValue::from_static("www-authenticate, retry-after"));
+    }
+    res
+}
+
+// ---------------------------------------------------------------------------
+// Static UI
+// ---------------------------------------------------------------------------
+
+/// Serves the built UI under `/ui`: real files directly (long cache for
+/// hashed assets), anything else falls back to `index.html` so client-side
+/// routes work.
+pub fn ui_service(dir: &std::path::Path) -> axum::Router<AppState> {
+    use tower_http::services::{ServeDir, ServeFile};
+    use tower_http::set_header::SetResponseHeaderLayer;
+    let index = dir.join("index.html");
+    let assets = axum::Router::new()
+        .nest_service("/ui/assets", ServeDir::new(dir.join("assets")))
+        .layer(SetResponseHeaderLayer::overriding(header::CACHE_CONTROL, HeaderValue::from_static("public, max-age=31536000, immutable")));
+    let rest = axum::Router::new()
+        .nest_service("/ui", ServeDir::new(dir).fallback(ServeFile::new(&index)))
+        .route_service("/ui/", ServeFile::new(&index))
+        .layer(SetResponseHeaderLayer::overriding(header::CACHE_CONTROL, HeaderValue::from_static("no-cache")));
+    assets.merge(rest)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn buckets() {
+        assert_eq!(bucket("/login/flows/x/password", &Method::POST).map(|b| b.0), Some("login"));
+        assert_eq!(bucket("/oauth/token", &Method::POST).map(|b| b.0), Some("token"));
+        assert_eq!(bucket("/api/v1/me", &Method::GET).map(|b| b.0), Some("api"));
+        assert_eq!(bucket("/healthz", &Method::GET), None);
+        assert_eq!(bucket("/ui/assets/a.js", &Method::GET), None);
+    }
+
+    #[test]
+    fn metrics_render() {
+        let m = Metrics::default();
+        m.observe(0, 200, Duration::from_millis(7));
+        m.observe(0, 503, Duration::from_millis(700));
+        let mut o = String::new();
+        // Render without a pool: only check the counters part.
+        for (c, cname) in CLASSES.iter().enumerate() {
+            let v = m.requests[0][c].load(Ordering::Relaxed);
+            if v > 0 {
+                o.push_str(cname);
+            }
+        }
+        assert_eq!(o, "2xx5xx");
+        assert_eq!(m.hist[0][1].load(Ordering::Relaxed), 1, "7ms falls in le=0.01");
+        assert_eq!(m.hist[0][9].load(Ordering::Relaxed), 2);
+    }
+}

@@ -53,6 +53,10 @@ struct Ctx {
 }
 
 async fn setup() -> Option<Ctx> {
+    setup_with(|_| {}).await
+}
+
+async fn setup_with(tweak: impl FnOnce(&mut oauthz_server::Config)) -> Option<Ctx> {
     let admin_url = std::env::var("OAUTHZ_TEST_DATABASE_URL").ok()?;
     let name = format!("oauthz_test_{}", rand::random::<u32>());
     let mut c = PgConnection::connect(&admin_url)
@@ -77,6 +81,7 @@ async fn setup() -> Option<Ctx> {
     config.trust_proxy_headers = true;
     config.email_provider = Some(oauthz_authn::sender::EmailProvider::Log);
     config.sms_provider = Some(oauthz_authn::sender::SmsProvider::Log);
+    tweak(&mut config);
     let pat_file = config.bootstrap_pat_file.clone();
     let dns = Arc::new(StaticResolver::default());
     let state = oauthz_server::init(config, Some(dns.clone()))
@@ -799,7 +804,10 @@ impl Raw {
 }
 
 async fn raw(app: &axum::Router, method: Method, path: &str, headers: &[(&str, String)], body: Option<String>) -> Raw {
-    let mut req = Request::builder().method(method).uri(path).header("host", BASE).header("x-forwarded-for", "203.0.113.7");
+    let mut req = Request::builder().method(method).uri(path).header("host", BASE);
+    if !headers.iter().any(|(k, _)| k.eq_ignore_ascii_case("x-forwarded-for")) {
+        req = req.header("x-forwarded-for", "203.0.113.7");
+    }
     for (k, v) in headers {
         req = req.header(*k, v);
     }
@@ -1332,4 +1340,315 @@ async fn consent_and_self_registration() {
     assert_eq!(r.status, StatusCode::NO_CONTENT, "{}", String::from_utf8_lossy(&r.body));
     let r = raw(&app, Method::GET, &authorize_url(&client_id, &org_id, "&prompt=none"), &[("cookie", session)], None).await;
     assert_eq!(query(&r.location(), "error").as_deref(), Some("consent_required"));
+}
+
+#[tokio::test]
+async fn hardening_headers_cors_rate_limit_and_metrics() {
+    let Some(Ctx { app, super_token, _guard: _g, .. }) = setup_with(|c| {
+        c.rate_limit_per_minute = 6;
+        c.metrics_token = Some("metrics-secret".into());
+    })
+    .await
+    else {
+        return;
+    };
+    let su = Some(super_token.as_str());
+
+    // Security headers everywhere; CSP and HSTS on HTML.
+    let r = raw(&app, Method::GET, "/healthz", &[], None).await;
+    assert_eq!(r.headers["x-content-type-options"], "nosniff");
+    assert_eq!(r.headers["x-frame-options"], "DENY");
+    assert!(r.headers["strict-transport-security"].to_str().unwrap().contains("max-age="));
+    let r = raw(&app, Method::GET, "/login?flow=nope", &[], None).await;
+    if r.headers.get("content-type").is_some_and(|c| c.to_str().unwrap().starts_with("text/html")) {
+        assert!(r.headers["content-security-policy"].to_str().unwrap().contains("frame-ancestors 'none'"));
+    }
+
+    // Discovery advertises back-channel logout and the API scope; public
+    // metadata is readable from any origin.
+    let r = raw(&app, Method::GET, "/.well-known/openid-configuration", &[("origin", "https://spa.example".into())], None).await;
+    assert_eq!(r.headers["access-control-allow-origin"], "*");
+    assert_eq!(r.json()["backchannel_logout_supported"], true);
+    assert!(r.json()["scopes_supported"].as_array().unwrap().iter().any(|s| s == "oauthz:api"));
+
+    // API CORS follows the tenant's allow-list, never with credentials.
+    let pre = |origin: &'static str| {
+        let app = app.clone();
+        async move {
+            raw(&app, Method::OPTIONS, "/api/v1/me", &[("origin", origin.into()), ("access-control-request-method", "GET".into())], None).await
+        }
+    };
+    assert_eq!(pre("https://spa.example").await.status, StatusCode::FORBIDDEN);
+    let (_, mut settings) = call(&app, Method::GET, BASE, "/api/v1/tenant/settings", su, None).await;
+    settings["cors_origins"] = json!(["https://spa.example"]);
+    let (s, _) = call(&app, Method::PUT, BASE, "/api/v1/tenant/settings", su, Some(settings)).await;
+    assert_eq!(s, StatusCode::OK);
+    let r = pre("https://spa.example").await;
+    assert_eq!(r.status, StatusCode::NO_CONTENT);
+    assert_eq!(r.headers["access-control-allow-origin"], "https://spa.example");
+    assert!(r.headers.get("access-control-allow-credentials").is_none());
+    assert_eq!(pre("https://evil.example").await.status, StatusCode::FORBIDDEN);
+
+    // Metrics need the configured token.
+    assert_eq!(raw(&app, Method::GET, "/metrics", &[], None).await.status, StatusCode::UNAUTHORIZED);
+    let m = raw(&app, Method::GET, "/metrics", &[("authorization", "Bearer metrics-secret".into())], None).await;
+    assert_eq!(m.status, StatusCode::OK);
+    let text = String::from_utf8(m.body).unwrap();
+    assert!(text.contains("oauthz_http_requests_total{group=\"api\",status=\"2xx\"}"), "{text}");
+    assert!(text.contains("oauthz_db_pool_connections"));
+
+    // Rate limit: the budget is per IP and per window.
+    let mut limited = None;
+    for i in 0..20 {
+        let r = raw(&app, Method::GET, "/api/v1/context", &[("x-forwarded-for", "198.51.100.9".into())], None).await;
+        if r.status == StatusCode::TOO_MANY_REQUESTS {
+            assert!(r.headers.contains_key("retry-after"));
+            limited = Some(i);
+            break;
+        }
+    }
+    let n = limited.expect("rate limited");
+    assert_eq!(n, 6, "limited after {n} requests");
+    // Another client is unaffected (unless the minute rolled over, which only helps).
+    let r = raw(&app, Method::GET, "/api/v1/context", &[("x-forwarded-for", "198.51.100.10".into())], None).await;
+    assert_ne!(r.status, StatusCode::TOO_MANY_REQUESTS);
+    // Oversized bodies are refused before parsing.
+    let big = "x".repeat(2 << 20);
+    let r = raw(&app, Method::POST, "/api/v1/orgs", &[("x-forwarded-for", "198.51.100.11".into()), ("content-type", "application/json".into()), ("authorization", format!("Bearer {super_token}"))], Some(big)).await;
+    assert_eq!(r.status, StatusCode::PAYLOAD_TOO_LARGE);
+}
+
+#[tokio::test]
+async fn management_crud_teams_and_scim() {
+    let Ctx { app, super_token, _guard: _g, .. } = skip_without_db!();
+    let su = Some(super_token.as_str());
+    let req = |m: Method, path: String, body: Option<Value>| {
+        let app = app.clone();
+        let tok = super_token.clone();
+        async move { call(&app, m, BASE, &path, Some(&tok), body).await }
+    };
+
+    // Orgs: create, patch (with branding validation), nested delete.
+    let (_, root) = req(Method::POST, "/api/v1/orgs".into(), Some(json!({"slug": "acme", "name": "Acme"}))).await;
+    let root_id = root["id"].as_str().unwrap().to_owned();
+    let (s, child) = req(Method::POST, "/api/v1/orgs".into(), Some(json!({"slug": "eu", "name": "EU", "parent_id": root_id}))).await;
+    assert_eq!(s, StatusCode::CREATED, "{child}");
+    let child_id = child["id"].as_str().unwrap().to_owned();
+    let (s, o) = req(Method::PATCH, format!("/api/v1/orgs/{root_id}"), Some(json!({"name": "Acme Inc", "branding": {"primary_color": "#112233"}}))).await;
+    assert_eq!(s, StatusCode::OK, "{o}");
+    assert_eq!(o["name"], "Acme Inc");
+    let (s, _) = req(Method::PATCH, format!("/api/v1/orgs/{root_id}"), Some(json!({"branding": {"logo_url": "javascript:alert(1)"}}))).await;
+    assert_eq!(s, StatusCode::BAD_REQUEST, "unsafe branding refused");
+
+    // Projects and apps: update and delete.
+    let (_, p) = req(Method::POST, "/api/v1/projects".into(), Some(json!({"org_id": child_id, "slug": "web", "name": "Web"}))).await;
+    let pid = p["id"].as_str().unwrap().to_owned();
+    let (s, p2) = req(Method::PATCH, format!("/api/v1/projects/{pid}"), Some(json!({"name": "Website"}))).await;
+    assert_eq!((s, p2["name"].as_str()), (StatusCode::OK, Some("Website")));
+    let (_, a) = req(Method::POST, format!("/api/v1/projects/{pid}/apps"), Some(json!({"name": "Web", "app_type": "web", "redirect_uris": ["https://app.example/cb"]}))).await;
+    let aid = a["client_id"].as_str().unwrap().to_owned();
+    let (s, a2) = req(Method::PATCH, format!("/api/v1/apps/{aid}"), Some(json!({
+        "require_consent": true, "backchannel_logout_uri": "https://app.example/bcl", "redirect_uris": ["https://app.example/cb2"],
+    }))).await;
+    assert_eq!(s, StatusCode::OK, "{a2}");
+    assert_eq!(a2["require_consent"], true);
+    assert_eq!(a2["redirect_uris"], json!(["https://app.example/cb2"]));
+    let (s, _) = req(Method::PATCH, format!("/api/v1/apps/{aid}"), Some(json!({"redirect_uris": []}))).await;
+    assert_eq!(s, StatusCode::BAD_REQUEST, "authorization_code needs a redirect URI");
+    let (s, _) = req(Method::PATCH, format!("/api/v1/apps/{aid}"), Some(json!({"backchannel_logout_uri": "http://10.0.0.1/x"}))).await;
+    assert_eq!(s, StatusCode::BAD_REQUEST);
+    let (s, _) = req(Method::DELETE, format!("/api/v1/apps/{aid}"), None).await;
+    assert_eq!(s, StatusCode::NO_CONTENT);
+    let (s, _) = req(Method::GET, format!("/api/v1/apps/{aid}"), None).await;
+    assert_eq!(s, StatusCode::NOT_FOUND);
+
+    // Teams grant access as usersets.
+    let (_, u) = req(Method::POST, "/api/v1/users".into(), Some(json!({"username": "tess", "password": "tess's long password"}))).await;
+    let tess = u["id"].as_str().unwrap().to_owned();
+    let (s, team) = req(Method::POST, "/api/v1/teams".into(), Some(json!({"org_id": child_id, "slug": "eng", "name": "Engineering"}))).await;
+    assert_eq!(s, StatusCode::CREATED, "{team}");
+    let tid = team["id"].as_str().unwrap().to_owned();
+    let (s, _) = req(Method::POST, format!("/api/v1/teams/{tid}/members"), Some(json!({"principal_id": tess}))).await;
+    assert_eq!(s, StatusCode::NO_CONTENT);
+    let (s, _) = req(Method::POST, "/api/v1/authz/tuples".into(), Some(json!({"writes": [format!("project:{pid}#editor@team:{tid}#member")]}))).await;
+    assert!(s.is_success(), "tuple write {s}");
+    let (_, chk) = req(Method::POST, "/api/v1/authz/check".into(), Some(json!({"object": format!("project:{pid}"), "relation": "can_edit", "subject": format!("user:{tess}")}))).await;
+    assert_eq!(chk["allowed"], true, "{chk}");
+    let (s, _) = req(Method::DELETE, format!("/api/v1/teams/{tid}"), None).await;
+    assert_eq!(s, StatusCode::NO_CONTENT);
+    let (_, chk) = req(Method::POST, "/api/v1/authz/check".into(), Some(json!({"object": format!("project:{pid}"), "relation": "can_edit", "subject": format!("user:{tess}")}))).await;
+    assert_eq!(chk["allowed"], false, "team deletion removes its grants: {chk}");
+
+    // Service accounts and PATs: list, revoke, disable.
+    let (_, sa) = req(Method::POST, "/api/v1/service-accounts".into(), Some(json!({"name": "ci", "org_id": root_id}))).await;
+    let sid = sa["id"].as_str().unwrap().to_owned();
+    let (_, tok) = req(Method::POST, format!("/api/v1/service-accounts/{sid}/tokens"), Some(json!({"name": "t1"}))).await;
+    let pat = tok["token"].as_str().unwrap().to_owned();
+    let (s, _) = call(&app, Method::GET, BASE, &format!("/api/v1/orgs/{root_id}"), Some(&pat), None).await;
+    assert_eq!(s, StatusCode::FORBIDDEN, "no grants yet");
+    let (_, list) = req(Method::GET, format!("/api/v1/service-accounts/{sid}/tokens"), None).await;
+    assert_eq!(list["tokens"][0]["active"], true);
+    let (s, _) = req(Method::PATCH, format!("/api/v1/service-accounts/{sid}"), Some(json!({"disabled": true}))).await;
+    assert_eq!(s, StatusCode::OK);
+    let (s, _) = call(&app, Method::GET, BASE, "/api/v1/me", Some(&pat), None).await;
+    assert_eq!(s, StatusCode::UNAUTHORIZED, "disabled service accounts cannot authenticate");
+    let pat_id = list["tokens"][0]["id"].as_str().unwrap();
+    let (s, _) = req(Method::DELETE, format!("/api/v1/service-accounts/{sid}/tokens/{pat_id}"), None).await;
+    assert_eq!(s, StatusCode::NO_CONTENT);
+    let (s, _) = req(Method::DELETE, format!("/api/v1/service-accounts/{sid}"), None).await;
+    assert_eq!(s, StatusCode::NO_CONTENT);
+
+    // SCIM, bound to the child org.
+    let (s, st) = req(Method::POST, "/api/v1/scim-tokens".into(), Some(json!({"name": "okta", "org_id": child_id}))).await;
+    assert_eq!(s, StatusCode::CREATED, "{st}");
+    let scim = st["token"].as_str().unwrap().to_owned();
+    assert!(scim.starts_with("oaz_scim_"));
+    let sc = |m: Method, path: String, body: Option<Value>| {
+        let app = app.clone();
+        let scim = scim.clone();
+        async move { call(&app, m, BASE, &path, Some(&scim), body).await }
+    };
+    let (s, _) = call(&app, Method::GET, BASE, "/scim/v2/Users", Some(&super_token), None).await;
+    assert_eq!(s, StatusCode::UNAUTHORIZED, "PATs are not SCIM tokens");
+    let (s, created) = sc(Method::POST, "/scim/v2/Users".into(), Some(json!({
+        "schemas": ["urn:ietf:params:scim:schemas:core:2.0:User"], "userName": "uma@acme.test", "externalId": "00u1",
+        "name": {"givenName": "Uma", "familyName": "Ng"}, "emails": [{"value": "uma@acme.test", "primary": true}], "active": true,
+    }))).await;
+    assert_eq!(s, StatusCode::CREATED, "{created}");
+    let uma = created["id"].as_str().unwrap().to_owned();
+    assert_eq!(created["externalId"], "00u1");
+    let (s, _) = sc(Method::POST, "/scim/v2/Users".into(), Some(json!({"userName": "uma@acme.test"}))).await;
+    assert_eq!(s, StatusCode::CONFLICT);
+    let (_, found) = sc(Method::GET, "/scim/v2/Users?filter=userName%20eq%20%22uma%40acme.test%22".into(), None).await;
+    assert_eq!(found["totalResults"], 1, "{found}");
+    // Org-bound tokens see only their org's members.
+    let (_, all) = sc(Method::GET, "/scim/v2/Users".into(), None).await;
+    assert_eq!(all["totalResults"], 1, "tess is not a member: {all}");
+    let (s, _) = sc(Method::GET, format!("/scim/v2/Users/{tess}"), None).await;
+    assert_eq!(s, StatusCode::NOT_FOUND);
+    let (_, members) = req(Method::GET, format!("/api/v1/orgs/{child_id}/members"), None).await;
+    assert!(members["members"].as_array().unwrap().iter().any(|m| m["principal_id"] == uma && m["source"] == "scim"));
+    // Groups ⇄ teams.
+    let (s, g) = sc(Method::POST, "/scim/v2/Groups".into(), Some(json!({"displayName": "Sales Team", "members": [{"value": uma}]}))).await;
+    assert_eq!(s, StatusCode::CREATED, "{g}");
+    let gid = g["id"].as_str().unwrap().to_owned();
+    assert_eq!(g["members"][0]["value"], uma);
+    let (s, g) = sc(Method::PATCH, format!("/scim/v2/Groups/{gid}"), Some(json!({
+        "schemas": ["urn:ietf:params:scim:api:messages:2.0:PatchOp"],
+        "Operations": [{"op": "remove", "path": format!("members[value eq \"{uma}\"]")}, {"op": "replace", "path": "displayName", "value": "Sales"}],
+    }))).await;
+    assert_eq!(s, StatusCode::OK, "{g}");
+    assert_eq!(g["displayName"], "Sales");
+    assert_eq!(g["members"], json!([]));
+    // Deactivate, then delete (removes membership only for org tokens).
+    let (s, u2) = sc(Method::PATCH, format!("/scim/v2/Users/{uma}"), Some(json!({
+        "schemas": ["urn:ietf:params:scim:api:messages:2.0:PatchOp"], "Operations": [{"op": "replace", "value": {"active": false}}],
+    }))).await;
+    assert_eq!(s, StatusCode::OK, "{u2}");
+    assert_eq!(u2["active"], false);
+    let (s, _) = sc(Method::DELETE, format!("/scim/v2/Users/{uma}"), None).await;
+    assert_eq!(s, StatusCode::NO_CONTENT);
+    let (s, u3) = req(Method::GET, format!("/api/v1/users/{uma}"), None).await;
+    assert_eq!((s, u3["state"].as_str()), (StatusCode::OK, Some("disabled")), "the account itself stays");
+    // Revoked tokens stop working.
+    let (_, toks) = req(Method::GET, format!("/api/v1/scim-tokens?org_id={child_id}"), None).await;
+    let st_id = toks["scim_tokens"][0]["id"].as_str().unwrap();
+    req(Method::DELETE, format!("/api/v1/scim-tokens/{st_id}"), None).await;
+    assert_eq!(sc(Method::GET, "/scim/v2/Users".into(), None).await.0, StatusCode::UNAUTHORIZED);
+
+    // Deleting the root org removes the subtree.
+    let (s, _) = req(Method::DELETE, format!("/api/v1/orgs/{root_id}"), None).await;
+    assert_eq!(s, StatusCode::NO_CONTENT);
+    let (s, _) = req(Method::GET, format!("/api/v1/orgs/{child_id}"), None).await;
+    assert_eq!(s, StatusCode::NOT_FOUND);
+    let (s, _) = req(Method::GET, format!("/api/v1/projects/{pid}"), None).await;
+    assert_eq!(s, StatusCode::NOT_FOUND);
+    drop(su);
+}
+
+#[tokio::test]
+async fn org_restrictions_key_rotation_and_membership_revocation() {
+    let Ctx { app, super_token, _guard: _g, .. } = skip_without_db!();
+    let su = Some(super_token.as_str());
+    let req = |m: Method, path: String, body: Option<Value>| {
+        let app = app.clone();
+        let tok = super_token.clone();
+        async move { call(&app, m, BASE, &path, Some(&tok), body).await }
+    };
+    let (_, a) = req(Method::POST, "/api/v1/orgs".into(), Some(json!({"slug": "alpha", "name": "Alpha"}))).await;
+    let (_, b) = req(Method::POST, "/api/v1/orgs".into(), Some(json!({"slug": "beta", "name": "Beta"}))).await;
+    let (alpha, beta) = (a["id"].as_str().unwrap().to_owned(), b["id"].as_str().unwrap().to_owned());
+    let (_, p) = req(Method::POST, "/api/v1/projects".into(), Some(json!({"org_id": alpha, "slug": "p", "name": "P"}))).await;
+    let pid = p["id"].as_str().unwrap().to_owned();
+    // An app restricted to alpha.
+    let (_, web) = req(Method::POST, format!("/api/v1/projects/{pid}/apps"), Some(json!({
+        "name": "Alpha only", "app_type": "web", "redirect_uris": ["https://app.example/cb"], "allowed_orgs": [alpha],
+    }))).await;
+    let (cid, secret) = (web["client_id"].as_str().unwrap().to_owned(), web["client_secret"].as_str().unwrap().to_owned());
+    let (_, u) = req(Method::POST, "/api/v1/users".into(), Some(json!({"username": "gus", "password": "gus's long password"}))).await;
+    let gus = u["id"].as_str().unwrap().to_owned();
+    for o in [&alpha, &beta] {
+        let (s, _) = req(Method::POST, format!("/api/v1/orgs/{o}/members"), Some(json!({"principal_id": gus}))).await;
+        assert_eq!(s, StatusCode::NO_CONTENT);
+    }
+
+    // 1. Org-restricted app: sign-in in beta is refused even for a member.
+    let r = raw(&app, Method::GET, &authorize_url(&cid, &beta, ""), &[], None).await;
+    assert_eq!(r.status, StatusCode::SEE_OTHER);
+    assert_eq!(r.location().host_str(), Some("app.example"), "refused before any login");
+    assert!(query(&r.location(), "error").is_some());
+    // …and allowed in alpha.
+    let (res, session) = sign_in(&app, &cid, &alpha, "gus", "gus's long password").await;
+    assert_eq!(res.status, StatusCode::OK, "{}", String::from_utf8_lossy(&res.body));
+    let _session = session.unwrap();
+    let code = code_from(&res);
+    let t = token_req(&app, basic(&cid, &secret), &[("grant_type", "authorization_code"), ("code", &code),
+        ("redirect_uri", "https://app.example/cb"), ("code_verifier", VERIFIER)]).await.json();
+    let access = t["access_token"].as_str().unwrap().to_owned();
+    let rt = t["refresh_token"].as_str().unwrap().to_owned();
+
+    // 2. Key rotation: tokens signed by the previous key stay valid during the
+    //    grace period, and the old key stays in the JWKS.
+    let before = raw(&app, Method::GET, "/oauth/jwks", &[], None).await.json()["keys"].as_array().unwrap().len();
+    let (s, rot) = req(Method::POST, "/api/v1/keys/rotate".into(), Some(json!({}))).await;
+    assert_eq!(s, StatusCode::OK, "{rot}");
+    let after = raw(&app, Method::GET, "/oauth/jwks", &[], None).await.json()["keys"].as_array().unwrap().len();
+    assert_eq!(after, before + 1, "old key still published");
+    let ui = raw(&app, Method::GET, "/oauth/userinfo", &[("authorization", format!("Bearer {access}"))], None).await;
+    assert_eq!(ui.status, StatusCode::OK, "pre-rotation token verifies");
+    let t2 = token_req(&app, basic(&cid, &secret), &[("grant_type", "refresh_token"), ("refresh_token", &rt)]).await;
+    assert_eq!(t2.status, StatusCode::OK, "{}", String::from_utf8_lossy(&t2.body));
+    let t2 = t2.json();
+    let new_kid = rot["kid"].as_str().or(rot["id"].as_str()).map(str::to_owned);
+    let hdr: Value = {
+        use base64::Engine as _;
+        let h = t2["access_token"].as_str().unwrap().split('.').next().unwrap();
+        serde_json::from_slice(&base64::engine::general_purpose::URL_SAFE_NO_PAD.decode(h).unwrap()).unwrap()
+    };
+    if let Some(k) = new_kid {
+        assert_eq!(hdr["kid"].as_str(), Some(k.as_str()), "new tokens use the new key");
+    }
+    let rt2 = t2["refresh_token"].as_str().unwrap().to_owned();
+
+    // 3. Removing the membership kills refresh in that org.
+    let (s, _) = req(Method::DELETE, format!("/api/v1/orgs/{alpha}/members/{gus}"), None).await;
+    assert_eq!(s, StatusCode::NO_CONTENT);
+    let r = token_req(&app, basic(&cid, &secret), &[("grant_type", "refresh_token"), ("refresh_token", &rt2)]).await;
+    assert_eq!(r.json()["error"], "invalid_grant", "refresh after membership removal: {}", r.json());
+
+    // 4. An org-scoped PAT reaches only its org's subtree.
+    let (_, sa) = req(Method::POST, "/api/v1/service-accounts".into(), Some(json!({"name": "ops"}))).await;
+    let sid = sa["id"].as_str().unwrap().to_owned();
+    req(Method::POST, "/api/v1/authz/tuples".into(), Some(json!({"writes": [
+        format!("org:{alpha}#admin@sa:{sid}"), format!("org:{beta}#admin@sa:{sid}"),
+    ]}))).await;
+    let (_, tok) = req(Method::POST, format!("/api/v1/service-accounts/{sid}/tokens"), Some(json!({"name": "alpha", "org_id": alpha}))).await;
+    let pat = tok["token"].as_str().unwrap().to_owned();
+    let (s, _) = call(&app, Method::GET, BASE, &format!("/api/v1/orgs/{alpha}"), Some(&pat), None).await;
+    assert_eq!(s, StatusCode::OK);
+    let (s, _) = call(&app, Method::GET, BASE, &format!("/api/v1/orgs/{beta}"), Some(&pat), None).await;
+    assert_eq!(s, StatusCode::FORBIDDEN, "org-scoped token cannot use its beta grant");
+    let (s, _) = call(&app, Method::GET, BASE, "/api/v1/users", Some(&pat), None).await;
+    assert_eq!(s, StatusCode::FORBIDDEN, "nor act tenant-wide");
+    drop(su);
 }

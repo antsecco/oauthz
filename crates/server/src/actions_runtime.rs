@@ -19,6 +19,11 @@ async fn send(
     body: &[u8],
     kind: &str,
 ) -> Result<(u16, Vec<u8>), (Option<u16>, String)> {
+    // Endpoints are re-checked at send time: DNS may have changed since the
+    // target was registered (SSRF).
+    crate::outbound::check_url(&state.config, &t.target.endpoint)
+        .await
+        .map_err(|e| (None, format!("endpoint refused: {}", e.detail)))?;
     let ts = time::OffsetDateTime::now_utc().unix_timestamp();
     let res = state
         .http
