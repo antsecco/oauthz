@@ -50,3 +50,6 @@ opentelemetry_sdk = { version = "0.31", features = ["rt-tokio"] }
 tower = { version = "0.5", features = ["util"] }
 http-body-util = "0.1"
 data-encoding = "2"
+flate2 = "1.1.11"
+roxmltree = "0.21.2"
+aws-lc-rs = "1.19.0"

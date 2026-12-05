@@ -205,7 +205,9 @@ Implemented in `crates/authz`. Zanzibar-style:
   - Delivery: SMTP (lettre), Twilio, and a generic signed-HTTP provider for
     email and SMS (any vendor), plus a log provider for development.
 - **Social / SSO**: generic OIDC and OAuth2 connectors, presets for common
-  providers, SAML 2.0 SP (planned `samael`). IdPs can be tenant- or
+  providers, a SAML 2.0 SP (`oauthz_authn::saml`: a narrow XML-DSig
+  verifier with its own exclusive C14N over `roxmltree`, so no libxml2/xmlsec
+  dependency). IdPs can be tenant- or
   org-scoped. Account linking happens on verified email or an explicit link.
 - **Sessions**: server-side, stored in Postgres, cached in Redis when it is
   configured. Each session records an auth event log (method, IdP, time) used

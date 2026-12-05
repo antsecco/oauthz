@@ -199,7 +199,10 @@ export function SaDetail() {
 // ---------------------------------------------------------------------------
 // Identity providers
 
-const IDP_KINDS: [string, string][] = [["google", "Google"], ["microsoft", "Microsoft Entra ID"], ["github", "GitHub"], ["gitlab", "GitLab"], ["oidc", "OpenID Connect (generic)"], ["oauth2", "OAuth 2.0 (generic)"]];
+const IDP_KINDS: [string, string][] = [["google", "Google"], ["microsoft", "Microsoft Entra ID"], ["github", "GitHub"], ["gitlab", "GitLab"], ["oidc", "OpenID Connect (generic)"], ["oauth2", "OAuth 2.0 (generic)"], ["saml", "SAML 2.0"]];
+
+/** PEM blocks (or bare base64 certificates, one per paragraph). */
+const certs = (s: string) => s.split(/(?<=-----END CERTIFICATE-----)|\n\s*\n/).map((x) => x.trim()).filter(Boolean);
 
 function IdpForm({ idp, orgId, onDone }: { idp?: any; orgId?: string; onDone: () => void }) {
   const c = idp?.config ?? {};
@@ -215,6 +218,11 @@ function IdpForm({ idp, orgId, onDone }: { idp?: any; orgId?: string; onDone: ()
     scopes: (c.scopes ?? []).join(" "),
     button_label: c.button_label ?? "",
     microsoft_tenant: c.microsoft_tenant ?? "",
+    saml_metadata: "",
+    saml_entity_id: c.saml_entity_id ?? "",
+    saml_sso_url: c.saml_sso_url ?? "",
+    saml_certificates: (c.saml_certificates ?? []).join("\n\n"),
+    trust_email: c.trust_email ?? false,
     jit_users: c.jit_users ?? true,
     link_by_email: c.link_by_email ?? false,
     email_domains: (idp?.email_domains ?? []).join("\n"),
@@ -224,6 +232,7 @@ function IdpForm({ idp, orgId, onDone }: { idp?: any; orgId?: string; onDone: ()
   const a = useAction();
   const set = (k: keyof typeof f) => (e: React.ChangeEvent<HTMLInputElement | HTMLSelectElement | HTMLTextAreaElement>) => setF({ ...f, [k]: e.target.value });
   const generic = f.kind === "oidc" || f.kind === "oauth2";
+  const saml = f.kind === "saml";
   return (
     <form className="stack" onSubmit={async (e) => {
       e.preventDefault();
@@ -237,6 +246,12 @@ function IdpForm({ idp, orgId, onDone }: { idp?: any; orgId?: string; onDone: ()
         scopes: f.scopes.split(/[\s,]+/).filter(Boolean),
         button_label: nul(f.button_label),
         microsoft_tenant: nul(f.microsoft_tenant),
+        ...(saml
+          ? f.saml_metadata.trim()
+            ? { saml_metadata: f.saml_metadata }
+            : { saml_entity_id: nul(f.saml_entity_id), saml_sso_url: nul(f.saml_sso_url), saml_certificates: certs(f.saml_certificates) }
+          : {}),
+        trust_email: f.trust_email,
         jit_users: f.jit_users,
         link_by_email: f.link_by_email,
       };
@@ -252,10 +267,33 @@ function IdpForm({ idp, orgId, onDone }: { idp?: any; orgId?: string; onDone: ()
         </div>
       ) : null}
       <Field label="Name"><input required value={f.name} onChange={set("name")} placeholder={IDP_KINDS.find(([k]) => k === f.kind)?.[1]} /></Field>
-      <div className="grid2">
-        <Field label="Client ID"><input required value={f.client_id} onChange={set("client_id")} /></Field>
-        <Field label="Client secret" hint={idp?.has_client_secret ? "Leave empty to keep the current secret." : undefined}><input type="password" autoComplete="off" value={f.client_secret} onChange={set("client_secret")} /></Field>
-      </div>
+      {saml ? (
+        <>
+          {idp?.saml ? (
+            <div className="kv small">
+              <div>SP entity ID</div><div className="row"><code>{idp.saml.sp_entity_id}</code><Copy text={idp.saml.sp_entity_id} /></div>
+              <div>ACS URL</div><div className="row"><code>{idp.saml.acs_url}</code><Copy text={idp.saml.acs_url} /></div>
+              <div>SP metadata</div><div className="row"><a href={idp.saml.metadata_url} target="_blank" rel="noreferrer">{idp.saml.metadata_url}</a></div>
+            </div>
+          ) : <p className="small muted">After creating the provider, give the IdP the SP metadata URL shown here (or its entity ID and ACS URL).</p>}
+          <Field label="IdP metadata XML" hint="Paste the IdP's metadata to fill in the fields below, or set them by hand."><textarea rows={3} value={f.saml_metadata} onChange={set("saml_metadata")} /></Field>
+          {!f.saml_metadata.trim() ? (
+            <>
+              <div className="grid2">
+                <Field label="IdP entity ID"><input value={f.saml_entity_id} onChange={set("saml_entity_id")} /></Field>
+                <Field label="SSO URL (HTTP-Redirect)"><input type="url" value={f.saml_sso_url} onChange={set("saml_sso_url")} /></Field>
+              </div>
+              <Field label="Signing certificates" hint="PEM. Add the new one next to the old one during a rotation."><textarea rows={4} value={f.saml_certificates} onChange={set("saml_certificates")} /></Field>
+            </>
+          ) : null}
+          <Check label="The IdP only asserts verified email addresses" checked={f.trust_email} onChange={(v) => setF({ ...f, trust_email: v })} />
+        </>
+      ) : (
+        <div className="grid2">
+          <Field label="Client ID"><input required value={f.client_id} onChange={set("client_id")} /></Field>
+          <Field label="Client secret" hint={idp?.has_client_secret ? "Leave empty to keep the current secret." : undefined}><input type="password" autoComplete="off" value={f.client_secret} onChange={set("client_secret")} /></Field>
+        </div>
+      )}
       {f.kind === "microsoft" ? <Field label="Directory (tenant) ID" hint="Or common / organizations."><input value={f.microsoft_tenant} onChange={set("microsoft_tenant")} /></Field> : null}
       {generic || f.kind === "gitlab" ? <Field label="Issuer URL" hint={f.kind === "oidc" ? "Endpoints are discovered from the issuer." : "Self-managed GitLab: your instance URL."}><input type="url" value={f.issuer} onChange={set("issuer")} /></Field> : null}
       {f.kind === "oauth2" ? (
@@ -266,7 +304,7 @@ function IdpForm({ idp, orgId, onDone }: { idp?: any; orgId?: string; onDone: ()
         </div>
       ) : null}
       <div className="grid2">
-        <Field label="Scopes" hint="Space separated. Empty: provider defaults."><input value={f.scopes} onChange={set("scopes")} /></Field>
+        {!saml ? <Field label="Scopes" hint="Space separated. Empty: provider defaults."><input value={f.scopes} onChange={set("scopes")} /></Field> : null}
         <Field label="Button label"><input value={f.button_label} onChange={set("button_label")} placeholder={`Continue with ${f.name || "…"}`} /></Field>
       </div>
       <Field label="Email domains" hint="Home-realm discovery: users with these domains are sent to this provider. One per line."><textarea rows={2} value={f.email_domains} onChange={set("email_domains")} /></Field>
@@ -287,8 +325,8 @@ export function IdpPanel({ orgId }: { orgId?: string }) {
     <>
       <ErrorText error={l.error} />
       <Card flush title="Identity providers" actions={<Button kind="primary" onClick={() => setEdit("new")}>Add provider</Button>}>
-        <div style={{ padding: "0 16px 10px" }} className="row small muted">Redirect URI to register with the provider: <code>{redirect}</code><Copy text={redirect} /></div>
-        <Table rows={l.data} rowKey={(x) => x.id} empty="No identity providers. Add Google, Microsoft, GitHub, GitLab or any OIDC provider for social login and SSO." cols={[
+        <div style={{ padding: "0 16px 10px" }} className="row small muted">Redirect URI to register with OAuth/OIDC providers: <code>{redirect}</code><Copy text={redirect} /> SAML providers show their SP details under Edit.</div>
+        <Table rows={l.data} rowKey={(x) => x.id} empty="No identity providers. Add Google, Microsoft, GitHub, GitLab, any OIDC provider or a SAML 2.0 IdP for social login and SSO." cols={[
           { h: "Name", c: (x) => x.name },
           { h: "Kind", c: (x) => <Badge>{x.kind}</Badge> },
           ...(orgId ? [] : [{ h: "Scope", c: (x: any) => <OrgName id={x.org_id} /> }]),

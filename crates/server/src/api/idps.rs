@@ -16,6 +16,7 @@ use crate::auth::Auth;
 use crate::error::ApiError;
 use crate::login::federation::{self, Idp, IdpConfig};
 use crate::state::AppState;
+use crate::tenancy::Tenancy;
 
 pub fn router() -> Router<AppState> {
     Router::new().route("/idps", get(list).post(create)).route("/idps/{id}", get(get_one).patch(update).delete(remove))
@@ -28,7 +29,11 @@ async fn require(s: &AppState, auth: &Auth, org: Option<OrgId>) -> Result<(), Ap
     }
 }
 
-fn render(s: &AppState, i: &Idp) -> Value {
+fn render(s: &AppState, t: &Tenancy, i: &Idp) -> Value {
+    let saml = (i.kind == "saml").then(|| {
+        let (entity, acs) = federation::saml_sp(t, i.id);
+        json!({"sp_entity_id": entity, "acs_url": acs, "metadata_url": format!("{entity}/metadata")})
+    });
     json!({
         "id": i.id,
         "org_id": i.org_id,
@@ -39,6 +44,7 @@ fn render(s: &AppState, i: &Idp) -> Value {
         "enabled": i.enabled,
         "has_client_secret": i.client_secret_sealed.is_some(),
         "redirect_uri": format!("{}/login/callback", s.config.public_url.as_str().trim_end_matches('/')),
+        "saml": saml,
     })
 }
 
@@ -71,12 +77,12 @@ fn yes() -> bool {
     true
 }
 
-async fn create(State(s): State<AppState>, auth: Auth, Json(req): Json<CreateIdp>) -> Result<(StatusCode, Json<Value>), ApiError> {
+async fn create(State(s): State<AppState>, auth: Auth, Json(mut req): Json<CreateIdp>) -> Result<(StatusCode, Json<Value>), ApiError> {
     require(&s, &auth, req.org_id).await?;
     if req.name.trim().is_empty() || req.name.len() > 200 {
         return Err(ApiError::bad_request("name must be 1-200 characters"));
     }
-    federation::validate_config(&req.kind, &req.config)?;
+    federation::prepare_config(&req.kind, &mut req.config)?;
     let domains = check_domains(&req.email_domains)?;
     let id = IdpId::generate();
     let sealed = req.client_secret.filter(|c| !c.is_empty()).map(|c| s.sealer.seal(&federation::secret_context(id), c.as_bytes()));
@@ -101,7 +107,7 @@ async fn create(State(s): State<AppState>, auth: Auth, Json(req): Json<CreateIdp
     );
     tx.commit().await?;
     let idp = federation::get_idp(&s, auth.tenancy.tenant_id, id).await?;
-    Ok((StatusCode::CREATED, Json(render(&s, &idp))))
+    Ok((StatusCode::CREATED, Json(render(&s, &auth.tenancy, &idp))))
 }
 
 #[derive(Deserialize)]
@@ -129,7 +135,7 @@ async fn list(State(s): State<AppState>, auth: Auth, Query(q): Query<ListQuery>)
                 None => false,
             };
         if ok {
-            out.push(render(&s, &i));
+            out.push(render(&s, &auth.tenancy, &i));
         }
     }
     Ok(Json(json!({"idps": out})))
@@ -138,7 +144,7 @@ async fn list(State(s): State<AppState>, auth: Auth, Query(q): Query<ListQuery>)
 async fn get_one(State(s): State<AppState>, auth: Auth, Path(id): Path<IdpId>) -> Result<Json<Value>, ApiError> {
     let i = federation::get_idp(&s, auth.tenancy.tenant_id, id).await?;
     require(&s, &auth, i.org_id).await?;
-    Ok(Json(render(&s, &i)))
+    Ok(Json(render(&s, &auth.tenancy, &i)))
 }
 
 #[derive(Deserialize)]
@@ -161,8 +167,8 @@ async fn update(State(s): State<AppState>, auth: Auth, Path(id): Path<IdpId>, Js
         }
         i.name = n;
     }
-    if let Some(c) = req.config {
-        federation::validate_config(&i.kind, &c)?;
+    if let Some(mut c) = req.config {
+        federation::prepare_config(&i.kind, &mut c)?;
         i.config = c;
     }
     if let Some(d) = req.email_domains {
@@ -198,7 +204,7 @@ async fn update(State(s): State<AppState>, auth: Auth, Path(id): Path<IdpId>, Js
             .data(json!({"name": i.name, "enabled": i.enabled, "secret_changed": req.client_secret.is_some()})),
     );
     tx.commit().await?;
-    Ok(Json(render(&s, &i)))
+    Ok(Json(render(&s, &auth.tenancy, &i)))
 }
 
 async fn remove(State(s): State<AppState>, auth: Auth, Path(id): Path<IdpId>) -> Result<StatusCode, ApiError> {

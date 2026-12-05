@@ -70,6 +70,9 @@ pub fn router() -> Router<AppState> {
         .route("/login/flows/{id}/consent", post(consent))
         .route("/login/flows/{id}/idp/{idp}", get(federation::start))
         .route("/login/callback", get(federation::callback))
+        .route("/login/saml/acs", post(federation::saml_acs))
+        .route("/login/saml/continue", get(federation::saml_continue))
+        .route("/login/saml/{idp}/metadata", get(federation::saml_metadata))
         .route("/login/invitations/accept", post(invite::accept))
 }
 

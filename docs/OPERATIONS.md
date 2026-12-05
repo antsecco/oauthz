@@ -96,6 +96,10 @@
   `POST /api/v1/keys/rotate {"alg":"ES256"}`. The previous key stays in the JWKS
   until its tokens expire, so relying parties keep verifying.
 * **Client secrets**: rotate per app; the old secret stops working immediately.
+* **SAML IdP certificates**: add the IdP's new signing certificate next to the old one
+  (an IdP takes up to five), switch the IdP over, then remove the old one. Responses
+  verify against any configured certificate; the certificate in a response's `KeyInfo`
+  is never trusted.
 * **Master key**: rotate without downtime.
   1. Generate a key (`openssl rand -base64 32`) and deploy every replica with
      `OAUTHZ_MASTER_KEYS=<new>,<old>` (newest first). New secrets are sealed with the
@@ -108,6 +112,23 @@
      database backups taken before step 2 have expired (they still need it).
   OTP and recovery-code hashes do not depend on the master key: they use a
   derivation secret stored (sealed) in the database, which `rekey` re-seals too.
+
+## SAML identity providers
+
+* Create the provider (*Console → Identity providers → Add provider → SAML 2.0*) by
+  pasting the IdP's metadata, or its entity ID, HTTP-Redirect SSO URL and signing
+  certificate. Then give the IdP the SP metadata URL shown under *Edit*
+  (`https://<issuer>/login/saml/<idp>/metadata`), or its entity ID and the ACS URL
+  `https://<issuer>/login/saml/acs` (HTTP-POST).
+* The IdP must sign the assertion or the response with RSA-SHA256/512 or
+  ECDSA-SHA256, send a persistent or email NameID (or map `sub` to a stable
+  attribute), and not encrypt assertions. Sign-in must start at oauthz (the login
+  page or home-realm discovery); IdP-initiated sign-in is refused.
+* Set *The IdP only asserts verified email addresses* only for IdPs that do, since
+  it makes asserted addresses usable for email-domain rules and account linking.
+* Refused responses come back to the login page with the reason (for example
+  `digest mismatch`, `not an audience`, `does not answer this sign-in request`);
+  compare the SP entity ID, ACS URL and clocks with the IdP's settings.
 
 ## Upgrades
 

@@ -485,11 +485,20 @@ All verified by `http::advanced_oauth_protocols` unless stated otherwise.
 | REQ-TX-001 | Token exchange (RFC 8693) shall be available to confidential clients only, for a live, unbound user access token issued to or for the exchanging client; the result shall have the same or fewer scopes, an optional audience that is an app of the tenant, no ID or refresh token, the original subject, session, org and actor, and an expiry no later than the subject token's. `actor_token`, `resource` and other token types shall be refused. | T |
 | REQ-FCL-001 | **When** a browser session that signed in to apps with a front-channel logout URI logs out at `/oauth/logout`, the system shall return a page loading each URI with `iss` and `sid` in a hidden iframe, with a CSP whose `frame-src` lists only those origins and no script, then continue to the post-logout redirect. | T |
 
-### 25.10 Planned
+### 25.10 SAML 2.0 identity providers (SAML)
 
-| Id | Requirement |
-|---|---|
-| REQ-SAML-001 | **Where** a SAML 2.0 IdP is configured, the login flow shall offer it like any other IdP. |
+Core checks are verified by `saml::tests` in `oauthz-authn`, against fixtures signed
+independently with libxml2's exclusive C14N (`scripts/saml-fixtures.py`); the flow by
+`http::saml_sign_in`.
+
+| Id | Requirement | Verification |
+|---|---|---|
+| REQ-SAML-001 | **Where** a SAML 2.0 IdP is configured, the login flow shall offer it like any other IdP and send the browser to its HTTP-Redirect SSO endpoint with an AuthnRequest whose ID and a random RelayState are stored (hashed, single use, 10 minutes) and bound to the login flow. | T |
+| REQ-SAML-002 | An IdP shall be configured with its entityID, an https SSO URL and 1–5 signing certificates (RSA ≥ 2048 or EC P-256), entered directly or read from IdP metadata, which is not stored. The SP metadata (entityID `{issuer}/login/saml/{idp}`, ACS `{issuer}/login/saml/acs`) shall be published per IdP. | T |
+| REQ-SAML-003 | The ACS shall parse responses without DTDs (no entity expansion or external entities), up to 256 KiB, and accept only a `samlp:Response` holding exactly one `saml:Assertion` as a direct child, with no encrypted elements and no duplicate IDs. | T |
+| REQ-SAML-004 | Every signature on the Response or the Assertion shall verify, and at least one shall exist: an enveloped signature directly inside the element it signs, exclusive C14N, exactly one Reference to that element's ID, transforms limited to enveloped-signature then exclusive C14N, SHA-256/512 digests, RSA-SHA256/512 or ECDSA-SHA256 (SHA-1 refused), with a configured certificate's key and never one from `KeyInfo`. Values shall be read only from the verified elements, as whole text (comments do not truncate them). | T |
+| REQ-SAML-005 | The response shall have status Success; Destination (when present) the ACS URL; Issuer the IdP entityID; InResponseTo the stored request ID; the assertion an audience restriction naming the SP entityID, valid Conditions and a bearer SubjectConfirmation for the ACS URL and request, each within 60 seconds of clock skew; a transient NameID shall not be used as the subject. | T |
+| REQ-SAML-006 | Each assertion ID shall be accepted once per IdP until it expires. The ACS (a cross-site POST without cookies) shall store the verified identity behind a second single-use token and redirect to `/login/saml/continue`, which completes the flow only in the browser holding the flow cookie, with the same account resolution, linking, JIT, email-domain and org-confinement rules as other IdPs. Email addresses count as verified only where the IdP is configured to be trusted for them. IdP-initiated sign-in (no RelayState) shall be refused. | T |
 
 ---
 
@@ -698,6 +707,7 @@ under proof.
 | `http::advanced_oauth_protocols` | PKJ-001, -002, DPOP-001…004, PAR-001, DEV-001, -002, TX-001, FCL-001, OAUTH-CLIENT-001, -002, OIDC-DISC-001 |
 | `routes::tests::openapi_documents_every_route_and_nothing_else` | OPS-008 |
 | `telemetry::traces_are_exported_and_propagated` | OPS-009 |
+| `http::saml_sign_in`, `saml::tests` (authn) | SAML-001 … SAML-006 |
 | `ui/e2e/console.spec.ts` (Playwright, `scripts/e2e.sh`) | UI-003 (password, refusal, reset), ACCT-001, ACCT-002, OPS-001, DEV-001, DEV-002 (hosted device page) |
 
 ## 28. Known gaps
@@ -712,7 +722,8 @@ Requirements verified by review only, which should gain automated tests:
 
 Protocol features not yet implemented:
 
-- SAML 2.0 identity providers (REQ-SAML-001).
+- SAML: encrypted assertions, signed AuthnRequests, Single Logout and IdP-initiated sign-in
+  are not supported (REQ-SAML-003, REQ-SAML-006).
 - DPoP server nonces (`DPoP-Nonce`) and the `dpop_jkt` authorization request parameter;
   proofs are protected against replay by single-use `jti`s and a 5-minute `iat` window.
 - Token exchange delegation (`actor_token`) and resource indicators (RFC 8707). Impersonation

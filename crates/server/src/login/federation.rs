@@ -3,33 +3,35 @@
 //!
 //! Supported kinds: any OpenID Connect provider (`oidc`, discovered from
 //! its issuer), presets for Google, Microsoft (Entra ID), GitLab (OIDC) and
-//! GitHub (OAuth 2.0 + REST profile), and generic OAuth 2.0 (`oauth2`, with
-//! a userinfo endpoint and a claim mapping).
+//! GitHub (OAuth 2.0 + REST profile), generic OAuth 2.0 (`oauth2`, with
+//! a userinfo endpoint and a claim mapping) and SAML 2.0 (`saml`, see
+//! `saml_start`).
 //!
 //! The redirect to the IdP carries a random `state` (stored hashed, single
 //! use, bound to the login flow and its browser cookie), an OIDC `nonce`
 //! and a PKCE S256 challenge. ID tokens are verified against the IdP's JWKS
 //! (signature, `iss`, `aud`, `azp`, `exp`, `nonce`).
 
-use axum::extract::{Path, Query, State};
-use axum::http::HeaderMap;
+use axum::extract::{Form, Path, Query, State};
+use axum::http::{HeaderMap, StatusCode, header};
 use axum::response::{IntoResponse, Redirect, Response};
 use base64::Engine as _;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD as B64;
+use oauthz_authn::saml;
 use oauthz_domain::{AuthMethod, User, UserState};
 use oauthz_store::{Actor, ActorKind, AuditCtx, AuditedTx, Event, EventType};
 use oauthz_zid::{IdpId, OrgId, TenantId};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
-use super::{Reply, advance, load, step_done};
+use super::{FlowCtx, Reply, advance, load, step_done};
 use crate::auth::Meta;
 use crate::error::ApiError;
 use crate::oauth::{hash, now, random_token};
 use crate::state::AppState;
 use crate::tenancy::Tenancy;
 
-pub const KINDS: [&str; 6] = ["oidc", "oauth2", "google", "microsoft", "github", "gitlab"];
+pub const KINDS: [&str; 7] = ["oidc", "oauth2", "google", "microsoft", "github", "gitlab", "saml"];
 
 const STATE_TTL_SECS: i64 = 600;
 
@@ -56,6 +58,20 @@ pub struct IdpConfig {
     pub button_label: Option<String>,
     /// Microsoft: directory (tenant) id, or `common` / `organizations`.
     pub microsoft_tenant: Option<String>,
+    /// SAML: the IdP's entityID (the expected `Issuer`).
+    pub saml_entity_id: Option<String>,
+    /// SAML: the IdP's HTTP-Redirect `SingleSignOnService` URL.
+    pub saml_sso_url: Option<String>,
+    /// SAML: the IdP's signing certificates (PEM or base64 DER); several
+    /// during a rotation.
+    pub saml_certificates: Vec<String>,
+    /// SAML: IdP metadata XML. On save it fills in the three fields above
+    /// and is not stored itself.
+    #[serde(skip_serializing)]
+    pub saml_metadata: Option<String>,
+    /// SAML has no `email_verified`: set this when the IdP only asserts
+    /// addresses it has verified, so they count as verified here.
+    pub trust_email: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -265,11 +281,40 @@ async fn endpoints(s: &AppState, idp: &Idp) -> Result<Endpoints, ApiError> {
     }
 }
 
-/// Validates an IdP configuration (kind, required fields, URLs).
-pub fn validate_config(kind: &str, cfg: &IdpConfig) -> Result<(), ApiError> {
+fn is_https(u: &str) -> bool {
+    url::Url::parse(u).is_ok_and(|p| p.scheme() == "https" || (p.scheme() == "http" && matches!(p.host_str(), Some("localhost" | "127.0.0.1"))))
+}
+
+/// Applies SAML metadata (if given), then validates an IdP configuration
+/// (kind, required fields, URLs, certificates).
+pub fn prepare_config(kind: &str, cfg: &mut IdpConfig) -> Result<(), ApiError> {
     if !KINDS.contains(&kind) {
         return Err(ApiError::bad_request(format!("kind must be one of {KINDS:?}")));
     }
+    if kind == "saml" {
+        if let Some(xml) = cfg.saml_metadata.take() {
+            let md = saml::parse_idp_metadata(&xml).map_err(|e| ApiError::bad_request(e.to_string()))?;
+            cfg.saml_entity_id = Some(md.entity_id);
+            cfg.saml_sso_url = Some(md.sso_url);
+            cfg.saml_certificates = md.certificates;
+        }
+        let entity = cfg.saml_entity_id.as_deref().unwrap_or_default().trim();
+        if entity.is_empty() || entity.len() > 1024 {
+            return Err(ApiError::bad_request("saml providers need saml_entity_id (or saml_metadata)"));
+        }
+        let sso = cfg.saml_sso_url.as_deref().unwrap_or_default();
+        if !is_https(sso) {
+            return Err(ApiError::bad_request("saml_sso_url must be an https URL"));
+        }
+        if cfg.saml_certificates.is_empty() || cfg.saml_certificates.len() > 5 {
+            return Err(ApiError::bad_request("saml providers need 1-5 saml_certificates"));
+        }
+        for c in &cfg.saml_certificates {
+            saml::key_from_certificate(c).map_err(|e| ApiError::bad_request(e.to_string()))?;
+        }
+        return Ok(());
+    }
+    cfg.saml_metadata = None;
     if cfg.client_id.trim().is_empty() {
         return Err(ApiError::bad_request("client_id is required"));
     }
@@ -278,8 +323,7 @@ pub fn validate_config(kind: &str, cfg: &IdpConfig) -> Result<(), ApiError> {
         return Err(ApiError::bad_request("oauth2 providers need authorization_endpoint, token_endpoint and userinfo_endpoint"));
     }
     for u in [&cfg.issuer, &cfg.authorization_endpoint, &cfg.token_endpoint, &cfg.userinfo_endpoint, &cfg.jwks_uri].into_iter().flatten() {
-        let ok = url::Url::parse(u).is_ok_and(|p| p.scheme() == "https" || (p.scheme() == "http" && matches!(p.host_str(), Some("localhost" | "127.0.0.1"))));
-        if !ok {
+        if !is_https(u) {
             return Err(ApiError::bad_request(format!("{u:?} must be an https URL")));
         }
     }
@@ -303,6 +347,9 @@ pub async fn start(State(s): State<AppState>, t: Tenancy, headers: HeaderMap, Pa
             return Err(ApiError::not_found("identity provider not available here"));
         }
         let idp = get_idp(&s, t.tenant_id, idp_id).await?;
+        if idp.kind == "saml" {
+            return saml_start(&s, &t, &ctx, &idp).await;
+        }
         let ep = endpoints(&s, &idp).await?;
         let state = random_token();
         let nonce = random_token();
@@ -357,7 +404,7 @@ pub struct CallbackQuery {
 }
 
 /// Normalized identity asserted by the IdP.
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct External {
     pub sub: String,
     pub email: Option<String>,
@@ -683,6 +730,28 @@ async fn jit_membership(s: &AppState, t: &Tenancy, idp: &Idp, org: OrgId, user: 
     Ok(())
 }
 
+/// Completes a federated sign-in: domain policy, account resolution,
+/// JIT membership and the org-IdP confinement rule.
+async fn finish(s: &AppState, t: &Tenancy, meta: &oauthz_store::RequestMeta, ctx: &FlowCtx, idp: &Idp, ext: &External) -> Result<(), ApiError> {
+    if !idp.email_domains.is_empty() {
+        let dom_ok = ext.email_verified
+            && ext.email.as_deref().and_then(|e| e.rsplit_once('@')).is_some_and(|(_, d)| idp.email_domains.iter().any(|x| x.eq_ignore_ascii_case(d)));
+        if !dom_ok {
+            return Err(ApiError::forbidden("your email domain is not allowed for this identity provider"));
+        }
+    }
+    let user = resolve_user(s, t, idp, ext, ctx.user.as_ref(), meta).await?;
+    if user.state != UserState::Active {
+        return Err(ApiError::forbidden("this account is not active"));
+    }
+    if let Some(org) = ctx.target.org_id() {
+        jit_membership(s, t, idp, org, &user, meta).await?;
+    }
+    org_idp_may_sign_in(s, t, idp, &user).await?;
+    step_done(s, ctx, &user, AuthMethod::Federated, Some(idp.id)).await?;
+    Ok(())
+}
+
 pub async fn callback(State(s): State<AppState>, t: Tenancy, Meta(meta): Meta, headers: HeaderMap, Query(q): Query<CallbackQuery>) -> Response {
     let Some(state) = q.state.as_deref() else {
         return ApiError::bad_request("missing state").into_response();
@@ -721,22 +790,230 @@ pub async fn callback(State(s): State<AppState>, t: Tenancy, Meta(meta): Meta, h
         }
         let ep = endpoints(&s, &idp).await?;
         let ext = exchange(&s, &idp, &ep, code, &verifier, &redirect_uri, &nonce).await?;
-        if !idp.email_domains.is_empty() {
-            let dom_ok = ext.email_verified
-                && ext.email.as_deref().and_then(|e| e.rsplit_once('@')).is_some_and(|(_, d)| idp.email_domains.iter().any(|x| x.eq_ignore_ascii_case(d)));
-            if !dom_ok {
-                return Err(ApiError::forbidden("your email domain is not allowed for this identity provider"));
-            }
+        finish(&s, &t, &meta, &ctx, &idp, &ext).await?;
+        Ok::<_, ApiError>(())
+    }
+    .await;
+    match r {
+        Ok(()) => advance(&s, &t, &flow_id, &headers, &meta, reply, None).await,
+        Err(e) => reply.error(&flow_id, e),
+    }
+}
+
+// ---------------------------------------------------------------------------
+// SAML 2.0
+// ---------------------------------------------------------------------------
+//
+// The browser goes to the IdP with an AuthnRequest (HTTP-Redirect binding)
+// and a random RelayState, stored hashed like an OIDC `state` together with
+// the request ID. The IdP POSTs the response to the tenant's ACS. That
+// cross-site POST carries no `SameSite=Lax` cookies, so the ACS verifies
+// the response (see `oauthz_authn::saml`), records the assertion ID against
+// replay, stores the verified identity on the state row under a second,
+// single-use token and redirects to `/login/saml/continue`. That top-level
+// GET does carry the flow cookie, so the flow is completed there, bound to
+// the browser that started it.
+
+/// This SP's entityID for an IdP, and the tenant's ACS URL.
+pub fn saml_sp(t: &Tenancy, idp: IdpId) -> (String, String) {
+    (format!("{}/login/saml/{idp}", t.issuer), format!("{}/login/saml/acs", t.issuer))
+}
+
+fn saml_err(e: saml::SamlError) -> ApiError {
+    match e {
+        saml::SamlError::Config(m) => ApiError::new(StatusCode::BAD_GATEWAY, "idp_error", m),
+        other => ApiError::new(StatusCode::UNAUTHORIZED, "invalid_saml_response", other.to_string()),
+    }
+}
+
+async fn saml_start(s: &AppState, t: &Tenancy, ctx: &FlowCtx, idp: &Idp) -> Result<String, ApiError> {
+    let sso = idp.config.saml_sso_url.as_deref().ok_or_else(|| ApiError::bad_request("saml_sso_url is not configured"))?;
+    let (sp_entity, acs) = saml_sp(t, idp.id);
+    let relay = random_token();
+    let request_id = format!("_{}", random_token());
+    sqlx::query(
+        "INSERT INTO federation_states (state_hash, tenant_id, flow_id, idp_id, nonce, pkce_verifier, redirect_uri, expires_at)
+         VALUES ($1, $2, $3, $4, $5, '', $6, now() + make_interval(secs => $7))",
+    )
+    .bind(hash(&relay).as_slice())
+    .bind(t.tenant_id.to_string())
+    .bind(ctx.flow.id.to_string())
+    .bind(idp.id.to_string())
+    .bind(&request_id)
+    .bind(&acs)
+    .bind(STATE_TTL_SECS as f64)
+    .execute(&s.db)
+    .await?;
+    let xml = saml::authn_request(&request_id, &sp_entity, &acs, sso, now());
+    saml::redirect_url(sso, &xml, &relay).map_err(saml_err)
+}
+
+/// SP metadata for one SAML IdP, to load into the IdP.
+pub async fn saml_metadata(State(s): State<AppState>, t: Tenancy, Path(idp_id): Path<String>) -> Response {
+    let r = async {
+        let id: IdpId = idp_id.parse().map_err(|_| ApiError::not_found("identity provider not found"))?;
+        let idp = get_idp(&s, t.tenant_id, id).await?;
+        if idp.kind != "saml" {
+            return Err(ApiError::not_found("identity provider not found"));
         }
-        let user = resolve_user(&s, &t, &idp, &ext, ctx.user.as_ref(), &meta).await?;
-        if user.state != UserState::Active {
-            return Err(ApiError::forbidden("this account is not active"));
+        let (entity, acs) = saml_sp(&t, idp.id);
+        Ok::<_, ApiError>(saml::sp_metadata(&entity, &acs))
+    }
+    .await;
+    match r {
+        Ok(xml) => ([(header::CONTENT_TYPE, "application/samlmetadata+xml")], xml).into_response(),
+        Err(e) => e.into_response(),
+    }
+}
+
+#[derive(Deserialize)]
+pub struct AcsForm {
+    #[serde(rename = "SAMLResponse")]
+    saml_response: Option<String>,
+    #[serde(rename = "RelayState")]
+    relay_state: Option<String>,
+}
+
+/// Builds the external identity from a verified assertion. The subject is
+/// the NameID unless the claim mapping names an attribute for `sub`.
+fn map_saml(a: &saml::Assertion, cfg: &IdpConfig) -> Result<External, ApiError> {
+    let m = &cfg.claim_mapping;
+    let pick = |names: &[&str]| names.iter().find_map(|n| a.attribute(n).map(str::trim).filter(|v| !v.is_empty()).map(str::to_owned));
+    let sub = if m.sub != "sub" {
+        pick(&[&m.sub]).ok_or_else(|| ApiError::new(StatusCode::UNAUTHORIZED, "invalid_saml_response", format!("the assertion has no {} attribute", m.sub)))?
+    } else {
+        if a.name_id_format.as_deref() == Some("urn:oasis:names:tc:SAML:2.0:nameid-format:transient") {
+            return Err(ApiError::new(
+                StatusCode::UNAUTHORIZED,
+                "invalid_saml_response",
+                "the IdP sent a transient NameID; configure a persistent or email NameID, or map sub to a stable attribute",
+            ));
         }
-        if let Some(org) = ctx.target.org_id() {
-            jit_membership(&s, &t, &idp, org, &user, &meta).await?;
+        a.name_id.clone()
+    };
+    if sub.len() > 512 {
+        return Err(ApiError::new(StatusCode::UNAUTHORIZED, "invalid_saml_response", "subject too long"));
+    }
+    let email = pick(&[&m.email, "email", "mail", "http://schemas.xmlsoap.org/ws/2005/05/identity/claims/emailaddress", "urn:oid:0.9.2342.19200300.100.1.3"])
+        .or_else(|| (a.name_id_format.as_deref() == Some(saml::NAMEID_EMAIL)).then(|| a.name_id.clone()))
+        .filter(|e| e.contains('@') && e.len() <= 320);
+    let attributes: serde_json::Map<String, Value> = a.attributes.iter().map(|(n, v)| (n.clone(), json!(v))).collect();
+    Ok(External {
+        sub,
+        email_verified: cfg.trust_email && email.is_some(),
+        email,
+        name: pick(&[&m.name, "displayName", "name", "http://schemas.microsoft.com/identity/claims/displayname", "urn:oid:2.16.840.1.113730.3.1.241"]),
+        given_name: pick(&[&m.given_name, "givenName", "firstName", "http://schemas.xmlsoap.org/ws/2005/05/identity/claims/givenname", "urn:oid:2.5.4.42"]),
+        family_name: pick(&[&m.family_name, "sn", "surname", "lastName", "http://schemas.xmlsoap.org/ws/2005/05/identity/claims/surname", "urn:oid:2.5.4.4"]),
+        picture: None,
+        username: pick(&[&m.username, "uid", "urn:oid:0.9.2342.19200300.100.1.1"]),
+        raw: json!({
+            "name_id": a.name_id,
+            "name_id_format": a.name_id_format,
+            "session_index": a.session_index,
+            "attributes": attributes,
+        }),
+    })
+}
+
+/// Assertion Consumer Service (HTTP-POST binding).
+pub async fn saml_acs(State(s): State<AppState>, t: Tenancy, Form(f): Form<AcsForm>) -> Response {
+    let Some(relay) = f.relay_state.as_deref().filter(|r| !r.is_empty()) else {
+        return ApiError::bad_request("missing RelayState; IdP-initiated sign-in is not supported, start from the sign-in page").into_response();
+    };
+    let row: Option<(String, String, String, String)> = match sqlx::query_as(
+        "UPDATE federation_states SET consumed_at = now()
+          WHERE state_hash = $1 AND tenant_id = $2 AND consumed_at IS NULL AND expires_at > now()
+          RETURNING flow_id, idp_id, nonce, redirect_uri",
+    )
+    .bind(hash(relay).as_slice())
+    .bind(t.tenant_id.to_string())
+    .fetch_optional(&s.db)
+    .await
+    {
+        Ok(r) => r,
+        Err(e) => return ApiError::from(e).into_response(),
+    };
+    let Some((flow_id, idp_id, request_id, acs)) = row else {
+        return ApiError::bad_request("unknown or expired RelayState; start the sign-in again").into_response();
+    };
+    let r = async {
+        let idp = get_idp(&s, t.tenant_id, idp_id.parse().map_err(|_| ApiError::internal("bad idp id"))?).await?;
+        if idp.kind != "saml" {
+            return Err(ApiError::bad_request("this sign-in was not started with a SAML identity provider"));
         }
-        org_idp_may_sign_in(&s, &t, &idp, &user).await?;
-        step_done(&s, &ctx, &user, AuthMethod::Federated, Some(idp.id)).await?;
+        if !idp.enabled {
+            return Err(ApiError::forbidden("identity provider is disabled"));
+        }
+        let xml = saml::decode_post(f.saml_response.as_deref().unwrap_or_default()).map_err(saml_err)?;
+        let keys = idp.config.saml_certificates.iter().map(|c| saml::key_from_certificate(c)).collect::<Result<Vec<_>, _>>().map_err(saml_err)?;
+        let (sp_entity, _) = saml_sp(&t, idp.id);
+        let expect = saml::Expect {
+            idp_entity_id: idp.config.saml_entity_id.as_deref().unwrap_or_default(),
+            sp_entity_id: &sp_entity,
+            acs_url: &acs,
+            request_id: &request_id,
+            keys: &keys,
+            now: now(),
+        };
+        let assertion = saml::validate_response(&xml, &expect).map_err(saml_err)?;
+        let jti = hash(&format!("saml:{}:{}", idp.id, assertion.id));
+        let expires = assertion.expires_at + time::Duration::seconds(saml::CLOCK_SKEW_SECS);
+        if !oauthz_store::oauth::use_jti(&s.db, &jti, expires).await? {
+            return Err(ApiError::new(StatusCode::UNAUTHORIZED, "invalid_saml_response", "this assertion was already used"));
+        }
+        let ext = map_saml(&assertion, &idp.config)?;
+        let token = random_token();
+        sqlx::query("UPDATE federation_states SET saml_result = $2, continue_hash = $3 WHERE state_hash = $1")
+            .bind(hash(relay).as_slice())
+            .bind(serde_json::to_value(&ext).map_err(|e| ApiError::internal(e.to_string()))?)
+            .bind(hash(&token).as_slice())
+            .execute(&s.db)
+            .await?;
+        Ok::<_, ApiError>(token)
+    }
+    .await;
+    match r {
+        Ok(token) => Redirect::to(&format!("/login/saml/continue?c={token}")).into_response(),
+        Err(e) => Reply::Form.error(&flow_id, e),
+    }
+}
+
+#[derive(Deserialize)]
+pub struct ContinueQuery {
+    c: Option<String>,
+}
+
+/// Completes a SAML sign-in in the browser that started it.
+pub async fn saml_continue(State(s): State<AppState>, t: Tenancy, Meta(meta): Meta, headers: HeaderMap, Query(q): Query<ContinueQuery>) -> Response {
+    let Some(c) = q.c.as_deref() else {
+        return ApiError::bad_request("missing c").into_response();
+    };
+    let row: Option<(String, String, Option<Value>)> = match sqlx::query_as(
+        "UPDATE federation_states SET continue_hash = NULL
+          WHERE continue_hash = $1 AND tenant_id = $2 AND expires_at > now()
+          RETURNING flow_id, idp_id, saml_result",
+    )
+    .bind(hash(c).as_slice())
+    .bind(t.tenant_id.to_string())
+    .fetch_optional(&s.db)
+    .await
+    {
+        Ok(r) => r,
+        Err(e) => return ApiError::from(e).into_response(),
+    };
+    let Some((flow_id, idp_id, Some(result))) = row else {
+        return ApiError::bad_request("unknown or expired sign-in; start again").into_response();
+    };
+    let reply = Reply::Form;
+    let r = async {
+        let ctx = load(&s, &t, &headers, &flow_id).await?;
+        let idp = get_idp(&s, t.tenant_id, idp_id.parse().map_err(|_| ApiError::internal("bad idp id"))?).await?;
+        if !idp.enabled {
+            return Err(ApiError::forbidden("identity provider is disabled"));
+        }
+        let ext: External = serde_json::from_value(result).map_err(|e| ApiError::internal(e.to_string()))?;
+        finish(&s, &t, &meta, &ctx, &idp, &ext).await?;
         Ok::<_, ApiError>(())
     }
     .await;

@@ -235,7 +235,7 @@ def operation(file: pathlib.Path, sources, src, path, method, name):
         params += [{"$ref": "#/components/parameters/after"}, {"$ref": "#/components/parameters/limit"}] if qn == "Page" else query_params(sources, qn)
     if params:
         op["parameters"] = params
-    if b := re.search(r"Json\(\w+\): Json<([A-Za-z_:<>]+)>", sig):
+    if b := re.search(r"Json\((?:mut )?\w+\): Json<([A-Za-z_:<>]+)>", sig):
         bt = b.group(1).split("::")[-1]
         body = schema("Value") if bt == "Value" else object_schema(sources, bt)
         op["requestBody"] = {"required": True, "content": {"application/json": {"schema": body}}}
