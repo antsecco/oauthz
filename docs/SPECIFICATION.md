@@ -302,8 +302,8 @@ Unless a section header says otherwise, every requirement in it is
 
 | Id | Requirement | Verification |
 |---|---|---|
-| REQ-OAUTH-CLIENT-001 | The system shall authenticate confidential clients with `client_secret_basic` or `client_secret_post`. It shall accept public clients with `none` (client_id only). | T: `http::oauth_authorization_code_flow_end_to_end` |
-| REQ-OAUTH-CLIENT-002 | **If** a request uses more than one authentication method, a confidential client sends no secret, or a public client sends one, **then** the system shall reject it. | R: `oauth::token::authenticate_client` |
+| REQ-OAUTH-CLIENT-001 | The system shall authenticate confidential clients with `client_secret_basic`, `client_secret_post` or `private_key_jwt` (§25.9). It shall accept public clients with `none` (client_id only). **Where** an app registers a `token_endpoint_auth_method`, only that method shall be accepted. | T: `http::oauth_authorization_code_flow_end_to_end`, `http::advanced_oauth_protocols` |
+| REQ-OAUTH-CLIENT-002 | **If** a request uses more than one authentication method, a confidential client sends no secret, or a public client sends one, **then** the system shall reject it. | T: `http::advanced_oauth_protocols`; R: `oauth::token::authenticate_client` |
 | REQ-OAUTH-CLIENT-003 | **If** client authentication fails, **then** the system shall respond 401 `invalid_client` with `WWW-Authenticate`. | T: `http::oauth_authorization_code_flow_end_to_end` |
 | REQ-OAUTH-CLIENT-004 | **When** decoding Basic credentials, the system shall split at the last colon, because client ids (zids) contain colons. | T: `http::oauth_authorization_code_flow_end_to_end` |
 | REQ-OAUTH-CLIENT-005 | Every token endpoint response shall carry `Cache-Control: no-store`. | T: `http::oauth_authorization_code_flow_end_to_end` |
@@ -412,7 +412,9 @@ Unless a section header says otherwise, every requirement in it is
 | REQ-OPS-004 | **When** the process receives SIGTERM or SIGINT, it shall stop accepting connections, finish in-flight requests, stop the background workers after their current round, close the database pool and exit, each step bounded by a timeout. | R; manual (container stop) |
 | REQ-OPS-005 | `GET /tls/ask?domain=<host>` shall answer 200 only for the canonical host, existing tenant / root-org subdomains and verified custom domains, and 404 otherwise. | T: `http::hosted_ui_is_served_with_spa_fallback` (404 case) |
 | REQ-OPS-006 | The system shall refuse outbound requests (webhooks, IdPs, back-channel logout) to private, loopback and link-local addresses unless `OAUTHZ_ALLOW_PRIVATE_OUTBOUND` is set. | T: `outbound` unit tests |
-| REQ-OPS-007 | The system shall purge expired flows, codes, OTPs, sessions and tokens and apply per-tenant audit retention periodically. | R |
+| REQ-OPS-007 | The system shall purge expired flows, codes, OTPs, sessions, tokens, used JWT ids, pushed requests, device codes and invitations, and apply per-tenant audit retention periodically. | R |
+| REQ-OPS-008 | The system shall serve an OpenAPI 3.1 document of the management API at `/api/v1/openapi.json`, generated from the router (`scripts/gen-openapi.py`); every routed operation shall be documented and every documented operation routed. | T: `routes::tests::openapi_documents_every_route_and_nothing_else`; CI `gen-openapi.py --check` |
+| REQ-OPS-009 | **Where** `OTEL_EXPORTER_OTLP_ENDPOINT` (or `…_TRACES_ENDPOINT`) is set, the system shall export request spans over OTLP/HTTP, continue an incoming W3C `traceparent`, and send `traceparent` on outgoing Actions calls. Span names and attributes shall carry the method and path only, never the query string. | T: `telemetry::traces_are_exported_and_propagated` |
 
 ### 25.6 Custom roles (ROLE) and impersonation (IMP)
 
@@ -465,13 +467,29 @@ Unless a section header says otherwise, every requirement in it is
 | REQ-ACCT-006 | List endpoints for orgs, projects, apps, members, teams, service accounts and tenants shall return at most `limit` rows (default 100, at most 500) after the `after` cursor in id order, with `next` set only when another page exists; permission-filtered lists shall page over the rows the caller may see. | T: `http::list_endpoints_paginate_with_cursors` |
 | REQ-ACCT-007 | Open redirects through `return_to`, flow steps without the flow's binding cookie, codes redeemed by another client, forged or re-signed tokens and injection through query parameters shall all fail. | T: `http::attacks_are_refused` |
 
-### 25.9 Planned
+### 25.9 Advanced OAuth protocols (PKJ, DPOP, PAR, DEV, TX, FCL)
+
+All verified by `http::advanced_oauth_protocols` unless stated otherwise.
+
+| Id | Requirement | Verification |
+|---|---|---|
+| REQ-PKJ-001 | **When** a client authenticates with `private_key_jwt` (RFC 7523), the system shall accept the assertion only if it is signed by a key in the app's registered JWK set, `iss` = `sub` = the client id, `aud` is the token, PAR, introspection, revocation or device endpoint URL (or the issuer), it lives at most 5 minutes, and its `jti` has not been used before. | T; `proof::tests::client_assertions` |
+| REQ-PKJ-002 | App registration shall refuse `private_key_jwt` without a JWK set, JWK sets with private key material, without `kid`/`kty` or with more than 10 keys, and authentication methods that do not suit the client type. | T |
+| REQ-DPOP-001 | **When** a token request carries a valid `DPoP` proof (RFC 9449: `typ` `dpop+jwt`, a supported `alg`, a public `jwk`, `htm`/`htu` of the request, `iat` within 5 minutes, an unused `jti`), the system shall bind the access token to the key (`cnf.jkt`) and answer `token_type` `DPoP`. An invalid proof shall be refused with `invalid_dpop_proof`. | T; `proof::tests::dpop_proofs` |
+| REQ-DPOP-002 | **Where** an app requires DPoP, token requests without a proof shall be refused with `invalid_dpop_proof`. | T |
+| REQ-DPOP-003 | Refresh tokens issued to public clients with a proof shall be bound to its key; **if** a refresh request does not prove the same key, **then** the system shall refuse it before rotating, so a stolen token cannot burn the family. Confidential clients' refresh tokens are not bound (they authenticate). | T |
+| REQ-DPOP-004 | UserInfo and the management API shall accept a bound access token only with the `DPoP` scheme and a fresh, single-use proof for that request whose key matches `cnf.jkt` and whose `ath` matches the token; they shall refuse the `Bearer` scheme for bound tokens and the `DPoP` scheme for unbound tokens and PATs. Introspection shall report `token_type` `DPoP` and `cnf`. | T |
+| REQ-PAR-001 | `/oauth/par` (RFC 9126) shall authenticate the client, refuse unregistered redirect URIs, `request` and `request_uri` parameters and repeated parameters, and return a `request_uri` valid for 60 seconds. The authorization endpoint shall accept it once, only with the client id that pushed it, and apply all its usual checks to the pushed parameters. | T |
+| REQ-DEV-001 | `/oauth/device_authorization` (RFC 8628) shall issue a device code and an 8-letter user code (20-letter alphabet without vowels) valid for 10 minutes with a 5-second interval. Polling shall answer `authorization_pending`, `slow_down` (widening the interval by 5 seconds), `access_denied`, `expired_token`, or tokens exactly once. `oauthz:api` shall not be requestable. | T |
+| REQ-DEV-002 | Approving a user code shall require the hosted UI session with the CSRF header and enforce the same rules as an authorization request (active account, the app's org restriction, org membership and the org's policy); it shall be refused while impersonating, recorded as `user.device_authorization_decided`, and user-code lookups shall draw from a tight rate-limit bucket. | T; R: `hardening::bucket` |
+| REQ-TX-001 | Token exchange (RFC 8693) shall be available to confidential clients only, for a live, unbound user access token issued to or for the exchanging client; the result shall have the same or fewer scopes, an optional audience that is an app of the tenant, no ID or refresh token, the original subject, session, org and actor, and an expiry no later than the subject token's. `actor_token`, `resource` and other token types shall be refused. | T |
+| REQ-FCL-001 | **When** a browser session that signed in to apps with a front-channel logout URI logs out at `/oauth/logout`, the system shall return a page loading each URI with `iss` and `sid` in a hidden iframe, with a CSP whose `frame-src` lists only those origins and no script, then continue to the post-logout redirect. | T |
+
+### 25.10 Planned
 
 | Id | Requirement |
 |---|---|
 | REQ-SAML-001 | **Where** a SAML 2.0 IdP is configured, the login flow shall offer it like any other IdP. |
-| REQ-DEV-001 | The system shall support the device authorization grant (RFC 8628) for `device` apps. |
-| REQ-PAR-001 | The system shall support pushed authorization requests (RFC 9126). |
 
 ---
 
@@ -677,7 +695,10 @@ under proof.
 | `http::attacks_are_refused` | ACCT-007, OAUTH-CODE (client binding), LOGIN (flow binding) |
 | `http::federation_jit_membership` | FED-002 |
 | `http::rate_limits_are_shared_through_redis` | REDIS-001 |
-| `ui/e2e/console.spec.ts` (Playwright, `scripts/e2e.sh`) | UI-003 (password, refusal, reset), ACCT-001, ACCT-002, OPS-001 |
+| `http::advanced_oauth_protocols` | PKJ-001, -002, DPOP-001…004, PAR-001, DEV-001, -002, TX-001, FCL-001, OAUTH-CLIENT-001, -002, OIDC-DISC-001 |
+| `routes::tests::openapi_documents_every_route_and_nothing_else` | OPS-008 |
+| `telemetry::traces_are_exported_and_propagated` | OPS-009 |
+| `ui/e2e/console.spec.ts` (Playwright, `scripts/e2e.sh`) | UI-003 (password, refusal, reset), ACCT-001, ACCT-002, OPS-001, DEV-001, DEV-002 (hosted device page) |
 
 ## 28. Known gaps
 
@@ -691,8 +712,13 @@ Requirements verified by review only, which should gain automated tests:
 
 Protocol features not yet implemented:
 
-- SAML 2.0 identity providers.
-- `private_key_jwt` client authentication, DPoP.
-- The PAR, device and token-exchange grants (impersonation therefore starts only from a
-  browser session; there is no API-driven impersonation via RFC 8693 token exchange).
-- Front-channel logout.
+- SAML 2.0 identity providers (REQ-SAML-001).
+- DPoP server nonces (`DPoP-Nonce`) and the `dpop_jkt` authorization request parameter;
+  proofs are protected against replay by single-use `jti`s and a 5-minute `iat` window.
+- Token exchange delegation (`actor_token`) and resource indicators (RFC 8707). Impersonation
+  therefore starts only from a browser session; there is no API-driven impersonation by token
+  exchange.
+- A per-app setting that *requires* PAR (`require_pushed_authorization_requests`).
+- Front-channel logout runs only for RP-initiated logout at `/oauth/logout`; sessions ended
+  by administrators, idle timeout or the API notify clients by back-channel logout only.
+- The OpenAPI document models request bodies, parameters and errors, not response bodies.

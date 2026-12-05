@@ -18,9 +18,12 @@ async fn send(state: &AppState, t: &ResolvedTarget, body: &[u8], kind: &str) -> 
     // target was registered (SSRF).
     crate::outbound::check_url(&state.config, &t.target.endpoint).await.map_err(|e| (None, format!("endpoint refused: {}", e.detail)))?;
     let ts = time::OffsetDateTime::now_utc().unix_timestamp();
+    let mut trace = reqwest::header::HeaderMap::new();
+    crate::telemetry::inject(&mut trace);
     let res = state
         .http
         .post(&t.target.endpoint)
+        .headers(trace)
         .timeout(Duration::from_millis(t.target.timeout_ms.max(100) as u64))
         .header("content-type", "application/json")
         .header("user-agent", concat!("oauthz/", env!("CARGO_PKG_VERSION")))

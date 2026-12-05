@@ -23,6 +23,7 @@ pub mod routes;
 pub mod scim;
 pub mod signing;
 pub mod state;
+pub mod telemetry;
 pub mod tenancy;
 
 use std::sync::Arc;
@@ -119,5 +120,5 @@ pub fn app(state: AppState) -> axum::Router {
         ))
         .layer(from_fn_with_state(state.clone(), hardening::security_headers))
         .layer(from_fn_with_state(state, hardening::track))
-        .layer(tower_http::trace::TraceLayer::new_for_http())
+        .layer(tower_http::trace::TraceLayer::new_for_http().make_span_with(telemetry::request_span))
 }

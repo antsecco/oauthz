@@ -35,18 +35,18 @@ are time-ordered.
 | **Impersonation** | A separate `impersonator` permission at platform (super admins always), tenant and org level (inherited down the org tree; admins don't get it implicitly). Reason + time limit, single-use hand-off ticket, RFC 8693 `act` claim in tokens, `impersonator_id` on every audit event, sensitive actions blocked, and an undismissable banner and watermark naming who is impersonating whom. |
 | **Sign-in** | Passwords (Argon2id, lockout with backoff), passkeys (WebAuthn), email and SMS one-time codes, TOTP, recovery codes, social login and enterprise SSO (Google, Microsoft, GitHub, GitLab, any OIDC or OAuth 2.0 provider, with home-realm discovery and JIT users), self-registration, forgotten-password reset by email code, email invitations, per-tenant password policy (minimum length, breached-password check), consent, reCAPTCHA v2/v3, hCaptcha and Turnstile. |
 | **Policies** | Tenant MFA mode (off / enrolled / required); per-org membership policies: SSO-only, allowed IdPs and methods, MFA, max auth age, email domains, IP allow-lists. Unmet requirements trigger **step-up** in the login flow. |
-| **OAuth 2.1 / OIDC** | Authorization code + PKCE S256, rotating refresh tokens with reuse detection, client credentials, userinfo, introspection, revocation, RP-initiated and **back-channel logout**, JWKS with RS256/ES256/EdDSA key rotation, `prompt` / `max_age`, org-restricted apps. |
+| **OAuth 2.1 / OIDC** | Authorization code + PKCE S256, **pushed authorization requests** (PAR), rotating refresh tokens with reuse detection, client credentials, **device authorization grant** with a hosted approval page, **token exchange** (downscoping / audience), `private_key_jwt` client authentication, **DPoP**-bound access and refresh tokens, userinfo, introspection, revocation, RP-initiated, **back-channel and front-channel logout**, JWKS with RS256/ES256/EdDSA key rotation, `prompt` / `max_age`, org-restricted apps. |
 | **Provisioning** | SCIM 2.0 (`/scim/v2` Users and Groups, filters, PATCH), tenant-wide or org-scoped tokens; groups map to teams. |
 | **Auditing** | Every mutation runs in an *audited transaction*: it cannot commit without an audit event. Append-only, queryable, filterable, with per-tenant retention. |
 | **Actions v2** | Webhook / call / async targets with signed requests; executions on events (`event:user.*`), functions (`function:pre_access_token`, `pre_id_token`, `pre_userinfo`) and API requests; transactional outbox with retries. |
 | **Hosted UI** | React (Vite + React Router): login with every stage, account self-service (profile, password, TOTP, passkeys, recovery codes, sessions, connected apps, tokens, activity) and a full admin console. Themed per tenant and per org (colors, dark mode, logo, CSS, texts), or replaced by your own UI via the flow API. |
-| **Operations** | One static-ish binary plus Postgres (Redis optional), distroless non-root image, health/readiness probes, `oauthz healthcheck`, Prometheus metrics, JSON logs, graceful shutdown, rate limiting (shared through Redis), CORS per tenant, strict security headers, SSRF guard for outbound calls, background purge and audit retention, master key rotation without downtime (`oauthz rekey`), secrets from `<NAME>_FILE`, cursor pagination on list endpoints. |
+| **Operations** | One static-ish binary plus Postgres (Redis optional), distroless non-root image, health/readiness probes, `oauthz healthcheck`, Prometheus metrics, JSON logs, OpenTelemetry traces (OTLP, W3C trace context), graceful shutdown, rate limiting (shared through Redis), CORS per tenant, strict security headers, SSRF guard for outbound calls, background purge and audit retention, master key rotation without downtime (`oauthz rekey`), secrets from `<NAME>_FILE`, cursor pagination on list endpoints. |
 
 ### Endpoints
 
 | Path | |
 |---|---|
-| `/.well-known/openid-configuration`, `/oauth/{authorize,token,userinfo,introspect,revoke,logout,jwks}` | OIDC provider (per issuer host) |
+| `/.well-known/openid-configuration`, `/oauth/{authorize,par,token,device_authorization,userinfo,introspect,revoke,logout,jwks}` | OIDC provider (per issuer host) |
 | `/login/start`, `/login/flows/{id}/…`, `/login/callback` | browser login flow JSON API (drives the hosted UI or your own) |
 | `/api/v1/…` | management API (PAT, `oauthz:api` access token, or the browser session with `X-OAuthz-CSRF`) |
 | `/scim/v2/…` | SCIM 2.0 |
@@ -56,7 +56,8 @@ are time-ordered.
 The management API covers tenants, tenant settings and providers, orgs (+ members, policy, branding),
 domains, users (+ state, password, sessions, credentials, MFA reset, memberships, identities, tokens),
 teams, custom roles, impersonation, projects, apps, service accounts and tokens, IdPs, SCIM tokens, signing keys, ReBAC,
-Actions and audit. Browse it from the console, or see `crates/server/src/api/`.
+Actions and audit. Its OpenAPI 3.1 document is served at `/api/v1/openapi.json` (generated from the router by
+`scripts/gen-openapi.py`).
 
 ## Deploy
 
@@ -132,8 +133,7 @@ cargo kani -p oauthz-zid     # identifier encoding
 ### Roadmap
 
 - SAML 2.0 identity providers.
-- PAR, device authorization and token-exchange grants (including API-driven impersonation); `private_key_jwt`; DPoP; front-channel logout.
-- OpenAPI document for the management API.
+- Token exchange with `actor_token` (delegation, API-driven impersonation); DPoP server nonces.
 - Reverse index for `list_objects`.
 
 ## Layout

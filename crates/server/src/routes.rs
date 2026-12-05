@@ -20,6 +20,7 @@ pub fn router(state: AppState) -> Router {
         .route("/.well-known/webauthn", get(webauthn_origins))
         .route("/api/v1/context", get(context))
         .route("/api/v1/branding", get(branding))
+        .route("/api/v1/openapi.json", get(openapi))
         .nest("/api/v1", crate::api::router())
         .merge(crate::oauth::router())
         .merge(crate::login::router())
@@ -44,6 +45,14 @@ async fn tls_ask(State(s): State<AppState>, axum::extract::Query(q): axum::extra
 async fn readyz(State(s): State<AppState>) -> Result<&'static str, ApiError> {
     sqlx::query("SELECT 1").execute(&s.db).await?;
     Ok("ok")
+}
+
+/// The management API's OpenAPI document (generated from the router by
+/// `scripts/gen-openapi.py`; the test below keeps the two in step).
+pub const OPENAPI: &str = include_str!("../openapi.json");
+
+async fn openapi() -> impl axum::response::IntoResponse {
+    ([(axum::http::header::CONTENT_TYPE, "application/json"), (axum::http::header::CACHE_CONTROL, "public, max-age=3600")], OPENAPI)
 }
 
 /// OpenID Provider metadata for the issuer serving this host. Advertises
@@ -161,4 +170,88 @@ async fn webauthn_origins(State(s): State<AppState>, t: Tenancy) -> Result<axum:
 
 async fn branding(State(s): State<AppState>, t: Tenancy) -> Result<Json<Branding>, ApiError> {
     Ok(Json(effective_branding(&s, &t).await?))
+}
+
+#[cfg(test)]
+mod tests {
+    use std::collections::BTreeSet;
+
+    /// The router sources the document is generated from.
+    const SOURCES: &[(&str, &str)] = &[
+        ("", include_str!("api/actions.rs")),
+        ("", include_str!("api/audit.rs")),
+        ("", include_str!("api/authz.rs")),
+        ("", include_str!("api/domains.rs")),
+        ("", include_str!("api/idps.rs")),
+        ("", include_str!("api/keys.rs")),
+        ("", include_str!("api/me.rs")),
+        ("", include_str!("api/members.rs")),
+        ("", include_str!("api/orgs.rs")),
+        ("", include_str!("api/principals.rs")),
+        ("", include_str!("api/projects.rs")),
+        ("", include_str!("api/roles.rs")),
+        ("", include_str!("api/scim_tokens.rs")),
+        ("/system", include_str!("api/system.rs")),
+        ("", include_str!("api/teams.rs")),
+        ("", include_str!("api/tenant.rs")),
+        ("", include_str!("api/users.rs")),
+    ];
+
+    /// (path, method) of every `.route("path", get(h).post(h2))` in `src`.
+    fn routes(prefix: &str, src: &str, out: &mut BTreeSet<(String, String)>) {
+        let mut rest = src;
+        while let Some(i) = rest.find(".route(") {
+            let body = &rest[i + ".route(".len()..];
+            let mut depth = 1;
+            let end = body
+                .char_indices()
+                .find(|(_, c)| {
+                    depth += match c {
+                        '(' => 1,
+                        ')' => -1,
+                        _ => 0,
+                    };
+                    depth == 0
+                })
+                .map(|(j, _)| j)
+                .expect("balanced");
+            let seg = &body[..end];
+            let path = seg.split('"').nth(1).expect("route path");
+            for m in ["get", "post", "put", "patch", "delete"] {
+                let needle = format!("{m}(");
+                let found = seg.match_indices(&needle).any(|(k, _)| k > 0 && matches!(seg.as_bytes()[k - 1], b' ' | b'.' | b':' | b'(' | b'\n'));
+                if found {
+                    out.insert((format!("/api/v1{prefix}{path}"), m.to_owned()));
+                }
+            }
+            rest = &body[end..];
+        }
+    }
+
+    #[test]
+    fn openapi_documents_every_route_and_nothing_else() {
+        let mut routed = BTreeSet::new();
+        for (prefix, src) in SOURCES {
+            routes(prefix, src, &mut routed);
+        }
+        let imp = include_str!("impersonation.rs");
+        let start = imp.find("pub fn api_router").expect("impersonation api router");
+        let end = start + imp[start..].find("\n}\n").expect("end of router");
+        routes("", &imp[start..end], &mut routed);
+        for p in ["/api/v1/context", "/api/v1/branding", "/api/v1/openapi.json"] {
+            routed.insert((p.to_owned(), "get".to_owned()));
+        }
+        let doc: serde_json::Value = serde_json::from_str(super::OPENAPI).expect("valid JSON");
+        let mut documented = BTreeSet::new();
+        for (path, ops) in doc["paths"].as_object().expect("paths") {
+            for (method, op) in ops.as_object().expect("operations") {
+                assert!(op["summary"].as_str().is_some_and(|s| !s.is_empty()), "{method} {path} has no summary");
+                documented.insert((path.clone(), method.clone()));
+            }
+        }
+        let missing: Vec<_> = routed.difference(&documented).collect();
+        let stale: Vec<_> = documented.difference(&routed).collect();
+        assert!(missing.is_empty() && stale.is_empty(), "run scripts/gen-openapi.py: undocumented {missing:?}, stale {stale:?}");
+        assert!(routed.len() > 100);
+    }
 }

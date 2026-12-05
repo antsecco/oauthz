@@ -79,3 +79,37 @@ test("the security headers forbid framing", async ({ request }) => {
   expect(res.headers()["content-security-policy"]).toContain("frame-ancestors 'none'");
   expect(res.headers()["x-content-type-options"]).toBe("nosniff");
 });
+
+test("a device is signed in by entering its code in the browser", async ({ page, request }) => {
+  const org = await admin(request, "POST", "/api/v1/orgs", { slug: `dev${Date.now()}`, name: "Devices" });
+  expect(org.status).toBe(201);
+  const project = await admin(request, "POST", "/api/v1/projects", { org_id: org.body.id, slug: "tv", name: "TV" });
+  expect(project.status).toBe(201);
+  const app = await admin(request, "POST", `/api/v1/projects/${encodeURIComponent(project.body.id)}/apps`, {
+    name: "Living room TV",
+    app_type: "native",
+    grant_types: ["urn:ietf:params:oauth:grant-type:device_code"],
+  });
+  expect(app.status).toBe(201);
+  const start = await request.post("/oauth/device_authorization", { form: { client_id: app.body.client_id, scope: "openid profile" } });
+  expect(start.status()).toBe(200);
+  const { device_code, user_code, verification_uri_complete } = await start.json();
+
+  // Not signed in yet: sign in first, then the code is looked up.
+  await page.goto(new URL(verification_uri_complete).pathname + new URL(verification_uri_complete).search);
+  await expect(page).toHaveURL(/\/login/);
+  await page.getByLabel("Email or username").fill("e2e-admin");
+  await page.getByLabel("Password", { exact: true }).fill(PASSWORD);
+  await page.getByRole("button", { name: "Sign in", exact: true }).click();
+  await expect(page).toHaveURL(/\/ui\/device/);
+  await expect(page.getByText("Living room TV")).toBeVisible();
+  await page.getByRole("button", { name: "Approve" }).click();
+  await expect(page.getByText("Your device is signed in")).toBeVisible();
+
+  const token = await request.post("/oauth/token", {
+    form: { grant_type: "urn:ietf:params:oauth:grant-type:device_code", device_code, client_id: app.body.client_id },
+  });
+  expect(token.status()).toBe(200);
+  expect((await token.json()).id_token).toBeTruthy();
+  expect(user_code).toMatch(/^[B-Z]{4}-[B-Z]{4}$/);
+});

@@ -61,7 +61,12 @@
 - [ ] The bootstrap token file read, stored in your vault, and deleted from the volume.
       Create named admin users and, if you like, revoke the bootstrap token.
 - [ ] Rate limits sized for your traffic (`OAUTHZ_RATE_LIMIT_PER_MINUTE`, per client IP;
-      login attempts get half). Use Redis with more than one replica.
+      login attempts get half, device user-code lookups a quarter). Use Redis with more
+      than one replica.
+- [ ] Clients that can keep keys use `private_key_jwt` instead of client secrets, and
+      public clients that call your APIs use DPoP (*Console → App → Client
+      authentication / Require DPoP*). Resource servers that accept oauthz access
+      tokens must honour `cnf.jkt` (RFC 9449) for DPoP-bound tokens.
 - [ ] CAPTCHA provider configured and `login.captcha` enabled if you allow
       self-registration.
 - [ ] Audit retention set per tenant if required by your data policy.
@@ -132,6 +137,18 @@ process.
 Logs: `OAUTHZ_LOG_FORMAT=json`, one event per line with `request_id`. Secrets and
 tokens are never logged; one-time codes appear only with the `log` provider, which
 is for development.
+
+Traces (OpenTelemetry): set `OTEL_EXPORTER_OTLP_ENDPOINT` (for example
+`http://otel-collector:4318`) or `OTEL_EXPORTER_OTLP_TRACES_ENDPOINT` to export a
+span per request over OTLP/HTTP (protobuf). The other standard variables apply:
+`OTEL_SERVICE_NAME` (default `oauthz`), `OTEL_EXPORTER_OTLP_HEADERS`,
+`OTEL_TRACES_SAMPLER` / `OTEL_TRACES_SAMPLER_ARG`. An incoming W3C `traceparent`
+continues the caller's trace, and Actions webhooks and function calls send
+`traceparent` on to the receiver. Spans carry the method and path only, never
+query strings (which can hold codes). Spans still pending are flushed on shutdown.
+
+API reference: every tenant host serves the management API's OpenAPI 3.1
+document at `/api/v1/openapi.json`.
 
 ## Caching
 
