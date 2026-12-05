@@ -24,6 +24,9 @@ struct Row {
     allowed_scopes: Vec<String>,
     grant_types: Vec<String>,
     allowed_orgs: Vec<String>,
+    require_consent: bool,
+    backchannel_logout_uri: Option<String>,
+    description: Option<String>,
 }
 
 pub fn parse_type(s: &str) -> Result<AppType> {
@@ -66,6 +69,9 @@ impl TryFrom<Row> for AppRecord {
                 allowed_scopes: r.allowed_scopes,
                 grant_types: r.grant_types,
                 allowed_orgs: r.allowed_orgs.iter().map(|o| id(o)).collect::<Result<_>>()?,
+                require_consent: r.require_consent,
+                backchannel_logout_uri: r.backchannel_logout_uri,
+                description: r.description,
             },
             secret_hash,
         })
@@ -73,7 +79,8 @@ impl TryFrom<Row> for AppRecord {
 }
 
 const COLS: &str = "id, tenant_id, project_id, name, app_type, client_secret_hash, redirect_uris, \
-                    post_logout_redirect_uris, allowed_scopes, grant_types, allowed_orgs";
+                    post_logout_redirect_uris, allowed_scopes, grant_types, allowed_orgs, require_consent, \
+                    backchannel_logout_uri, description";
 
 pub const GRANT_TYPES: [&str; 3] = ["authorization_code", "refresh_token", "client_credentials"];
 
@@ -182,4 +189,110 @@ pub async fn list(pool: &PgPool, tenant_id: TenantId, project_id: Option<Project
     .into_iter()
     .map(|r| AppRecord::try_from(r).map(|a| a.app))
     .collect()
+}
+
+/// A partial update of an app. `None` keeps a field.
+#[derive(Debug, Default, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct AppPatch {
+    pub name: Option<String>,
+    #[serde(default, deserialize_with = "crate::double_option")]
+    pub description: Option<Option<String>>,
+    pub redirect_uris: Option<Vec<String>>,
+    pub post_logout_redirect_uris: Option<Vec<String>>,
+    pub allowed_scopes: Option<Vec<String>>,
+    pub grant_types: Option<Vec<String>>,
+    pub allowed_orgs: Option<Vec<OrgId>>,
+    pub require_consent: Option<bool>,
+    #[serde(default, deserialize_with = "crate::double_option")]
+    pub backchannel_logout_uri: Option<Option<String>>,
+}
+
+/// Applies a patch, re-checking the same invariants as [`create`]. The
+/// caller validates URI syntax (it knows whether plain http is allowed).
+pub async fn update(tx: &mut AuditedTx, app_id: AppId, p: AppPatch) -> Result<App> {
+    let tenant_id = tx.ctx().tenant_id;
+    let cur: Row = sqlx::query_as(sqlx::AssertSqlSafe(format!("SELECT {COLS} FROM apps WHERE id = $1 AND tenant_id = $2 FOR UPDATE")))
+        .bind(app_id.to_string())
+        .bind(tenant_id.to_string())
+        .fetch_one(tx.conn())
+        .await?;
+    let mut app = AppRecord::try_from(cur)?.app;
+    if let Some(n) = p.name {
+        if n.trim().is_empty() || n.len() > 200 {
+            return Err(StoreError::Invalid("name must be 1-200 characters".into()));
+        }
+        app.name = n;
+    }
+    if let Some(d) = p.description {
+        if d.as_deref().is_some_and(|d| d.len() > 2000) {
+            return Err(StoreError::Invalid("description is too long".into()));
+        }
+        app.description = d;
+    }
+    if let Some(v) = p.redirect_uris { app.redirect_uris = v; }
+    if let Some(v) = p.post_logout_redirect_uris { app.post_logout_redirect_uris = v; }
+    if let Some(v) = p.allowed_scopes { app.allowed_scopes = v; }
+    if let Some(v) = p.allowed_orgs { app.allowed_orgs = v; }
+    if let Some(v) = p.require_consent { app.require_consent = v; }
+    if let Some(v) = p.backchannel_logout_uri { app.backchannel_logout_uri = v; }
+    if let Some(v) = p.grant_types {
+        let confidential = is_confidential(app.app_type);
+        for g in &v {
+            if !GRANT_TYPES.contains(&g.as_str()) {
+                return Err(StoreError::Invalid(format!("unsupported grant type {g:?}")));
+            }
+            if g == "client_credentials" && !confidential {
+                return Err(StoreError::Invalid("client_credentials requires a confidential client".into()));
+            }
+        }
+        app.grant_types = v;
+    }
+    if app.grant_types.iter().any(|g| g == "authorization_code") && app.redirect_uris.is_empty() {
+        return Err(StoreError::Invalid("authorization_code requires at least one redirect URI".into()));
+    }
+    let allowed_orgs: Vec<String> = app.allowed_orgs.iter().map(|o| o.to_string()).collect();
+    sqlx::query(
+        "UPDATE apps SET name = $3, description = $4, redirect_uris = $5, post_logout_redirect_uris = $6,
+                allowed_scopes = $7, grant_types = $8, allowed_orgs = $9, require_consent = $10,
+                backchannel_logout_uri = $11, updated_at = now()
+          WHERE id = $1 AND tenant_id = $2",
+    )
+    .bind(app_id.to_string())
+    .bind(tenant_id.to_string())
+    .bind(&app.name)
+    .bind(&app.description)
+    .bind(&app.redirect_uris)
+    .bind(&app.post_logout_redirect_uris)
+    .bind(&app.allowed_scopes)
+    .bind(&app.grant_types)
+    .bind(&allowed_orgs)
+    .bind(app.require_consent)
+    .bind(&app.backchannel_logout_uri)
+    .execute(tx.conn())
+    .await?;
+    tx.record(Event::new(EventType::AppUpdated).resource(app_id).data(json!({
+        "name": app.name, "redirect_uris": app.redirect_uris, "grant_types": app.grant_types,
+        "allowed_scopes": app.allowed_scopes, "allowed_orgs": app.allowed_orgs,
+        "require_consent": app.require_consent, "backchannel_logout_uri": app.backchannel_logout_uri,
+    })));
+    Ok(app)
+}
+
+/// Deletes an app: its tokens, codes and consents go with it, and every
+/// tuple naming it is removed.
+pub async fn delete(tx: &mut AuditedTx, app_id: AppId) -> Result<()> {
+    let tenant_id = tx.ctx().tenant_id.to_string();
+    let n = sqlx::query("DELETE FROM apps WHERE id = $1 AND tenant_id = $2")
+        .bind(app_id.to_string())
+        .bind(&tenant_id)
+        .execute(tx.conn())
+        .await?
+        .rows_affected();
+    if n == 0 {
+        return Err(StoreError::NotFound);
+    }
+    crate::tuples::delete_object(tx.conn(), &tenant_id, &app_id.to_string()).await?;
+    tx.record(Event::new(EventType::AppDeleted).resource(app_id));
+    Ok(())
 }

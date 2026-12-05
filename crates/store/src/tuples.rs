@@ -119,3 +119,14 @@ pub async fn write_tuples(
     }
     Ok(())
 }
+
+/// Removes every tuple whose object or subject is one of `ids` (an entity
+/// was deleted).
+pub async fn delete_object(conn: &mut PgConnection, tenant_id: &str, id: &str) -> Result<u64, sqlx::Error> {
+    Ok(sqlx::query("DELETE FROM relation_tuples WHERE tenant_id = $1 AND (object_id = $2 OR subject_id = $2)")
+        .bind(tenant_id)
+        .bind(id)
+        .execute(conn)
+        .await?
+        .rows_affected())
+}

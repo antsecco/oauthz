@@ -129,6 +129,7 @@ pub async fn kinds(pool: &PgPool, user_id: UserId) -> Result<Vec<Kind>> {
     rows.iter().map(|(k,)| Kind::parse(k)).collect()
 }
 
+#[allow(clippy::type_complexity)]
 pub async fn list_info(pool: &PgPool, tenant_id: TenantId, user_id: UserId) -> Result<Vec<CredentialInfo>> {
     let rows: Vec<(String, String, Option<String>, bool, Option<OffsetDateTime>, OffsetDateTime, Value)> = sqlx::query_as(
         "SELECT id, kind, name, confirmed, last_used_at, created_at, data FROM credentials

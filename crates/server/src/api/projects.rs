@@ -6,7 +6,7 @@ use axum::routing::{get, post};
 use axum::{Json, Router};
 use oauthz_authz::ObjectRef;
 use oauthz_domain::AppType;
-use oauthz_store::apps::{self, NewApp};
+use oauthz_store::apps::{self, AppPatch, NewApp};
 use oauthz_store::projects;
 use oauthz_zid::{AppId, OrgId, ProjectId};
 use serde::Deserialize;
@@ -19,9 +19,10 @@ use crate::state::AppState;
 pub fn router() -> Router<AppState> {
     Router::new()
         .route("/projects", get(list_projects).post(create_project))
-        .route("/projects/{id}", get(get_project))
+        .route("/projects/{id}", get(get_project).patch(update_project).delete(delete_project))
         .route("/projects/{id}/apps", get(list_apps).post(create_app))
-        .route("/apps/{id}", get(get_app))
+        .route("/apps", get(list_all_apps))
+        .route("/apps/{id}", get(get_app).patch(update_app).delete(delete_app))
         .route("/apps/{id}/secret", post(rotate_secret))
 }
 
@@ -78,6 +79,10 @@ struct CreateApp {
     grant_types: Option<Vec<String>>,
     #[serde(default)]
     allowed_orgs: Vec<OrgId>,
+    #[serde(default)]
+    require_consent: bool,
+    backchannel_logout_uri: Option<String>,
+    description: Option<String>,
 }
 
 /// Plain-http `localhost` redirects are allowed only when the deployment
@@ -99,6 +104,9 @@ async fn create_app(
     for scope in &req.allowed_scopes {
         oauthz_oidc::scope::parse(scope).map_err(ApiError::bad_request)?;
     }
+    if let Some(u) = &req.backchannel_logout_uri {
+        check_logout_uri(&s, u)?;
+    }
     let mut tx = auth.begin(&s).await?;
     let (app, secret) = apps::create(
         &mut tx,
@@ -114,6 +122,21 @@ async fn create_app(
         },
     )
     .await?;
+    let app = if req.require_consent || req.backchannel_logout_uri.is_some() || req.description.is_some() {
+        apps::update(
+            &mut tx,
+            app.id,
+            AppPatch {
+                require_consent: Some(req.require_consent),
+                backchannel_logout_uri: Some(req.backchannel_logout_uri),
+                description: Some(req.description),
+                ..Default::default()
+            },
+        )
+        .await?
+    } else {
+        app
+    };
     tx.commit().await?;
     let mut v = render(&app);
     if let Some(secret) = secret {
@@ -149,4 +172,88 @@ async fn rotate_secret(State(s): State<AppState>, auth: Auth, Path(id): Path<App
     let secret = apps::rotate_secret(&mut tx, id).await?;
     tx.commit().await?;
     Ok(Json(json!({"client_id": id.to_string(), "client_secret": secret})))
+}
+
+/// Back-channel logout endpoints receive signed tokens from the server, so
+/// they must be absolute https URLs (plain http only in development) without
+/// a fragment.
+fn check_logout_uri(s: &AppState, u: &str) -> Result<(), ApiError> {
+    let url = url::Url::parse(u).map_err(|_| ApiError::bad_request("backchannel_logout_uri must be an absolute URL"))?;
+    let ok_scheme = url.scheme() == "https" || (url.scheme() == "http" && dev_mode(s));
+    if !ok_scheme || url.fragment().is_some() || url.host_str().is_none() {
+        return Err(ApiError::bad_request("backchannel_logout_uri must be an https URL without a fragment"));
+    }
+    Ok(())
+}
+
+#[derive(Deserialize)]
+struct UpdateProject {
+    name: String,
+}
+
+async fn update_project(
+    State(s): State<AppState>,
+    auth: Auth,
+    Path(id): Path<ProjectId>,
+    Json(req): Json<UpdateProject>,
+) -> Result<Json<projects::Project>, ApiError> {
+    projects::get(&s.db, auth.tenancy.tenant_id, id).await?;
+    auth.require(&s, &ObjectRef::from_zid(id), "can_manage").await?;
+    let mut tx = auth.begin(&s).await?;
+    let p = projects::update(&mut tx, id, &req.name).await?;
+    tx.commit().await?;
+    Ok(Json(p))
+}
+
+async fn delete_project(State(s): State<AppState>, auth: Auth, Path(id): Path<ProjectId>) -> Result<StatusCode, ApiError> {
+    let p = projects::get(&s.db, auth.tenancy.tenant_id, id).await?;
+    // Deleting takes the apps with it: org-level management rights.
+    auth.require(&s, &ObjectRef::from_zid(p.org_id), "can_manage").await?;
+    let mut tx = auth.begin(&s).await?;
+    projects::delete(&mut tx, id).await?;
+    tx.commit().await?;
+    Ok(StatusCode::NO_CONTENT)
+}
+
+async fn update_app(
+    State(s): State<AppState>,
+    auth: Auth,
+    Path(id): Path<AppId>,
+    Json(req): Json<AppPatch>,
+) -> Result<Json<Value>, ApiError> {
+    apps::get(&s.db, auth.tenancy.tenant_id, id).await?;
+    auth.require(&s, &ObjectRef::from_zid(id), "admin").await?;
+    for uri in req.redirect_uris.iter().flatten().chain(req.post_logout_redirect_uris.iter().flatten()) {
+        oauthz_oidc::redirect::validate_registration(uri, dev_mode(&s)).map_err(ApiError::bad_request)?;
+    }
+    for scope in req.allowed_scopes.iter().flatten() {
+        oauthz_oidc::scope::parse(scope).map_err(ApiError::bad_request)?;
+    }
+    if let Some(Some(u)) = &req.backchannel_logout_uri {
+        check_logout_uri(&s, u)?;
+    }
+    let mut tx = auth.begin(&s).await?;
+    let app = apps::update(&mut tx, id, req).await?;
+    tx.commit().await?;
+    Ok(Json(render(&app)))
+}
+
+async fn delete_app(State(s): State<AppState>, auth: Auth, Path(id): Path<AppId>) -> Result<StatusCode, ApiError> {
+    let a = apps::get(&s.db, auth.tenancy.tenant_id, id).await?;
+    auth.require(&s, &ObjectRef::from_zid(a.app.project_id), "can_edit").await?;
+    let mut tx = auth.begin(&s).await?;
+    apps::delete(&mut tx, id).await?;
+    tx.commit().await?;
+    Ok(StatusCode::NO_CONTENT)
+}
+
+/// Every app the caller can view, across projects (console overview).
+async fn list_all_apps(State(s): State<AppState>, auth: Auth) -> Result<Json<Value>, ApiError> {
+    let mut out = Vec::new();
+    for a in apps::list(&s.db, auth.tenancy.tenant_id, None).await? {
+        if auth.can(&s, &ObjectRef::from_zid(a.id), "viewer").await? {
+            out.push(render(&a));
+        }
+    }
+    Ok(Json(json!({"apps": out})))
 }

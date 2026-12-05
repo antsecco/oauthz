@@ -783,15 +783,25 @@ async fn logout(State(s): State<AppState>, t: Tenancy, Meta(meta): Meta, headers
 /// the flow and (for an identified user) towards account lockout, and
 /// audits the failure.
 pub async fn fail_step(s: &AppState, t: &Tenancy, ctx: &FlowCtx, meta: &RequestMeta, user: Option<&User>, method: &str, reason: &str) -> ApiError {
-    if let Some(u) = user {
-        let _ = oauthz_store::users::record_failure(&s.db, u.id, oauthz_logic::lockout::lock_secs).await;
-    }
+    let failures = match user {
+        Some(u) => oauthz_store::users::record_failure(&s.db, u.id, oauthz_logic::lockout::lock_secs).await.ok(),
+        None => None,
+    };
     let audit = AuditCtx { tenant_id: t.tenant_id, actor: Actor::anonymous(), meta: meta.clone() };
     let mut ev = Event::new(EventType::LoginFailed).data(json!({"reason": reason, "flow_id": ctx.flow.id, "method": method}));
+    let mut events = Vec::with_capacity(2);
     if let Some(u) = user {
         ev = ev.resource(u.id);
     }
-    if let Err(e) = oauthz_store::audit::record(&s.db, audit, [ev]).await {
+    events.push(ev);
+    // The failure that (re)locks the account is audited as such.
+    if let (Some(u), Some(n)) = (user, failures) {
+        let secs = oauthz_logic::lockout::lock_secs(n);
+        if secs > 0 {
+            events.push(Event::new(EventType::UserLocked).resource(u.id).data(json!({"failures": n, "locked_for_secs": secs, "temporary": true})));
+        }
+    }
+    if let Err(e) = oauthz_store::audit::record(&s.db, audit, events).await {
         return e.into();
     }
     let left = (ctx.attempts_remaining() - 1).max(0);

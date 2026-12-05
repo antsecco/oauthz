@@ -138,3 +138,84 @@ pub async fn list(pool: &PgPool, tenant_id: TenantId, parent: Option<OrgId>) -> 
     .map(Org::try_from)
     .collect()
 }
+
+#[derive(Debug, Default, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct OrgPatch {
+    pub name: Option<String>,
+    pub branding: Option<Branding>,
+    pub policy: Option<MembershipPolicy>,
+}
+
+pub async fn update(tx: &mut AuditedTx, org_id: OrgId, p: &OrgPatch) -> Result<Org> {
+    if let Some(n) = &p.name
+        && (n.trim().is_empty() || n.len() > 200)
+    {
+        return Err(StoreError::Invalid("name must be 1-200 characters".into()));
+    }
+    let tenant_id = tx.ctx().tenant_id;
+    let row: Row = sqlx::query_as(sqlx::AssertSqlSafe(format!(
+        "UPDATE orgs SET name = COALESCE($3, name), branding = COALESCE($4, branding), policy = COALESCE($5, policy), updated_at = now()
+          WHERE id = $1 AND tenant_id = $2 RETURNING {COLS}"
+    )))
+    .bind(org_id.to_string())
+    .bind(tenant_id.to_string())
+    .bind(&p.name)
+    .bind(p.branding.as_ref().map(sqlx::types::Json))
+    .bind(p.policy.as_ref().map(sqlx::types::Json))
+    .fetch_one(tx.conn())
+    .await?;
+    let org = Org::try_from(row)?;
+    tx.record(
+        Event::new(EventType::OrgUpdated)
+            .resource(org.id)
+            .org(org.id)
+            .data(json!({"name": p.name, "branding": p.branding.is_some(), "policy": p.policy})),
+    );
+    Ok(org)
+}
+
+/// Deletes an org and its whole subtree (children, teams, projects, apps,
+/// memberships cascade); relationships naming any of them are removed.
+pub async fn delete(tx: &mut AuditedTx, org_id: OrgId) -> Result<u64> {
+    let tenant_id = tx.ctx().tenant_id;
+    let subtree: Vec<(String,)> = sqlx::query_as("SELECT id FROM orgs WHERE tenant_id = $1 AND (id = $2 OR $2 = ANY(ancestors))")
+        .bind(tenant_id.to_string())
+        .bind(org_id.to_string())
+        .fetch_all(tx.conn())
+        .await?;
+    if subtree.is_empty() {
+        return Err(StoreError::NotFound);
+    }
+    let ids: Vec<String> = subtree.into_iter().map(|(i,)| i).collect();
+    // Objects owned by the subtree, whose tuples must go too.
+    let owned: Vec<(String,)> = sqlx::query_as(
+        "SELECT id FROM teams WHERE org_id = ANY($1)
+         UNION ALL SELECT id FROM projects WHERE org_id = ANY($1)
+         UNION ALL SELECT a.id FROM apps a JOIN projects p ON p.id = a.project_id WHERE p.org_id = ANY($1)
+         UNION ALL SELECT id FROM service_accounts WHERE org_id = ANY($1)",
+    )
+    .bind(&ids)
+    .fetch_all(tx.conn())
+    .await?;
+    let mut all = ids.clone();
+    all.extend(owned.into_iter().map(|(i,)| i));
+    sqlx::query("DELETE FROM relation_tuples WHERE tenant_id = $1 AND (object_id = ANY($2) OR subject_id = ANY($2))")
+        .bind(tenant_id.to_string())
+        .bind(&all)
+        .execute(tx.conn())
+        .await?;
+    sqlx::query("DELETE FROM personal_access_tokens WHERE tenant_id = $1 AND (org_id = ANY($2) OR owner_id = ANY($3))")
+        .bind(tenant_id.to_string())
+        .bind(&ids)
+        .bind(&all)
+        .execute(tx.conn())
+        .await?;
+    sqlx::query("DELETE FROM orgs WHERE tenant_id = $1 AND id = $2")
+        .bind(tenant_id.to_string())
+        .bind(org_id.to_string())
+        .execute(tx.conn())
+        .await?;
+    tx.record(Event::new(EventType::OrgDeleted).resource(org_id).org(org_id).data(json!({"deleted_orgs": ids.len()})));
+    Ok(ids.len() as u64)
+}

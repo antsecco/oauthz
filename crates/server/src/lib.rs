@@ -13,6 +13,7 @@ pub mod oauth;
 pub mod outbound;
 pub mod providers;
 pub mod routes;
+pub mod scim;
 pub mod signing;
 pub mod state;
 pub mod tenancy;

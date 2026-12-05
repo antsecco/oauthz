@@ -18,10 +18,10 @@ use crate::state::AppState;
 pub fn router() -> Router<AppState> {
     Router::new()
         .route("/orgs/{id}/members", get(list).post(add))
-        .route("/orgs/{id}/members/{principal}", delete(remove))
+        .route("/orgs/{id}/members/{principal}", delete(remove).put(set_roles))
 }
 
-fn principal(z: Zid) -> Result<Principal, ApiError> {
+pub(super) fn principal(z: Zid) -> Result<Principal, ApiError> {
     match z.kind() {
         Kind::User => Ok(Principal::User(z.typed().map_err(|e| ApiError::bad_request(e.to_string()))?)),
         Kind::ServiceAccount => Ok(Principal::ServiceAccount(z.typed().map_err(|e| ApiError::bad_request(e.to_string()))?)),
@@ -72,4 +72,24 @@ async fn remove(
 async fn list(State(s): State<AppState>, auth: Auth, Path(org_id): Path<OrgId>) -> Result<Json<Value>, ApiError> {
     auth.require(&s, &ObjectRef::from_zid(org_id), "can_view").await?;
     Ok(Json(json!({"members": members::list(&s.db, auth.tenancy.tenant_id, org_id).await?})))
+}
+
+#[derive(Deserialize)]
+struct SetRoles {
+    roles: Vec<String>,
+}
+
+async fn set_roles(
+    State(s): State<AppState>,
+    auth: Auth,
+    Path((org_id, pid)): Path<(OrgId, Zid)>,
+    Json(req): Json<SetRoles>,
+) -> Result<StatusCode, ApiError> {
+    oauthz_store::orgs::get(&s.db, auth.tenancy.tenant_id, org_id).await?;
+    let needed = if req.roles.iter().any(|r| r == "owner") { "owner" } else { "can_manage_members" };
+    auth.require(&s, &ObjectRef::from_zid(org_id), needed).await?;
+    let mut tx = auth.begin(&s).await?;
+    members::set_roles(&mut tx, org_id, principal(pid)?, &req.roles).await?;
+    tx.commit().await?;
+    Ok(StatusCode::NO_CONTENT)
 }
