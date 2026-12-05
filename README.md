@@ -33,14 +33,14 @@ are time-ordered.
 | **Directory** | Nested organizations, teams (usable as ReBAC usersets `team:<id>#member`), projects and apps; members with roles `member` / `admin` / `owner`; service accounts with PATs; personal access tokens. |
 | **Authorization** | Zanzibar-style ReBAC engine with a platform schema (system → tenant → org tree → project → app, teams); check and tuple write APIs. **Custom roles** per tenant or org import built-in permissions (`admin`, `member`, `auditor`, `impersonator`, …) and are assigned to users, service accounts or teams, with a no-escalation delegation rule. |
 | **Impersonation** | A separate `impersonator` permission at platform (super admins always), tenant and org level (inherited down the org tree; admins don't get it implicitly). Reason + time limit, single-use hand-off ticket, RFC 8693 `act` claim in tokens, `impersonator_id` on every audit event, sensitive actions blocked, and an undismissable banner and watermark naming who is impersonating whom. |
-| **Sign-in** | Passwords (Argon2id, lockout with backoff), passkeys (WebAuthn), email and SMS one-time codes, TOTP, recovery codes, social login and enterprise SSO (Google, Microsoft, GitHub, GitLab, any OIDC or OAuth 2.0 provider, with home-realm discovery and JIT users), self-registration, consent, reCAPTCHA v2/v3, hCaptcha and Turnstile. |
+| **Sign-in** | Passwords (Argon2id, lockout with backoff), passkeys (WebAuthn), email and SMS one-time codes, TOTP, recovery codes, social login and enterprise SSO (Google, Microsoft, GitHub, GitLab, any OIDC or OAuth 2.0 provider, with home-realm discovery and JIT users), self-registration, forgotten-password reset by email code, email invitations, per-tenant password policy (minimum length, breached-password check), consent, reCAPTCHA v2/v3, hCaptcha and Turnstile. |
 | **Policies** | Tenant MFA mode (off / enrolled / required); per-org membership policies: SSO-only, allowed IdPs and methods, MFA, max auth age, email domains, IP allow-lists. Unmet requirements trigger **step-up** in the login flow. |
 | **OAuth 2.1 / OIDC** | Authorization code + PKCE S256, rotating refresh tokens with reuse detection, client credentials, userinfo, introspection, revocation, RP-initiated and **back-channel logout**, JWKS with RS256/ES256/EdDSA key rotation, `prompt` / `max_age`, org-restricted apps. |
 | **Provisioning** | SCIM 2.0 (`/scim/v2` Users and Groups, filters, PATCH), tenant-wide or org-scoped tokens; groups map to teams. |
 | **Auditing** | Every mutation runs in an *audited transaction*: it cannot commit without an audit event. Append-only, queryable, filterable, with per-tenant retention. |
 | **Actions v2** | Webhook / call / async targets with signed requests; executions on events (`event:user.*`), functions (`function:pre_access_token`, `pre_id_token`, `pre_userinfo`) and API requests; transactional outbox with retries. |
 | **Hosted UI** | React (Vite + React Router): login with every stage, account self-service (profile, password, TOTP, passkeys, recovery codes, sessions, connected apps, tokens, activity) and a full admin console. Themed per tenant and per org (colors, dark mode, logo, CSS, texts), or replaced by your own UI via the flow API. |
-| **Operations** | One static-ish binary plus Postgres (Redis optional), distroless non-root image, health/readiness probes, `oauthz healthcheck`, Prometheus metrics, JSON logs, graceful shutdown, rate limiting (shared through Redis), CORS per tenant, strict security headers, SSRF guard for outbound calls, background purge and audit retention. |
+| **Operations** | One static-ish binary plus Postgres (Redis optional), distroless non-root image, health/readiness probes, `oauthz healthcheck`, Prometheus metrics, JSON logs, graceful shutdown, rate limiting (shared through Redis), CORS per tenant, strict security headers, SSRF guard for outbound calls, background purge and audit retention, master key rotation without downtime (`oauthz rekey`), secrets from `<NAME>_FILE`, cursor pagination on list endpoints. |
 
 ### Endpoints
 
@@ -112,6 +112,15 @@ cargo clippy --workspace --all-targets -- -D warnings
 (cd ui && npm run build)
 ```
 
+Set `OAUTHZ_TEST_REDIS_URL=redis://localhost:6379` to include the shared rate-limit
+test. Browser tests (Playwright) start the server on a fresh database and drive the
+hosted UI:
+
+```bash
+(cd ui && npx playwright install chromium)
+OAUTHZ_TEST_DATABASE_URL=postgres://oauthz:oauthz@localhost:5432/postgres scripts/e2e.sh
+```
+
 Formal verification with [Kani](https://model-checking.github.io/kani/)
 (`cargo install --locked kani-verifier && cargo kani setup`):
 
@@ -125,7 +134,7 @@ cargo kani -p oauthz-zid     # identifier encoding
 - SAML 2.0 identity providers.
 - PAR, device authorization and token-exchange grants (including API-driven impersonation); `private_key_jwt`; DPoP; front-channel logout.
 - OpenAPI document for the management API.
-- Reverse index for `list_objects`; audit export.
+- Reverse index for `list_objects`.
 
 ## Layout
 

@@ -503,7 +503,7 @@ function Register({ flow, busy, step, onBack, captcha }: { flow: Flow; busy: boo
       <Field label={t("register.email", "Email")}>
         <input type="email" autoComplete="email" value={f.email} onChange={set("email")} required />
       </Field>
-      <Field label={t("register.password", "Password")} hint={t("register.password_hint", "At least 12 characters.")}>
+      <Field label={t("register.password", "Password")} hint={t("register.password_hint", "Use a long password you don't use anywhere else.")}>
         <input type="password" autoComplete="new-password" value={f.password} onChange={set("password")} minLength={12} required />
       </Field>
       {captcha.el}

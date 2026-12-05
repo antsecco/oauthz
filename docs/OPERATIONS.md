@@ -38,9 +38,17 @@
 
 ## Production checklist
 
-- [ ] `OAUTHZ_MASTER_KEY`: 32 random bytes, stored in a secret manager **and backed
-      up separately from the database**. Without it, sealed data (signing keys, IdP
-      secrets, provider credentials) cannot be decrypted.
+- [ ] `OAUTHZ_MASTER_KEY` (or `OAUTHZ_MASTER_KEYS`): 32 random bytes, stored in a
+      secret manager **and backed up separately from the database**. Without it,
+      sealed data (signing keys, IdP secrets, provider credentials, TOTP seeds) cannot
+      be decrypted. Prefer `OAUTHZ_MASTER_KEY_FILE` pointing at a mounted secret:
+      every secret setting (`DATABASE_URL`, `REDIS_URL`, the master keys,
+      `OAUTHZ_EMAIL_PROVIDER`, `OAUTHZ_SMS_PROVIDER`, `OAUTHZ_METRICS_TOKEN`) can be
+      read from `<NAME>_FILE` instead of the environment.
+- [ ] Each tenant's password policy (*Console → Tenant → Settings*): minimum length
+      and the breached-password check. The check sends only the first 5 characters of
+      the password's SHA-1 to `OAUTHZ_BREACH_RANGE_URL` (default: the Pwned Passwords
+      range API) and allows the password if that service cannot be reached.
 - [ ] `OAUTHZ_REGION` chosen once; it is part of every identifier.
 - [ ] Postgres over TLS (`sslmode=verify-full`), point-in-time recovery enabled.
 - [ ] A real email provider (SMTP or HTTP), and SMS if SMS codes are enabled. Never `log`
@@ -83,8 +91,18 @@
   `POST /api/v1/keys/rotate {"alg":"ES256"}`. The previous key stays in the JWKS
   until its tokens expire, so relying parties keep verifying.
 * **Client secrets**: rotate per app; the old secret stops working immediately.
-* **Master key**: not rotatable in place yet. Plan a maintenance window: export,
-  re-seal, import (see the roadmap).
+* **Master key**: rotate without downtime.
+  1. Generate a key (`openssl rand -base64 32`) and deploy every replica with
+     `OAUTHZ_MASTER_KEYS=<new>,<old>` (newest first). New secrets are sealed with the
+     new key; both keys open existing ones.
+  2. Run `oauthz rekey` once (same environment, e.g. a one-off job with the image).
+     It re-seals every secret at rest (signing keys, webhook keys, IdP secrets,
+     provider credentials, TOTP seeds) under the new key in one transaction and
+     prints what it changed. It is safe to run again: a second run changes nothing.
+  3. Deploy with `OAUTHZ_MASTER_KEYS=<new>` alone, and destroy the old key once your
+     database backups taken before step 2 have expired (they still need it).
+  OTP and recovery-code hashes do not depend on the master key: they use a
+  derivation secret stored (sealed) in the database, which `rekey` re-seals too.
 
 ## Upgrades
 

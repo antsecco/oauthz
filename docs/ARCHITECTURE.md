@@ -210,7 +210,10 @@ Implemented in `crates/authz`. Zanzibar-style:
 - **Sessions**: server-side, stored in Postgres, cached in Redis when it is
   configured. Each session records an auth event log (method, IdP, time) used
   for `auth_time`, `amr`, `acr` and requirement checks.
-- **Passwords**: argon2id, breached-password check (optional, k-anonymity).
+- **Passwords**: argon2id; a per-tenant policy (minimum length, optional
+  breached-password check by k-anonymity range query, failing open).
+  Forgotten passwords are reset with an emailed recovery code; administrators
+  can instead send a single-use invitation link (only its hash is stored).
 
 ## 8. Machine identities
 
@@ -250,8 +253,9 @@ Implemented in `crates/authz`. Zanzibar-style:
 
 - REST + JSON, resource-oriented, under `/api/v1`. Every resource is
   addressed by its zid: `GET /api/v1/orgs/zid:eu1:org:…`.
-- Consistent list pagination (`?page_size=&page_token=`), filtering, and
-  errors in RFC 9457 `application/problem+json` format.
+- Keyset list pagination (`?after=<id>&limit=<n>`, responses carry `next`;
+  permission-filtered lists page over what the caller can see), filtering,
+  and errors in RFC 9457 `application/problem+json` format.
 - An OpenAPI 3.1 spec generated from code (`utoipa`), with an interactive
   reference served at `/docs`.
 - Admin APIs authenticate with OAuth2 bearer tokens (the platform's own
@@ -290,6 +294,11 @@ Implemented in `crates/authz`. Zanzibar-style:
   replaced here by ReBAC and audited transactions, and the hot paths
   (`SKIP LOCKED` outbox, partial unique indexes, GIN ancestry, tuple graph
   queries) are clearer in SQL.
+- Secrets at rest are sealed with AES-256-GCM under a master keyring
+  (`OAUTHZ_MASTER_KEYS`, newest first). Each ciphertext names its key, so
+  keys rotate without downtime: `oauthz rekey` re-seals everything under the
+  newest key. Hash keys (OTP codes, recovery codes) derive from a secret kept
+  sealed in `deployment_secrets`, so they do not change on rotation.
 - Redis is optional. Today it shares rate-limit windows across replicas
   (falling back to per-process windows if it is unreachable). The Actions
   worker is woken through Postgres `LISTEN/NOTIFY`.

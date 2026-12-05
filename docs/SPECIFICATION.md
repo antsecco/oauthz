@@ -380,7 +380,7 @@ Unless a section header says otherwise, every requirement in it is
 | Id | Requirement | Verification |
 |---|---|---|
 | REQ-FED-001 | **Where** an identity provider (OIDC, OAuth 2.0, or a Google / Microsoft / GitHub / GitLab preset) is enabled for the tenant or the flow's org, the login flow shall offer it and record `AuthMethod::Federated` with the IdP id. | R |
-| REQ-FED-002 | **Where** an org policy has `jit_provisioning`, **when** a federated user without membership signs in, the system shall add the membership with source `jit`. | R |
+| REQ-FED-002 | **Where** an org policy has `jit_provisioning`, **when** a federated user without membership signs in, the system shall add the membership with source `jit`. | T: `http::federation_jit_membership` |
 | REQ-FED-003 | **Where** an IdP has `link_by_email`, the system shall link a federated identity to an existing user only when the IdP asserts the email is verified. | R |
 | REQ-FED-004 | The system shall store IdP client secrets sealed with the master key (context `idp_secret:<id>`) and never return them from the API. | T: `http::management_crud_teams_and_scim` |
 
@@ -397,7 +397,7 @@ Unless a section header says otherwise, every requirement in it is
 |---|---|---|
 | REQ-UI-001 | **Where** `OAUTHZ_UI_DIR` is set, the system shall serve the hosted UI at `/ui/`, answer unknown `/ui/*` paths with the SPA shell, serve hashed assets as immutable and redirect `/` to `/ui/`. | T: `http::hosted_ui_is_served_with_spa_fallback` |
 | REQ-UI-002 | The hosted UI shall render the effective branding of the request host (theme, dark-mode theme, logo, favicon, custom CSS, text overrides). | R; browser smoke test (docs/OPERATIONS.md) |
-| REQ-UI-003 | The hosted login shall drive every flow stage through the JSON flow API: identify (password, email code, passkey, IdPs, registration, CAPTCHA), step-up, TOTP enrollment, email verification, consent, denial, and the one-time display of recovery codes. | R; browser smoke test |
+| REQ-UI-003 | The hosted login shall drive every flow stage through the JSON flow API: identify (password, email code, passkey, IdPs, registration, CAPTCHA), step-up, TOTP enrollment, email verification, consent, denial, and the one-time display of recovery codes. | T (browser): `ui/e2e/console.spec.ts` (password sign-in, refusal, forgotten password); R for the other stages |
 | REQ-UI-004 | The UI shall send `X-OAuthz-CSRF` on every API request authenticated by the session cookie, and on `reauthentication_required` send the user through `/login/start?prompt=login` and back. | R; T: `http::mfa_otp_recovery_lockout_and_session_api` (server side) |
 | REQ-UI-005 | The console shall show each administrative section only to principals with the matching permission, and the server shall enforce every permission regardless of the UI. | R |
 
@@ -405,7 +405,7 @@ Unless a section header says otherwise, every requirement in it is
 
 | Id | Requirement | Verification |
 |---|---|---|
-| REQ-REDIS-001 | **Where** `REDIS_URL` is set, the system shall share rate-limit windows through Redis, and **if** Redis is unavailable, fall back to per-process limits. | R |
+| REQ-REDIS-001 | **Where** `REDIS_URL` is set, the system shall share rate-limit windows through Redis, and **if** Redis is unavailable, fall back to per-process limits. | T: `http::rate_limits_are_shared_through_redis` (CI Redis service) |
 | REQ-OPS-001 | The system shall set security headers on every response (CSP with `frame-ancestors 'none'` on HTML, HSTS, `nosniff`, `DENY` framing, referrer policy). | T: `http::hardening_headers_cors_rate_limit_and_metrics` |
 | REQ-OPS-002 | The system shall rate-limit the login, token and API route groups per client IP and answer 429 with `Retry-After` when exceeded. | T: `http::hardening_headers_cors_rate_limit_and_metrics` |
 | REQ-OPS-003 | **Where** metrics are enabled, the system shall expose Prometheus metrics at `/metrics`, protected by `OAUTHZ_METRICS_TOKEN` when set. | T: `http::hardening_headers_cors_rate_limit_and_metrics` |
@@ -453,7 +453,19 @@ Unless a section header says otherwise, every requirement in it is
 | REQ-PRIV-019 | **When** an authorization request has `prompt=consent`, the system shall ask for consent even if the scopes were granted before, and approving it shall complete the flow. | T: `http::consent_and_self_registration` |
 | REQ-PRIV-020 | **Where** a tenant sets `passkey_rp_id` (its own host or a verified domain), passkeys shall bind to it on all of the tenant's hosts, and `https://{rp_id}/.well-known/webauthn` shall list the tenant's origins. | T: `http::shared_passkey_rp_id_publishes_related_origins` |
 
-### 25.8 Planned
+### 25.8 Account lifecycle, secrets and lists (ACCT)
+
+| Id | Requirement | Verification |
+|---|---|---|
+| REQ-ACCT-001 | **When** a user asks to reset a forgotten password, the system shall email a recovery code to the account's verified address (and send nothing, with the same answer, for unknown accounts); a valid code and a password meeting the policy shall set the password, end every session and refresh token, and clear the lock. A code shall work once. | T: `http::password_policy_reset_and_invitations`, `ui/e2e/console.spec.ts` |
+| REQ-ACCT-002 | **When** an administrator invites an active user with an email address, the system shall email a single-use link valid for 7 days (revoking earlier invitations); accepting it with a password meeting the policy shall set the password and verify the email. A refused password shall not use up the invitation. | T: `http::password_policy_reset_and_invitations`, `ui/e2e/console.spec.ts` |
+| REQ-ACCT-003 | New passwords (admin, self-service, registration, reset, invitation) shall meet the tenant's minimum length and, **where** `password_check_breached` is set, shall not appear in the breached-password range API (k-anonymity: only a 5-character hash prefix is sent; padded responses; failing open when the API is unreachable). | T: `http::password_policy_reset_and_invitations`, `password` unit tests |
+| REQ-ACCT-004 | The master key shall be a keyring (`OAUTHZ_MASTER_KEYS`, newest first): the first key seals, every key opens what it sealed, and `oauthz rekey` shall re-seal every secret at rest under the first key in one transaction. Keys derived for OTP and recovery-code hashing shall come from a secret stored sealed in the database, so they survive rotation. | T: `http::master_key_rotation_reseals_secrets`, `crypto::tests::rotation` |
+| REQ-ACCT-005 | Secret settings (`DATABASE_URL`, `REDIS_URL`, master keys, provider JSON, metrics token) shall also be readable from `<NAME>_FILE`. | R: `Config::from_env` |
+| REQ-ACCT-006 | List endpoints for orgs, projects, apps, members, teams, service accounts and tenants shall return at most `limit` rows (default 100, at most 500) after the `after` cursor in id order, with `next` set only when another page exists; permission-filtered lists shall page over the rows the caller may see. | T: `http::list_endpoints_paginate_with_cursors` |
+| REQ-ACCT-007 | Open redirects through `return_to`, flow steps without the flow's binding cookie, codes redeemed by another client, forged or re-signed tokens and injection through query parameters shall all fail. | T: `http::attacks_are_refused` |
+
+### 25.9 Planned
 
 | Id | Requirement |
 |---|---|
@@ -659,17 +671,21 @@ under proof.
 | `http::audit_chain_detects_tampering_and_exports` | PRIV-013 |
 | `http::org_policy_applies_to_management_api` | PRIV-014, -015 |
 | `http::shared_passkey_rp_id_publishes_related_origins` | PRIV-020 |
+| `http::password_policy_reset_and_invitations` | ACCT-001, -002, -003 |
+| `http::master_key_rotation_reseals_secrets` | ACCT-004 |
+| `http::list_endpoints_paginate_with_cursors` | ACCT-006 |
+| `http::attacks_are_refused` | ACCT-007, OAUTH-CODE (client binding), LOGIN (flow binding) |
+| `http::federation_jit_membership` | FED-002 |
+| `http::rate_limits_are_shared_through_redis` | REDIS-001 |
+| `ui/e2e/console.spec.ts` (Playwright, `scripts/e2e.sh`) | UI-003 (password, refusal, reset), ACCT-001, ACCT-002, OPS-001 |
 
 ## 28. Known gaps
 
 Requirements verified by review only, which should gain automated tests:
 
-- REQ-FED-002: JIT membership through a mock OIDC provider (the provider now exists in
-  the HTTP tests).
-- REQ-UI-002, REQ-UI-003, REQ-UI-005: browser tests are run manually (Playwright smoke
-  scripts covering login, MFA enrollment and step-up, the full OIDC code flow through the
-  hosted login, and every console page); they should run in CI.
-- REQ-REDIS-001: a test with a Redis service.
+- REQ-UI-002, REQ-UI-005, and the MFA, passkey, consent and IdP stages of REQ-UI-003:
+  the CI browser suite covers password sign-in, refusal, password reset and invitations;
+  the other stages are still checked in the manual Playwright smoke scripts.
 - REQ-OPS-004, REQ-OPS-007.
 - REQ-IMP-007: the banner and watermark are checked in the manual browser smoke test.
 
@@ -680,4 +696,3 @@ Protocol features not yet implemented:
 - The PAR, device and token-exchange grants (impersonation therefore starts only from a
   browser session; there is no API-driven impersonation via RFC 8693 token exchange).
 - Front-channel logout.
-- Rotation of the master key in place.

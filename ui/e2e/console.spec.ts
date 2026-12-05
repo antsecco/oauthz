@@ -1,0 +1,81 @@
+import { expect, test } from "@playwright/test";
+import { admin, lastEmail, signIn } from "./helpers";
+
+const PASSWORD = "e2e admin's long password";
+
+test.beforeAll(async ({ request }) => {
+  const settings = await admin(request, "GET", "/api/v1/tenant/settings");
+  settings.body.login.mfa = "off";
+  expect((await admin(request, "PUT", "/api/v1/tenant/settings", settings.body)).status).toBe(200);
+  // Runs again in a new worker after a failure: tolerate an existing user.
+  const created = await admin(request, "POST", "/api/v1/users", { username: "e2e-admin", email: "e2e-admin@example.com", email_verified: true, password: PASSWORD });
+  expect([201, 409]).toContain(created.status);
+  const found = await admin(request, "GET", "/api/v1/users?q=e2e-admin");
+  const id = found.body.users.find((x: { username: string }) => x.username === "e2e-admin").id;
+  const ctx = await admin(request, "GET", "/api/v1/context");
+  const grant = await admin(request, "POST", "/api/v1/authz/tuples", { writes: [`tenant:${ctx.body.tenant_id}#admin@user:${id}`] });
+  expect(grant.status).toBe(200);
+});
+
+test("an administrator signs in, creates an organization and signs out", async ({ page }) => {
+  await signIn(page, "e2e-admin", PASSWORD);
+  await page.goto("/ui/console/orgs");
+  await page.getByRole("button", { name: "New organization" }).click();
+  await page.getByLabel("Name").fill("Browser Org");
+  await expect(page.getByLabel("Slug")).toHaveValue("browser-org");
+  await page.getByRole("button", { name: "Save" }).click();
+  await expect(page).toHaveURL(/\/ui\/console\/orgs\/.+/);
+  await expect(page.getByRole("heading", { name: "Browser Org" })).toBeVisible();
+
+  await page.getByRole("button", { name: "Sign out" }).click();
+  await page.goto("/ui/console");
+  await expect(page).toHaveURL(/\/login/);
+});
+
+test("a wrong password is refused without saying which part was wrong", async ({ page }) => {
+  await page.goto("/ui/");
+  await page.getByLabel("Email or username").fill("e2e-admin");
+  await page.getByLabel("Password", { exact: true }).fill("not the password");
+  await page.getByRole("button", { name: "Sign in", exact: true }).click();
+  await expect(page.getByRole("alert")).toBeVisible();
+  await expect(page).toHaveURL(/\/login/);
+});
+
+test("an invited user sets a password and signs in", async ({ page, request }) => {
+  const u = await admin(request, "POST", "/api/v1/users", { username: "invitee", email: "invitee@example.com" });
+  expect(u.status).toBe(201);
+  expect((await admin(request, "POST", `/api/v1/users/${encodeURIComponent(u.body.id)}/invite`)).status).toBe(200);
+  const token = /token=([A-Za-z0-9_-]+)/.exec(lastEmail("invitee@example.com"))?.[1];
+  expect(token).toBeTruthy();
+  await page.goto(`/ui/invite?token=${token}`);
+  await page.getByLabel("New password").fill("invitee's long password");
+  await page.getByLabel("Confirm password").fill("invitee's long password");
+  await page.getByRole("button", { name: "Set password" }).click();
+  await expect(page.getByText("Your password is set")).toBeVisible();
+  await signIn(page, "invitee@example.com", "invitee's long password");
+});
+
+test("a forgotten password is reset with an emailed code", async ({ page, request }) => {
+  expect((await admin(request, "POST", "/api/v1/users", { username: "forgetful", email: "forgetful@example.com", email_verified: true, password: "forgetful's old password" })).status).toBe(201);
+  await page.goto("/ui/");
+  await page.getByRole("button", { name: "Forgot your password?" }).click();
+  await page.getByLabel("Email or username").fill("forgetful");
+  await page.getByRole("button", { name: "Email me a code" }).click();
+  await expect(page.getByLabel("Code")).toBeVisible();
+  const code = /\b(\d{6})\b/.exec(lastEmail("forgetful@example.com"))?.[1];
+  expect(code).toBeTruthy();
+  await page.getByLabel("Code").fill(code!);
+  await page.getByLabel("New password").fill("forgetful's new password");
+  await page.getByRole("button", { name: "Set new password" }).click();
+  await expect(page.getByText("Your password was changed")).toBeVisible();
+  await page.getByLabel("Email or username").fill("forgetful");
+  await page.getByLabel("Password", { exact: true }).fill("forgetful's new password");
+  await page.getByRole("button", { name: "Sign in", exact: true }).click();
+  await expect(page).toHaveURL(/\/ui\/(?!login)/);
+});
+
+test("the security headers forbid framing", async ({ request }) => {
+  const res = await request.get("/ui/");
+  expect(res.headers()["content-security-policy"]).toContain("frame-ancestors 'none'");
+  expect(res.headers()["x-content-type-options"]).toBe("nosniff");
+});

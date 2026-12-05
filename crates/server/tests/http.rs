@@ -2610,3 +2610,187 @@ async fn list_endpoints_paginate_with_cursors() {
     let (s, b) = call(&app, Method::GET, BASE, "/api/v1/orgs?limit=100000", su, None).await;
     assert_eq!(s, StatusCode::OK, "limits are clamped: {b}");
 }
+
+/// REQ-FED-002: an org whose policy enables JIT provisioning gains the
+/// users who sign in through its IdP, with membership source `jit`.
+#[tokio::test]
+async fn federation_jit_membership() {
+    let Ctx { app, super_token, _guard: _g, .. } = skip_without_db!();
+    let su = Some(super_token.as_str());
+    let (_, o) = call(&app, Method::POST, BASE, "/api/v1/orgs", su, Some(json!({"slug": "jit", "name": "JIT"}))).await;
+    let org = o["id"].as_str().unwrap().to_owned();
+    let idp = mock_idp().await;
+    let (s, b) = call(
+        &app,
+        Method::POST,
+        BASE,
+        "/api/v1/idps",
+        su,
+        Some(json!({"org_id": org, "kind": "oidc", "name": "JIT SSO", "config": {"client_id": "mock-client", "issuer": idp.issuer, "jit_users": true}})),
+    )
+    .await;
+    assert_eq!(s, StatusCode::CREATED, "{b}");
+    let idp_id = b["id"].as_str().unwrap().to_owned();
+    let (_, p) = call(&app, Method::POST, BASE, "/api/v1/projects", su, Some(json!({"org_id": org, "slug": "jit", "name": "JIT"}))).await;
+    let (_, a) = call(
+        &app,
+        Method::POST,
+        BASE,
+        &format!("/api/v1/projects/{}/apps", p["id"].as_str().unwrap()),
+        su,
+        Some(json!({"name": "Portal", "app_type": "web", "redirect_uris": ["https://app.example/cb"]})),
+    )
+    .await;
+    let client = a["client_id"].as_str().unwrap().to_owned();
+    let members = || async {
+        let (_, m) = call(&app, Method::GET, BASE, &format!("/api/v1/orgs/{org}/members"), su, None).await;
+        m["members"].as_array().unwrap().clone()
+    };
+
+    // Without the policy, signing in creates the user but no membership.
+    let (flow, fc) = authorize_flow(&app, &client, &org).await;
+    idp.sign_in(&app, &flow, &fc, &idp_id, "jit-1", "first@jit.example").await;
+    assert!(members().await.is_empty(), "no JIT membership without the policy");
+
+    let (s, b) = call(&app, Method::PATCH, BASE, &format!("/api/v1/orgs/{org}"), su, Some(json!({"policy": {"jit_provisioning": true}}))).await;
+    assert_eq!(s, StatusCode::OK, "{b}");
+    let (flow, fc) = authorize_flow(&app, &client, &org).await;
+    let r = idp.sign_in(&app, &flow, &fc, &idp_id, "jit-2", "second@jit.example").await;
+    assert_eq!(login_error(&r), None, "{}", String::from_utf8_lossy(&r.body));
+    let m = members().await;
+    assert_eq!(m.len(), 1, "{m:?}");
+    assert_eq!(m[0]["source"], "jit");
+    assert_eq!(m[0]["roles"], json!(["member"]));
+    // A second sign-in does not add it again.
+    let (flow, fc) = authorize_flow(&app, &client, &org).await;
+    idp.sign_in(&app, &flow, &fc, &idp_id, "jit-2", "second@jit.example").await;
+    assert_eq!(members().await.len(), 1);
+}
+
+/// With Redis, replicas share one rate-limit budget per client.
+/// Runs when OAUTHZ_TEST_REDIS_URL is set (CI starts a Redis service).
+#[tokio::test]
+async fn rate_limits_are_shared_through_redis() {
+    let Some(redis) = std::env::var("OAUTHZ_TEST_REDIS_URL").ok() else {
+        eprintln!("OAUTHZ_TEST_REDIS_URL not set; skipping");
+        return;
+    };
+    let tweak = |c: &mut oauthz_server::Config| {
+        c.rate_limit_per_minute = 6;
+        c.redis_url = Some(redis.clone());
+    };
+    let Some(a) = setup_with(tweak).await else { return };
+    let b = setup_with(tweak).await.unwrap();
+    assert!(a.state.limiter.has_redis());
+    // A fresh client address per run, so reruns within a minute do not collide.
+    let ip = format!("198.18.{}.{}", rand::random::<u8>(), rand::random::<u8>());
+    let mut limited = None;
+    for i in 0..20 {
+        let app = if i % 2 == 0 { &a.app } else { &b.app };
+        let r = raw(app, Method::GET, "/api/v1/context", &[("x-forwarded-for", ip.clone())], None).await;
+        if r.status == StatusCode::TOO_MANY_REQUESTS {
+            limited = Some(i);
+            break;
+        }
+    }
+    assert_eq!(limited, Some(6), "the budget is shared across both instances");
+}
+
+/// Attacks that must fail: open redirects, flow hijacking, forged tokens,
+/// codes redeemed by another client, injection through query parameters.
+#[tokio::test]
+async fn attacks_are_refused() {
+    let Ctx { app, super_token, _guard: _g, .. } = skip_without_db!();
+    let su = Some(super_token.as_str());
+    let (_, mut settings) = call(&app, Method::GET, BASE, "/api/v1/tenant/settings", su, None).await;
+    settings["login"]["mfa"] = json!("off");
+    call(&app, Method::PUT, BASE, "/api/v1/tenant/settings", su, Some(settings)).await;
+    let (_, o) = call(&app, Method::POST, BASE, "/api/v1/orgs", su, Some(json!({"slug": "atk", "name": "Atk"}))).await;
+    let org = o["id"].as_str().unwrap().to_owned();
+    let (_, u) = call(&app, Method::POST, BASE, "/api/v1/users", su, Some(json!({"username": "victim", "password": "victim's long password"}))).await;
+    call(&app, Method::POST, BASE, &format!("/api/v1/orgs/{org}/members"), su, Some(json!({"principal_id": u["id"]}))).await;
+
+    // --- Open redirects through return_to --------------------------------
+    let session = browser_sign_in(&app, BASE, "victim", "victim's long password").await;
+    for evil in ["https://evil.example/", "//evil.example/", "/\\evil.example", "/%0d%0aLocation:%20https://evil.example", "https:evil.example"] {
+        let r = hraw(&app, Method::GET, BASE, &format!("/login/start?return_to={}", urlencoding(evil)), &[("cookie", session.clone())], None).await;
+        let to = r.headers.get("location").map(|l| l.to_str().unwrap().to_owned()).unwrap_or_default();
+        assert!(to.starts_with('/') && !to.starts_with("//") && !to.contains('\\'), "{evil:?} redirected to {to:?}");
+        let resolved = url::Url::parse(&format!("https://{BASE}")).unwrap().join(&to).unwrap();
+        assert_eq!(resolved.host_str(), Some(BASE), "{evil:?} redirected to {to:?}");
+    }
+
+    // --- Flow hijacking: a flow id without its binding cookie is useless ---
+    let (flow, cookie) = local_flow(&app, &[]).await;
+    let (_, other_cookie) = local_flow(&app, &[]).await;
+    let body = json!({"username": "victim", "password": "victim's long password"});
+    let stolen = step(&app, &flow, "", "password", body.clone()).await;
+    assert!(stolen.status.is_client_error(), "no cookie: {}", stolen.status);
+    let swapped = step(&app, &flow, &other_cookie, "password", body.clone()).await;
+    assert!(swapped.status.is_client_error(), "another flow's cookie: {}", swapped.status);
+    let forged = step(&app, &flow, &format!("{}=forged", cookie.split('=').next().unwrap()), "password", body.clone()).await;
+    assert!(forged.status.is_client_error(), "a guessed binding: {}", forged.status);
+    assert!(step(&app, &flow, &cookie, "password", body).await.status.is_success(), "the rightful browser still can");
+
+    // --- Codes are bound to their client ----------------------------------
+    let (_, p) = call(&app, Method::POST, BASE, "/api/v1/projects", su, Some(json!({"org_id": org, "slug": "atk", "name": "Atk"}))).await;
+    let pid = p["id"].as_str().unwrap().to_owned();
+    let mut apps = Vec::new();
+    for name in ["a", "b"] {
+        let (_, a) = call(
+            &app,
+            Method::POST,
+            BASE,
+            &format!("/api/v1/projects/{pid}/apps"),
+            su,
+            Some(json!({"name": name, "app_type": "web", "redirect_uris": ["https://app.example/cb"]})),
+        )
+        .await;
+        apps.push((a["client_id"].as_str().unwrap().to_owned(), a["client_secret"].as_str().unwrap().to_owned()));
+    }
+    let (res, _) = sign_in(&app, &apps[0].0, &org, "victim", "victim's long password").await;
+    let code = code_from(&res);
+    let pairs = [("grant_type", "authorization_code"), ("code", code.as_str()), ("redirect_uri", "https://app.example/cb"), ("code_verifier", VERIFIER)];
+    let r = token_req(&app, basic(&apps[1].0, &apps[1].1), &pairs).await;
+    assert_eq!(r.json()["error"], "invalid_grant", "client b redeemed client a's code: {}", r.json());
+    let r = token_req(&app, basic(&apps[0].0, "oaz_cs_wrong"), &pairs).await;
+    assert_eq!(r.status, StatusCode::UNAUTHORIZED, "a wrong client secret");
+    let r = token_req(&app, basic(&apps[0].0, &apps[0].1), &pairs).await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.json());
+    let access = r.json()["access_token"].as_str().unwrap().to_owned();
+
+    // --- Forged tokens ----------------------------------------------------
+    let parts: Vec<&str> = access.split('.').collect();
+    let mut claims = jwt_claims(&access);
+    claims["sub"] = json!(format!("{}", super_token.len()));
+    let b64 = |v: &Value| data_encoding::BASE64URL_NOPAD.encode(v.to_string().as_bytes());
+    let tampered = format!("{}.{}.{}", parts[0], b64(&claims), parts[2]);
+    let unsigned = format!("{}.{}.", b64(&json!({"alg": "none", "typ": "JWT"})), parts[1]);
+    let hs256 = format!("{}.{}.{}", b64(&json!({"alg": "HS256", "typ": "JWT", "kid": "x"})), parts[1], parts[2]);
+    for (what, token) in [("tampered payload", &tampered), ("alg none", &unsigned), ("alg confusion", &hs256)] {
+        let intro = raw(
+            &app,
+            Method::POST,
+            "/oauth/introspect",
+            &[("content-type", FORM.into()), basic(&apps[0].0, &apps[0].1)],
+            Some(enc(&[("token", token.as_str())])),
+        )
+        .await;
+        assert_eq!(intro.json()["active"], false, "{what}: {}", intro.json());
+        let me = raw(&app, Method::GET, "/oauth/userinfo", &[("authorization", format!("Bearer {token}"))], None).await;
+        assert_eq!(me.status, StatusCode::UNAUTHORIZED, "{what}");
+    }
+    let me = raw(&app, Method::GET, "/oauth/userinfo", &[("authorization", format!("Bearer {access}"))], None).await;
+    assert_eq!(me.status, StatusCode::OK, "the genuine token works");
+
+    // --- Injection through query parameters -------------------------------
+    let (s, b) = call(&app, Method::GET, BASE, "/api/v1/users?q=%27%20OR%201%3D1%20--", su, None).await;
+    assert_eq!(s, StatusCode::OK);
+    assert_eq!(b["total"], 0, "{b}");
+    let (s, b) = call(&app, Method::GET, BASE, "/api/v1/orgs?after=zzz%27%20OR%20%271%27%3D%271", su, None).await;
+    assert_eq!(s, StatusCode::OK);
+    assert!(b["orgs"].as_array().unwrap().is_empty(), "{b}");
+    let (s, _) = call(&app, Method::GET, BASE, "/api/v1/users/zid:test1:user:%27%3B%20DROP%20TABLE%20users%3B--", su, None).await;
+    assert!(s.is_client_error());
+    assert_eq!(call(&app, Method::GET, BASE, "/api/v1/users?limit=1", su, None).await.0, StatusCode::OK, "users table intact");
+}
