@@ -214,7 +214,11 @@ pub async fn otp_verify(State(s): State<AppState>, t: Tenancy, Meta(meta): Meta,
         return reply.error(&id, e);
     }
     if purpose == "verify_email" {
-        let audit = AuditCtx { tenant_id: t.tenant_id, actor: Actor { kind: ActorKind::User, id: Some(user.id.into()), cred_id: None }, meta: meta.clone() };
+        let audit = AuditCtx {
+            tenant_id: t.tenant_id,
+            actor: Actor { kind: ActorKind::User, id: Some(user.id.into()), cred_id: None, impersonator: None },
+            meta: meta.clone(),
+        };
         let r = async {
             let mut tx = AuditedTx::begin(&s.db, audit).await?;
             oauthz_store::users::set_verified(&mut tx, user.id, true, false).await?;
@@ -243,7 +247,11 @@ pub async fn totp_enroll(State(s): State<AppState>, t: Tenancy, Meta(meta): Meta
         return ApiError::bad_request("enrollment is not offered at this step").into_response();
     };
     let totp = Totp::generate();
-    let audit = AuditCtx { tenant_id: t.tenant_id, actor: Actor { kind: ActorKind::User, id: Some(user.id.into()), cred_id: None }, meta: meta.clone() };
+    let audit = AuditCtx {
+        tenant_id: t.tenant_id,
+        actor: Actor { kind: ActorKind::User, id: Some(user.id.into()), cred_id: None, impersonator: None },
+        meta: meta.clone(),
+    };
     let data = creds::seal_totp(&s, user.id, &totp);
     let r = async {
         let mut tx = AuditedTx::begin(&s.db, audit).await?;
@@ -286,7 +294,11 @@ pub async fn totp(State(s): State<AppState>, t: Tenancy, Meta(meta): Meta, heade
             let e = fail_step(&s, &t, &ctx, &meta, Some(&user), "totp", "bad_code").await;
             return reply.error(&id, e);
         };
-        let audit = AuditCtx { tenant_id: t.tenant_id, actor: Actor { kind: ActorKind::User, id: Some(user.id.into()), cred_id: None }, meta: meta.clone() };
+        let audit = AuditCtx {
+            tenant_id: t.tenant_id,
+            actor: Actor { kind: ActorKind::User, id: Some(user.id.into()), cred_id: None, impersonator: None },
+            meta: meta.clone(),
+        };
         let with_codes = ctx.settings.login.recovery_codes;
         let r = async {
             let mut tx = AuditedTx::begin(&s.db, audit).await?;

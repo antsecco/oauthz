@@ -121,3 +121,58 @@ async fn delete_revokes() {
     e.write(&[], &[t("org:a#member@user:x")]).await.unwrap();
     assert!(!e.check(&o("org:a"), "member", &s("user:x")).await.unwrap());
 }
+
+#[tokio::test]
+async fn custom_roles_import_impersonation_and_admin() {
+    let e = engine(
+        platform_schema(),
+        &[
+            "tenant:t1#admin@user:root",
+            "org:acme#tenant@tenant:t1",
+            "org:emea#parent@org:acme",
+            "org:emea#tenant@tenant:t1",
+            // A tenant role "support" importing impersonator + auditor, held by a team.
+            "role:support#tenant@tenant:t1",
+            "tenant:t1#impersonator@role:support#assignee",
+            "tenant:t1#auditor@role:support#assignee",
+            "role:support#assignee@team:helpdesk#member",
+            "team:helpdesk#member@user:sam",
+            // An org role importing impersonator on acme.
+            "role:acme-help#org@org:acme",
+            "org:acme#impersonator@role:acme-help#assignee",
+            "role:acme-help#assignee@user:olga",
+            // An org role importing admin.
+            "role:acme-admins#org@org:acme",
+            "org:acme#admin@role:acme-admins#assignee",
+            "role:acme-admins#assignee@sa:bot",
+        ],
+    )
+    .await;
+    let yes = |obj: &str, rel: &str, sub: &str| {
+        let e = &e;
+        let (obj, rel, sub) = (o(obj), rel.to_owned(), s(sub));
+        async move { e.check(&obj, &rel, &sub).await.unwrap() }
+    };
+    // Tenant-level impersonation reaches every org; admins do not hold it implicitly.
+    assert!(yes("tenant:t1", "can_impersonate", "user:sam").await);
+    assert!(yes("org:emea", "can_impersonate", "user:sam").await);
+    assert!(yes("tenant:t1", "can_view_audit", "user:sam").await);
+    assert!(!yes("tenant:t1", "can_manage", "user:sam").await);
+    assert!(!yes("tenant:t1", "can_impersonate", "user:root").await, "admin ≠ impersonator");
+    assert!(!yes("org:acme", "can_impersonate", "user:root").await);
+    assert!(yes("tenant:t1", "can_view_audit", "user:root").await, "admins are auditors");
+    // Org-level impersonation flows down the tree but not up.
+    assert!(yes("org:acme", "can_impersonate", "user:olga").await);
+    assert!(yes("org:emea", "can_impersonate", "user:olga").await);
+    assert!(!yes("tenant:t1", "can_impersonate", "user:olga").await);
+    assert!(yes("org:emea", "can_view", "user:olga").await, "impersonators see the org");
+    assert!(!yes("org:emea", "can_manage", "user:olga").await);
+    // Roles can import admin too.
+    assert!(yes("org:emea", "can_manage", "sa:bot").await);
+    assert!(!yes("org:acme", "can_impersonate", "sa:bot").await);
+    // Platform: super admins always impersonate; others need the grant.
+    let p = engine(platform_schema(), &["system:platform#super_admin@user:su", "system:platform#impersonator@user:ops"]).await;
+    assert!(p.check(&o("system:platform"), "can_impersonate", &s("user:su")).await.unwrap());
+    assert!(p.check(&o("system:platform"), "can_impersonate", &s("user:ops")).await.unwrap());
+    assert!(!p.check(&o("system:platform"), "super_admin", &s("user:ops")).await.unwrap());
+}

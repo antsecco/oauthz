@@ -6,6 +6,7 @@ import { AuditTable } from "../components/AuditTable";
 import { TokenTable } from "../account/Account";
 import { Alert, Badge, Button, Card, Check, Confirm, ErrorText, Field, Id, JsonField, Loading, PageHead, Table, Time, useAction, useLoad } from "../components/ui";
 import { FormModal, nul } from "./forms";
+import { ImpersonateButton } from "../components/Impersonation";
 
 const STATE_TONE: Record<string, "good" | "bad" | "warn" | undefined> = { active: "good", locked: "bad", disabled: "bad", pending: "warn" };
 const PAGE = 50;
@@ -77,7 +78,12 @@ export function UserDetail() {
   const base = `/console/users/${enc(id)}`;
   return (
     <>
-      <PageHead crumbs={<Link to="/console/users">Users</Link>} title={displayName(x) || x.id} sub={<span className="row"><Badge tone={STATE_TONE[x.state]}>{x.state}</Badge><Id id={x.id} /></span>} />
+      <PageHead
+        crumbs={<Link to="/console/users">Users</Link>}
+        title={displayName(x) || x.id}
+        sub={<span className="row"><Badge tone={STATE_TONE[x.state]}>{x.state}</Badge><Id id={x.id} /></span>}
+        actions={<ImpersonateButton userId={x.id} name={displayName(x) || x.id} />}
+      />
       <div className="tabs">
         {[["", "Profile"], ["security", "Security"], ["sessions", "Sessions"], ["access", "Access"], ["tokens", "Tokens"], ["activity", "Activity"]].map(([p, l]) => (
           <NavLink key={p} to={p ? `${base}/${p}` : base} end>{l}</NavLink>
@@ -203,7 +209,12 @@ function UserSessions({ id }: { id: string }) {
   return (
     <Card title="Sessions" flush actions={<Confirm label="End all sessions" question="Sign the user out everywhere? Apps with back-channel logout are notified." onConfirm={async () => { await api.del(`/api/v1/users/${enc(id)}/sessions`); s.reload(); }} />}>
       <Table rows={s.data} rowKey={(x) => x.id} empty="No active sessions." cols={[
-        { h: "Device", c: (x) => <span className="small">{x.user_agent ?? "Unknown"}</span> },
+        { h: "Device", c: (x) => (
+          <div>
+            <span className="small">{x.user_agent ?? "Unknown"}</span>
+            {x.impersonated_by ? <div><Badge tone="bad">impersonation</Badge> <span className="small">by {x.impersonated_by.name || x.impersonated_by.email || x.impersonated_by.actor_id} — “{x.impersonated_by.reason}”</span></div> : null}
+          </div>
+        ) },
         { h: "IP", c: (x) => x.ip ?? "—" },
         { h: "Methods", c: (x) => <div className="chips">{[...new Set<string>((x.auth_events ?? []).map((e: any) => e.method))].map((m) => <Badge key={m}>{m}</Badge>)}</div> },
         { h: "Started", c: (x) => <Time at={x.created_at} /> },

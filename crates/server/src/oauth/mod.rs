@@ -106,13 +106,23 @@ pub async fn end_session(
     use oauthz_store::{Actor, ActorKind, AuditCtx, AuditedTx, Event, EventType};
     let ctx = AuditCtx {
         tenant_id: t.tenant_id,
-        actor: Actor { kind: ActorKind::User, id: Some(session.user_id.into()), cred_id: Some(session.id.into()) },
+        actor: Actor { kind: ActorKind::User, id: Some(session.user_id.into()), cred_id: Some(session.id.into()), impersonator: None },
         meta: meta.clone(),
     };
     let mut tx = AuditedTx::begin(&s.db, ctx).await?;
+    let imp = match session.impersonation_id {
+        Some(i) => oauthz_store::impersonation::get(&s.db, i).await.ok().filter(|i| i.is_active()),
+        None => None,
+    };
+    if let Some(i) = &imp {
+        tx.ctx_mut().actor.impersonator = i.actor_id.parse().ok();
+    }
     let targets = oauthz_store::oauth::backchannel_targets(tx.conn(), session.id).await?;
     oauthz_store::oauth::revoke_session(tx.conn(), t.tenant_id, session.id).await?;
     tx.record(Event::new(EventType::LoggedOut).resource(session.user_id).data(serde_json::json!({"session_id": session.id})));
+    if let Some(i) = &imp {
+        oauthz_store::impersonation::record(&mut tx, i, EventType::ImpersonationEnded, serde_json::json!({"end_reason": "signed_out"}));
+    }
     tx.commit().await?;
     backchannel_logout(s, t, session.user_id, session.id, targets).await;
     Ok(())

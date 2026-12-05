@@ -1470,3 +1470,406 @@ async fn hosted_ui_is_served_with_spa_fallback() {
     assert_eq!(r.status, StatusCode::NOT_FOUND);
     let _ = std::fs::remove_dir_all(dir);
 }
+
+// ---------------------------------------------------------------------------
+// Custom roles and impersonation
+// ---------------------------------------------------------------------------
+
+async fn hraw(app: &axum::Router, method: Method, host: &str, path: &str, headers: &[(&str, String)], body: Option<Value>) -> Raw {
+    let mut req = Request::builder().method(method).uri(path).header("host", host).header("x-forwarded-for", "203.0.113.9");
+    for (k, v) in headers {
+        req = req.header(*k, v);
+    }
+    let req = match body {
+        Some(b) => req.header("content-type", "application/json").body(Body::from(b.to_string())).unwrap(),
+        None => req.body(Body::empty()).unwrap(),
+    };
+    let res = app.clone().oneshot(req).await.unwrap();
+    let status = res.status();
+    let headers = res.headers().clone();
+    let body = res.into_body().collect().await.unwrap().to_bytes().to_vec();
+    Raw { status, headers, body }
+}
+
+fn named_cookie(r: &Raw, name: &str) -> Option<String> {
+    r.cookies().into_iter().find(|c| c.starts_with(&format!("{name}=")))
+}
+
+/// Signs `user` in on `host` through a local flow; returns the session cookie.
+async fn browser_sign_in(app: &axum::Router, host: &str, user: &str, password: &str) -> String {
+    let r = hraw(app, Method::GET, host, "/login/start?return_to=%2Fui%2F", &[], None).await;
+    assert_eq!(r.status, StatusCode::SEE_OTHER, "{}", String::from_utf8_lossy(&r.body));
+    let flow = query(&r.location(), "flow").unwrap();
+    let flow_cookie = r.cookies().into_iter().find(|c| c.starts_with("oauthz_flow_")).unwrap();
+    let res = hraw(
+        app,
+        Method::POST,
+        host,
+        &format!("/login/flows/{flow}/password"),
+        &[("cookie", flow_cookie)],
+        Some(json!({"username": user, "password": password})),
+    )
+    .await;
+    assert!(res.status.is_success() || res.status.is_redirection(), "{}", String::from_utf8_lossy(&res.body));
+    session_cookie(&res)
+}
+
+/// A cookie-authenticated API call (the hosted UI's way).
+async fn ui_call(app: &axum::Router, host: &str, method: Method, path: &str, cookie: &str, body: Option<Value>) -> Raw {
+    hraw(app, method, host, path, &[("cookie", cookie.to_owned()), ("x-oauthz-csrf", "1".into())], body).await
+}
+
+fn jwt_claims(token: &str) -> Value {
+    use base64::Engine as _;
+    let p = token.split('.').nth(1).unwrap();
+    serde_json::from_slice(&base64::engine::general_purpose::URL_SAFE_NO_PAD.decode(p).unwrap()).unwrap()
+}
+
+#[tokio::test]
+async fn custom_roles_and_impersonation() {
+    let Ctx { app, super_token, _guard: _g, .. } = skip_without_db!();
+    let req = |m: Method, path: String, body: Option<Value>| {
+        let app = app.clone();
+        let tok = super_token.clone();
+        async move { call(&app, m, BASE, &path, Some(&tok), body).await }
+    };
+    let user = |name: &'static str| async move {
+        let (s, u) = req(
+            Method::POST,
+            "/api/v1/users".into(),
+            Some(json!({"username": name, "email": format!("{name}@example.com"), "password": format!("{name}'s long password")})),
+        )
+        .await;
+        assert_eq!(s, StatusCode::CREATED, "{u}");
+        u["id"].as_str().unwrap().to_owned()
+    };
+    let (_, a) = req(Method::POST, "/api/v1/orgs".into(), Some(json!({"slug": "alpha", "name": "Alpha"}))).await;
+    let alpha = a["id"].as_str().unwrap().to_owned();
+    let support = user("support").await;
+    let alice = user("alice").await;
+    let bob = user("bob").await;
+    let carol = user("carol").await;
+    let dave = user("dave").await;
+    let orgsup = user("orgsup").await;
+    for (u, role) in [(&alice, "member"), (&carol, "admin")] {
+        let (s, _) = req(Method::POST, format!("/api/v1/orgs/{alpha}/members"), Some(json!({"principal_id": u, "role": role}))).await;
+        assert_eq!(s, StatusCode::NO_CONTENT);
+    }
+    req(Method::POST, "/api/v1/authz/tuples".into(), Some(json!({"writes": [format!("tenant:{}#admin@user:{dave}", alpha_tenant(&app).await)]}))).await;
+
+    // --- Custom roles -----------------------------------------------------
+    let (s, perms) = req(Method::GET, "/api/v1/roles/permissions".into(), None).await;
+    assert_eq!(s, StatusCode::OK);
+    assert!(perms["tenant"].as_array().unwrap().iter().any(|p| p["key"] == "impersonator"));
+    assert!(perms["org"].as_array().unwrap().iter().any(|p| p["key"] == "impersonator"));
+    let (s, role) =
+        req(Method::POST, "/api/v1/roles".into(), Some(json!({"key": "support", "name": "Support", "permissions": ["impersonator", "auditor"]}))).await;
+    assert_eq!(s, StatusCode::CREATED, "{role}");
+    let role_id = role["id"].as_str().unwrap().to_owned();
+    let (s, e) = req(Method::POST, "/api/v1/roles".into(), Some(json!({"key": "bad", "name": "Bad", "permissions": ["owner"]}))).await;
+    assert_eq!(s, StatusCode::BAD_REQUEST, "org-only permission on a tenant role: {e}");
+    let (s, _) = req(Method::POST, format!("/api/v1/roles/{role_id}/assignees"), Some(json!({"assignee_id": support}))).await;
+    assert_eq!(s, StatusCode::NO_CONTENT);
+    // Role grants can't be forged through the raw tuple API.
+    let (s, _) =
+        req(Method::POST, "/api/v1/authz/tuples".into(), Some(json!({"writes": [format!("{role_id}#assignee@user:{bob}").replacen("zid", "role:zid", 1)]})))
+            .await;
+    assert!(s.is_client_error());
+
+    // An org admin without impersonation cannot hand it out.
+    let carol_cookie = browser_sign_in(&app, BASE, "carol", "carol's long password").await;
+    let r = ui_call(
+        &app,
+        BASE,
+        Method::POST,
+        "/api/v1/roles",
+        &carol_cookie,
+        Some(json!({"org_id": alpha, "key": "imp", "name": "Imp", "permissions": ["impersonator"]})),
+    )
+    .await;
+    assert_eq!(r.status, StatusCode::FORBIDDEN, "{}", String::from_utf8_lossy(&r.body));
+    // …but can create a role with permissions they hold.
+    let r = ui_call(
+        &app,
+        BASE,
+        Method::POST,
+        "/api/v1/roles",
+        &carol_cookie,
+        Some(json!({"org_id": alpha, "key": "helpers", "name": "Helpers", "permissions": ["member"]})),
+    )
+    .await;
+    assert_eq!(r.status, StatusCode::CREATED, "{}", String::from_utf8_lossy(&r.body));
+    // The tenant admin creates an org-level impersonator role for orgsup.
+    let (s, orole) =
+        req(Method::POST, "/api/v1/roles".into(), Some(json!({"org_id": alpha, "key": "org-support", "name": "Org support", "permissions": ["impersonator"]})))
+            .await;
+    assert_eq!(s, StatusCode::CREATED, "{orole}");
+    let (s, _) = req(Method::POST, format!("/api/v1/roles/{}/assignees", orole["id"].as_str().unwrap()), Some(json!({"assignee_id": orgsup}))).await;
+    assert_eq!(s, StatusCode::NO_CONTENT);
+    let (s, check) = req(
+        Method::POST,
+        "/api/v1/authz/check".into(),
+        Some(json!({"object": format!("org:{alpha}"), "relation": "can_impersonate", "subject": format!("user:{orgsup}")})),
+    )
+    .await;
+    assert_eq!(s, StatusCode::OK);
+    assert_eq!(check["allowed"], true, "org role grants impersonation: {check}");
+    let (_, check) = req(
+        Method::POST,
+        "/api/v1/authz/check".into(),
+        Some(json!({"object": format!("org:{alpha}"), "relation": "can_impersonate", "subject": format!("user:{carol}")})),
+    )
+    .await;
+    assert_eq!(check["allowed"], false, "org admins do not impersonate implicitly");
+
+    // --- Impersonation (tenant level) ---------------------------------------
+    let sup_cookie = browser_sign_in(&app, BASE, "support", "support's long password").await;
+    let me = ui_call(&app, BASE, Method::GET, "/api/v1/me", &sup_cookie, None).await.json();
+    assert_eq!(me["permissions"]["impersonate"], true, "{me}");
+    assert!(me["impersonation"].is_null());
+    let c = ui_call(&app, BASE, Method::GET, &format!("/api/v1/users/{alice}/impersonation"), &sup_cookie, None).await.json();
+    assert_eq!(c["allowed"], true, "{c}");
+    assert_eq!(c["via"], "tenant");
+    // A token can't start an impersonation, a reason is required, and tenant
+    // admins are out of reach for non-admins.
+    let (s, _) = req(Method::POST, format!("/api/v1/users/{alice}/impersonate"), Some(json!({"reason": "ticket 42"}))).await;
+    assert_eq!(s, StatusCode::FORBIDDEN, "tokens cannot impersonate");
+    let r = ui_call(&app, BASE, Method::POST, &format!("/api/v1/users/{alice}/impersonate"), &sup_cookie, Some(json!({"reason": "x"}))).await;
+    assert_eq!(r.status, StatusCode::BAD_REQUEST);
+    let r = ui_call(&app, BASE, Method::POST, &format!("/api/v1/users/{dave}/impersonate"), &sup_cookie, Some(json!({"reason": "ticket 42"}))).await;
+    assert_eq!(r.status, StatusCode::FORBIDDEN);
+    assert!(r.json()["type"].as_str().unwrap().ends_with("impersonation_denied"));
+    let r = ui_call(&app, BASE, Method::POST, &format!("/api/v1/users/{support}/impersonate"), &sup_cookie, Some(json!({"reason": "ticket 42"}))).await;
+    assert_eq!(r.status, StatusCode::FORBIDDEN, "not yourself");
+
+    let r = ui_call(
+        &app,
+        BASE,
+        Method::POST,
+        &format!("/api/v1/users/{alice}/impersonate"),
+        &sup_cookie,
+        Some(json!({"reason": "Ticket 42: cannot see invoices", "minutes": 15})),
+    )
+    .await;
+    assert_eq!(r.status, StatusCode::CREATED, "{}", String::from_utf8_lossy(&r.body));
+    let start = r.json();
+    let url = url::Url::parse(start["url"].as_str().unwrap()).unwrap();
+    assert_eq!(url.host_str(), Some(BASE));
+    assert_eq!(url.path(), "/login/impersonate");
+    let path = format!("{}?{}", url.path(), url.query().unwrap());
+    let r = hraw(&app, Method::GET, BASE, &path, &[("cookie", sup_cookie.clone())], None).await;
+    assert_eq!(r.status, StatusCode::SEE_OTHER, "{}", String::from_utf8_lossy(&r.body));
+    let imp_cookie = named_cookie(&r, "oauthz_session").unwrap();
+    let prev = named_cookie(&r, "oauthz_session_prev").expect("own session kept aside");
+    assert_eq!(prev.split_once('=').unwrap().1, sup_cookie.split_once('=').unwrap().1);
+    // The ticket is single-use.
+    let again = hraw(&app, Method::GET, BASE, &path, &[], None).await;
+    assert_eq!(again.status, StatusCode::GONE);
+
+    let both = format!("{imp_cookie}; {prev}");
+    let me = ui_call(&app, BASE, Method::GET, "/api/v1/me", &both, None).await.json();
+    assert_eq!(me["user"]["id"], alice.as_str(), "acting as alice: {me}");
+    assert_eq!(me["impersonation"]["actor"]["id"], support.as_str());
+    assert_eq!(me["impersonation"]["actor"]["email"], "support@example.com");
+    assert_eq!(me["impersonation"]["target"]["id"], alice.as_str());
+    assert_eq!(me["impersonation"]["reason"], "Ticket 42: cannot see invoices");
+    assert_eq!(me["permissions"]["impersonate"], false);
+    let cur = ui_call(&app, BASE, Method::GET, "/api/v1/me/impersonation", &both, None).await.json();
+    assert_eq!(cur["impersonation"]["actor"]["id"], support.as_str());
+
+    // Restricted while impersonating.
+    for (m, p, b) in [
+        (Method::PUT, "/api/v1/me/password", json!({"current_password": "x", "new_password": "a brand new password"})),
+        (Method::POST, "/api/v1/me/tokens", json!({"name": "t"})),
+        (Method::POST, "/api/v1/me/totp", json!({})),
+        (Method::PATCH, "/api/v1/me", json!({"display_name": "Hacked"})),
+    ] {
+        let r = ui_call(&app, BASE, m, p, &both, Some(b)).await;
+        assert_eq!(r.status, StatusCode::FORBIDDEN, "{p}: {}", String::from_utf8_lossy(&r.body));
+        assert!(r.json()["type"].as_str().unwrap().ends_with("impersonation_restricted"), "{p}");
+    }
+    let r = ui_call(&app, BASE, Method::POST, &format!("/api/v1/users/{bob}/impersonate"), &both, Some(json!({"reason": "nested"}))).await;
+    assert_eq!(r.status, StatusCode::FORBIDDEN, "no nested impersonation");
+
+    // OAuth through the impersonation session: tokens carry `act`.
+    let (_, p) = req(Method::POST, "/api/v1/projects".into(), Some(json!({"org_id": alpha, "slug": "p", "name": "P"}))).await;
+    let (_, web) = req(
+        Method::POST,
+        format!("/api/v1/projects/{}/apps", p["id"].as_str().unwrap()),
+        Some(json!({"name": "Web", "app_type": "web", "redirect_uris": ["https://app.example/cb"]})),
+    )
+    .await;
+    let (cid, secret) = (web["client_id"].as_str().unwrap().to_owned(), web["client_secret"].as_str().unwrap().to_owned());
+    let r = hraw(&app, Method::GET, BASE, &authorize_url(&cid, &alpha, ""), &[("cookie", both.clone())], None).await;
+    assert_eq!(r.status, StatusCode::SEE_OTHER, "{}", String::from_utf8_lossy(&r.body));
+    let loc = r.location();
+    assert_eq!(loc.host_str(), Some("app.example"), "existing session is used: {loc}");
+    let code = query(&loc, "code").expect("code");
+    let t = token_req(
+        &app,
+        basic(&cid, &secret),
+        &[("grant_type", "authorization_code"), ("code", &code), ("redirect_uri", "https://app.example/cb"), ("code_verifier", VERIFIER)],
+    )
+    .await
+    .json();
+    let access = t["access_token"].as_str().unwrap().to_owned();
+    let at = jwt_claims(&access);
+    assert_eq!(at["sub"], alice.as_str());
+    assert_eq!(at["act"]["sub"], support.as_str(), "access token names the actor: {at}");
+    let it = jwt_claims(t["id_token"].as_str().unwrap());
+    assert_eq!(it["act"]["sub"], support.as_str());
+    let ui = raw(&app, Method::GET, "/oauth/userinfo", &[("authorization", format!("Bearer {access}"))], None).await;
+    assert_eq!(ui.json()["act"]["sub"], support.as_str());
+    let refreshed =
+        token_req(&app, basic(&cid, &secret), &[("grant_type", "refresh_token"), ("refresh_token", t["refresh_token"].as_str().unwrap())]).await.json();
+    assert_eq!(jwt_claims(refreshed["access_token"].as_str().unwrap())["act"]["sub"], support.as_str(), "refresh keeps act");
+
+    // The user sees the impersonation in their sessions.
+    let (_, sess) = req(Method::GET, format!("/api/v1/users/{alice}/sessions"), None).await;
+    let imp_sess = sess["sessions"].as_array().unwrap().iter().find(|x| !x["impersonated_by"].is_null()).expect("impersonation session listed");
+    assert_eq!(imp_sess["impersonated_by"]["actor_id"], support.as_str());
+
+    // Audit: events name the real person.
+    let (_, audit) = req(Method::GET, format!("/api/v1/audit?impersonator_id={support}"), None).await;
+    let events = audit["events"].as_array().unwrap();
+    let started = events.iter().find(|e| e["event_type"] == "impersonation.started").expect("impersonation.started");
+    assert_eq!(started["actor_id"], alice.as_str());
+    assert_eq!(started["impersonator_id"], support.as_str());
+    assert!(events.iter().any(|e| e["event_type"] == "token.issued"), "tokens issued while impersonating are attributed");
+    let (_, list) = req(Method::GET, "/api/v1/impersonations?active=true".into(), None).await;
+    assert_eq!(list["impersonations"].as_array().unwrap().len(), 1, "{list}");
+
+    // Stop: the impersonator's own session comes back.
+    let r = ui_call(&app, BASE, Method::DELETE, "/api/v1/me/impersonation", &both, None).await;
+    assert_eq!(r.status, StatusCode::OK, "{}", String::from_utf8_lossy(&r.body));
+    assert_eq!(r.json()["redirect"], format!("https://{BASE}/ui/console/users/{alice}"));
+    let restored = named_cookie(&r, "oauthz_session").unwrap();
+    assert_eq!(restored, sup_cookie, "own session restored");
+    let r = ui_call(&app, BASE, Method::GET, "/api/v1/me", &imp_cookie, None).await;
+    assert_eq!(r.status, StatusCode::UNAUTHORIZED, "impersonation session is gone");
+    let ui = raw(&app, Method::GET, "/oauth/userinfo", &[("authorization", format!("Bearer {access}"))], None).await;
+    assert_eq!(ui.status, StatusCode::UNAUTHORIZED, "tokens issued through it die with it");
+    let me = ui_call(&app, BASE, Method::GET, "/api/v1/me", &restored, None).await.json();
+    assert_eq!(me["user"]["id"], support.as_str());
+    let (_, audit) = req(Method::GET, format!("/api/v1/audit?event_type=impersonation.ended&resource_id={alice}"), None).await;
+    assert_eq!(audit["events"].as_array().unwrap().len(), 1, "{audit}");
+
+    // The hosted login pages get the banner without needing a session.
+    let r = hraw(&app, Method::GET, BASE, "/login/impersonation", &[], None).await;
+    assert_eq!(r.status, StatusCode::OK);
+    assert!(r.json()["impersonation"].is_null());
+    // A revoked impersonation: the impersonator gets their own session back.
+    let r = ui_call(&app, BASE, Method::POST, &format!("/api/v1/users/{alice}/impersonate"), &sup_cookie, Some(json!({"reason": "second look"}))).await;
+    let url = url::Url::parse(r.json()["url"].as_str().unwrap()).unwrap();
+    let imp_id = r.json()["impersonation"]["id"].as_str().unwrap().to_owned();
+    let r = hraw(&app, Method::GET, BASE, &format!("{}?{}", url.path(), url.query().unwrap()), &[("cookie", sup_cookie.clone())], None).await;
+    let both = format!("{}; {}", named_cookie(&r, "oauthz_session").unwrap(), named_cookie(&r, "oauthz_session_prev").unwrap());
+    let banner = hraw(&app, Method::GET, BASE, "/login/impersonation", &[("cookie", both.clone())], None).await.json();
+    assert_eq!(banner["impersonation"]["actor"]["id"], support.as_str(), "{banner}");
+    let restore = hraw(&app, Method::POST, BASE, "/login/impersonate/restore", &[("cookie", both.clone()), ("x-oauthz-csrf", "1".into())], None).await;
+    assert_eq!(restore.status, StatusCode::BAD_REQUEST, "a running impersonation must be stopped, not skipped");
+    let (s, _) = req(Method::DELETE, format!("/api/v1/impersonations/{imp_id}"), None).await;
+    assert_eq!(s, StatusCode::NO_CONTENT);
+    let r = ui_call(&app, BASE, Method::GET, "/api/v1/me", &both, None).await;
+    assert_eq!(r.status, StatusCode::UNAUTHORIZED);
+    assert!(r.json()["type"].as_str().unwrap().ends_with("impersonation_ended"), "{}", r.json());
+    let restore = hraw(&app, Method::POST, BASE, "/login/impersonate/restore", &[("cookie", both), ("x-oauthz-csrf", "1".into())], None).await;
+    assert_eq!(restore.status, StatusCode::OK);
+    assert_eq!(restore.json()["restored"], true);
+    assert_eq!(named_cookie(&restore, "oauthz_session").unwrap(), sup_cookie);
+
+    // --- Org level ---------------------------------------------------------
+    let os_cookie = browser_sign_in(&app, BASE, "orgsup", "orgsup's long password").await;
+    let c = ui_call(&app, BASE, Method::GET, &format!("/api/v1/users/{alice}/impersonation"), &os_cookie, None).await.json();
+    assert_eq!(c["allowed"], true, "member of alpha: {c}");
+    assert_eq!(c["via"], "org");
+    let c = ui_call(&app, BASE, Method::GET, &format!("/api/v1/users/{bob}/impersonation"), &os_cookie, None).await.json();
+    assert_eq!(c["allowed"], false, "bob is not in alpha: {c}");
+    let c = ui_call(&app, BASE, Method::GET, &format!("/api/v1/users/{carol}/impersonation"), &os_cookie, None).await.json();
+    assert_eq!(c["allowed"], false, "carol administers alpha and orgsup does not: {c}");
+    let c = ui_call(&app, BASE, Method::GET, &format!("/api/v1/users/{support}/impersonation"), &os_cookie, None).await.json();
+    assert_eq!(c["allowed"], false, "tenant-level impersonators are out of reach: {c}");
+    // Revoking by an admin ends it.
+    let r = ui_call(&app, BASE, Method::POST, &format!("/api/v1/users/{alice}/impersonate"), &os_cookie, Some(json!({"reason": "org ticket 7"}))).await;
+    assert_eq!(r.status, StatusCode::CREATED);
+    let start = r.json();
+    let url = url::Url::parse(start["url"].as_str().unwrap()).unwrap();
+    let r = hraw(&app, Method::GET, BASE, &format!("{}?{}", url.path(), url.query().unwrap()), &[], None).await;
+    let org_imp = named_cookie(&r, "oauthz_session").unwrap();
+    assert!(named_cookie(&r, "oauthz_session_prev").is_none(), "no own session on this request to keep");
+    let (s, _) = req(Method::DELETE, format!("/api/v1/impersonations/{}", start["impersonation"]["id"].as_str().unwrap()), None).await;
+    assert_eq!(s, StatusCode::NO_CONTENT);
+    let r = ui_call(&app, BASE, Method::GET, "/api/v1/me", &org_imp, None).await;
+    assert_eq!(r.status, StatusCode::UNAUTHORIZED);
+
+    // --- Platform level, across tenants --------------------------------------
+    let (s, created) = req(Method::POST, "/api/v1/system/tenants".into(), Some(json!({"slug": "acme", "name": "Acme"}))).await;
+    assert_eq!(s, StatusCode::CREATED);
+    let acme_id = created["tenant"]["id"].as_str().unwrap().to_owned();
+    let acme_admin = created["admin"]["token"].as_str().unwrap().to_owned();
+    let acme = "acme.auth.example.com";
+    let (s, u) = call(
+        &app,
+        Method::POST,
+        acme,
+        "/api/v1/users",
+        Some(&acme_admin),
+        Some(json!({"username": "erin", "email": "erin@acme.example", "password": "erin's long password"})),
+    )
+    .await;
+    assert_eq!(s, StatusCode::CREATED, "{u}");
+    let erin = u["id"].as_str().unwrap().to_owned();
+    let r = ui_call(
+        &app,
+        BASE,
+        Method::POST,
+        &format!("/api/v1/system/tenants/{acme_id}/impersonate"),
+        &sup_cookie,
+        Some(json!({"email": "erin@acme.example", "reason": "platform support"})),
+    )
+    .await;
+    assert_eq!(r.status, StatusCode::FORBIDDEN, "tenant-level role is not platform-wide");
+    let (s, _) = req(Method::PUT, format!("/api/v1/system/impersonators/{support}"), None).await;
+    assert_eq!(s, StatusCode::NO_CONTENT);
+    let me = ui_call(&app, BASE, Method::GET, "/api/v1/me", &sup_cookie, None).await.json();
+    assert_eq!(me["permissions"]["platform_impersonate"], true);
+    let r = ui_call(
+        &app,
+        BASE,
+        Method::POST,
+        &format!("/api/v1/system/tenants/{acme_id}/impersonate"),
+        &sup_cookie,
+        Some(json!({"email": "erin@acme.example", "reason": "platform support"})),
+    )
+    .await;
+    assert_eq!(r.status, StatusCode::CREATED, "{}", String::from_utf8_lossy(&r.body));
+    let url = url::Url::parse(r.json()["url"].as_str().unwrap()).unwrap();
+    assert_eq!(url.host_str(), Some(acme), "redeemed on the target tenant's host");
+    // The ticket only works on its tenant's host.
+    let wrong = hraw(&app, Method::GET, BASE, &format!("{}?{}", url.path(), url.query().unwrap()), &[], None).await;
+    assert_eq!(wrong.status, StatusCode::GONE);
+    let r = hraw(&app, Method::GET, acme, &format!("{}?{}", url.path(), url.query().unwrap()), &[], None).await;
+    assert_eq!(r.status, StatusCode::SEE_OTHER, "{}", String::from_utf8_lossy(&r.body));
+    let erin_cookie = named_cookie(&r, "oauthz_session").unwrap();
+    let me = ui_call(&app, acme, Method::GET, "/api/v1/me", &erin_cookie, None).await.json();
+    assert_eq!(me["user"]["id"], erin.as_str());
+    assert_eq!(me["impersonation"]["via"], "platform");
+    assert_eq!(me["impersonation"]["actor"]["tenant_id"], alpha_tenant(&app).await.as_str());
+    // Both tenants' audit logs record it.
+    let (_, audit) = call(&app, Method::GET, acme, "/api/v1/audit?event_type=impersonation.*", Some(&acme_admin), None).await;
+    assert!(audit["events"].as_array().unwrap().iter().any(|e| e["event_type"] == "impersonation.started"), "{audit}");
+    let (_, audit) = req(Method::GET, "/api/v1/audit?event_type=impersonation.started".into(), None).await;
+    assert!(audit["events"].as_array().unwrap().iter().any(|e| e["resource_id"] == erin.as_str()), "actor's tenant sees it too");
+    // Signing out ends it.
+    let r = hraw(&app, Method::POST, acme, "/login/logout", &[("cookie", erin_cookie.clone()), ("x-oauthz-csrf", "1".into())], None).await;
+    assert_eq!(r.status, StatusCode::NO_CONTENT);
+    let r = ui_call(&app, acme, Method::GET, "/api/v1/me", &erin_cookie, None).await;
+    assert_eq!(r.status, StatusCode::UNAUTHORIZED);
+    let (_, audit) = call(&app, Method::GET, acme, "/api/v1/audit?event_type=impersonation.ended", Some(&acme_admin), None).await;
+    assert_eq!(audit["events"][0]["data"]["end_reason"], "signed_out");
+}
+
+/// The default tenant's id.
+async fn alpha_tenant(app: &axum::Router) -> String {
+    get(app, BASE, "/api/v1/context").await.1["tenant_id"].as_str().unwrap().to_owned()
+}

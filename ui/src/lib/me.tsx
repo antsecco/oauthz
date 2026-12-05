@@ -28,10 +28,31 @@ export interface Me {
     created_at: string;
   };
   tenant?: { id: string; slug: string; name: string };
-  permissions: { tenant_admin: boolean; audit: boolean; super_admin: boolean };
+  permissions: {
+    tenant_admin: boolean;
+    audit: boolean;
+    super_admin: boolean;
+    /** May impersonate someone (tenant, org or platform level). */
+    impersonate?: boolean;
+    impersonate_tenant?: boolean;
+    platform_impersonate?: boolean;
+  };
+  /** Set while someone else is acting as this user. */
+  impersonation?: Impersonation | null;
   orgs?: MeOrg[];
   mfa?: { totp: boolean; passkey: boolean; recovery_codes: boolean; password: boolean };
   session_id?: string | null;
+}
+
+export interface Impersonation {
+  id: string;
+  actor: { id: string; name: string | null; email: string | null; tenant_id: string };
+  target: { id: string; name: string | null; email: string | null };
+  via: "platform" | "tenant" | "org";
+  via_org_id: string | null;
+  reason: string;
+  started_at: number | null;
+  expires_at: number;
 }
 
 export const MeContext = createContext<{ me: Me; reload: () => void } | null>(null);
@@ -55,5 +76,6 @@ export function displayName(u: { display_name?: string | null; given_name?: stri
 }
 
 export function canAdmin(me: Me): boolean {
-  return me.permissions.tenant_admin || me.permissions.super_admin || me.permissions.audit || (me.orgs ?? []).some((o) => o.admin);
+  const p = me.permissions;
+  return p.tenant_admin || p.super_admin || p.audit || !!p.impersonate || (me.orgs ?? []).some((o) => o.admin);
 }

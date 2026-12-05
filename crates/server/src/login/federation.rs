@@ -555,7 +555,7 @@ async fn resolve_user(
     let actor_meta = meta.clone();
     let audit = |uid: Option<oauthz_zid::Zid>| AuditCtx {
         tenant_id: t.tenant_id,
-        actor: Actor { kind: if uid.is_some() { ActorKind::User } else { ActorKind::System }, id: uid, cred_id: None },
+        actor: Actor { kind: if uid.is_some() { ActorKind::User } else { ActorKind::System }, id: uid, cred_id: None, impersonator: None },
         meta: actor_meta.clone(),
     };
     let user = match target {

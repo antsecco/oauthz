@@ -414,7 +414,21 @@ Unless a section header says otherwise, every requirement in it is
 | REQ-OPS-006 | The system shall refuse outbound requests (webhooks, IdPs, back-channel logout) to private, loopback and link-local addresses unless `OAUTHZ_ALLOW_PRIVATE_OUTBOUND` is set. | T: `outbound` unit tests |
 | REQ-OPS-007 | The system shall purge expired flows, codes, OTPs, sessions and tokens and apply per-tenant audit retention periodically. | R |
 
-### 25.6 Planned
+### 25.6 Custom roles (ROLE) and impersonation (IMP)
+
+| Id | Requirement | Verification |
+|---|---|---|
+| REQ-ROLE-001 | A custom role shall belong to the tenant or one org, and shall import a set of built-in permissions of its scope (tenant: `admin`, `member`, `auditor`, `impersonator`; org: `owner`, `admin`, `member`, `impersonator`). It shall be assignable to users, service accounts and teams, and its grants shall take effect through ReBAC usersets (`<scope>#<perm>@role:<id>#assignee`). | T: `engine::custom_roles_import_impersonation_and_admin`, `http::custom_roles_and_impersonation` |
+| REQ-ROLE-002 | **If** a caller puts a permission into a role, or assigns a role, without holding every permission it grants on its scope (tenant administrators excepted), **then** the system shall respond 403. Role tuples shall be written only through the roles API. | T: `http::custom_roles_and_impersonation` |
+| REQ-IMP-001 | `impersonator` shall be a permission separate from `admin` on the platform, tenants and orgs: super admins shall always hold it on the platform; tenant and org administrators shall not hold it implicitly. Org-level impersonation shall apply to the org's descendants, tenant-level to every org of the tenant. | T: `engine::custom_roles_import_impersonation_and_admin` |
+| REQ-IMP-002 | **When** an impersonator with a recently authenticated browser session starts an impersonation with a reason (3–500 characters) and a duration (≤ 240 minutes), the system shall issue a single-use ticket valid for 120 s on the target tenant's host, and redeeming it shall create a session for the target linked to the impersonation and keep the impersonator's own session for restoring. | T: `http::custom_roles_and_impersonation` |
+| REQ-IMP-003 | **If** the target is a super admin, the impersonator themself, inactive, or holds rights the impersonator does not (a tenant admin for a non-tenant-admin; a tenant-level impersonator or org admin for an org-level impersonator), or the caller is already impersonating, **then** the system shall refuse. | T: `http::custom_roles_and_impersonation` |
+| REQ-IMP-004 | While impersonating, the system shall refuse (403 `impersonation_restricted`) changes to credentials, MFA, passkeys, recovery codes, profile, consents, linked identities, other sessions, and the creation of tokens, secrets and tenants. | T: `http::custom_roles_and_impersonation` |
+| REQ-IMP-005 | Tokens issued in an impersonation session shall carry an RFC 8693 `act` claim naming the impersonator and the impersonation id, and shall stop working when it ends. Every audit event recorded during it shall carry `impersonator_id`, and `impersonation.requested/started/ended` shall be recorded in both the target's and the impersonator's tenant. | T: `http::custom_roles_and_impersonation` |
+| REQ-IMP-006 | **When** the impersonator stops, signs out, the session is revoked, a tenant administrator ends it, or it expires, the system shall end it, revoke its session and tokens, and restore the impersonator's own session where it still exists. | T: `http::custom_roles_and_impersonation` |
+| REQ-IMP-007 | The hosted UI shall show, on every page while impersonating, a banner that cannot be dismissed and a full-screen watermark naming the impersonator and the user, with the reason, the time left and a "Stop impersonating" action. | R; browser smoke test |
+
+### 25.7 Planned
 
 | Id | Requirement |
 |---|---|
@@ -613,6 +627,7 @@ under proof.
 | `http::management_crud_teams_and_scim` | SCIM-001…003, FED-004, teams, management CRUD |
 | `http::org_restrictions_key_rotation_and_membership_revocation` | ORG-008, KEY-005, CMB-08-1, CMB-09-1, CMB-12, STEP-001 |
 | `http::hosted_ui_is_served_with_spa_fallback` | UI-001, OPS-005 |
+| `http::custom_roles_and_impersonation` | ROLE-001, -002, IMP-002…006 |
 
 ## 28. Known gaps
 
@@ -624,11 +639,13 @@ Requirements verified by review only, which should gain automated tests:
   hosted login, and every console page); they should run in CI.
 - REQ-REDIS-001: a test with a Redis service.
 - REQ-OPS-004, REQ-OPS-007.
+- REQ-IMP-007: the banner and watermark are checked in the manual browser smoke test.
 
 Protocol features not yet implemented:
 
 - SAML 2.0 identity providers.
 - `private_key_jwt` client authentication, DPoP.
-- The PAR, device and token-exchange grants.
+- The PAR, device and token-exchange grants (impersonation therefore starts only from a
+  browser session; there is no API-driven impersonation via RFC 8693 token exchange).
 - Front-channel logout.
 - Rotation of the master key in place.

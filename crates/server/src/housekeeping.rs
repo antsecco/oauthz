@@ -1,5 +1,6 @@
 //! Background housekeeping: expired flows, codes, OTPs, sessions and tokens
-//! are purged, and per-tenant audit retention is applied.
+//! are purged, expired impersonations are ended, and per-tenant audit
+//! retention is applied.
 
 use std::time::Duration;
 
@@ -28,6 +29,12 @@ pub fn spawn(state: AppState, mut shutdown: tokio::sync::watch::Receiver<bool>) 
 
 pub async fn run_once(state: &AppState) {
     state.limiter.sweep();
+    // Before purging: impersonations that ran out of time are ended and audited.
+    match crate::impersonation::expire(state).await {
+        Ok(n) if n > 0 => tracing::info!(count = n, "expired impersonations ended"),
+        Ok(_) => {}
+        Err(e) => tracing::warn!(error = %e.detail, "ending expired impersonations failed"),
+    }
     match oauthz_store::oauth::purge_expired(&state.db).await {
         Ok(n) if n > 0 => tracing::info!(rows = n, "purged expired records"),
         Ok(_) => {}

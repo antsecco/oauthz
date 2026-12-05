@@ -22,6 +22,7 @@ pub fn router(state: AppState) -> Router {
         .nest("/api/v1", crate::api::router())
         .merge(crate::oauth::router())
         .merge(crate::login::router())
+        .merge(crate::impersonation::login_router())
         .merge(crate::scim::router());
     if let Some(dir) = ui {
         r = r.merge(crate::hardening::ui_service(&dir)).route("/", get(|| async { axum::response::Redirect::to("/ui/") }));

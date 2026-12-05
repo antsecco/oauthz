@@ -4,6 +4,8 @@ import { items, useMe } from "../lib/me";
 import { Alert, Badge, Button, Card, Check, Confirm, Copy, ErrorText, Field, Id, Loading, Modal, PageHead, SecretOnce, Table, Time, lines, useAction, useLoad } from "../components/ui";
 import { BrandingEditor, FormModal, nul } from "./forms";
 import { OrgSelect } from "./Orgs";
+import { PlatformImpersonators } from "./Roles";
+import { PlatformImpersonateButton } from "../components/Impersonation";
 
 // ---------------------------------------------------------------------------
 // Tenant settings
@@ -444,16 +446,18 @@ export function AuthzPlayground() {
 
 export function SystemTenants() {
   const { me } = useMe();
-  const t = useLoad(() => (me.permissions.super_admin ? api.get("/api/v1/system/tenants").then((d) => items<any>(d, "tenants")) : Promise.resolve([])), [me.permissions.super_admin]);
+  const sa = me.permissions.super_admin;
+  const support = !!me.permissions.platform_impersonate;
+  const t = useLoad(() => (sa || support ? api.get("/api/v1/system/tenants").then((d) => items<any>(d, "tenants")) : Promise.resolve([])), [sa, support]);
   const [f, setF] = useState({ name: "", slug: "", create_admin: true });
   const [created, setCreated] = useState<any | null>(null);
   const [edit, setEdit] = useState<any | null>(null);
   const [name, setName] = useState("");
   useEffect(() => setName(edit?.name ?? ""), [edit]);
-  if (!me.permissions.super_admin) return <Alert>Only super administrators can manage tenants.</Alert>;
+  if (!sa && !support) return <Alert>Only super administrators can manage tenants.</Alert>;
   return (
     <>
-      <PageHead title="Tenants" sub="Each tenant is an isolated directory with its own issuer, users and keys." actions={
+      <PageHead title="Tenants" sub="Each tenant is an isolated directory with its own issuer, users and keys." actions={!sa ? undefined :
         <FormModal label="New tenant" title="New tenant" submit={async () => {
           const r = await api.post("/api/v1/system/tenants", f);
           setCreated(r);
@@ -498,12 +502,14 @@ export function SystemTenants() {
           { h: "Created", c: (x) => <Time at={x.created_at} /> },
           { h: "", cls: "right", c: (x) => (
             <div className="row end">
-              <Button small onClick={() => setEdit(x)}>Edit</Button>
-              {x.is_default ? null : <Confirm label="Delete" confirmText={x.slug} question={<>Delete tenant <strong>{x.name}</strong> and <em>all</em> of its data? This cannot be undone.</>} onConfirm={async () => { await api.del(`/api/v1/system/tenants/${enc(x.id)}` + qs({ confirm: x.slug })); t.reload(); }} />}
+              {support ? <PlatformImpersonateButton tenantId={x.id} tenantName={x.name} /> : null}
+              {sa ? <Button small onClick={() => setEdit(x)}>Edit</Button> : null}
+              {x.is_default || !sa ? null : <Confirm label="Delete" confirmText={x.slug} question={<>Delete tenant <strong>{x.name}</strong> and <em>all</em> of its data? This cannot be undone.</>} onConfirm={async () => { await api.del(`/api/v1/system/tenants/${enc(x.id)}` + qs({ confirm: x.slug })); t.reload(); }} />}
             </div>
           ) },
         ]} />
       </Card>
+      {sa ? <PlatformImpersonators /> : null}
     </>
   );
 }

@@ -75,6 +75,7 @@ fn yes() -> bool {
 }
 
 async fn set_password(State(s): State<AppState>, auth: Auth, Path(id): Path<UserId>, Json(req): Json<SetPassword>) -> Result<StatusCode, ApiError> {
+    auth.forbid_impersonation("setting passwords")?;
     admin(&s, &auth, id).await?;
     let phc = hash_password(req.password).await?;
     let targets = if req.end_sessions { crate::oauth::logout_targets(&s, auth.tenancy.tenant_id, id).await? } else { vec![] };
@@ -89,8 +90,9 @@ async fn set_password(State(s): State<AppState>, auth: Auth, Path(id): Path<User
 }
 
 async fn get_one(State(s): State<AppState>, auth: Auth, Path(id): Path<UserId>) -> Result<Json<Value>, ApiError> {
-    // Users may read themselves; otherwise tenant admins.
-    if auth.principal_zid() != id.untyped() {
+    // Users may read themselves; otherwise tenant admins and tenant-level
+    // impersonators (who need to find the user they help).
+    if auth.principal_zid() != id.untyped() && !auth.can_tenant(&s, "can_impersonate").await? {
         auth.require_tenant(&s, "can_manage").await?;
     }
     let user = users::get(&s.db, auth.tenancy.tenant_id, id).await?;
@@ -193,6 +195,7 @@ async fn list_credentials(State(s): State<AppState>, auth: Auth, Path(id): Path<
 }
 
 async fn remove_credential(State(s): State<AppState>, auth: Auth, Path((id, cid)): Path<(UserId, CredentialId)>) -> Result<StatusCode, ApiError> {
+    auth.forbid_impersonation("removing credentials")?;
     admin(&s, &auth, id).await?;
     let mut tx = auth.begin(&s).await?;
     credentials::remove(&mut tx, id, cid).await?;
@@ -203,6 +206,7 @@ async fn remove_credential(State(s): State<AppState>, auth: Auth, Path((id, cid)
 /// Removes all second factors (lost device). The user enrolls again at the
 /// next sign-in if the tenant requires MFA.
 async fn reset_mfa(State(s): State<AppState>, auth: Auth, Path(id): Path<UserId>) -> Result<Json<Value>, ApiError> {
+    auth.forbid_impersonation("resetting MFA")?;
     admin(&s, &auth, id).await?;
     let mut tx = auth.begin(&s).await?;
     let n = credentials::reset_mfa(&mut tx, id).await?;
@@ -257,7 +261,9 @@ struct ListQuery {
 }
 
 async fn list(State(s): State<AppState>, auth: Auth, Query(q): Query<ListQuery>) -> Result<Json<Value>, ApiError> {
-    auth.require_tenant(&s, "can_manage").await?;
+    if !auth.can_tenant(&s, "can_impersonate").await? {
+        auth.require_tenant(&s, "can_manage").await?;
+    }
     let limit = q.limit.unwrap_or(50).clamp(1, 500);
     let offset = q.offset.unwrap_or(0).max(0);
     let (users, total) = users::search(&s.db, auth.tenancy.tenant_id, q.q.as_deref(), limit, offset).await?;

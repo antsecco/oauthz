@@ -154,6 +154,35 @@ Implemented in `crates/authz`. Zanzibar-style:
 - A built-in schema models platform permissions (who can manage which org),
   and tenants can extend it with their own types for their own products.
 - Roles are sugar: a role is a named set of relations granted at a scope.
+  A custom role (`role:<id>`, table `roles`) belongs to the tenant or an org
+  and lists the built-in relations it imports. Each import is a tuple
+  `<scope>#<perm>@role:<id>#assignee`; assigning the role writes
+  `role:<id>#assignee@<principal>`. Nothing else in the engine changes. You
+  may only put permissions into a role, or assign it, that you hold yourself
+  on that scope (tenant admins may delegate anything).
+- `impersonator` is its own relation on `system`, `tenant` and `org` (org
+  impersonation flows down from parent orgs and from the tenant). Super admins
+  hold it on the platform; tenant and org admins do **not** imply it.
+
+### 6.1 Impersonation
+
+1. `POST /api/v1/users/{id}/impersonate` (or `/system/tenants/{id}/impersonate`
+   for platform support) checks `can_impersonate` and the escalation guards
+   (no super admins, no self, no users with more rights than the
+   impersonator, no nesting, recent authentication required), records
+   `impersonation.requested` in both tenants and returns a URL with a
+   single-use ticket (120 s) for the target tenant's host.
+2. `GET /login/impersonate?ticket=` creates a session for the target with
+   `sessions.impersonation_id` set, moves the impersonator's cookie to
+   `oauthz_session_prev`, and records `impersonation.started`.
+3. While it runs, `Auth` carries the impersonation: audit actors get
+   `impersonator`, tokens get `act` {sub, impersonation_id, name, email,
+   tenant_id}, and `forbid_impersonation()` blocks credential, MFA, consent,
+   token and secret changes.
+4. Stop, logout, session revocation, an admin's `DELETE /impersonations/{id}`
+   or expiry (housekeeping) ends it, revokes its session and tokens, and
+   restores the impersonator's session. The UI shows a banner and watermark
+   on every page while `/me` reports an impersonation.
 
 ## 7. Authentication
 
@@ -292,6 +321,9 @@ Implemented in `crates/authz`. Zanzibar-style:
 - Verification: security decisions live in `oauthz-logic`, which has no
   dependencies and is proven with Kani. Other crates delegate to it, so
   the proofs cover production paths (see SPECIFICATION.md §27).
+- Impersonation is a separate permission, not part of `admin`, and starts
+  only from an interactive session with a reason and a time limit; tokens
+  say who is acting with RFC 8693 `act`.
 - Requirements are written in EARS in `docs/SPECIFICATION.md`, per flow
   and per flow combination.
 

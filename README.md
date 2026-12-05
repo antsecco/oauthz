@@ -31,7 +31,8 @@ are time-ordered.
 |---|---|
 | **Tenancy** | Isolated tenants (only super admins create them), each its own OIDC issuer at `<tenant>.<base>`; root orgs at `<org>.<tenant>.<base>`; verified custom domains per tenant or org. Users are unique per tenant. |
 | **Directory** | Nested organizations, teams (usable as ReBAC usersets `team:<id>#member`), projects and apps; members with roles `member` / `admin` / `owner`; service accounts with PATs; personal access tokens. |
-| **Authorization** | Zanzibar-style ReBAC engine with a platform schema (system → tenant → org tree → project → app, teams); check and tuple write APIs. |
+| **Authorization** | Zanzibar-style ReBAC engine with a platform schema (system → tenant → org tree → project → app, teams); check and tuple write APIs. **Custom roles** per tenant or org import built-in permissions (`admin`, `member`, `auditor`, `impersonator`, …) and are assigned to users, service accounts or teams, with a no-escalation delegation rule. |
+| **Impersonation** | A separate `impersonator` permission at platform (super admins always), tenant and org level (inherited down the org tree; admins don't get it implicitly). Reason + time limit, single-use hand-off ticket, RFC 8693 `act` claim in tokens, `impersonator_id` on every audit event, sensitive actions blocked, and an undismissable banner and watermark naming who is impersonating whom. |
 | **Sign-in** | Passwords (Argon2id, lockout with backoff), passkeys (WebAuthn), email and SMS one-time codes, TOTP, recovery codes, social login and enterprise SSO (Google, Microsoft, GitHub, GitLab, any OIDC or OAuth 2.0 provider, with home-realm discovery and JIT users), self-registration, consent, reCAPTCHA v2/v3, hCaptcha and Turnstile. |
 | **Policies** | Tenant MFA mode (off / enrolled / required); per-org membership policies: SSO-only, allowed IdPs and methods, MFA, max auth age, email domains, IP allow-lists. Unmet requirements trigger **step-up** in the login flow. |
 | **OAuth 2.1 / OIDC** | Authorization code + PKCE S256, rotating refresh tokens with reuse detection, client credentials, userinfo, introspection, revocation, RP-initiated and **back-channel logout**, JWKS with RS256/ES256/EdDSA key rotation, `prompt` / `max_age`, org-restricted apps. |
@@ -54,7 +55,7 @@ are time-ordered.
 
 The management API covers tenants, tenant settings and providers, orgs (+ members, policy, branding),
 domains, users (+ state, password, sessions, credentials, MFA reset, memberships, identities, tokens),
-teams, projects, apps, service accounts and tokens, IdPs, SCIM tokens, signing keys, ReBAC,
+teams, custom roles, impersonation, projects, apps, service accounts and tokens, IdPs, SCIM tokens, signing keys, ReBAC,
 Actions and audit. Browse it from the console, or see `crates/server/src/api/`.
 
 ## Deploy
@@ -122,7 +123,7 @@ cargo kani -p oauthz-zid     # identifier encoding
 ### Roadmap
 
 - SAML 2.0 identity providers.
-- PAR, device authorization and token-exchange grants; `private_key_jwt`; DPoP; front-channel logout.
+- PAR, device authorization and token-exchange grants (including API-driven impersonation); `private_key_jwt`; DPoP; front-channel logout.
 - OpenAPI document for the management API.
 - Reverse index for `list_objects`; audit export.
 

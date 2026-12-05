@@ -7,7 +7,7 @@
 //! short-lived UI state and are written directly.
 
 use oauthz_domain::AuthEvent;
-use oauthz_zid::{FlowId, SessionId, TenantId, UserId};
+use oauthz_zid::{FlowId, ImpersonationId, SessionId, TenantId, UserId};
 use serde_json::Value;
 use sqlx::{PgConnection, PgPool};
 use time::OffsetDateTime;
@@ -25,15 +25,24 @@ pub struct Session {
     pub user_id: UserId,
     pub auth_events: Vec<AuthEvent>,
     pub expires_at: OffsetDateTime,
+    /// Set when someone else is acting as `user_id` in this session.
+    pub impersonation_id: Option<ImpersonationId>,
 }
 
-type SessionRow = (String, String, String, sqlx::types::Json<Vec<AuthEvent>>, OffsetDateTime);
+type SessionRow = (String, String, String, sqlx::types::Json<Vec<AuthEvent>>, OffsetDateTime, Option<String>);
 
 fn session(r: SessionRow) -> Result<Session> {
-    Ok(Session { id: id(&r.0)?, tenant_id: id(&r.1)?, user_id: id(&r.2)?, auth_events: r.3.0, expires_at: r.4 })
+    Ok(Session {
+        id: id(&r.0)?,
+        tenant_id: id(&r.1)?,
+        user_id: id(&r.2)?,
+        auth_events: r.3.0,
+        expires_at: r.4,
+        impersonation_id: r.5.as_deref().map(id).transpose()?,
+    })
 }
 
-const SESSION_COLS: &str = "id, tenant_id, user_id, auth_events, expires_at";
+const SESSION_COLS: &str = "id, tenant_id, user_id, auth_events, expires_at, impersonation_id";
 const SESSION_LIVE: &str = "revoked_at IS NULL AND expires_at > now()";
 
 pub struct NewSession<'a> {
@@ -115,20 +124,36 @@ pub struct SessionInfo {
     pub last_seen_at: OffsetDateTime,
     #[serde(with = "time::serde::rfc3339")]
     pub expires_at: OffsetDateTime,
+    /// For impersonation sessions: who is acting as the user.
+    pub impersonated_by: Option<serde_json::Value>,
 }
 
 pub async fn user_sessions(pool: &PgPool, tenant_id: TenantId, user_id: UserId) -> Result<Vec<SessionInfo>> {
-    type R = (String, Option<String>, Option<String>, sqlx::types::Json<Vec<AuthEvent>>, OffsetDateTime, OffsetDateTime, OffsetDateTime);
-    let rows: Vec<R> = sqlx::query_as(sqlx::AssertSqlSafe(format!(
-        "SELECT id, user_agent, host(ip), auth_events, created_at, last_seen_at, expires_at FROM sessions
-          WHERE tenant_id = $1 AND user_id = $2 AND {SESSION_LIVE} ORDER BY last_seen_at DESC"
-    )))
+    type R = (String, Option<String>, Option<String>, sqlx::types::Json<Vec<AuthEvent>>, OffsetDateTime, OffsetDateTime, OffsetDateTime, Option<Value>);
+    let rows: Vec<R> = sqlx::query_as(
+        "SELECT s.id, s.user_agent, host(s.ip), s.auth_events, s.created_at, s.last_seen_at, s.expires_at,
+                CASE WHEN i.id IS NULL THEN NULL
+                     ELSE jsonb_build_object('impersonation_id', i.id, 'actor_id', i.actor_id, 'name', i.actor_name, 'email', i.actor_email, 'reason', i.reason) END
+           FROM sessions s LEFT JOIN impersonations i ON i.id = s.impersonation_id
+          WHERE s.tenant_id = $1 AND s.user_id = $2 AND s.revoked_at IS NULL AND s.expires_at > now() ORDER BY s.last_seen_at DESC",
+    )
     .bind(tenant_id.to_string())
     .bind(user_id.to_string())
     .fetch_all(pool)
     .await?;
     rows.into_iter()
-        .map(|r| Ok(SessionInfo { id: id(&r.0)?, user_agent: r.1, ip: r.2, auth_events: r.3.0, created_at: r.4, last_seen_at: r.5, expires_at: r.6 }))
+        .map(|r| {
+            Ok(SessionInfo {
+                id: id(&r.0)?,
+                user_agent: r.1,
+                ip: r.2,
+                auth_events: r.3.0,
+                created_at: r.4,
+                last_seen_at: r.5,
+                expires_at: r.6,
+                impersonated_by: r.7,
+            })
+        })
         .collect()
 }
 
@@ -167,7 +192,12 @@ pub async fn revoke_session(conn: &mut PgConnection, tenant_id: TenantId, sid: S
         .execute(&mut *conn)
         .await?
         .rows_affected();
-    sqlx::query("UPDATE refresh_tokens SET revoked_at = now() WHERE session_id = $1 AND revoked_at IS NULL").bind(sid.to_string()).execute(conn).await?;
+    sqlx::query("UPDATE refresh_tokens SET revoked_at = now() WHERE session_id = $1 AND revoked_at IS NULL").bind(sid.to_string()).execute(&mut *conn).await?;
+    // An impersonation lives exactly as long as its session.
+    sqlx::query("UPDATE impersonations SET ended_at = now(), end_reason = 'session_revoked' WHERE session_id = $1 AND ended_at IS NULL")
+        .bind(sid.to_string())
+        .execute(conn)
+        .await?;
     Ok(n > 0)
 }
 

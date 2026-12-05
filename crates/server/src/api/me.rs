@@ -58,7 +58,7 @@ async fn current(s: &AppState, auth: &Auth) -> Result<User, ApiError> {
 }
 
 /// For cookie sessions: the newest authentication step must be recent.
-pub(super) async fn require_recent_auth(s: &AppState, auth: &Auth) -> Result<(), ApiError> {
+pub(crate) async fn require_recent_auth(s: &AppState, auth: &Auth) -> Result<(), ApiError> {
     let Some(sid) = auth.session_id() else { return Ok(()) };
     let mut conn = s.db.acquire().await?;
     let sess = oauthz_store::oauth::live_session(&mut conn, auth.tenancy.tenant_id, sid).await?.ok_or_else(|| ApiError::unauthorized("session expired"))?;
@@ -82,6 +82,9 @@ async fn me(State(s): State<AppState>, auth: Auth) -> Result<Json<Value>, ApiErr
     let tenant_admin = auth.can(&s, &ObjectRef::from_zid(auth.tenancy.tenant_id), "can_manage").await?;
     let audit = auth.can(&s, &ObjectRef::from_zid(auth.tenancy.tenant_id), "can_view_audit").await?;
     let super_admin = auth.require_super_admin(&s).await.is_ok();
+    let impersonate = crate::impersonation::may_impersonate_someone(&s, &auth).await?;
+    let platform_impersonate = auth.impersonation.is_none() && crate::impersonation::platform_impersonator(&s, &auth).await?;
+    let impersonate_tenant = auth.impersonation.is_none() && auth.can_tenant(&s, "can_impersonate").await?;
     let oauthz_domain::Principal::User(_) = auth.principal else {
         return Ok(Json(json!({
             "principal": auth.principal(),
@@ -101,13 +104,18 @@ async fn me(State(s): State<AppState>, auth: Auth) -> Result<Json<Value>, ApiErr
         orgs.push(json!({"id": oid, "name": org.as_ref().map(|o| o.name.clone()), "slug": org.map(|o| o.slug), "roles": m.roles, "admin": admin}));
     }
     let kinds = credentials::kinds(&s.db, user.id).await?;
+    let impersonation = auth.impersonation.as_ref().map(|i| crate::impersonation::banner(i, &user));
     Ok(Json(json!({
         "principal": auth.principal(),
         "tenant_id": auth.tenancy.tenant_id,
         "token": credential_json(&auth),
         "user": user,
         "tenant": {"id": tenant.id, "slug": tenant.slug, "name": tenant.name, "is_default": tenant.is_default},
-        "permissions": {"tenant_admin": tenant_admin, "audit": audit, "super_admin": super_admin},
+        "permissions": {
+            "tenant_admin": tenant_admin, "audit": audit, "super_admin": super_admin,
+            "impersonate": impersonate, "impersonate_tenant": impersonate_tenant, "platform_impersonate": platform_impersonate,
+        },
+        "impersonation": impersonation,
         "orgs": orgs,
         "mfa": {
             "totp": kinds.contains(&Kind::Totp),
@@ -120,6 +128,7 @@ async fn me(State(s): State<AppState>, auth: Auth) -> Result<Json<Value>, ApiErr
 }
 
 async fn update(State(s): State<AppState>, auth: Auth, Json(p): Json<UserPatch>) -> Result<Json<User>, ApiError> {
+    auth.forbid_impersonation("changing the profile")?;
     if !p.self_service() {
         return Err(ApiError::forbidden("you may change your name, locale and picture; ask an administrator for other changes"));
     }
@@ -137,6 +146,7 @@ struct PasswordChange {
 }
 
 async fn change_password(State(s): State<AppState>, auth: Auth, Json(req): Json<PasswordChange>) -> Result<StatusCode, ApiError> {
+    auth.forbid_impersonation("changing the password")?;
     let uid = auth.user_id()?;
     require_recent_auth(&s, &auth).await?;
     if let Some(phc) = users::password_hash(&s.db, uid).await? {
@@ -168,6 +178,7 @@ async fn list_credentials(State(s): State<AppState>, auth: Auth) -> Result<Json<
 }
 
 async fn remove_credential(State(s): State<AppState>, auth: Auth, Path(id): Path<CredentialId>) -> Result<StatusCode, ApiError> {
+    auth.forbid_impersonation("removing a credential")?;
     let uid = auth.user_id()?;
     require_recent_auth(&s, &auth).await?;
     // Never remove the last way to sign in.
@@ -201,6 +212,7 @@ struct NameReq {
 }
 
 async fn totp_start(State(s): State<AppState>, auth: Auth, body: Option<Json<NameReq>>) -> Result<(StatusCode, Json<Value>), ApiError> {
+    auth.forbid_impersonation("enrolling an authenticator")?;
     let uid = auth.user_id()?;
     require_recent_auth(&s, &auth).await?;
     let user = current(&s, &auth).await?;
@@ -235,6 +247,7 @@ async fn maybe_recovery_codes(s: &AppState, tx: &mut oauthz_store::AuditedTx, au
 }
 
 async fn totp_confirm(State(s): State<AppState>, auth: Auth, Path(id): Path<CredentialId>, Json(req): Json<CodeReq>) -> Result<Json<Value>, ApiError> {
+    auth.forbid_impersonation("enrolling an authenticator")?;
     let uid = auth.user_id()?;
     let c = credentials::get(&s.db, auth.tenancy.tenant_id, id).await?;
     if c.user_id != uid || c.kind != Kind::Totp || c.confirmed {
@@ -253,6 +266,7 @@ async fn totp_confirm(State(s): State<AppState>, auth: Auth, Path(id): Path<Cred
 }
 
 async fn passkey_start(State(s): State<AppState>, auth: Auth, body: Option<Json<NameReq>>) -> Result<(StatusCode, Json<Value>), ApiError> {
+    auth.forbid_impersonation("registering a passkey")?;
     let uid = auth.user_id()?;
     require_recent_auth(&s, &auth).await?;
     let user = current(&s, &auth).await?;
@@ -278,6 +292,7 @@ struct PasskeyFinish {
 }
 
 async fn passkey_finish(State(s): State<AppState>, auth: Auth, Path(id): Path<CredentialId>, Json(req): Json<PasskeyFinish>) -> Result<Json<Value>, ApiError> {
+    auth.forbid_impersonation("registering a passkey")?;
     let uid = auth.user_id()?;
     let c = credentials::get(&s.db, auth.tenancy.tenant_id, id).await?;
     if c.user_id != uid || c.kind != Kind::Passkey || c.confirmed {
@@ -302,6 +317,7 @@ async fn passkey_finish(State(s): State<AppState>, auth: Auth, Path(id): Path<Cr
 }
 
 async fn regenerate_recovery(State(s): State<AppState>, auth: Auth) -> Result<Json<Value>, ApiError> {
+    auth.forbid_impersonation("generating recovery codes")?;
     let uid = auth.user_id()?;
     require_recent_auth(&s, &auth).await?;
     let kinds = credentials::kinds(&s.db, uid).await?;
@@ -324,6 +340,7 @@ fn channel_of(c: &str) -> Result<(Channel, Purpose), ApiError> {
 }
 
 async fn verify_send(State(s): State<AppState>, auth: Auth, Path(channel): Path<String>) -> Result<Json<Value>, ApiError> {
+    auth.forbid_impersonation("verifying contact details")?;
     let (ch, purpose) = channel_of(&channel)?;
     let user = current(&s, &auth).await?;
     let dest = match ch {
@@ -343,6 +360,7 @@ struct VerifyConfirm {
 }
 
 async fn verify_confirm(State(s): State<AppState>, auth: Auth, Path(channel): Path<String>, Json(req): Json<VerifyConfirm>) -> Result<StatusCode, ApiError> {
+    auth.forbid_impersonation("verifying contact details")?;
     channel_of(&channel)?;
     let uid = auth.user_id()?;
     let ok = creds::verify_code(&s, &auth.tenancy, req.challenge_id, &req.code).await?;
@@ -376,6 +394,7 @@ async fn end_session(State(s): State<AppState>, auth: Auth, Path(id): Path<Sessi
 }
 
 async fn end_other_sessions(State(s): State<AppState>, auth: Auth) -> Result<Json<Value>, ApiError> {
+    auth.forbid_impersonation("ending the user's other sessions")?;
     let uid = auth.user_id()?;
     let keep = auth.session_id();
     let mut n = 0;
@@ -412,6 +431,7 @@ async fn consents(State(s): State<AppState>, auth: Auth) -> Result<Json<Value>, 
 
 /// Revokes a consent and every refresh token the app holds for the user.
 async fn revoke_consent(State(s): State<AppState>, auth: Auth, Path(app): Path<AppId>) -> Result<StatusCode, ApiError> {
+    auth.forbid_impersonation("revoking app access")?;
     let uid = auth.user_id()?;
     let mut tx = auth.begin(&s).await?;
     let n = sqlx::query("DELETE FROM consents WHERE user_id = $1 AND app_id = $2")
@@ -450,6 +470,7 @@ async fn identities(State(s): State<AppState>, auth: Auth) -> Result<Json<Value>
 }
 
 async fn unlink_identity(State(s): State<AppState>, auth: Auth, Path(idp): Path<oauthz_zid::IdpId>) -> Result<StatusCode, ApiError> {
+    auth.forbid_impersonation("unlinking an identity")?;
     let uid = auth.user_id()?;
     require_recent_auth(&s, &auth).await?;
     let kinds = credentials::kinds(&s.db, uid).await?;

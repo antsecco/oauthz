@@ -377,7 +377,7 @@ function Sessions() {
       <ErrorText error={s.error} />
       <Card flush>
         <Table rows={s.data?.sessions} rowKey={(x) => x.id} cols={[
-          { h: "Device", c: (x) => <div><div>{describeAgent(x.user_agent)} {x.id === s.data?.current ? <Badge tone="accent">this device</Badge> : null}</div><div className="muted small">{x.ip ?? ""}</div></div> },
+          { h: "Device", c: (x) => <div><div>{describeAgent(x.user_agent)} {x.id === s.data?.current ? <Badge tone="accent">this device</Badge> : null}</div>{x.impersonated_by ? <div><Badge tone="bad">impersonation</Badge> <span className="small">by {x.impersonated_by.name || x.impersonated_by.email || x.impersonated_by.actor_id} — “{x.impersonated_by.reason}”</span></div> : null}<div className="muted small">{x.ip ?? ""}</div></div> },
           { h: "Methods", c: (x) => <div className="chips">{[...new Set<string>((x.auth_events ?? []).map((e: any) => e.method))].map((m) => <Badge key={m}>{m}</Badge>)}</div> },
           { h: "Signed in", c: (x) => <Time at={x.created_at} /> },
           { h: "Last active", c: (x) => <Time at={x.last_seen_at} /> },

@@ -65,6 +65,7 @@ async fn create_token(
     Path(id): Path<ServiceAccountId>,
     Json(req): Json<CreateToken>,
 ) -> Result<(StatusCode, Json<Value>), ApiError> {
+    auth.forbid_impersonation("creating tokens")?;
     let sa = principals::get_service_account(&s.db, auth.tenancy.tenant_id, id).await?;
     require_scope(&s, &auth, sa.org_id).await?;
     // An org-owned service account's tokens are confined to that org's subtree.
@@ -169,6 +170,7 @@ async fn my_tokens(State(s): State<AppState>, auth: Auth) -> Result<Json<Value>,
 /// Users mint their own PATs (for CLIs and scripts). A PAT can never
 /// create another PAT, and creation needs a recent sign-in.
 async fn create_my_token(State(s): State<AppState>, auth: Auth, Json(req): Json<CreateToken>) -> Result<(StatusCode, Json<Value>), ApiError> {
+    auth.forbid_impersonation("creating tokens")?;
     let uid = auth.user_id()?;
     if matches!(auth.cred, crate::auth::Credential::Pat(_)) {
         return Err(ApiError::forbidden("a personal access token cannot create tokens"));

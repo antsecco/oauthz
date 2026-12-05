@@ -108,7 +108,7 @@ pub async fn authenticate_client(s: &AppState, t: &Tenancy, headers: &HeaderMap,
 }
 
 fn audit_ctx(t: &Tenancy, app: &AppRecord, meta: RequestMeta) -> AuditCtx {
-    AuditCtx { tenant_id: t.tenant_id, actor: Actor { kind: ActorKind::App, id: Some(app.app.id.into()), cred_id: None }, meta }
+    AuditCtx { tenant_id: t.tenant_id, actor: Actor { kind: ActorKind::App, id: Some(app.app.id.into()), cred_id: None, impersonator: None }, meta }
 }
 
 fn reply(body: Value) -> Response {

@@ -104,6 +104,14 @@ event_types! {
     TokenRevoked           => "token.revoked",             "A token was revoked";
     RefreshReuseDetected   => "token.refresh_reuse_detected", "A used refresh token was replayed; its family was revoked";
     CodeReplayDetected     => "token.code_replay_detected", "An authorization code was replayed; tokens issued from it were revoked";
+    RoleCreated            => "role.created",              "A custom role was created";
+    RoleUpdated            => "role.updated",              "A custom role's name or permissions changed";
+    RoleDeleted            => "role.deleted",              "A custom role was deleted";
+    RoleAssigned           => "role.assigned",             "A custom role was assigned to a user, service account or team";
+    RoleUnassigned         => "role.unassigned",           "A custom role assignment was removed";
+    ImpersonationRequested => "impersonation.requested",   "An impersonation was authorized and its sign-in ticket issued";
+    ImpersonationStarted   => "impersonation.started",     "Someone started acting as a user";
+    ImpersonationEnded     => "impersonation.ended",       "An impersonation ended (stopped, expired or revoked)";
 }
 
 impl std::fmt::Display for EventType {
@@ -142,14 +150,17 @@ pub struct Actor {
     pub id: Option<Zid>,
     /// The credential used (PAT id, session id, …).
     pub cred_id: Option<Zid>,
+    /// The person acting as `id` while impersonating them.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub impersonator: Option<Zid>,
 }
 
 impl Actor {
     pub fn system() -> Self {
-        Self { kind: ActorKind::System, id: None, cred_id: None }
+        Self { kind: ActorKind::System, id: None, cred_id: None, impersonator: None }
     }
     pub fn anonymous() -> Self {
-        Self { kind: ActorKind::Anonymous, id: None, cred_id: None }
+        Self { kind: ActorKind::Anonymous, id: None, cred_id: None, impersonator: None }
     }
 }
 
@@ -228,6 +239,10 @@ impl AuditedTx {
         &self.ctx
     }
 
+    pub fn ctx_mut(&mut self) -> &mut AuditCtx {
+        &mut self.ctx
+    }
+
     pub fn record(&mut self, mut event: Event) {
         // Pin the tenant now: a later `set_tenant` must not move this event.
         event.tenant_id.get_or_insert(self.ctx.tenant_id);
@@ -280,8 +295,8 @@ async fn insert_event(conn: &mut PgConnection, ctx: &AuditCtx, ev: &Event) -> Re
     let (created_at,): (OffsetDateTime,) = sqlx::query_as(
         "INSERT INTO audit_events
             (id, tenant_id, org_id, event_type, actor_type, actor_id, actor_cred_id,
-             resource_type, resource_id, request_id, ip, user_agent, data)
-         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13)
+             resource_type, resource_id, request_id, ip, user_agent, data, impersonator_id)
+         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14)
          RETURNING created_at",
     )
     .bind(event_id.to_string())
@@ -297,6 +312,7 @@ async fn insert_event(conn: &mut PgConnection, ctx: &AuditCtx, ev: &Event) -> Re
     .bind(ctx.meta.ip.map(ipnet::IpNet::from))
     .bind(&ctx.meta.user_agent)
     .bind(&ev.data)
+    .bind(ctx.actor.impersonator.map(|z| z.to_string()))
     .fetch_one(&mut *conn)
     .await?;
 
@@ -307,7 +323,7 @@ async fn insert_event(conn: &mut PgConnection, ctx: &AuditCtx, ev: &Event) -> Re
         "tenant_id": tenant_id,
         "org_id": ev.org_id,
         "resource": ev.resource.map(|z| json!({"type": z.kind().as_str(), "id": z})),
-        "actor": {"type": ctx.actor.kind, "id": ctx.actor.id},
+        "actor": {"type": ctx.actor.kind, "id": ctx.actor.id, "impersonator_id": ctx.actor.impersonator},
         "request_id": ctx.meta.request_id,
         "created_at": created_at.format(&time::format_description::well_known::Rfc3339).unwrap_or_default(),
         "data": ev.data,
@@ -350,6 +366,7 @@ pub struct AuditRecord {
     pub ip: Option<ipnet::IpNet>,
     pub user_agent: Option<String>,
     pub data: Value,
+    pub impersonator_id: Option<String>,
     #[serde(with = "time::serde::rfc3339")]
     pub created_at: OffsetDateTime,
 }
@@ -361,6 +378,8 @@ pub struct AuditQuery {
     pub actor_id: Option<String>,
     pub resource_id: Option<String>,
     pub org_id: Option<String>,
+    /// Only events performed while this person was impersonating someone.
+    pub impersonator_id: Option<String>,
     /// Return events with `seq` lower than this (pagination cursor).
     pub before_seq: Option<i64>,
     pub limit: Option<i64>,
@@ -376,7 +395,7 @@ pub async fn query(pool: &PgPool, tenant_id: TenantId, q: &AuditQuery) -> Result
     };
     Ok(sqlx::query_as(
         "SELECT seq, id, tenant_id, org_id, event_type, actor_type, actor_id, actor_cred_id,
-                resource_type, resource_id, request_id, ip, user_agent, data, created_at
+                resource_type, resource_id, request_id, ip, user_agent, data, impersonator_id, created_at
            FROM audit_events
           WHERE tenant_id = $1
             AND ($2::text IS NULL OR event_type = $2)
@@ -385,6 +404,7 @@ pub async fn query(pool: &PgPool, tenant_id: TenantId, q: &AuditQuery) -> Result
             AND ($5::text IS NULL OR resource_id = $5)
             AND ($6::text IS NULL OR org_id = $6)
             AND ($7::bigint IS NULL OR seq < $7)
+            AND ($9::text IS NULL OR impersonator_id = $9)
           ORDER BY seq DESC
           LIMIT $8",
     )
@@ -396,6 +416,7 @@ pub async fn query(pool: &PgPool, tenant_id: TenantId, q: &AuditQuery) -> Result
     .bind(&q.org_id)
     .bind(q.before_seq)
     .bind(limit)
+    .bind(&q.impersonator_id)
     .fetch_all(pool)
     .await?)
 }

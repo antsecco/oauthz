@@ -102,7 +102,9 @@ supported; restore the backup instead.
 Alert on: 5xx rate, p99 latency of the `oauth` group, a pool near
 `OAUTHZ_DB_MAX_CONNECTIONS`, spikes in `user.locked` or `session.login_failed`
 audit events (send them to your SIEM with an Actions webhook on `event:*`), and
-failed Actions deliveries (Console → Actions → Deliveries).
+failed Actions deliveries (Console → Actions → Deliveries), and every
+`impersonation.started` (or any event with `impersonator_id`) outside your support
+process.
 
 Logs: `OAUTHZ_LOG_FORMAT=json`, one event per line with `request_id`. Secrets and
 tokens are never logged; one-time codes appear only with the `log` provider, which
@@ -115,4 +117,5 @@ is for development.
 | A user's device is lost | Console → user → Security → *Reset MFA*, then *End all sessions*. |
 | A PAT or client secret leaked | Revoke the token / rotate the secret; check the audit log for `actor_cred_id`. |
 | A signing key may be compromised | Rotate the key, then revoke sessions; tokens signed by the old key stay valid until the grace period ends, so shorten it by deleting the retired key if needed. |
+| Unexpected impersonation | Console → Impersonations → *End* (or `DELETE /api/v1/impersonations/{id}`); remove the `impersonator` grant or role; filter the audit log by `impersonator_id` to see what was done. |
 | Credential stuffing | Lower the rate limit, enable CAPTCHA, watch `session.login_failed`. Lockout is per user with exponential backoff. |

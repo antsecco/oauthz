@@ -616,7 +616,11 @@ async fn deny(s: &AppState, t: &Tenancy, ctx: &FlowCtx, reply: Reply, message: &
 /// Creates (or steps up) the session and sends the user on.
 async fn complete(s: &AppState, t: &Tenancy, ctx: FlowCtx, meta: &RequestMeta, reply: Reply, extra: Option<Value>) -> Response {
     let Some(user) = ctx.user.clone() else { return ApiError::internal("complete without user").into_response() };
-    let audit = AuditCtx { tenant_id: t.tenant_id, actor: Actor { kind: ActorKind::User, id: Some(user.id.into()), cred_id: None }, meta: meta.clone() };
+    let audit = AuditCtx {
+        tenant_id: t.tenant_id,
+        actor: Actor { kind: ActorKind::User, id: Some(user.id.into()), cred_id: None, impersonator: None },
+        meta: meta.clone(),
+    };
     let ttl = ctx.settings.session_ttl_secs;
     let methods: Vec<&str> = ctx.flow.events.iter().map(|e| e.method.amr()).collect();
     let result = async {
@@ -647,7 +651,10 @@ async fn complete(s: &AppState, t: &Tenancy, ctx: FlowCtx, meta: &RequestMeta, r
                     },
                 )
                 .await?;
-                (Session { id: sid, tenant_id: t.tenant_id, user_id: user.id, auth_events: ctx.flow.events.clone(), expires_at }, Some(token))
+                (
+                    Session { id: sid, tenant_id: t.tenant_id, user_id: user.id, auth_events: ctx.flow.events.clone(), expires_at, impersonation_id: None },
+                    Some(token),
+                )
             }
         };
         oauthz_store::users::record_success(tx.conn(), user.id).await?;
@@ -740,7 +747,11 @@ async fn consent(State(s): State<AppState>, t: Tenancy, Meta(meta): Meta, header
         if !d.approve {
             return Ok(Some(ctx));
         }
-        let audit = AuditCtx { tenant_id: t.tenant_id, actor: Actor { kind: ActorKind::User, id: Some(user.id.into()), cred_id: None }, meta: meta.clone() };
+        // Consent is the user's own decision; an impersonator cannot give it.
+        if crate::oauth::authorize::current_session(&s, &t, &headers).await.is_some_and(|x| x.impersonation_id.is_some()) {
+            return Err(ApiError::new(StatusCode::FORBIDDEN, "impersonation_restricted", "consent cannot be granted while impersonating; the user must approve this app themselves"));
+        }
+        let audit = AuditCtx { tenant_id: t.tenant_id, actor: Actor { kind: ActorKind::User, id: Some(user.id.into()), cred_id: None, impersonator: None }, meta: meta.clone() };
         let mut tx = AuditedTx::begin(&s.db, audit).await?;
         sqlx::query(
             "INSERT INTO consents (tenant_id, user_id, app_id, scopes) VALUES ($1, $2, $3, $4)
@@ -769,12 +780,28 @@ async fn logout(State(s): State<AppState>, t: Tenancy, Meta(meta): Meta, headers
     if !crate::auth::has_csrf_header(&headers) {
         return ApiError::forbidden("missing CSRF header").into_response();
     }
-    if let Some(sess) = crate::oauth::authorize::current_session(&s, &t, &headers).await
-        && let Err(e) = crate::oauth::end_session(&s, &t, &sess, &meta).await
-    {
-        return e.into_response();
+    let mut cookies = vec![set_cookie(&s, SESSION_COOKIE, "", "/", 0)];
+    if let Some(sess) = crate::oauth::authorize::current_session(&s, &t, &headers).await {
+        // Signing out of an impersonation ends it and gives the impersonator
+        // their own session back.
+        let imp = match sess.impersonation_id {
+            Some(i) => oauthz_store::impersonation::get(&s.db, i).await.ok(),
+            None => None,
+        };
+        if let Err(e) = crate::oauth::end_session(&s, &t, &sess, &meta).await {
+            return e.into_response();
+        }
+        if let Some(i) = imp {
+            cookies = crate::impersonation::restore_cookies(&s, &t, &headers, &i).await;
+        }
     }
-    ([(header::SET_COOKIE, set_cookie(&s, SESSION_COOKIE, "", "/", 0))], StatusCode::NO_CONTENT).into_response()
+    let mut resp = StatusCode::NO_CONTENT.into_response();
+    for c in cookies {
+        if let Ok(v) = c.parse() {
+            resp.headers_mut().append(header::SET_COOKIE, v);
+        }
+    }
+    resp
 }
 
 /// Shared failure handling for a credential step: counts the attempt on

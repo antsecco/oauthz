@@ -56,6 +56,14 @@ async fn write(State(s): State<AppState>, auth: Auth, Json(req): Json<WriteReq>)
     if req.writes.iter().chain(&req.deletes).any(|t| t.object.object_type == "system") {
         return Err(ApiError::forbidden("system relationships cannot be changed through this API"));
     }
+    // Custom roles keep their grants and assignments in step with their
+    // definition; change them through /roles.
+    if req.writes.iter().chain(&req.deletes).any(|t| t.object.object_type == "role" || t.subject.object.object_type == "role") {
+        return Err(ApiError::bad_request("custom role grants and assignments are managed through /api/v1/roles"));
+    }
+    if auth.impersonation.is_some() && req.writes.iter().chain(&req.deletes).any(|t| t.relation == "impersonator") {
+        return Err(ApiError::forbidden("impersonation grants cannot be changed while impersonating"));
+    }
     let engine = s.authz(auth.tenancy.tenant_id);
     for t in &req.writes {
         engine.validate_tuple(t)?;

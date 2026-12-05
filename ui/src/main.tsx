@@ -7,6 +7,7 @@ import { loadBranding } from "./lib/branding";
 import { api, ApiError } from "./lib/api";
 import { canAdmin, type Me, MeContext, useMe } from "./lib/me";
 import { Alert, Loading } from "./components/ui";
+import { ImpersonationBanner, ImpersonationBannerLoader } from "./components/Impersonation";
 import Login from "./login/Login";
 import { accountRoutes, AccountShell } from "./account/Account";
 import { consoleRoutes, ConsoleShell } from "./console/Console";
@@ -28,6 +29,7 @@ function Authed() {
   if (!me) return <Loading />;
   return (
     <MeContext.Provider value={{ me, reload }}>
+      {me.impersonation ? <ImpersonationBanner imp={me.impersonation} /> : null}
       <Outlet />
     </MeContext.Provider>
   );
@@ -51,7 +53,15 @@ function NotFound() {
 
 const router = createBrowserRouter(
   [
-    { path: "/login", element: <Login /> },
+    {
+      path: "/login",
+      element: (
+        <>
+          <ImpersonationBannerLoader />
+          <Login />
+        </>
+      ),
+    },
     {
       element: <Authed />,
       children: [

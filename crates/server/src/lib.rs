@@ -10,6 +10,7 @@ pub mod dns;
 pub mod error;
 pub mod hardening;
 pub mod housekeeping;
+pub mod impersonation;
 pub mod login;
 pub mod oauth;
 pub mod outbound;

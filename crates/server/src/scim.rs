@@ -136,7 +136,7 @@ impl FromRequestParts<AppState> for ScimAuth {
         let token = scim::authenticate(&s.db, tenancy.tenant_id, bearer).await?.ok_or_else(unauthorized)?;
         let ctx = AuditCtx {
             tenant_id: tenancy.tenant_id,
-            actor: Actor { kind: ActorKind::System, id: None, cred_id: Some(token.id.into()) },
+            actor: Actor { kind: ActorKind::System, id: None, cred_id: Some(token.id.into()), impersonator: None },
             meta: request_meta(parts, s),
         };
         let base = format!("{}/scim/v2", tenancy.issuer.trim_end_matches('/'));
