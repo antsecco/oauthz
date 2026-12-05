@@ -353,6 +353,8 @@ pub struct Code {
     pub scopes: Vec<String>,
     pub nonce: Option<String>,
     pub code_challenge: String,
+    /// RFC 9449 §10: the token request must prove this key.
+    pub dpop_jkt: Option<String>,
     pub auth_time: OffsetDateTime,
     pub amr: Vec<String>,
     pub expires_at: OffsetDateTime,
@@ -364,8 +366,8 @@ pub struct Code {
 pub async fn insert_code(conn: &mut PgConnection, tenant_id: TenantId, hash: &[u8; 32], c: &Code) -> Result<()> {
     sqlx::query(
         "INSERT INTO authorization_codes (code_hash, tenant_id, app_id, user_id, session_id, org_id, redirect_uri,
-                scopes, nonce, code_challenge, auth_time, amr, expires_at)
-         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13)",
+                scopes, nonce, code_challenge, auth_time, amr, expires_at, dpop_jkt)
+         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14)",
     )
     .bind(hash.as_slice())
     .bind(tenant_id.to_string())
@@ -380,6 +382,7 @@ pub async fn insert_code(conn: &mut PgConnection, tenant_id: TenantId, hash: &[u
     .bind(c.auth_time)
     .bind(&c.amr)
     .bind(c.expires_at)
+    .bind(&c.dpop_jkt)
     .execute(conn)
     .await?;
     Ok(())
@@ -388,7 +391,7 @@ pub async fn insert_code(conn: &mut PgConnection, tenant_id: TenantId, hash: &[u
 /// Loads and row-locks a code (concurrent redemptions serialize here).
 pub async fn lock_code(conn: &mut PgConnection, tenant_id: TenantId, hash: &[u8; 32]) -> Result<Option<Code>> {
     Ok(sqlx::query_as(
-        "SELECT app_id, user_id, session_id, org_id, redirect_uri, scopes, nonce, code_challenge, auth_time, amr,
+        "SELECT app_id, user_id, session_id, org_id, redirect_uri, scopes, nonce, code_challenge, dpop_jkt, auth_time, amr,
                 expires_at, consumed_at, family_id, access_jti
            FROM authorization_codes WHERE code_hash = $1 AND tenant_id = $2 FOR UPDATE",
     )

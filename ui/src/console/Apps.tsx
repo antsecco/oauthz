@@ -204,6 +204,7 @@ function AppForm({ app, onSaved }: { app: any; onSaved: () => void }) {
     auth_method: app.token_endpoint_auth_method ?? "",
     jwks: app.jwks ? JSON.stringify(app.jwks, null, 2) : "",
     require_dpop: !!app.require_dpop,
+    require_par: !!app.require_par,
   });
   const [jwksError, setJwksError] = useState<string | null>(null);
   const [addOrg, setAddOrg] = useState("");
@@ -239,6 +240,7 @@ function AppForm({ app, onSaved }: { app: any; onSaved: () => void }) {
           token_endpoint_auth_method: f.auth_method || null,
           jwks,
           require_dpop: f.require_dpop,
+          require_par: f.require_par,
         }));
         if (ok) { setSaved(true); onSaved(); }
       }}>
@@ -262,6 +264,7 @@ function AppForm({ app, onSaved }: { app: any; onSaved: () => void }) {
         <Field label="Front-channel logout URI" hint="Loaded in a hidden frame of the sign-out page, with iss and sid."><input type="url" value={f.frontchannel} onChange={(e) => setF({ ...f, frontchannel: e.target.value })} /></Field>
         <Check label="Ask users for consent before the first sign-in" checked={f.require_consent} onChange={(v) => setF({ ...f, require_consent: v })} />
         <Check label="Require DPoP-bound tokens (RFC 9449)" checked={f.require_dpop} onChange={(v) => setF({ ...f, require_dpop: v })} />
+        <Check label="Require pushed authorization requests (RFC 9126)" checked={f.require_par} onChange={(v) => setF({ ...f, require_par: v })} />
         <div className="grid2">
           <Field label="Client authentication" hint="Empty: the default for the app type.">
             <select value={f.auth_method} onChange={(e) => setF({ ...f, auth_method: e.target.value })}>

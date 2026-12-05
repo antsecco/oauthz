@@ -480,6 +480,8 @@ All verified by `http::advanced_oauth_protocols` unless stated otherwise.
 | REQ-DPOP-003 | Refresh tokens issued to public clients with a proof shall be bound to its key; **if** a refresh request does not prove the same key, **then** the system shall refuse it before rotating, so a stolen token cannot burn the family. Confidential clients' refresh tokens are not bound (they authenticate). | T |
 | REQ-DPOP-004 | UserInfo and the management API shall accept a bound access token only with the `DPoP` scheme and a fresh, single-use proof for that request whose key matches `cnf.jkt` and whose `ath` matches the token; they shall refuse the `Bearer` scheme for bound tokens and the `DPoP` scheme for unbound tokens and PATs. Introspection shall report `token_type` `DPoP` and `cnf`. | T |
 | REQ-PAR-001 | `/oauth/par` (RFC 9126) shall authenticate the client, refuse unregistered redirect URIs, `request` and `request_uri` parameters and repeated parameters, and return a `request_uri` valid for 60 seconds. The authorization endpoint shall accept it once, only with the client id that pushed it, and apply all its usual checks to the pushed parameters. | T |
+| REQ-PAR-002 | **Where** an app requires pushed authorization requests, the authorization endpoint shall refuse requests that do not come from `/oauth/par` with `invalid_request`. | T |
+| REQ-DPOP-005 | **When** an authorization request carries `dpop_jkt`, or its pushed request carried a valid DPoP proof (whose thumbprint then becomes `dpop_jkt`; a different explicit `dpop_jkt` is refused), the code shall be bound to that key, and redeeming it shall require a proof of the same key (`invalid_dpop_proof` otherwise). A malformed `dpop_jkt` shall be refused. | T |
 | REQ-DEV-001 | `/oauth/device_authorization` (RFC 8628) shall issue a device code and an 8-letter user code (20-letter alphabet without vowels) valid for 10 minutes with a 5-second interval. Polling shall answer `authorization_pending`, `slow_down` (widening the interval by 5 seconds), `access_denied`, `expired_token`, or tokens exactly once. `oauthz:api` shall not be requestable. | T |
 | REQ-DEV-002 | Approving a user code shall require the hosted UI session with the CSRF header and enforce the same rules as an authorization request (active account, the app's org restriction, org membership and the org's policy); it shall be refused while impersonating, recorded as `user.device_authorization_decided`, and user-code lookups shall draw from a tight rate-limit bucket. | T; R: `hardening::bucket` |
 | REQ-TX-001 | Token exchange (RFC 8693) shall be available to confidential clients only, for a live, unbound user access token issued to or for the exchanging client; the result shall have the same or fewer scopes, an optional audience that is an app of the tenant, no ID or refresh token, the original subject, session, org and actor, and an expiry no later than the subject token's. `actor_token`, `resource` and other token types shall be refused. | T |
@@ -724,12 +726,11 @@ Protocol features not yet implemented:
 
 - SAML: encrypted assertions, signed AuthnRequests, Single Logout and IdP-initiated sign-in
   are not supported (REQ-SAML-003, REQ-SAML-006).
-- DPoP server nonces (`DPoP-Nonce`) and the `dpop_jkt` authorization request parameter;
-  proofs are protected against replay by single-use `jti`s and a 5-minute `iat` window.
+- DPoP server nonces (`DPoP-Nonce`); proofs are protected against replay by single-use
+  `jti`s and a 5-minute `iat` window.
 - Token exchange delegation (`actor_token`) and resource indicators (RFC 8707). Impersonation
   therefore starts only from a browser session; there is no API-driven impersonation by token
   exchange.
-- A per-app setting that *requires* PAR (`require_pushed_authorization_requests`).
 - Front-channel logout runs only for RP-initiated logout at `/oauth/logout`; sessions ended
   by administrators, idle timeout or the API notify clients by back-channel logout only.
 - The OpenAPI document models request bodies, parameters and errors, not response bodies.

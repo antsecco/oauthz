@@ -3098,6 +3098,66 @@ async fn advanced_oauth_protocols() {
     let r = raw(&app, Method::GET, &authz(&pkj_id), &[("cookie", session.clone())], None).await;
     assert_eq!(r.status, StatusCode::BAD_REQUEST, "a request_uri is single-use");
 
+    // dpop_jkt (RFC 9449 §10): a proof on the pushed request binds the code.
+    let code_key = SigningKey::generate(Alg::ES256).unwrap();
+    let jkt = oauthz_oidc::keys::thumbprint(code_key.public_jwk());
+    let par_with = |pairs: Vec<(&'static str, String)>, key: Option<&SigningKey>| {
+        let app = app.clone();
+        let mut all = with_assertion(pairs);
+        all.push(("client_id", pkj_id.clone()));
+        let h: Vec<(&'static str, String)> = key.map(|k| vec![("dpop", dpop(k, "POST", "/oauth/par", None))]).unwrap_or_default();
+        async move {
+            let p: Vec<(&str, &str)> = all.iter().map(|(k, v)| (*k, v.as_str())).collect();
+            form_post(&app, "/oauth/par", &h, &p).await
+        }
+    };
+    let mut mismatched = params("https://app.example/cb");
+    mismatched.push(("dpop_jkt", oauthz_oidc::keys::thumbprint(client_key.public_jwk())));
+    assert_eq!(par_with(mismatched, Some(&code_key)).await.json()["error"], "invalid_dpop_proof", "dpop_jkt must match the proof");
+    let r = par_with(params("https://app.example/cb"), Some(&code_key)).await;
+    assert_eq!(r.status, StatusCode::CREATED, "{}", String::from_utf8_lossy(&r.body));
+    let uri = r.json()["request_uri"].as_str().unwrap().to_owned();
+    let r =
+        raw(&app, Method::GET, &format!("/oauth/authorize?client_id={pkj_id}&request_uri={}", urlencoding(&uri)), &[("cookie", session.clone())], None).await;
+    let code = query(&r.location(), "code").expect("code");
+    let redeem = |key: Option<&SigningKey>| {
+        let app = app.clone();
+        let pairs = with_assertion(vec![
+            ("grant_type", "authorization_code".into()),
+            ("code", code.clone()),
+            ("redirect_uri", "https://app.example/cb".into()),
+            ("code_verifier", VERIFIER.into()),
+        ]);
+        let h: Vec<(&'static str, String)> = key.map(|k| vec![("dpop", dpop(k, "POST", "/oauth/token", None))]).unwrap_or_default();
+        async move {
+            let p: Vec<(&str, &str)> = pairs.iter().map(|(k, v)| (*k, v.as_str())).collect();
+            form_post(&app, "/oauth/token", &h, &p).await
+        }
+    };
+    assert_eq!(redeem(None).await.json()["error"], "invalid_dpop_proof", "the code needs a proof of its key");
+    assert_eq!(redeem(Some(&client_key)).await.json()["error"], "invalid_dpop_proof", "another key");
+    let r = redeem(Some(&code_key)).await;
+    assert_eq!(r.status, StatusCode::OK, "{}", String::from_utf8_lossy(&r.body));
+    assert_eq!(r.json()["token_type"], "DPoP");
+    assert_eq!(jwt_claims(r.json()["access_token"].as_str().unwrap())["cnf"]["jkt"], jkt.as_str());
+    // A malformed dpop_jkt is refused at the authorization endpoint.
+    let r = raw(&app, Method::GET, &authorize_url(&pkj_id, &org_id, "&dpop_jkt=short"), &[], None).await;
+    assert_eq!(query(&r.location(), "error").as_deref(), Some("invalid_request"));
+
+    // require_par: plain authorization requests are refused.
+    let (s, b) = call(&app, Method::PATCH, BASE, &format!("/api/v1/apps/{pkj_id}"), su, Some(json!({"require_par": true}))).await;
+    assert_eq!(s, StatusCode::OK, "{b}");
+    assert_eq!(b["require_par"], true);
+    let r = raw(&app, Method::GET, &authorize_url(&pkj_id, &org_id, ""), &[("cookie", session.clone())], None).await;
+    assert_eq!(query(&r.location(), "error").as_deref(), Some("invalid_request"));
+    let r = par(params("https://app.example/cb")).await;
+    let uri = r.json()["request_uri"].as_str().unwrap().to_owned();
+    let r =
+        raw(&app, Method::GET, &format!("/oauth/authorize?client_id={pkj_id}&request_uri={}", urlencoding(&uri)), &[("cookie", session.clone())], None).await;
+    assert!(query(&r.location(), "code").is_some(), "pushed requests still work");
+    let (s, _) = call(&app, Method::PATCH, BASE, &format!("/api/v1/apps/{pkj_id}"), su, Some(json!({"require_par": false}))).await;
+    assert_eq!(s, StatusCode::OK);
+
     // --- Device authorization grant ----------------------------------------
     let start = || {
         let (app, tv_id) = (app.clone(), tv_id.clone());

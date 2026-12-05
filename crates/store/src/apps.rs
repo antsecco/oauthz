@@ -30,6 +30,7 @@ struct Row {
     jwks: Option<serde_json::Value>,
     token_endpoint_auth_method: Option<String>,
     require_dpop: bool,
+    require_par: bool,
     description: Option<String>,
 }
 
@@ -77,6 +78,7 @@ impl TryFrom<Row> for AppRecord {
                 jwks: r.jwks,
                 token_endpoint_auth_method: r.token_endpoint_auth_method,
                 require_dpop: r.require_dpop,
+                require_par: r.require_par,
                 description: r.description,
             },
             secret_hash,
@@ -87,7 +89,7 @@ impl TryFrom<Row> for AppRecord {
 const COLS: &str = "id, tenant_id, project_id, name, app_type, client_secret_hash, redirect_uris, \
                     post_logout_redirect_uris, allowed_scopes, grant_types, allowed_orgs, require_consent, \
                     backchannel_logout_uri, frontchannel_logout_uri, jwks, token_endpoint_auth_method, \
-                    require_dpop, description";
+                    require_dpop, require_par, description";
 
 pub const DEVICE_CODE: &str = "urn:ietf:params:oauth:grant-type:device_code";
 pub const TOKEN_EXCHANGE: &str = "urn:ietf:params:oauth:grant-type:token-exchange";
@@ -271,6 +273,7 @@ pub struct AppPatch {
     #[serde(default, deserialize_with = "crate::double_option")]
     pub token_endpoint_auth_method: Option<Option<String>>,
     pub require_dpop: Option<bool>,
+    pub require_par: Option<bool>,
 }
 
 /// Applies a patch, re-checking the same invariants as [`create`]. The
@@ -325,6 +328,9 @@ pub async fn update(tx: &mut AuditedTx, app_id: AppId, p: AppPatch) -> Result<Ap
     if let Some(v) = p.require_dpop {
         app.require_dpop = v;
     }
+    if let Some(v) = p.require_par {
+        app.require_par = v;
+    }
     let confidential = is_confidential(app.app_type);
     if let Some(v) = p.grant_types {
         check_grant_types(confidential, &v)?;
@@ -339,7 +345,7 @@ pub async fn update(tx: &mut AuditedTx, app_id: AppId, p: AppPatch) -> Result<Ap
         "UPDATE apps SET name = $3, description = $4, redirect_uris = $5, post_logout_redirect_uris = $6,
                 allowed_scopes = $7, grant_types = $8, allowed_orgs = $9, require_consent = $10,
                 backchannel_logout_uri = $11, frontchannel_logout_uri = $12, jwks = $13,
-                token_endpoint_auth_method = $14, require_dpop = $15, updated_at = now()
+                token_endpoint_auth_method = $14, require_dpop = $15, require_par = $16, updated_at = now()
           WHERE id = $1 AND tenant_id = $2",
     )
     .bind(app_id.to_string())
@@ -357,6 +363,7 @@ pub async fn update(tx: &mut AuditedTx, app_id: AppId, p: AppPatch) -> Result<Ap
     .bind(&app.jwks)
     .bind(&app.token_endpoint_auth_method)
     .bind(app.require_dpop)
+    .bind(app.require_par)
     .execute(tx.conn())
     .await?;
     tx.record(Event::new(EventType::AppUpdated).resource(app_id).data(json!({
@@ -367,6 +374,7 @@ pub async fn update(tx: &mut AuditedTx, app_id: AppId, p: AppPatch) -> Result<Ap
         "jwks_kids": app.jwks.as_ref().and_then(|j| j.get("keys")).and_then(serde_json::Value::as_array)
             .map(|ks| ks.iter().filter_map(|k| k.get("kid").cloned()).collect::<Vec<_>>()),
         "require_dpop": app.require_dpop,
+        "require_par": app.require_par,
     })));
     Ok(app)
 }

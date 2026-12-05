@@ -255,6 +255,9 @@ pub struct App {
     /// Tokens must be bound to a DPoP key (RFC 9449).
     #[serde(default)]
     pub require_dpop: bool,
+    /// Authorization requests must be pushed first (RFC 9126 §6).
+    #[serde(default)]
+    pub require_par: bool,
     #[serde(default)]
     pub description: Option<String>,
 }

@@ -79,7 +79,7 @@ pub fn router() -> Router<AppState> {
 /// Where a completed flow sends the user.
 #[derive(Debug, Clone)]
 pub enum Target {
-    Authorize(AuthRequest),
+    Authorize(Box<AuthRequest>),
     /// A same-origin path of the hosted UI (validated: starts with `/`,
     /// not `//`, no backslashes).
     Local {
@@ -198,7 +198,7 @@ pub async fn load(s: &AppState, t: &Tenancy, headers: &HeaderMap, id: &str) -> R
         let rt = flow.request.get("return_to").and_then(Value::as_str).and_then(safe_return_to).unwrap_or_else(|| "/ui/account".into());
         Target::Local { return_to: rt }
     } else {
-        Target::Authorize(serde_json::from_value(flow.request.clone()).map_err(|e| ApiError::internal(e.to_string()))?)
+        Target::Authorize(Box::new(serde_json::from_value(flow.request.clone()).map_err(|e| ApiError::internal(e.to_string()))?))
     };
     let settings = oauthz_store::tenants::settings(&s.db, t.tenant_id).await?;
     let user = match flow.user_id {

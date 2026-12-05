@@ -253,6 +253,9 @@ async fn code_grant(s: &AppState, t: &Tenancy, ctx: AuditCtx, app: &AppRecord, f
     };
     match (redeem_code(facts), row) {
         (CodeOutcome::Issue, Some(row)) => {
+            if row.dpop_jkt.as_deref().is_some_and(|j| dpop != Some(j)) {
+                return Err(OAuthError::new(OAuthErrorCode::InvalidDpopProof, "the authorization code is bound to another DPoP key (dpop_jkt)"));
+            }
             let user = active_user(s, t, &row.user_id).await.ok_or_else(|| OAuthError::invalid_grant("user is no longer active"))?;
             let sid: SessionId = row.session_id.parse().map_err(db_error)?;
             if store::live_session(tx.conn(), t.tenant_id, sid).await.map_err(db_error)?.is_none() {

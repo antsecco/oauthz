@@ -92,6 +92,8 @@ struct CreateApp {
     token_endpoint_auth_method: Option<String>,
     #[serde(default)]
     require_dpop: bool,
+    #[serde(default)]
+    require_par: bool,
     description: Option<String>,
 }
 
@@ -151,6 +153,7 @@ async fn create_app(
     .await?;
     let app = if req.require_consent
         || req.require_dpop
+        || req.require_par
         || req.backchannel_logout_uri.is_some()
         || req.frontchannel_logout_uri.is_some()
         || req.description.is_some()
@@ -163,6 +166,7 @@ async fn create_app(
                 backchannel_logout_uri: Some(req.backchannel_logout_uri),
                 frontchannel_logout_uri: Some(req.frontchannel_logout_uri),
                 require_dpop: Some(req.require_dpop),
+                require_par: Some(req.require_par),
                 description: Some(req.description),
                 ..Default::default()
             },

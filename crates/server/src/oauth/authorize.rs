@@ -35,6 +35,8 @@ pub struct AuthorizeParams {
     org_id: Option<String>,
     request: Option<String>,
     request_uri: Option<String>,
+    /// RFC 9449 §10: the DPoP key the token request must prove.
+    dpop_jkt: Option<String>,
 }
 
 /// Shown when the client or redirect URI cannot be trusted: never redirect.
@@ -83,12 +85,16 @@ pub fn error_redirect(req_redirect: &str, state: Option<&str>, issuer: &str, err
 
 pub async fn authorize(State(s): State<AppState>, t: Tenancy, Meta(meta): Meta, headers: HeaderMap, Query(mut p): Query<AuthorizeParams>) -> Response {
     // 0. Pushed request (RFC 9126): the stored parameters replace the query.
+    let mut pushed = false;
     if let (Some(uri), None) = (p.request_uri.as_deref(), p.request.as_deref()) {
         let Some(client_id) = p.client_id.as_deref() else {
             return error_page(StatusCode::BAD_REQUEST, &OAuthError::invalid_request("client_id is required with request_uri"));
         };
         match super::par::take(&s, &t, client_id, uri).await {
-            Some(pushed) => p = pushed,
+            Some(stored) => {
+                p = stored;
+                pushed = true;
+            }
             None => return error_page(StatusCode::BAD_REQUEST, &OAuthError::invalid_request("request_uri is invalid, expired or already used")),
         }
     }
@@ -104,6 +110,12 @@ pub async fn authorize(State(s): State<AppState>, t: Tenancy, Meta(meta): Meta, 
     let fail = |e: OAuthError| error_redirect(&redirect_uri, state, &t.issuer, &e);
 
     // 2. Request validation.
+    if app.app.require_par && !pushed {
+        return fail(OAuthError::invalid_request("this client must use pushed authorization requests (/oauth/par)"));
+    }
+    if p.dpop_jkt.as_deref().is_some_and(|j| j.len() != 43 || !j.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')) {
+        return fail(OAuthError::invalid_request("dpop_jkt must be a base64url SHA-256 JWK thumbprint"));
+    }
     if p.request.is_some() || p.request_uri.is_some() {
         return fail(OAuthError::new(OAuthErrorCode::InvalidRequest, "request objects are not supported"));
     }
@@ -156,6 +168,7 @@ pub async fn authorize(State(s): State<AppState>, t: Tenancy, Meta(meta): Meta, 
         max_age,
         login_hint: p.login_hint.clone(),
         force_consent: prompts.contains(&"consent"),
+        dpop_jkt: p.dpop_jkt.clone(),
     };
 
     // 4. Existing session (SSO), unless re-authentication is forced.
@@ -173,7 +186,7 @@ pub async fn authorize(State(s): State<AppState>, t: Tenancy, Meta(meta): Meta, 
                 }
                 // Step-up (or consent) on top of the existing session.
                 Err(Finish::Reauthenticate | Finish::StepUp(_) | Finish::Consent) => {
-                    return crate::login::start_flow(&s, &t, crate::login::Target::Authorize(req), Some(&session)).await;
+                    return crate::login::start_flow(&s, &t, crate::login::Target::Authorize(Box::new(req)), Some(&session)).await;
                 }
             }
         } else if prompts.contains(&"none") {
@@ -182,7 +195,7 @@ pub async fn authorize(State(s): State<AppState>, t: Tenancy, Meta(meta): Meta, 
     }
 
     // 5. Interactive login, bound to this browser.
-    crate::login::start_flow(&s, &t, crate::login::Target::Authorize(req), None).await
+    crate::login::start_flow(&s, &t, crate::login::Target::Authorize(Box::new(req)), None).await
 }
 
 async fn load_client(s: &AppState, t: &Tenancy, client_id: Option<&str>) -> Option<AppRecord> {
@@ -292,6 +305,7 @@ pub async fn finish(s: &AppState, t: &Tenancy, req: &AuthRequest, session: &Sess
         scopes: req.scopes.clone(),
         nonce: req.nonce.clone(),
         code_challenge: req.code_challenge.clone(),
+        dpop_jkt: req.dpop_jkt.clone(),
         auth_time: auth_at,
         amr: super::issue::amr(&session.auth_events),
         expires_at: now + time::Duration::seconds(CODE_TTL_SECS),
