@@ -16,6 +16,7 @@ use axum::http::request::Parts;
 use oauthz_authz::{ObjectRef, SubjectRef};
 use oauthz_domain::Principal;
 use oauthz_domain::token::{SecretKind, parse_secret_kind};
+use oauthz_store::impersonation::{self as imp_store, Impersonation};
 use oauthz_store::principals::{PatAuth, authenticate_pat};
 use oauthz_store::{Actor, ActorKind, AuditCtx, AuditedTx, RequestMeta};
 use oauthz_zid::{OrgId, Zid};
@@ -82,6 +83,9 @@ pub struct Auth {
     pub org_scope: Option<OrgId>,
     pub cred: Credential,
     pub audit: AuditCtx,
+    /// Set when someone else is acting as `principal` (an impersonation
+    /// session, or an access token issued through one).
+    pub impersonation: Option<Impersonation>,
 }
 
 impl Auth {
@@ -151,6 +155,19 @@ impl Auth {
         Ok(oauthz_store::orgs::get(&state.db, self.tenancy.tenant_id, owner).await.is_ok_and(|o| o.is_descendant_of(scope)))
     }
 
+    /// Refuses operations that must be done by the account holder in person
+    /// (credentials, tokens, starting another impersonation, …).
+    pub fn forbid_impersonation(&self, what: &str) -> Result<(), ApiError> {
+        match &self.impersonation {
+            None => Ok(()),
+            Some(i) => Err(ApiError::new(
+                axum::http::StatusCode::FORBIDDEN,
+                "impersonation_restricted",
+                format!("{what} is not allowed while impersonating (impersonation {})", i.id),
+            )),
+        }
+    }
+
     pub async fn require(&self, state: &AppState, object: &ObjectRef, relation: &str) -> Result<(), ApiError> {
         if self.can(state, object, relation).await? { Ok(()) } else { Err(ApiError::forbidden(format!("missing permission {relation} on {object}"))) }
     }
@@ -190,6 +207,7 @@ impl FromRequestParts<AppState> for Auth {
             .and_then(|v| v.to_str().ok())
             .and_then(|v| v.strip_prefix("Bearer ").or_else(|| v.strip_prefix("bearer ")))
             .map(str::trim);
+        let mut impersonation: Option<Impersonation> = None;
         let (principal, org_scope, cred) = match bearer {
             Some(token) if parse_secret_kind(token) == Some(SecretKind::Pat) => {
                 let pat = authenticate_pat(&state.db, token).await?.ok_or_else(|| {
@@ -219,6 +237,20 @@ impl FromRequestParts<AppState> for Auth {
                     .and_then(|s| s.parse::<oauthz_zid::UserId>().ok())
                     .ok_or_else(|| ApiError::unauthorized("access token has no user subject"))?;
                 let org = claims.get("org_id").and_then(serde_json::Value::as_str).and_then(|o| o.parse().ok());
+                // Tokens issued through an impersonation session carry `act`;
+                // they stop working when the impersonation ends.
+                if let Some(act) = claims.get("act") {
+                    let imp_id = act
+                        .get("impersonation_id")
+                        .and_then(serde_json::Value::as_str)
+                        .and_then(|i| i.parse().ok())
+                        .ok_or_else(|| ApiError::unauthorized("unsupported actor claim"))?;
+                    let i = imp_store::get(&state.db, imp_id).await.map_err(|_| ApiError::unauthorized("unknown impersonation"))?;
+                    if !i.is_active() || i.target_user_id != uid || i.tenant_id != tenancy.tenant_id {
+                        return Err(ApiError::new(axum::http::StatusCode::UNAUTHORIZED, "impersonation_ended", "the impersonation has ended"));
+                    }
+                    impersonation = Some(i);
+                }
                 let jti = claims.get("jti").and_then(serde_json::Value::as_str).unwrap_or_default().to_owned();
                 let client_id = claims.get("client_id").and_then(serde_json::Value::as_str).unwrap_or_default().to_owned();
                 (Principal::User(uid), org, Credential::AccessToken { jti, client_id })
@@ -231,12 +263,30 @@ impl FromRequestParts<AppState> for Auth {
                 if !has_csrf_header(&parts.headers) {
                     return Err(ApiError::forbidden("cookie-authenticated requests need the X-OAuthz-CSRF header"));
                 }
-                let session = oauthz_store::oauth::session_by_token(&state.db, tenancy.tenant_id, &crate::oauth::hash(raw))
-                    .await?
-                    .ok_or_else(|| ApiError::unauthorized("session expired"))?;
+                let hash = crate::oauth::hash(raw);
+                let Some(session) = oauthz_store::oauth::session_by_token(&state.db, tenancy.tenant_id, &hash).await? else {
+                    // Tell an ended impersonation apart, so the hosted UI can
+                    // give the impersonator their own session back.
+                    let ended: Option<(i32,)> =
+                        sqlx::query_as("SELECT 1 FROM sessions WHERE token_hash = $1 AND tenant_id = $2 AND impersonation_id IS NOT NULL")
+                            .bind(hash.as_slice())
+                            .bind(tenancy.tenant_id.to_string())
+                            .fetch_optional(&state.db)
+                            .await?;
+                    return Err(match ended {
+                        Some(_) => ApiError::new(axum::http::StatusCode::UNAUTHORIZED, "impersonation_ended", "the impersonation has ended"),
+                        None => ApiError::unauthorized("session expired"),
+                    });
+                };
                 let user = oauthz_store::users::get(&state.db, tenancy.tenant_id, session.user_id).await?;
                 if user.state != oauthz_domain::UserState::Active {
                     return Err(ApiError::unauthorized("account is not active"));
+                }
+                if session.impersonation_id.is_some() {
+                    let i = imp_store::active_for_session(&state.db, &session.id.to_string())
+                        .await?
+                        .ok_or_else(|| ApiError::new(axum::http::StatusCode::UNAUTHORIZED, "impersonation_ended", "the impersonation has ended"))?;
+                    impersonation = Some(i);
                 }
                 (Principal::User(session.user_id), None, Credential::Session { session_id: session.id })
             }
@@ -263,7 +313,8 @@ impl FromRequestParts<AppState> for Auth {
             Principal::User(u) => u.into(),
             Principal::ServiceAccount(s) => s.into(),
         };
-        let audit = AuditCtx { tenant_id: tenancy.tenant_id, actor: Actor { kind, id: Some(principal_zid), cred_id }, meta };
-        Ok(Self { tenancy, principal, org_scope, cred, audit })
+        let impersonator = impersonation.as_ref().and_then(|i| i.actor_id.parse::<Zid>().ok());
+        let audit = AuditCtx { tenant_id: tenancy.tenant_id, actor: Actor { kind, id: Some(principal_zid), cred_id, impersonator }, meta };
+        Ok(Self { tenancy, principal, org_scope, cred, audit, impersonation })
     }
 }

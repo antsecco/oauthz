@@ -162,6 +162,7 @@ async fn get_app(State(s): State<AppState>, auth: Auth, Path(id): Path<AppId>) -
 }
 
 async fn rotate_secret(State(s): State<AppState>, auth: Auth, Path(id): Path<AppId>) -> Result<Json<Value>, ApiError> {
+    auth.forbid_impersonation("rotating client secrets")?;
     apps::get(&s.db, auth.tenancy.tenant_id, id).await?;
     auth.require(&s, &ObjectRef::from_zid(id), "admin").await?;
     let mut tx = auth.begin(&s).await?;

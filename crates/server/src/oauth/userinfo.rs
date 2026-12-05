@@ -55,6 +55,9 @@ pub async fn userinfo(State(s): State<AppState>, t: Tenancy, headers: HeaderMap)
     if let Some(o) = claims.get("org_id") {
         out.insert("org_id".into(), o.clone());
     }
+    if let Some(a) = claims.get("act") {
+        out.insert("act".into(), a.clone());
+    }
     let payload = json!({"function": "pre_userinfo", "claims": out, "context": {"client_id": claims.get("client_id"), "user": user}});
     match crate::actions_runtime::invoke_sync(&s, t.tenant_id, &["function:pre_userinfo".into()], payload.clone()).await {
         Ok(v) if v != payload => {

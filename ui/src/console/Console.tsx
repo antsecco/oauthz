@@ -10,6 +10,7 @@ import { AppDetail, ProjectDetail, ProjectList } from "./Apps";
 import { UserDetail, UserList } from "./Users";
 import { IdpList, SaDetail, SaList, ScimTokens, TeamDetail } from "./Access";
 import { Actions, AuthzPlayground, Domains, Keys, Providers, SystemTenants, TenantSettings } from "./Tenant";
+import { ImpersonationsPage, RolesPage } from "./Roles";
 
 export function ConsoleShell() {
   const { me } = useMe();
@@ -21,7 +22,7 @@ export function ConsoleShell() {
       title: "Directory",
       items: [
         { to: "/console/orgs", label: "Organizations" },
-        ...(admin ? [{ to: "/console/users", label: "Users" }] : []),
+        ...(admin || p.impersonate_tenant ? [{ to: "/console/users", label: "Users" }] : []),
         { to: "/console/service-accounts", label: "Service accounts" },
       ],
     },
@@ -43,12 +44,15 @@ export function ConsoleShell() {
       items: [
         { to: "/console/scim", label: "SCIM provisioning" },
         { to: "/console/actions", label: "Actions & webhooks" },
+        { to: "/console/roles", label: "Roles" },
         { to: "/console/authz", label: "Permissions (ReBAC)" },
       ],
     });
   }
-  if (p.audit || admin) sections.push({ title: "Security", items: [{ to: "/console/audit", label: "Audit log" }] });
-  if (p.super_admin) sections.push({ title: "System", items: [{ to: "/console/system", label: "Tenants" }] });
+  if (p.audit || admin) {
+    sections.push({ title: "Security", items: [{ to: "/console/audit", label: "Audit log" }, { to: "/console/impersonations", label: "Impersonations" }] });
+  }
+  if (p.super_admin || p.platform_impersonate) sections.push({ title: "System", items: [{ to: "/console/system", label: "Tenants" }] });
   sections.push({ title: "You", items: [{ to: "/account", label: "My account" }] });
   return <Shell sections={sections} />;
 }
@@ -65,7 +69,7 @@ export const consoleRoutes: RouteObject[] = [
   { path: "projects", element: <ProjectList /> },
   { path: "projects/:id", element: <ProjectDetail /> },
   { path: "apps/:id", element: <AppDetail /> },
-  { path: "users", element: <AdminOnly><UserList /></AdminOnly> },
+  { path: "users", element: <UserList /> },
   { path: "users/:id/*", element: <UserDetail /> },
   { path: "teams/:id", element: <TeamDetail /> },
   { path: "service-accounts", element: <SaList /> },
@@ -78,6 +82,8 @@ export const consoleRoutes: RouteObject[] = [
   { path: "keys", element: <AdminOnly><Keys /></AdminOnly> },
   { path: "actions", element: <AdminOnly><Actions /></AdminOnly> },
   { path: "authz", element: <AdminOnly><AuthzPlayground /></AdminOnly> },
+  { path: "roles", element: <AdminOnly><RolesPage /></AdminOnly> },
+  { path: "impersonations", element: <ImpersonationsPage /> },
   { path: "audit", element: <AuditPage /> },
   { path: "system", element: <SystemTenants /> },
 ];

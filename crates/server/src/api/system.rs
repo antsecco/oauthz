@@ -35,6 +35,7 @@ fn yes() -> bool {
 }
 
 async fn create(State(s): State<AppState>, auth: Auth, Json(req): Json<CreateTenant>) -> Result<(StatusCode, Json<Value>), ApiError> {
+    auth.forbid_impersonation("managing tenants")?;
     auth.require_super_admin(&s).await?;
     let mut tx = auth.begin(&s).await?;
     let tenant = tenants::create(&mut tx, &req.slug, &req.name).await?;
@@ -63,7 +64,10 @@ fn with_urls(s: &AppState, t: &Tenant) -> Value {
 }
 
 async fn list(State(s): State<AppState>, auth: Auth) -> Result<Json<Value>, ApiError> {
-    auth.require_super_admin(&s).await?;
+    // Platform support (impersonators) need the list to pick a tenant.
+    if !crate::impersonation::platform_impersonator(&s, &auth).await? {
+        auth.require_super_admin(&s).await?;
+    }
     let ts = tenants::list(&s.db).await?;
     Ok(Json(json!({"tenants": ts.iter().map(|t| with_urls(&s, t)).collect::<Vec<_>>()})))
 }
@@ -81,6 +85,7 @@ struct UpdateTenant {
 }
 
 async fn update(State(s): State<AppState>, auth: Auth, Path(id): Path<TenantId>, Json(req): Json<UpdateTenant>) -> Result<Json<Value>, ApiError> {
+    auth.forbid_impersonation("managing tenants")?;
     auth.require_super_admin(&s).await?;
     if let Some(b) = &req.branding {
         b.validate().map_err(ApiError::bad_request)?;
@@ -103,6 +108,7 @@ async fn remove(
     Path(id): Path<TenantId>,
     axum::extract::Query(q): axum::extract::Query<DeleteQuery>,
 ) -> Result<StatusCode, ApiError> {
+    auth.forbid_impersonation("managing tenants")?;
     auth.require_super_admin(&s).await?;
     let t = tenants::get(&s.db, id).await?;
     if q.confirm != t.slug {

@@ -37,6 +37,7 @@ pub const PROTECTED_CLAIMS: &[&str] = &[
     "at_hash",
     "c_hash",
     "cnf",
+    "act",
 ];
 
 /// RFC 8176 authentication method references.
@@ -141,9 +142,15 @@ pub async fn issue(s: &AppState, t: &Tenancy, tx: &mut AuditedTx, g: Grant<'_>) 
     let sub = g.user.map_or_else(|| client_id.clone(), |u| u.id.to_string());
     let jti = uuid::Uuid::new_v4().to_string();
     let access_exp = iat + time::Duration::seconds(ACCESS_TTL_SECS);
+    // RFC 8693 actor claim: tokens issued through an impersonation session
+    // name the real person.
+    let act = match &g.session_id {
+        Some(sid) => crate::impersonation::act_claim(s, sid).await,
+        None => None,
+    };
     let context = json!({
         "client_id": client_id, "grant_type": g.grant_type, "tenant_id": t.tenant_id, "org_id": g.org_id,
-        "user": g.user,
+        "user": g.user, "act": act,
     });
 
     // Access token.
@@ -165,6 +172,9 @@ pub async fn issue(s: &AppState, t: &Tenancy, tx: &mut AuditedTx, g: Grant<'_>) 
     }
     if let Some(a) = g.auth_time {
         at.insert("auth_time".into(), json!(a.unix_timestamp()));
+    }
+    if let Some(a) = &act {
+        at.insert("act".into(), a.clone());
     }
     run_hook(s, t, "pre_access_token", &mut at, context.clone()).await?;
     let access_token = jwt::encode(&key, "at+jwt", &Value::Object(at)).map_err(server_error)?;
@@ -204,6 +214,9 @@ pub async fn issue(s: &AppState, t: &Tenancy, tx: &mut AuditedTx, g: Grant<'_>) 
         if let Some(o) = &g.org_id {
             it.insert("org_id".into(), json!(o));
         }
+        if let Some(a) = &act {
+            it.insert("act".into(), a.clone());
+        }
         run_hook(s, t, "pre_id_token", &mut it, context).await?;
         body["id_token"] = json!(jwt::encode(&key, "JWT", &Value::Object(it)).map_err(server_error)?);
     }
@@ -237,9 +250,13 @@ pub async fn issue(s: &AppState, t: &Tenancy, tx: &mut AuditedTx, g: Grant<'_>) 
         body["refresh_token"] = json!(rt.plaintext);
     }
 
+    if let Some(actor) = act.as_ref().and_then(|a| a.get("sub")).and_then(Value::as_str).and_then(|a| a.parse().ok()) {
+        tx.ctx_mut().actor.impersonator = Some(actor);
+    }
     tx.record(oauthz_store::Event::new(oauthz_store::EventType::TokenIssued).org_opt(g.org_id.as_deref().and_then(|o| o.parse().ok())).data(json!({
         "client_id": client_id, "grant_type": g.grant_type, "subject": sub, "scopes": g.scopes,
         "jti": jti, "refresh_family": g.refresh_family, "session_id": g.session_id,
+        "impersonator_id": act.as_ref().and_then(|a| a.get("sub").cloned()),
     })));
     Ok(Issued { body, access_jti: jti })
 }

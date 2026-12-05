@@ -32,6 +32,7 @@ struct CreateToken {
 }
 
 async fn create(State(s): State<AppState>, auth: Auth, Json(req): Json<CreateToken>) -> Result<(StatusCode, Json<Value>), ApiError> {
+    auth.forbid_impersonation("creating SCIM tokens")?;
     require(&s, &auth, req.org_id).await?;
     if let Some(o) = req.org_id {
         oauthz_store::orgs::get(&s.db, auth.tenancy.tenant_id, o).await?;

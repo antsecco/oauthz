@@ -19,7 +19,7 @@ pub fn router() -> Router<AppState> {
     Router::new().route("/orgs/{id}/members", get(list).post(add)).route("/orgs/{id}/members/{principal}", delete(remove).put(set_roles))
 }
 
-pub(super) fn principal(z: Zid) -> Result<Principal, ApiError> {
+pub(crate) fn principal(z: Zid) -> Result<Principal, ApiError> {
     match z.kind() {
         Kind::User => Ok(Principal::User(z.typed().map_err(|e| ApiError::bad_request(e.to_string()))?)),
         Kind::ServiceAccount => Ok(Principal::ServiceAccount(z.typed().map_err(|e| ApiError::bad_request(e.to_string()))?)),

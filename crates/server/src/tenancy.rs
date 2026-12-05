@@ -142,6 +142,16 @@ impl Tenancy {
     }
 }
 
+/// The canonical base URL of a tenant: the public URL for the default
+/// tenant, `{scheme}://{slug}.{base}{port}` for the others.
+pub fn tenant_base_url(cfg: &crate::config::Config, slug: &str, is_default: bool) -> String {
+    if is_default {
+        return cfg.public_url.as_str().trim_end_matches('/').to_owned();
+    }
+    let port = cfg.public_url.port().map(|p| format!(":{p}")).unwrap_or_default();
+    format!("{}://{slug}.{}{port}", cfg.public_url.scheme(), cfg.base_domain())
+}
+
 async fn tenant_by_slug(db: &PgPool, slug: &str) -> Result<Option<TenantRow>, sqlx::Error> {
     sqlx::query_as("SELECT id, slug FROM tenants WHERE slug = $1").bind(slug).fetch_optional(db).await
 }

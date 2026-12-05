@@ -54,6 +54,11 @@ export async function request<T = any>(method: string, path: string, body?: unkn
     const code = codeOf(data);
     if (code === "reauthentication_required") {
       reauthenticate();
+    } else if (code === "impersonation_ended" && opts.redirectOn401 !== false) {
+      // The impersonation expired or was revoked: give the impersonator their own session back.
+      void fetch("/login/impersonate/restore", { method: "POST", credentials: "same-origin", headers: { [CSRF_HEADER]: "1" } })
+        .catch(() => undefined)
+        .then(() => window.location.assign("/ui/"));
     } else if (res.status === 401 && path.startsWith("/api/") && opts.redirectOn401 !== false) {
       signIn();
     }

@@ -8,6 +8,8 @@ import { BrandingEditor, FormModal, PolicyEditor, PrincipalPicker, slugify } fro
 import { ProjectsPanel } from "./Apps";
 import { IdpPanel, SaPanel, ScimPanel, TeamsPanel } from "./Access";
 import { DomainsPanel } from "./Tenant";
+import { RolesPanel } from "./Roles";
+import { ImpersonateButton } from "../components/Impersonation";
 
 export interface Org {
   id: string;
@@ -113,7 +115,7 @@ export function OrgDetail() {
   const o = org.data;
   const base = `/console/orgs/${enc(id)}`;
   const tabs: [string, string][] = [
-    ["", "Overview"], ["members", "Members"], ["teams", "Teams"], ["projects", "Projects"], ["service-accounts", "Service accounts"],
+    ["", "Overview"], ["members", "Members"], ["roles", "Roles"], ["teams", "Teams"], ["projects", "Projects"], ["service-accounts", "Service accounts"],
     ["policy", "Access policy"], ["branding", "Branding"], ["domains", "Domains"], ["sso", "SSO"], ["scim", "SCIM"], ["audit", "Audit"],
   ];
   return (
@@ -130,6 +132,7 @@ export function OrgDetail() {
       <Routes>
         <Route index element={<OrgOverview org={o} reload={org.reload} />} />
         <Route path="members" element={<Members orgId={o.id} />} />
+        <Route path="roles" element={<RolesPanel orgId={o.id} />} />
         <Route path="teams" element={<TeamsPanel orgId={o.id} />} />
         <Route path="projects" element={<ProjectsPanel orgId={o.id} />} />
         <Route path="service-accounts" element={<SaPanel orgId={o.id} />} />
@@ -201,6 +204,8 @@ function OrgPolicy({ org, reload }: { org: Org; reload: () => void }) {
 const ROLES = ["member", "admin", "owner"];
 
 function Members({ orgId }: { orgId: string }) {
+  const { me } = useMe();
+  const canImpersonate = !!me.permissions.impersonate;
   const m = useLoad(() => api.get(`/api/v1/orgs/${enc(orgId)}/members`).then((d) => items<any>(d, "members")), [orgId]);
   const [pid, setPid] = useState("");
   const [role, setRole] = useState("member");
@@ -244,6 +249,7 @@ function Members({ orgId }: { orgId: string }) {
             </div>
           ) : (
             <div className="row end">
+              {canImpersonate && x.principal_type === "user" ? <ImpersonateButton small userId={x.principal_id} name={x.principal_id} /> : null}
               <Button small onClick={() => setEdit({ id: x.principal_id, roles: x.roles })}>Roles</Button>
               <Confirm label="Remove" question="Remove this member? Their access through this organization ends immediately." onConfirm={async () => { await api.del(`/api/v1/orgs/${enc(orgId)}/members/${enc(x.principal_id)}`); m.reload(); }} />
             </div>

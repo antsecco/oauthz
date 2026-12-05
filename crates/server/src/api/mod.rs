@@ -6,11 +6,12 @@ mod authz;
 mod domains;
 mod idps;
 mod keys;
-mod me;
+pub(crate) mod me;
 mod members;
 mod orgs;
 mod principals;
 mod projects;
+mod roles;
 mod scim_tokens;
 mod system;
 mod teams;
@@ -39,4 +40,11 @@ pub fn router() -> Router<AppState> {
         .merge(teams::router())
         .merge(idps::router())
         .merge(scim_tokens::router())
+        .merge(roles::router())
+        .merge(crate::impersonation::api_router())
+}
+
+/// A principal (user or service account) from a zid.
+pub(crate) fn principal_of(z: oauthz_zid::Zid) -> Result<oauthz_domain::Principal, crate::error::ApiError> {
+    members::principal(z)
 }

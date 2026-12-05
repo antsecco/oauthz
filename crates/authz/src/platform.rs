@@ -13,23 +13,42 @@ type sa
 # do not implicitly gain access inside other tenants.
 type system
   relation super_admin: [user, sa]
+  # Platform-wide impersonation (support staff). Super admins always have it.
+  relation impersonator: [user, sa] or super_admin
+  relation can_impersonate: impersonator
+
+# A custom role: a named bundle of built-in permissions on its scope (a tenant
+# or an org). Granting a permission to a role is a tuple
+# `<scope>#<permission>@role:<id>#assignee`; assigning the role is
+# `role:<id>#assignee@user:<id>`.
+type role
+  relation tenant: [tenant]
+  relation org: [org]
+  relation assignee: [user, sa, team#member]
 
 type tenant
-  relation admin: [user, sa]
-  relation member: [user, sa] or admin
+  relation admin: [user, sa, role#assignee]
+  relation member: [user, sa, role#assignee] or admin
+  relation auditor: [user, sa, team#member, role#assignee] or admin
+  # Impersonation is a separate permission: admins do not hold it implicitly.
+  relation impersonator: [user, sa, team#member, role#assignee]
   relation can_manage: admin
-  relation can_view_audit: admin
+  relation can_view_audit: auditor
+  relation can_impersonate: impersonator
 
 type org
   relation tenant: [tenant]
   relation parent: [org]
   # Ownership and administration flow down the org tree.
-  relation owner: [user, sa] or owner from parent
-  relation admin: [user, sa, team#member] or owner or admin from parent or admin from tenant
-  relation member: [user, sa, team#member] or admin
+  relation owner: [user, sa, role#assignee] or owner from parent
+  relation admin: [user, sa, team#member, role#assignee] or owner or admin from parent or admin from tenant
+  relation member: [user, sa, team#member, role#assignee] or admin
+  relation impersonator: [user, sa, team#member, role#assignee] or impersonator from parent or impersonator from tenant
   relation can_manage: admin
   relation can_manage_members: admin
-  relation can_view: member
+  # Impersonators see the org (to find the members they help).
+  relation can_view: member or impersonator
+  relation can_impersonate: impersonator
 
 type team
   relation org: [org]
@@ -39,9 +58,9 @@ type team
 
 type project
   relation org: [org]
-  relation owner: [user, sa, team#member] or admin from org
-  relation editor: [user, sa, team#member] or owner
-  relation viewer: [user, sa, team#member] or editor
+  relation owner: [user, sa, team#member, role#assignee] or admin from org
+  relation editor: [user, sa, team#member, role#assignee] or owner
+  relation viewer: [user, sa, team#member, role#assignee] or editor
   relation can_manage: owner
   relation can_edit: editor
   relation can_view: viewer
