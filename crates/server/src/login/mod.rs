@@ -648,6 +648,7 @@ async fn complete(s: &AppState, t: &Tenancy, ctx: FlowCtx, meta: &RequestMeta, r
                         ip: meta.ip,
                         user_agent: meta.user_agent.as_deref(),
                         expires_at,
+                        idle_timeout_secs: ctx.settings.session_idle_timeout_secs,
                     },
                 )
                 .await?;

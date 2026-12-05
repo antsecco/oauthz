@@ -89,6 +89,18 @@ function SettingsForm({ value, onSaved }: { value: any; onSaved: () => void }) {
           <Field label="Session lifetime (hours)" hint="5 minutes to 90 days.">
             <input type="number" min={0.1} max={2160} step="any" value={Math.round((s.session_ttl_secs / 3600) * 100) / 100} onChange={(e) => setS({ ...s, session_ttl_secs: Math.round(Number(e.target.value) * 3600) })} />
           </Field>
+          <Field label="Session idle timeout (minutes)" hint="Sign out after this long without use. Empty: off.">
+            <input type="number" min={5} value={s.session_idle_timeout_secs ? Math.round(s.session_idle_timeout_secs / 60) : ""} onChange={(e) => setS({ ...s, session_idle_timeout_secs: e.target.value ? Math.round(Number(e.target.value) * 60) : null })} />
+          </Field>
+          <Field label="Access token lifetime (minutes)" hint="1 minute to 24 hours.">
+            <input type="number" min={1} max={1440} value={Math.round((s.access_token_ttl_secs ?? 900) / 60)} onChange={(e) => setS({ ...s, access_token_ttl_secs: Math.round(Number(e.target.value) * 60) })} />
+          </Field>
+          <Field label="ID token lifetime (minutes)" hint="1 minute to 24 hours.">
+            <input type="number" min={1} max={1440} value={Math.round((s.id_token_ttl_secs ?? 3600) / 60)} onChange={(e) => setS({ ...s, id_token_ttl_secs: Math.round(Number(e.target.value) * 60) })} />
+          </Field>
+          <Field label="Refresh token lifetime (days)" hint="Up to 365 days; each refresh issues a new token.">
+            <input type="number" min={0.01} max={365} step="any" value={Math.round(((s.refresh_token_ttl_secs ?? 2592000) / 86400) * 100) / 100} onChange={(e) => setS({ ...s, refresh_token_ttl_secs: Math.round(Number(e.target.value) * 86400) })} />
+          </Field>
           <Field label="Audit retention (days)" hint="Empty: keep forever.">
             <input type="number" min={1} value={s.audit_retention_days ?? ""} onChange={(e) => setS({ ...s, audit_retention_days: e.target.value ? Number(e.target.value) : null })} />
           </Field>

@@ -633,6 +633,7 @@ async fn redeem_inner(s: &AppState, t: &Tenancy, meta: &RequestMeta, headers: &H
             ip: meta.ip,
             user_agent: meta.user_agent.as_deref(),
             expires_at: i.expires_at,
+            idle_timeout_secs: oauthz_store::tenants::settings(&s.db, t.tenant_id).await?.session_idle_timeout_secs,
         },
     )
     .await?;

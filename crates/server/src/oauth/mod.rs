@@ -29,9 +29,8 @@ use crate::state::AppState;
 pub use token::access_token_live as access_token_is_live;
 
 pub const CODE_TTL_SECS: i64 = 60;
-pub const ACCESS_TTL_SECS: i64 = 900;
-pub const ID_TOKEN_TTL_SECS: i64 = 3600;
-pub const REFRESH_TTL_SECS: i64 = 30 * 24 * 3600;
+/// Upper bound of the per-tenant access token lifetime.
+pub const MAX_ACCESS_TTL_SECS: i64 = 24 * 3600;
 pub const SESSION_TTL_SECS: i64 = 14 * 24 * 3600;
 pub const FLOW_TTL_SECS: i64 = 30 * 60;
 pub const MAX_FLOW_ATTEMPTS: i32 = 5;

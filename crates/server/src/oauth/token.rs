@@ -201,7 +201,8 @@ async fn code_grant(s: &AppState, t: &Tenancy, ctx: AuditCtx, app: &AppRecord, f
                 store::revoke_family(tx.conn(), t.tenant_id, family).await.map_err(db_error)?;
             }
             if let Some(jti) = &row.access_jti {
-                let exp = now() + time::Duration::seconds(super::ACCESS_TTL_SECS);
+                // Long enough to outlive any access token issued from the code.
+                let exp = now() + time::Duration::seconds(super::MAX_ACCESS_TTL_SECS);
                 store::revoke_jti(tx.conn(), t.tenant_id, jti, exp).await.map_err(db_error)?;
             }
             tx.record(Event::new(EventType::CodeReplayDetected).data(json!({

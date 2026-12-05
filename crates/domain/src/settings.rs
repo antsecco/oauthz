@@ -57,6 +57,15 @@ pub struct TenantSettings {
     pub login: LoginSettings,
     /// Browser session lifetime.
     pub session_ttl_secs: i64,
+    /// End a browser session after this long without use (None: only the
+    /// absolute lifetime applies).
+    pub session_idle_timeout_secs: Option<i64>,
+    /// Lifetime of access tokens.
+    pub access_token_ttl_secs: i64,
+    /// Lifetime of ID tokens.
+    pub id_token_ttl_secs: i64,
+    /// Lifetime of refresh tokens (each rotation issues a new one).
+    pub refresh_token_ttl_secs: i64,
     /// Delete audit events older than this (None: keep forever).
     pub audit_retention_days: Option<u32>,
     /// Origins allowed to call the API from browsers (CORS) with bearer tokens.
@@ -68,7 +77,16 @@ pub const MAX_SESSION_TTL: i64 = 90 * 24 * 3600;
 
 impl Default for TenantSettings {
     fn default() -> Self {
-        Self { login: LoginSettings::default(), session_ttl_secs: 14 * 24 * 3600, audit_retention_days: None, cors_origins: Vec::new() }
+        Self {
+            login: LoginSettings::default(),
+            session_ttl_secs: 14 * 24 * 3600,
+            session_idle_timeout_secs: None,
+            access_token_ttl_secs: 900,
+            id_token_ttl_secs: 3600,
+            refresh_token_ttl_secs: 30 * 24 * 3600,
+            audit_retention_days: None,
+            cors_origins: Vec::new(),
+        }
     }
 }
 
@@ -76,6 +94,20 @@ impl TenantSettings {
     pub fn validate(&self) -> Result<(), String> {
         if !(MIN_SESSION_TTL..=MAX_SESSION_TTL).contains(&self.session_ttl_secs) {
             return Err(format!("session_ttl_secs must be within {MIN_SESSION_TTL}..={MAX_SESSION_TTL}"));
+        }
+        if let Some(idle) = self.session_idle_timeout_secs
+            && !(MIN_SESSION_TTL..=self.session_ttl_secs).contains(&idle)
+        {
+            return Err(format!("session_idle_timeout_secs must be within {MIN_SESSION_TTL}..=session_ttl_secs"));
+        }
+        if !(60..=24 * 3600).contains(&self.access_token_ttl_secs) {
+            return Err("access_token_ttl_secs must be within 60..=86400".into());
+        }
+        if !(60..=24 * 3600).contains(&self.id_token_ttl_secs) {
+            return Err("id_token_ttl_secs must be within 60..=86400".into());
+        }
+        if !(300..=365 * 24 * 3600).contains(&self.refresh_token_ttl_secs) {
+            return Err("refresh_token_ttl_secs must be within 300..=31536000".into());
         }
         if self.audit_retention_days == Some(0) {
             return Err("audit_retention_days must be at least 1".into());

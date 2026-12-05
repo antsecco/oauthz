@@ -10,7 +10,7 @@ use oauthz_store::oauth::{self as store, Refresh};
 use serde_json::{Map, Value, json};
 use time::OffsetDateTime;
 
-use super::{ACCESS_TTL_SECS, ID_TOKEN_TTL_SECS, REFRESH_TTL_SECS, now};
+use super::now;
 use crate::signing::{DEFAULT_ALG, signing_key};
 use crate::state::AppState;
 use crate::tenancy::Tenancy;
@@ -138,10 +138,11 @@ pub fn user_claims(user: &User, scopes: &[String]) -> Map<String, Value> {
 pub async fn issue(s: &AppState, t: &Tenancy, tx: &mut AuditedTx, g: Grant<'_>) -> Result<Issued, OAuthError> {
     let key = signing_key(s, t.tenant_id, DEFAULT_ALG).await.map_err(|e| server_error(e.detail))?;
     let iat = now();
+    let ttl = oauthz_store::tenants::settings(&s.db, t.tenant_id).await.map_err(|e| server_error(e.to_string()))?;
     let client_id = g.app.id.to_string();
     let sub = g.user.map_or_else(|| client_id.clone(), |u| u.id.to_string());
     let jti = uuid::Uuid::new_v4().to_string();
-    let access_exp = iat + time::Duration::seconds(ACCESS_TTL_SECS);
+    let access_exp = iat + time::Duration::seconds(ttl.access_token_ttl_secs);
     // RFC 8693 actor claim: tokens issued through an impersonation session
     // name the real person.
     let act = match &g.session_id {
@@ -182,7 +183,7 @@ pub async fn issue(s: &AppState, t: &Tenancy, tx: &mut AuditedTx, g: Grant<'_>) 
     let mut body = json!({
         "access_token": access_token,
         "token_type": "Bearer",
-        "expires_in": ACCESS_TTL_SECS,
+        "expires_in": ttl.access_token_ttl_secs,
         "scope": scope::join(&g.scopes),
     });
 
@@ -196,7 +197,7 @@ pub async fn issue(s: &AppState, t: &Tenancy, tx: &mut AuditedTx, g: Grant<'_>) 
         it.insert("aud".into(), json!(client_id));
         it.insert("azp".into(), json!(client_id));
         it.insert("iat".into(), json!(iat.unix_timestamp()));
-        it.insert("exp".into(), json!((iat + time::Duration::seconds(ID_TOKEN_TTL_SECS)).unix_timestamp()));
+        it.insert("exp".into(), json!((iat + time::Duration::seconds(ttl.id_token_ttl_secs)).unix_timestamp()));
         it.insert("at_hash".into(), json!(jwt::half_hash(key.alg, &access_token)));
         it.insert("tenant_id".into(), json!(t.tenant_id));
         if let Some(n) = &g.nonce {
@@ -242,7 +243,7 @@ pub async fn issue(s: &AppState, t: &Tenancy, tx: &mut AuditedTx, g: Grant<'_>) 
                 amr: g.amr.clone(),
                 used_at: None,
                 revoked_at: None,
-                expires_at: iat + time::Duration::seconds(REFRESH_TTL_SECS),
+                expires_at: iat + time::Duration::seconds(ttl.refresh_token_ttl_secs),
             },
         )
         .await

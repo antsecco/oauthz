@@ -43,7 +43,8 @@ fn session(r: SessionRow) -> Result<Session> {
 }
 
 const SESSION_COLS: &str = "id, tenant_id, user_id, auth_events, expires_at, impersonation_id";
-const SESSION_LIVE: &str = "revoked_at IS NULL AND expires_at > now()";
+const SESSION_LIVE: &str =
+    "revoked_at IS NULL AND expires_at > now() AND (idle_timeout_secs IS NULL OR last_seen_at > now() - make_interval(secs => idle_timeout_secs))";
 
 pub struct NewSession<'a> {
     pub tenant_id: TenantId,
@@ -53,13 +54,15 @@ pub struct NewSession<'a> {
     pub ip: Option<std::net::IpAddr>,
     pub user_agent: Option<&'a str>,
     pub expires_at: OffsetDateTime,
+    /// End the session after this long without use.
+    pub idle_timeout_secs: Option<i64>,
 }
 
 pub async fn create_session(conn: &mut PgConnection, n: NewSession<'_>) -> Result<SessionId> {
     let sid = SessionId::generate();
     sqlx::query(
-        "INSERT INTO sessions (id, tenant_id, user_id, token_hash, auth_events, ip, user_agent, expires_at)
-         VALUES ($1, $2, $3, $4, $5, $6, $7, $8)",
+        "INSERT INTO sessions (id, tenant_id, user_id, token_hash, auth_events, ip, user_agent, expires_at, idle_timeout_secs, last_seen_at)
+         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, now())",
     )
     .bind(sid.to_string())
     .bind(n.tenant_id.to_string())
@@ -69,6 +72,7 @@ pub async fn create_session(conn: &mut PgConnection, n: NewSession<'_>) -> Resul
     .bind(n.ip.map(ipnet::IpNet::from))
     .bind(n.user_agent)
     .bind(n.expires_at)
+    .bind(n.idle_timeout_secs.map(|v| v as i32))
     .execute(conn)
     .await?;
     Ok(sid)

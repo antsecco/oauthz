@@ -2224,3 +2224,46 @@ async fn pat_scopes_and_code_send_throttling() {
     let r = step(&app, &flow, &fc, "otp/send", json!({"channel": "email", "login": "THROTTLE@example.com"})).await;
     assert_eq!(r.status, StatusCode::TOO_MANY_REQUESTS, "{}", String::from_utf8_lossy(&r.body));
 }
+
+#[tokio::test]
+async fn session_idle_timeout_and_token_lifetimes() {
+    let Ctx { app, state, super_token, _guard: _g, .. } = skip_without_db!();
+    let su = Some(super_token.as_str());
+    let (_, mut settings) = call(&app, Method::GET, BASE, "/api/v1/tenant/settings", su, None).await;
+    settings["login"]["mfa"] = json!("off");
+    settings["session_idle_timeout_secs"] = json!(600);
+    settings["access_token_ttl_secs"] = json!(120);
+    let (s, b) = call(&app, Method::PUT, BASE, "/api/v1/tenant/settings", su, Some(settings.clone())).await;
+    assert_eq!(s, StatusCode::OK, "{b}");
+    settings["session_idle_timeout_secs"] = json!(10);
+    assert_eq!(call(&app, Method::PUT, BASE, "/api/v1/tenant/settings", su, Some(settings)).await.0, StatusCode::BAD_REQUEST);
+
+    // Access tokens get the tenant's lifetime.
+    let (_, o) = call(&app, Method::POST, BASE, "/api/v1/orgs", su, Some(json!({"slug": "ttl", "name": "TTL"}))).await;
+    let (_, p) = call(&app, Method::POST, BASE, "/api/v1/projects", su, Some(json!({"org_id": o["id"], "slug": "ttl", "name": "TTL"}))).await;
+    let pid = p["id"].as_str().unwrap();
+    let (_, svc) = call(&app, Method::POST, BASE, &format!("/api/v1/projects/{pid}/apps"), su, Some(json!({"name": "svc", "app_type": "service"}))).await;
+    let cc = raw(
+        &app,
+        Method::POST,
+        "/oauth/token",
+        &[("content-type", FORM.into())],
+        Some(enc(&[
+            ("grant_type", "client_credentials"),
+            ("client_id", svc["client_id"].as_str().unwrap()),
+            ("client_secret", svc["client_secret"].as_str().unwrap()),
+        ])),
+    )
+    .await
+    .json();
+    assert_eq!(cc["expires_in"], 120, "{cc}");
+    let claims = jwt_claims(cc["access_token"].as_str().unwrap());
+    assert_eq!(claims["exp"].as_i64().unwrap() - claims["iat"].as_i64().unwrap(), 120);
+
+    // An idle session ends.
+    call(&app, Method::POST, BASE, "/api/v1/users", su, Some(json!({"username": "idler", "password": "idler's long password"}))).await;
+    let cookie = browser_sign_in(&app, BASE, "idler", "idler's long password").await;
+    assert_eq!(ui_call(&app, BASE, Method::GET, "/api/v1/me", &cookie, None).await.status, StatusCode::OK);
+    sqlx::query("UPDATE sessions SET last_seen_at = now() - interval '11 minutes' WHERE idle_timeout_secs = 600").execute(&state.db).await.unwrap();
+    assert_eq!(ui_call(&app, BASE, Method::GET, "/api/v1/me", &cookie, None).await.status, StatusCode::UNAUTHORIZED);
+}
