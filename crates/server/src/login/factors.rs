@@ -98,7 +98,7 @@ pub async fn password(State(s): State<AppState>, t: Tenancy, Meta(meta): Meta, h
             None => (None, None),
         },
     };
-    tri!(reply, id, begin_attempt(&s, &ctx, user.as_ref()).await);
+    tri!(reply, id, begin_attempt(&s, &t, &ctx, &meta, user.as_ref(), "password").await);
     let pw = step.password.clone();
     let phc2 = phc.clone();
     // Always hash (dummy hash for unknown users) so timing does not reveal accounts.
@@ -111,11 +111,7 @@ pub async fn password(State(s): State<AppState>, t: Tenancy, Meta(meta): Meta, h
                 Some(_) if !ok => "bad_password",
                 Some(_) => "inactive_user",
             };
-            let mut e = fail_step(&s, &t, &ctx, &meta, other.as_ref(), "password", reason).await;
-            if e.code == "login_failed" {
-                e.detail = format!("invalid username or password ({} attempts left)", (ctx.attempts_remaining() - 1).max(0));
-            }
-            return reply.error(&id, e);
+            return reply.error(&id, fail_step(&s, &t, &ctx, &meta, other.as_ref(), "password", reason).await);
         }
     };
     tri!(reply, id, step_done(&s, &ctx, &user, AuthMethod::Password, None).await);
@@ -202,7 +198,7 @@ pub async fn otp_verify(State(s): State<AppState>, t: Tenancy, Meta(meta): Meta,
     let Some(oid) = ctx.flow.state.get("otp").and_then(Value::as_str).and_then(|o| o.parse::<OtpId>().ok()) else {
         return reply.error(&id, ApiError::bad_request("request a code first"));
     };
-    tri!(reply, id, begin_attempt(&s, &ctx, ctx.user.as_ref()).await);
+    tri!(reply, id, begin_attempt(&s, &t, &ctx, &meta, ctx.user.as_ref(), "email_otp").await);
     let verified = tri!(reply, id, creds::verify_code(&s, &t, oid, &step.code).await);
     let Some((Some(uid), purpose, channel)) = verified else {
         let e = fail_step(&s, &t, &ctx, &meta, ctx.user.as_ref(), "otp", "bad_code").await;
@@ -278,7 +274,7 @@ pub async fn totp(State(s): State<AppState>, t: Tenancy, Meta(meta): Meta, heade
     let step: CodeStep = tri!(reply, id, reply.parse(&body));
     let ctx = tri!(reply, id, load(&s, &t, &headers, &id).await);
     let Some(user) = ctx.user.clone() else { return reply.error(&id, ApiError::bad_request("identify first")) };
-    tri!(reply, id, begin_attempt(&s, &ctx, Some(&user)).await);
+    tri!(reply, id, begin_attempt(&s, &t, &ctx, &meta, Some(&user), "totp").await);
 
     // Enrollment confirmation?
     let pending = ctx.flow.state.get("enroll_totp").and_then(Value::as_str).and_then(|c| c.parse().ok());
@@ -346,7 +342,7 @@ pub async fn recovery(State(s): State<AppState>, t: Tenancy, Meta(meta): Meta, h
     let ctx = tri!(reply, id, load(&s, &t, &headers, &id).await);
     let Some(user) = ctx.user.clone() else { return reply.error(&id, ApiError::bad_request("identify first")) };
     tri!(reply, id, offered(&s, &t, &ctx, &meta, super::Method::RecoveryCode).await);
-    tri!(reply, id, begin_attempt(&s, &ctx, Some(&user)).await);
+    tri!(reply, id, begin_attempt(&s, &t, &ctx, &meta, Some(&user), "recovery").await);
     let h = creds::recovery_hash(&s, user.id, &step.code);
     let mut conn = tri!(reply, id, s.db.acquire().await);
     if !tri!(reply, id, credentials::use_recovery_code(&mut conn, user.id, &h).await) {
@@ -399,7 +395,7 @@ pub async fn passkey(State(s): State<AppState>, t: Tenancy, Meta(meta): Meta, he
     let ctx = tri!(reply, id, load(&s, &t, &headers, &id).await);
     tri!(reply, id, method_enabled(&ctx, ctx.settings.login.passkey));
     let svc = tri!(reply, id, creds::passkey_service(&s, &t).await);
-    tri!(reply, id, begin_attempt(&s, &ctx, ctx.user.as_ref()).await);
+    tri!(reply, id, begin_attempt(&s, &t, &ctx, &meta, None, "passkey").await);
 
     let fail = |user: Option<User>, reason: &'static str| {
         let (s, t, ctx, meta) = (&s, &t, &ctx, &meta);

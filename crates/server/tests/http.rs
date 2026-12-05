@@ -698,7 +698,22 @@ async fn oauth_authorization_code_flow_end_to_end() {
         let (cid, sec) = (client_id.clone(), secret.clone());
         async move { raw(&app, Method::POST, "/oauth/introspect", &[("content-type", FORM.into()), basic(&cid, &sec)], Some(enc(&[("token", &tok)]))).await.json() }
     };
-    assert_eq!(intro(access2.to_owned()).await["active"], true);
+    let info = intro(access2.to_owned()).await;
+    assert_eq!(info["active"], true);
+    assert!(info.get("email").is_none() && info.get("name").is_none(), "no profile data: {info}");
+    // Public clients cannot introspect.
+    let (_, spa) = call(
+        &app,
+        Method::POST,
+        BASE,
+        &format!("/api/v1/projects/{pid}/apps"),
+        su,
+        Some(json!({"name": "SPA", "app_type": "spa", "redirect_uris": ["https://spa.example/cb"]})),
+    )
+    .await;
+    let spa_id = spa["client_id"].as_str().unwrap().to_owned();
+    let r = raw(&app, Method::POST, "/oauth/introspect", &[("content-type", FORM.into())], Some(enc(&[("token", access2), ("client_id", &spa_id)]))).await;
+    assert_eq!(r.json()["error"], "unauthorized_client", "{}", r.json());
     let rv = raw(&app, Method::POST, "/oauth/revoke", &[("content-type", FORM.into()), basic(&client_id, &secret)], Some(enc(&[("token", access2)]))).await;
     assert_eq!(rv.status, StatusCode::OK);
     assert_eq!(intro(access2.to_owned()).await["active"], false);
@@ -966,8 +981,13 @@ async fn mfa_otp_recovery_lockout_and_session_api() {
     }
     let (flow, fc) = local_flow(&app, &[]).await;
     let r = step(&app, &flow, &fc, "password", json!({"username": "dave", "password": "dave's long password"})).await;
-    assert_eq!(r.status, StatusCode::TOO_MANY_REQUESTS, "{}", String::from_utf8_lossy(&r.body));
-    assert!(r.json()["type"].as_str().is_some_and(|t| t.ends_with("account_locked")), "{}", r.json());
+    // Locked: the right password is refused, with the same answer as a wrong
+    // one (no account enumeration).
+    assert_eq!(r.status, StatusCode::UNAUTHORIZED, "{}", String::from_utf8_lossy(&r.body));
+    assert!(r.json()["detail"].as_str().is_some_and(|d| d.starts_with("invalid username or password")), "{}", r.json());
+    let (flow, fc) = local_flow(&app, &[]).await;
+    let r = step(&app, &flow, &fc, "password", json!({"username": "nobody-at-all", "password": "dave's long password"})).await;
+    assert_eq!(r.status, StatusCode::UNAUTHORIZED);
     let (s, u) = call(&app, Method::GET, BASE, &format!("/api/v1/users/{dave_id}"), su, None).await;
     assert_eq!(s, StatusCode::OK);
     assert!(u["locked_until"].is_string(), "{u}");

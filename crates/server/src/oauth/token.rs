@@ -343,6 +343,12 @@ pub async fn introspect(State(s): State<AppState>, t: Tenancy, headers: HeaderMa
         Ok(a) => a,
         Err(e) => return OAuthReply(e).into_response(),
     };
+    // Public clients cannot keep a secret, so anyone could introspect as
+    // them: only confidential clients (resource servers, backends) may.
+    if !oauthz_store::apps::is_confidential(app.app.app_type) {
+        return OAuthReply(OAuthError::new(oauthz_oidc::error::OAuthErrorCode::UnauthorizedClient, "only confidential clients may introspect tokens"))
+            .into_response();
+    }
     let inactive = || reply(json!({"active": false}));
     let Some(token) = f.token.as_deref() else {
         return OAuthReply(OAuthError::invalid_request("token is required")).into_response();
@@ -363,7 +369,32 @@ pub async fn introspect(State(s): State<AppState>, t: Tenancy, headers: HeaderMa
     }
     match crate::signing::verify_access_token(&s, t.tenant_id, &t.issuer, token).await {
         Ok(claims) if access_token_live(&s, &t, &claims).await => {
+            // Token claims for the resource server, without profile data
+            // (that is what UserInfo, with its own consent, is for).
+            const PROFILE: &[&str] = &[
+                "email",
+                "email_verified",
+                "phone_number",
+                "phone_number_verified",
+                "name",
+                "given_name",
+                "family_name",
+                "middle_name",
+                "nickname",
+                "preferred_username",
+                "picture",
+                "profile",
+                "website",
+                "gender",
+                "birthdate",
+                "zoneinfo",
+                "locale",
+                "address",
+            ];
             let mut out = claims;
+            if let Some(m) = out.as_object_mut() {
+                m.retain(|k, _| !PROFILE.contains(&k.as_str()));
+            }
             out["active"] = json!(true);
             out["token_type"] = json!("Bearer");
             reply(out)

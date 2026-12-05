@@ -808,9 +808,11 @@ async fn logout(State(s): State<AppState>, t: Tenancy, Meta(meta): Meta, headers
 /// the flow and (for an identified user) towards account lockout, and
 /// audits the failure.
 pub async fn fail_step(s: &AppState, t: &Tenancy, ctx: &FlowCtx, meta: &RequestMeta, user: Option<&User>, method: &str, reason: &str) -> ApiError {
+    // Only guessable secrets count towards the lock: a failed passkey
+    // assertion is not a guess, and must not let anyone lock a user out.
     let failures = match user {
-        Some(u) => oauthz_store::users::record_failure(&s.db, u.id, oauthz_logic::lockout::lock_secs).await.ok(),
-        None => None,
+        Some(u) if method != "passkey" => oauthz_store::users::record_failure(&s.db, u.id, oauthz_logic::lockout::lock_secs).await.ok(),
+        _ => None,
     };
     let audit = AuditCtx { tenant_id: t.tenant_id, actor: Actor::anonymous(), meta: meta.clone() };
     let mut ev = Event::new(EventType::LoginFailed).data(json!({"reason": reason, "flow_id": ctx.flow.id, "method": method}));
@@ -829,20 +831,38 @@ pub async fn fail_step(s: &AppState, t: &Tenancy, ctx: &FlowCtx, meta: &RequestM
     if let Err(e) = oauthz_store::audit::record(&s.db, audit, events).await {
         return e.into();
     }
-    let left = (ctx.attempts_remaining() - 1).max(0);
-    ApiError::new(StatusCode::UNAUTHORIZED, "login_failed", format!("verification failed ({left} attempts left)"))
+    failed(ctx, method)
 }
 
-/// Gate before any credential check: flow attempt budget and account lock.
-pub async fn begin_attempt(s: &AppState, ctx: &FlowCtx, user: Option<&User>) -> Result<(), ApiError> {
-    if ctx.flow.attempts >= MAX_FLOW_ATTEMPTS {
+/// The error of a failed credential step. A locked account gets the same
+/// answer, so the response does not reveal that an account exists.
+fn failed(ctx: &FlowCtx, method: &str) -> ApiError {
+    let left = (ctx.attempts_remaining() - 1).max(0);
+    let what = if method == "password" { "invalid username or password" } else { "verification failed" };
+    ApiError::new(StatusCode::UNAUTHORIZED, "login_failed", format!("{what} ({left} attempts left)"))
+}
+
+/// Gate before any credential check: the flow's attempt budget (counted
+/// atomically, so parallel requests cannot exceed it) and the account lock.
+///
+/// A locked account answers like a wrong credential, after the same work
+/// (a password hash), and the failure does not extend the lock. Passkey
+/// steps pass `user = None`: a lock earned by password guessing must not
+/// block the phishing-resistant way in.
+pub async fn begin_attempt(s: &AppState, t: &Tenancy, ctx: &FlowCtx, meta: &RequestMeta, user: Option<&User>, method: &str) -> Result<(), ApiError> {
+    if ctx.flow.attempts >= MAX_FLOW_ATTEMPTS || store::flow_attempt(&s.db, ctx.flow.id).await? > MAX_FLOW_ATTEMPTS {
         return Err(ApiError::new(StatusCode::TOO_MANY_REQUESTS, "too_many_attempts", "too many attempts; start again"));
     }
-    store::flow_attempt(&s.db, ctx.flow.id).await?;
     if let Some(u) = user {
         let (_, locked_until) = oauthz_store::users::lockout_state(&s.db, u.id).await?;
         if !oauthz_logic::lockout::may_attempt(now().unix_timestamp(), locked_until.map(|l| l.unix_timestamp())) {
-            return Err(ApiError::new(StatusCode::TOO_MANY_REQUESTS, "account_locked", "too many failed sign-ins; try again later"));
+            if method == "password" {
+                let _ = tokio::task::spawn_blocking(|| oauthz_authn::password::verify("locked", None)).await;
+            }
+            let audit = AuditCtx { tenant_id: t.tenant_id, actor: Actor::anonymous(), meta: meta.clone() };
+            let ev = Event::new(EventType::LoginFailed).resource(u.id).data(json!({"reason": "account_locked", "flow_id": ctx.flow.id, "method": method}));
+            oauthz_store::audit::record(&s.db, audit, vec![ev]).await?;
+            return Err(failed(ctx, method));
         }
     }
     Ok(())
