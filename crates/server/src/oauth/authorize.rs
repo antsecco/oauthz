@@ -18,7 +18,7 @@ use crate::error::ApiError;
 use crate::state::AppState;
 use crate::tenancy::Tenancy;
 
-#[derive(Debug, Deserialize)]
+#[derive(Debug, Clone, Deserialize)]
 pub struct AuthorizeParams {
     response_type: Option<String>,
     client_id: Option<String>,
@@ -81,7 +81,17 @@ pub fn error_redirect(req_redirect: &str, state: Option<&str>, issuer: &str, err
     Redirect::to(&client_redirect(req_redirect, &[("error", &code), ("error_description", &err.error_description)], state, issuer)).into_response()
 }
 
-pub async fn authorize(State(s): State<AppState>, t: Tenancy, Meta(meta): Meta, headers: HeaderMap, Query(p): Query<AuthorizeParams>) -> Response {
+pub async fn authorize(State(s): State<AppState>, t: Tenancy, Meta(meta): Meta, headers: HeaderMap, Query(mut p): Query<AuthorizeParams>) -> Response {
+    // 0. Pushed request (RFC 9126): the stored parameters replace the query.
+    if let (Some(uri), None) = (p.request_uri.as_deref(), p.request.as_deref()) {
+        let Some(client_id) = p.client_id.as_deref() else {
+            return error_page(StatusCode::BAD_REQUEST, &OAuthError::invalid_request("client_id is required with request_uri"));
+        };
+        match super::par::take(&s, &t, client_id, uri).await {
+            Some(pushed) => p = pushed,
+            None => return error_page(StatusCode::BAD_REQUEST, &OAuthError::invalid_request("request_uri is invalid, expired or already used")),
+        }
+    }
     // 1. Client and redirect URI: until both are verified, errors are shown
     //    to the user instead of redirecting (open-redirect protection).
     let Some(app) = load_client(&s, &t, p.client_id.as_deref()).await else {

@@ -87,6 +87,11 @@ struct CreateApp {
     #[serde(default)]
     require_consent: bool,
     backchannel_logout_uri: Option<String>,
+    frontchannel_logout_uri: Option<String>,
+    jwks: Option<Value>,
+    token_endpoint_auth_method: Option<String>,
+    #[serde(default)]
+    require_dpop: bool,
     description: Option<String>,
 }
 
@@ -122,7 +127,10 @@ async fn create_app(
     }
     check_privileged_scopes(&s, &auth, &req.allowed_scopes, &[]).await?;
     if let Some(u) = &req.backchannel_logout_uri {
-        check_logout_uri(&s, u)?;
+        check_logout_uri(&s, "backchannel_logout_uri", u)?;
+    }
+    if let Some(u) = &req.frontchannel_logout_uri {
+        check_logout_uri(&s, "frontchannel_logout_uri", u)?;
     }
     let mut tx = auth.begin(&s).await?;
     let (app, secret) = apps::create(
@@ -136,16 +144,25 @@ async fn create_app(
             allowed_scopes: req.allowed_scopes,
             grant_types: req.grant_types,
             allowed_orgs: req.allowed_orgs,
+            jwks: req.jwks,
+            token_endpoint_auth_method: req.token_endpoint_auth_method,
         },
     )
     .await?;
-    let app = if req.require_consent || req.backchannel_logout_uri.is_some() || req.description.is_some() {
+    let app = if req.require_consent
+        || req.require_dpop
+        || req.backchannel_logout_uri.is_some()
+        || req.frontchannel_logout_uri.is_some()
+        || req.description.is_some()
+    {
         apps::update(
             &mut tx,
             app.id,
             AppPatch {
                 require_consent: Some(req.require_consent),
                 backchannel_logout_uri: Some(req.backchannel_logout_uri),
+                frontchannel_logout_uri: Some(req.frontchannel_logout_uri),
+                require_dpop: Some(req.require_dpop),
                 description: Some(req.description),
                 ..Default::default()
             },
@@ -192,14 +209,14 @@ async fn rotate_secret(State(s): State<AppState>, auth: Auth, Path(id): Path<App
     Ok(Json(json!({"client_id": id.to_string(), "client_secret": secret})))
 }
 
-/// Back-channel logout endpoints receive signed tokens from the server, so
-/// they must be absolute https URLs (plain http only in development) without
+/// Logout endpoints (back-channel: signed tokens from the server;
+/// front-channel: loaded in the user's browser) must be absolute https URLs (plain http only in development) without
 /// a fragment.
-fn check_logout_uri(s: &AppState, u: &str) -> Result<(), ApiError> {
-    let url = url::Url::parse(u).map_err(|_| ApiError::bad_request("backchannel_logout_uri must be an absolute URL"))?;
+fn check_logout_uri(s: &AppState, field: &str, u: &str) -> Result<(), ApiError> {
+    let url = url::Url::parse(u).map_err(|_| ApiError::bad_request(format!("{field} must be an absolute URL")))?;
     let ok_scheme = url.scheme() == "https" || (url.scheme() == "http" && dev_mode(s));
     if !ok_scheme || url.fragment().is_some() || url.host_str().is_none() {
-        return Err(ApiError::bad_request("backchannel_logout_uri must be an https URL without a fragment"));
+        return Err(ApiError::bad_request(format!("{field} must be an https URL without a fragment")));
     }
     Ok(())
 }
@@ -246,7 +263,10 @@ async fn update_app(State(s): State<AppState>, auth: Auth, Path(id): Path<AppId>
         oauthz_oidc::scope::parse(scope).map_err(ApiError::bad_request)?;
     }
     if let Some(Some(u)) = &req.backchannel_logout_uri {
-        check_logout_uri(&s, u)?;
+        check_logout_uri(&s, "backchannel_logout_uri", u)?;
+    }
+    if let Some(Some(u)) = &req.frontchannel_logout_uri {
+        check_logout_uri(&s, "frontchannel_logout_uri", u)?;
     }
     let mut tx = auth.begin(&s).await?;
     let app = apps::update(&mut tx, id, req).await?;

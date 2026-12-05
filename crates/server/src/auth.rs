@@ -319,14 +319,17 @@ impl FromRequestParts<AppState> for Auth {
     async fn from_request_parts(parts: &mut Parts, state: &AppState) -> Result<Self, ApiError> {
         let tenancy = Tenancy::from_request_parts(parts, state).await?;
         let meta = request_meta(parts, state);
-        let bearer = parts
-            .headers
-            .get(AUTHORIZATION)
-            .and_then(|v| v.to_str().ok())
-            .and_then(|v| v.strip_prefix("Bearer ").or_else(|| v.strip_prefix("bearer ")))
-            .map(str::trim);
+        let presented = crate::dpop::access_token(&parts.headers);
+        if parts.headers.contains_key(AUTHORIZATION) && presented.is_none() {
+            return Err(ApiError::unauthorized("unsupported authorization scheme"));
+        }
+        let scheme = presented.map(|(s, _)| s);
+        let bearer = presented.map(|(_, t)| t);
         let mut impersonation: Option<Impersonation> = None;
         let (principal, org_scope, cred) = match bearer {
+            Some(_) if scheme == Some(crate::dpop::Scheme::DPoP) && bearer.is_some_and(|t| t.matches('.').count() != 2) => {
+                return Err(ApiError::unauthorized("only access tokens can be DPoP-bound"));
+            }
             Some(token) if parse_secret_kind(token) == Some(SecretKind::Pat) => {
                 let pat = authenticate_pat(&state.db, token).await?.ok_or_else(|| {
                     tracing::warn!(tenant = %tenancy.tenant_id, "rejected invalid, expired or revoked token");
@@ -352,6 +355,20 @@ impl FromRequestParts<AppState> for Auth {
                 if !crate::oauth::access_token_is_live(state, &tenancy, &claims).await {
                     return Err(ApiError::unauthorized("access token revoked or expired"));
                 }
+                crate::dpop::check_presentation(
+                    state,
+                    &tenancy,
+                    &parts.headers,
+                    &crate::dpop::Presented {
+                        scheme: scheme.unwrap_or(crate::dpop::Scheme::Bearer),
+                        token,
+                        method: &parts.method,
+                        path: parts.extensions.get::<axum::extract::OriginalUri>().map_or(parts.uri.path(), |u| u.0.path()),
+                    },
+                    &claims,
+                )
+                .await
+                .map_err(ApiError::unauthorized)?;
                 let scopes = claims.get("scope").and_then(serde_json::Value::as_str).unwrap_or_default();
                 if !scopes.split(' ').any(|x| x == API_SCOPE) {
                     return Err(ApiError::forbidden(format!("access token lacks the {API_SCOPE} scope")));

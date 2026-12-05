@@ -8,6 +8,7 @@ pub mod apps;
 pub mod audit;
 pub mod credentials;
 pub mod deployment;
+pub mod device;
 pub mod domains;
 pub mod error;
 pub mod impersonation;

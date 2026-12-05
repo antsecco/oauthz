@@ -63,7 +63,11 @@ fn bucket(path: &str, method: &Method) -> Option<(&'static str, u32)> {
     if path.starts_with("/login/flows/") && method == Method::POST {
         return Some(("login", 2));
     }
-    if path == "/oauth/token" || path == "/oauth/introspect" || path == "/oauth/revoke" {
+    // Device user codes are short: guessing them gets a tight budget.
+    if path.starts_with("/oauth/device/") {
+        return Some(("device", 4));
+    }
+    if ["/oauth/token", "/oauth/introspect", "/oauth/revoke", "/oauth/par", "/oauth/device_authorization"].contains(&path) {
         return Some(("token", 1));
     }
     if path.starts_with("/api/") || path.starts_with("/scim/") || path.starts_with("/oauth/") || path.starts_with("/login") {
@@ -386,6 +390,8 @@ mod tests {
     fn buckets() {
         assert_eq!(bucket("/login/flows/x/password", &Method::POST).map(|b| b.0), Some("login"));
         assert_eq!(bucket("/oauth/token", &Method::POST).map(|b| b.0), Some("token"));
+        assert_eq!(bucket("/oauth/par", &Method::POST).map(|b| b.0), Some("token"));
+        assert_eq!(bucket("/oauth/device/decide", &Method::POST).map(|b| b.0), Some("device"));
         assert_eq!(bucket("/api/v1/me", &Method::GET).map(|b| b.0), Some("api"));
         assert_eq!(bucket("/healthz", &Method::GET), None);
         assert_eq!(bucket("/ui/assets/a.js", &Method::GET), None);

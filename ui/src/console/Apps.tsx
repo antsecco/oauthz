@@ -11,7 +11,17 @@ const APP_TYPES: [string, string, string][] = [
   ["native", "Native / mobile", "Desktop or mobile app; public client with PKCE."],
   ["service", "Machine to machine", "Backend service using the client credentials grant."],
 ];
-const GRANTS = ["authorization_code", "refresh_token", "client_credentials"];
+const DEVICE_GRANT = "urn:ietf:params:oauth:grant-type:device_code";
+const EXCHANGE_GRANT = "urn:ietf:params:oauth:grant-type:token-exchange";
+const GRANTS: [string, string][] = [
+  ["authorization_code", "authorization_code"],
+  ["refresh_token", "refresh_token"],
+  ["client_credentials", "client_credentials"],
+  [DEVICE_GRANT, "device_code"],
+  [EXCHANGE_GRANT, "token-exchange"],
+];
+const CONFIDENTIAL_ONLY = ["client_credentials", EXCHANGE_GRANT];
+const grantLabel = (g: string) => GRANTS.find(([v]) => v === g)?.[1] ?? g;
 
 export function ProjectsPanel({ orgId }: { orgId?: string }) {
   const nav = useNavigate();
@@ -72,7 +82,7 @@ export function ProjectDetail() {
           { h: "Name", c: (x) => <Link to={`/console/apps/${enc(x.id)}`}>{x.name}</Link> },
           { h: "Type", c: (x) => <Badge>{x.app_type}</Badge> },
           { h: "Client ID", c: (x) => <Id id={x.client_id} /> },
-          { h: "Grants", c: (x) => <div className="chips">{x.grant_types.map((g: string) => <Badge key={g}>{g}</Badge>)}</div> },
+          { h: "Grants", c: (x) => <div className="chips">{x.grant_types.map((g: string) => <Badge key={g}>{grantLabel(g)}</Badge>)}</div> },
         ]} />
       </Card>
       <Card title="Settings">
@@ -190,7 +200,12 @@ function AppForm({ app, onSaved }: { app: any; onSaved: () => void }) {
     allowed_orgs: app.allowed_orgs as string[],
     require_consent: !!app.require_consent,
     backchannel: app.backchannel_logout_uri ?? "",
+    frontchannel: app.frontchannel_logout_uri ?? "",
+    auth_method: app.token_endpoint_auth_method ?? "",
+    jwks: app.jwks ? JSON.stringify(app.jwks, null, 2) : "",
+    require_dpop: !!app.require_dpop,
   });
+  const [jwksError, setJwksError] = useState<string | null>(null);
   const [addOrg, setAddOrg] = useState("");
   const orgs = useOrgs();
   const a = useAction();
@@ -200,6 +215,16 @@ function AppForm({ app, onSaved }: { app: any; onSaved: () => void }) {
       <form className="stack" onSubmit={async (e) => {
         e.preventDefault();
         setSaved(false);
+        let jwks: unknown = null;
+        if (f.jwks.trim()) {
+          try {
+            jwks = JSON.parse(f.jwks);
+          } catch {
+            setJwksError("The key set is not valid JSON.");
+            return;
+          }
+        }
+        setJwksError(null);
         const ok = await a.run(() => api.patch(`/api/v1/apps/${enc(app.id)}`, {
           name: f.name,
           description: f.description.trim() || null,
@@ -210,6 +235,10 @@ function AppForm({ app, onSaved }: { app: any; onSaved: () => void }) {
           allowed_orgs: f.allowed_orgs,
           require_consent: f.require_consent,
           backchannel_logout_uri: f.backchannel.trim() || null,
+          frontchannel_logout_uri: f.frontchannel.trim() || null,
+          token_endpoint_auth_method: f.auth_method || null,
+          jwks,
+          require_dpop: f.require_dpop,
         }));
         if (ok) { setSaved(true); onSaved(); }
       }}>
@@ -219,8 +248,8 @@ function AppForm({ app, onSaved }: { app: any; onSaved: () => void }) {
         </div>
         <Field label="Grant types">
           <div className="chips">
-            {GRANTS.map((g) => (
-              <Check key={g} label={g} disabled={g === "client_credentials" && !app.confidential} checked={f.grants.includes(g)} onChange={(v) => setF({ ...f, grants: v ? [...f.grants, g] : f.grants.filter((x) => x !== g) })} />
+            {GRANTS.map(([g, label]) => (
+              <Check key={g} label={label} disabled={CONFIDENTIAL_ONLY.includes(g) && !app.confidential} checked={f.grants.includes(g)} onChange={(v) => setF({ ...f, grants: v ? [...f.grants, g] : f.grants.filter((x) => x !== g) })} />
             ))}
           </div>
         </Field>
@@ -230,7 +259,29 @@ function AppForm({ app, onSaved }: { app: any; onSaved: () => void }) {
         </div>
         <Field label="Allowed scopes" hint="Space separated. Empty: the standard OIDC scopes."><input value={f.scopes} onChange={(e) => setF({ ...f, scopes: e.target.value })} placeholder="openid profile email offline_access" /></Field>
         <Field label="Back-channel logout URI" hint="Receives a signed logout token when a user's session ends."><input type="url" value={f.backchannel} onChange={(e) => setF({ ...f, backchannel: e.target.value })} /></Field>
+        <Field label="Front-channel logout URI" hint="Loaded in a hidden frame of the sign-out page, with iss and sid."><input type="url" value={f.frontchannel} onChange={(e) => setF({ ...f, frontchannel: e.target.value })} /></Field>
         <Check label="Ask users for consent before the first sign-in" checked={f.require_consent} onChange={(v) => setF({ ...f, require_consent: v })} />
+        <Check label="Require DPoP-bound tokens (RFC 9449)" checked={f.require_dpop} onChange={(v) => setF({ ...f, require_dpop: v })} />
+        <div className="grid2">
+          <Field label="Client authentication" hint="Empty: the default for the app type.">
+            <select value={f.auth_method} onChange={(e) => setF({ ...f, auth_method: e.target.value })}>
+              <option value="">Default</option>
+              {app.confidential ? (
+                <>
+                  <option value="client_secret_basic">client_secret_basic</option>
+                  <option value="client_secret_post">client_secret_post</option>
+                  <option value="private_key_jwt">private_key_jwt (signed assertion)</option>
+                </>
+              ) : (
+                <option value="none">none (public client)</option>
+              )}
+            </select>
+          </Field>
+          <Field label="Client public keys (JWK set)" hint={'For private_key_jwt: {"keys": [...]} with a kid on every key.'}>
+            <textarea rows={4} value={f.jwks} onChange={(e) => setF({ ...f, jwks: e.target.value })} spellCheck={false} />
+          </Field>
+        </div>
+        {jwksError ? <div className="alert error">{jwksError}</div> : null}
         <Field label="Restrict sign-in to organizations" hint="Only members of these organizations (or their sub-organizations) can sign in. Empty: anyone in the tenant.">
           <div className="stack" style={{ gap: 6 }}>
             <div className="chips">

@@ -50,6 +50,8 @@ async fn readyz(State(s): State<AppState>) -> Result<&'static str, ApiError> {
 /// only what is implemented.
 async fn discovery(t: Tenancy) -> Json<Value> {
     let i = &t.issuer;
+    let methods = ["client_secret_basic", "client_secret_post", "private_key_jwt", "none"];
+    let algs: Vec<&str> = oauthz_oidc::keys::Alg::ALL.iter().map(|a| a.as_str()).collect();
     Json(json!({
         "issuer": i,
         "authorization_endpoint": format!("{i}/oauth/authorize"),
@@ -59,17 +61,25 @@ async fn discovery(t: Tenancy) -> Json<Value> {
         "revocation_endpoint": format!("{i}/oauth/revoke"),
         "introspection_endpoint": format!("{i}/oauth/introspect"),
         "end_session_endpoint": format!("{i}/oauth/logout"),
+        "pushed_authorization_request_endpoint": format!("{i}/oauth/par"),
+        "device_authorization_endpoint": format!("{i}/oauth/device_authorization"),
         "scopes_supported": ["openid", "profile", "email", "phone", "offline_access", crate::auth::API_SCOPE],
         "backchannel_logout_supported": true,
         "backchannel_logout_session_supported": true,
+        "frontchannel_logout_supported": true,
+        "frontchannel_logout_session_supported": true,
         "response_types_supported": ["code"],
         "response_modes_supported": ["query"],
-        "grant_types_supported": ["authorization_code", "refresh_token", "client_credentials"],
+        "grant_types_supported": oauthz_store::apps::GRANT_TYPES,
         "subject_types_supported": ["public"],
         "id_token_signing_alg_values_supported": [crate::signing::DEFAULT_ALG.as_str()],
-        "token_endpoint_auth_methods_supported": ["client_secret_basic", "client_secret_post", "none"],
-        "revocation_endpoint_auth_methods_supported": ["client_secret_basic", "client_secret_post", "none"],
-        "introspection_endpoint_auth_methods_supported": ["client_secret_basic", "client_secret_post", "none"],
+        "token_endpoint_auth_methods_supported": methods,
+        "token_endpoint_auth_signing_alg_values_supported": algs,
+        "revocation_endpoint_auth_methods_supported": methods,
+        "revocation_endpoint_auth_signing_alg_values_supported": algs,
+        "introspection_endpoint_auth_methods_supported": methods,
+        "introspection_endpoint_auth_signing_alg_values_supported": algs,
+        "dpop_signing_alg_values_supported": algs,
         "code_challenge_methods_supported": ["S256"],
         "prompt_values_supported": ["none", "login"],
         "authorization_response_iss_parameter_supported": true,
@@ -77,7 +87,7 @@ async fn discovery(t: Tenancy) -> Json<Value> {
             "sub", "iss", "aud", "exp", "iat", "auth_time", "nonce", "amr", "azp", "sid", "at_hash",
             "name", "given_name", "family_name", "preferred_username", "picture", "locale",
             "email", "email_verified", "phone_number", "phone_number_verified",
-            "tenant_id", "org_id"
+            "tenant_id", "org_id", "cnf", "act"
         ],
         "request_parameter_supported": false,
         "request_uri_parameter_supported": false,

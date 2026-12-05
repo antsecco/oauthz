@@ -74,6 +74,15 @@ pub struct Grant<'a> {
     pub nonce: Option<String>,
     /// Issue a refresh token in this rotation family.
     pub refresh_family: Option<String>,
+    /// RFC 9449: bind the tokens to this DPoP key thumbprint.
+    pub dpop_jkt: Option<String>,
+    /// RFC 8693: audience of an exchanged token (defaults to the client).
+    pub audience: Option<String>,
+    /// RFC 8693: the actor of a delegated (exchanged) token.
+    pub act: Option<Value>,
+    /// The access token expires no later than this (exchanged tokens never
+    /// outlive their subject token).
+    pub not_after: Option<OffsetDateTime>,
 }
 
 pub struct Issued {
@@ -142,12 +151,16 @@ pub async fn issue(s: &AppState, t: &Tenancy, tx: &mut AuditedTx, g: Grant<'_>) 
     let client_id = g.app.id.to_string();
     let sub = g.user.map_or_else(|| client_id.clone(), |u| u.id.to_string());
     let jti = uuid::Uuid::new_v4().to_string();
-    let access_exp = iat + time::Duration::seconds(ttl.access_token_ttl_secs);
+    let mut access_exp = iat + time::Duration::seconds(ttl.access_token_ttl_secs);
+    if let Some(cap) = g.not_after {
+        access_exp = access_exp.min(cap);
+    }
     // RFC 8693 actor claim: tokens issued through an impersonation session
     // name the real person.
-    let act = match &g.session_id {
-        Some(sid) => crate::impersonation::act_claim(s, sid).await,
-        None => None,
+    let act = match (&g.act, &g.session_id) {
+        (Some(a), _) => Some(a.clone()),
+        (None, Some(sid)) => crate::impersonation::act_claim(s, sid).await,
+        (None, None) => None,
     };
     let context = json!({
         "client_id": client_id, "grant_type": g.grant_type, "tenant_id": t.tenant_id, "org_id": g.org_id,
@@ -158,7 +171,7 @@ pub async fn issue(s: &AppState, t: &Tenancy, tx: &mut AuditedTx, g: Grant<'_>) 
     let mut at = Map::new();
     at.insert("iss".into(), json!(t.issuer));
     at.insert("sub".into(), json!(sub));
-    at.insert("aud".into(), json!(client_id));
+    at.insert("aud".into(), json!(g.audience.as_deref().unwrap_or(&client_id)));
     at.insert("client_id".into(), json!(client_id));
     at.insert("iat".into(), json!(iat.unix_timestamp()));
     at.insert("exp".into(), json!(access_exp.unix_timestamp()));
@@ -177,13 +190,16 @@ pub async fn issue(s: &AppState, t: &Tenancy, tx: &mut AuditedTx, g: Grant<'_>) 
     if let Some(a) = &act {
         at.insert("act".into(), a.clone());
     }
+    if let Some(jkt) = &g.dpop_jkt {
+        at.insert("cnf".into(), json!({"jkt": jkt}));
+    }
     run_hook(s, t, "pre_access_token", &mut at, context.clone()).await?;
     let access_token = jwt::encode(&key, "at+jwt", &Value::Object(at)).map_err(server_error)?;
 
     let mut body = json!({
         "access_token": access_token,
-        "token_type": "Bearer",
-        "expires_in": ttl.access_token_ttl_secs,
+        "token_type": if g.dpop_jkt.is_some() { "DPoP" } else { "Bearer" },
+        "expires_in": (access_exp - iat).whole_seconds().max(0),
         "scope": scope::join(&g.scopes),
     });
 
@@ -244,6 +260,9 @@ pub async fn issue(s: &AppState, t: &Tenancy, tx: &mut AuditedTx, g: Grant<'_>) 
                 used_at: None,
                 revoked_at: None,
                 expires_at: iat + time::Duration::seconds(ttl.refresh_token_ttl_secs),
+                // RFC 9449 §5: confidential clients authenticate on refresh;
+                // public clients' refresh tokens are bound to the key.
+                dpop_jkt: g.dpop_jkt.clone().filter(|_| !oauthz_store::apps::is_confidential(g.app.app_type)),
             },
         )
         .await

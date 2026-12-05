@@ -17,4 +17,5 @@ sqlx = { workspace = true }
 thiserror = { workspace = true }
 time = { workspace = true }
 tracing = { workspace = true }
+uuid = { workspace = true }
 ipnet = { version = "2", features = ["serde"] }

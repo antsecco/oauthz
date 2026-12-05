@@ -11,7 +11,10 @@
 //! matching, PKCE syntax, code/refresh redemption, token time windows).
 
 pub mod authorize;
+mod device;
+mod exchange;
 mod issue;
+mod par;
 mod token;
 mod userinfo;
 
@@ -41,6 +44,10 @@ pub fn router() -> Router<AppState> {
     Router::new()
         .route("/oauth/authorize", get(authorize::authorize))
         .route("/oauth/token", post(token::token))
+        .route("/oauth/par", post(par::push))
+        .route("/oauth/device_authorization", post(device::device_authorization))
+        .route("/oauth/device/lookup", post(device::lookup))
+        .route("/oauth/device/decide", post(device::decide))
         .route("/oauth/introspect", post(token::introspect))
         .route("/oauth/revoke", post(token::revoke))
         .route("/oauth/userinfo", get(userinfo::userinfo).post(userinfo::userinfo))

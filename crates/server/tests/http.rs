@@ -2794,3 +2794,427 @@ async fn attacks_are_refused() {
     assert!(s.is_client_error());
     assert_eq!(call(&app, Method::GET, BASE, "/api/v1/users?limit=1", su, None).await.0, StatusCode::OK, "users table intact");
 }
+
+// ---------------------------------------------------------------------------
+// private_key_jwt, DPoP, PAR, device flow, token exchange, front-channel logout
+// ---------------------------------------------------------------------------
+
+fn unix_now() -> i64 {
+    time::OffsetDateTime::now_utc().unix_timestamp()
+}
+
+/// A `private_key_jwt` client assertion.
+fn assertion(key: &oauthz_oidc::SigningKey, client_id: &str, aud: &str) -> String {
+    let now = unix_now();
+    oauthz_oidc::proof::sign_with_header(
+        key,
+        &json!({"alg": key.alg.as_str(), "kid": key.kid, "typ": "JWT"}),
+        &json!({"iss": client_id, "sub": client_id, "aud": aud, "jti": format!("{}", rand::random::<u64>()), "iat": now, "exp": now + 60}),
+    )
+    .unwrap()
+}
+
+fn dpop(key: &oauthz_oidc::SigningKey, method: &str, path: &str, at: Option<&str>) -> String {
+    oauthz_oidc::proof::dpop_proof(key, method, &format!("https://{BASE}{path}"), at, unix_now()).unwrap()
+}
+
+const ASSERTION_TYPE: &str = "urn:ietf:params:oauth:client-assertion-type:jwt-bearer";
+const DEVICE_GRANT: &str = "urn:ietf:params:oauth:grant-type:device_code";
+
+async fn form_post(app: &axum::Router, path: &str, headers: &[(&str, String)], pairs: &[(&str, &str)]) -> Raw {
+    let mut h = vec![("content-type", FORM.to_owned())];
+    h.extend(headers.iter().cloned());
+    raw(app, Method::POST, path, &h, Some(enc(pairs))).await
+}
+
+#[tokio::test]
+async fn advanced_oauth_protocols() {
+    use oauthz_oidc::{Alg, SigningKey};
+    let Ctx { app, state, super_token, _guard: _g, .. } = skip_without_db!();
+    let su = Some(super_token.as_str());
+    let token_url = format!("https://{BASE}/oauth/token");
+
+    let (_, org) = call(&app, Method::POST, BASE, "/api/v1/orgs", su, Some(json!({"slug": "acme", "name": "Acme"}))).await;
+    let org_id = org["id"].as_str().unwrap().to_owned();
+    let (_, proj) = call(&app, Method::POST, BASE, "/api/v1/projects", su, Some(json!({"org_id": org_id, "slug": "p", "name": "P"}))).await;
+    let pid = proj["id"].as_str().unwrap().to_owned();
+    let (_, alice) = call(
+        &app,
+        Method::POST,
+        BASE,
+        "/api/v1/users",
+        su,
+        Some(json!({"username": "alice", "email": "alice@acme.test", "password": "correct horse battery"})),
+    )
+    .await;
+    let alice_id = alice["id"].as_str().unwrap().to_owned();
+    let (s, _) = call(&app, Method::POST, BASE, &format!("/api/v1/orgs/{org_id}/members"), su, Some(json!({"principal_id": alice_id}))).await;
+    assert_eq!(s, StatusCode::NO_CONTENT);
+
+    let client_key = SigningKey::generate(Alg::ES256).unwrap();
+    let new_app = |body: Value| {
+        let (app, tok, pid) = (app.clone(), super_token.clone(), pid.clone());
+        async move { call(&app, Method::POST, BASE, &format!("/api/v1/projects/{pid}/apps"), Some(&tok), Some(body)).await }
+    };
+    // Registration rules: private_key_jwt needs keys, which must be public.
+    let (s, b) =
+        new_app(json!({"name": "x", "app_type": "web", "redirect_uris": ["https://app.example/cb"], "token_endpoint_auth_method": "private_key_jwt"})).await;
+    assert_eq!(s, StatusCode::BAD_REQUEST, "{b}");
+    let mut private = client_key.public_jwk().clone();
+    private["d"] = json!("secret");
+    let (s, _) = new_app(json!({"name": "x", "app_type": "web", "redirect_uris": ["https://app.example/cb"], "token_endpoint_auth_method": "private_key_jwt", "jwks": {"keys": [private]}})).await;
+    assert_eq!(s, StatusCode::BAD_REQUEST);
+    let (s, _) = new_app(json!({"name": "x", "app_type": "spa", "redirect_uris": ["https://app.example/cb"], "grant_types": ["urn:ietf:params:oauth:grant-type:token-exchange"]})).await;
+    assert_eq!(s, StatusCode::BAD_REQUEST, "token exchange is for confidential clients");
+
+    let (s, pkj) = new_app(json!({
+        "name": "Key client", "app_type": "web", "redirect_uris": ["https://app.example/cb"],
+        "grant_types": ["authorization_code", "refresh_token", "client_credentials", "urn:ietf:params:oauth:grant-type:token-exchange"],
+        "token_endpoint_auth_method": "private_key_jwt", "jwks": {"keys": [client_key.public_jwk()]},
+        "frontchannel_logout_uri": "https://app.example/fc",
+    }))
+    .await;
+    assert_eq!(s, StatusCode::CREATED, "{pkj}");
+    let pkj_id = pkj["client_id"].as_str().unwrap().to_owned();
+    let pkj_secret = pkj["client_secret"].as_str().unwrap().to_owned();
+    let (s, tv) = new_app(json!({"name": "TV", "app_type": "native", "grant_types": [DEVICE_GRANT, "refresh_token"], "require_dpop": true})).await;
+    assert_eq!(s, StatusCode::CREATED, "{tv}");
+    let tv_id = tv["client_id"].as_str().unwrap().to_owned();
+    let (s, other) =
+        new_app(json!({"name": "Other", "app_type": "service", "grant_types": ["client_credentials", "urn:ietf:params:oauth:grant-type:token-exchange"]}))
+            .await;
+    assert_eq!(s, StatusCode::CREATED, "{other}");
+    let (other_id, other_secret) = (other["client_id"].as_str().unwrap().to_owned(), other["client_secret"].as_str().unwrap().to_owned());
+
+    // Discovery advertises it all.
+    let (_, d) = get(&app, BASE, "/.well-known/openid-configuration").await;
+    assert!(d["token_endpoint_auth_methods_supported"].as_array().unwrap().contains(&json!("private_key_jwt")));
+    assert_eq!(d["pushed_authorization_request_endpoint"], format!("https://{BASE}/oauth/par"));
+    assert_eq!(d["device_authorization_endpoint"], format!("https://{BASE}/oauth/device_authorization"));
+    assert!(d["grant_types_supported"].as_array().unwrap().contains(&json!(DEVICE_GRANT)));
+    assert_eq!(d["frontchannel_logout_supported"], true);
+    assert!(d["dpop_signing_alg_values_supported"].as_array().unwrap().contains(&json!("ES256")));
+
+    // --- private_key_jwt -------------------------------------------------
+    let a = assertion(&client_key, &pkj_id, &token_url);
+    let cc = |a: String, extra: Vec<(&'static str, String)>| {
+        let app = app.clone();
+        async move {
+            form_post(
+                &app,
+                "/oauth/token",
+                &extra,
+                &[("grant_type", "client_credentials"), ("client_assertion_type", ASSERTION_TYPE), ("client_assertion", &a)],
+            )
+            .await
+        }
+    };
+    let r = cc(a.clone(), vec![]).await;
+    assert_eq!(r.status, StatusCode::OK, "{}", String::from_utf8_lossy(&r.body));
+    assert_eq!(r.json()["token_type"], "Bearer");
+    let r = cc(a, vec![]).await;
+    assert_eq!(r.json()["error"], "invalid_client", "an assertion is single-use");
+    let r = cc(assertion(&client_key, &pkj_id, "https://elsewhere.example/token"), vec![]).await;
+    assert_eq!(r.json()["error"], "invalid_client", "wrong audience");
+    let stranger = SigningKey::generate(Alg::ES256).unwrap();
+    let r = cc(assertion(&stranger, &pkj_id, &token_url), vec![]).await;
+    assert_eq!(r.json()["error"], "invalid_client", "unregistered key");
+    let r = token_req(&app, basic(&pkj_id, &pkj_secret), &[("grant_type", "client_credentials")]).await;
+    assert_eq!(r.json()["error"], "invalid_client", "the registered method is enforced");
+    let r = cc(assertion(&client_key, &pkj_id, &token_url), vec![basic(&pkj_id, &pkj_secret)]).await;
+    assert_eq!(r.json()["error"], "invalid_request", "only one authentication method");
+
+    // --- DPoP on the token endpoint ---------------------------------------
+    let dkey = SigningKey::generate(Alg::ES256).unwrap();
+    let jkt = oauthz_oidc::keys::thumbprint(&{
+        let mut j = dkey.public_jwk().clone();
+        j.as_object_mut().unwrap().retain(|k, _| !["kid", "use", "alg"].contains(&k.as_str()));
+        j
+    });
+    let r = cc(assertion(&client_key, &pkj_id, &token_url), vec![("dpop", dpop(&dkey, "POST", "/oauth/token", None))]).await;
+    assert_eq!(r.status, StatusCode::OK, "{}", String::from_utf8_lossy(&r.body));
+    assert_eq!(r.json()["token_type"], "DPoP");
+    let bound = r.json()["access_token"].as_str().unwrap().to_owned();
+    assert_eq!(jwt_claims(&bound)["cnf"]["jkt"], jkt.as_str());
+    let i = form_post(&app, "/oauth/introspect", &[basic(&other_id, &other_secret)], &[("token", &bound)]).await;
+    assert_eq!(i.json()["active"], true);
+    assert_eq!(i.json()["token_type"], "DPoP");
+    let r = cc(assertion(&client_key, &pkj_id, &token_url), vec![("dpop", dpop(&dkey, "POST", "/oauth/userinfo", None))]).await;
+    assert_eq!(r.json()["error"], "invalid_dpop_proof", "htu must be the token endpoint");
+
+    // Authorization code with DPoP: bound access token for userinfo.
+    let (res, session) = sign_in(&app, &pkj_id, &org_id, "alice", "correct horse battery").await;
+    let session = session.expect("session");
+    let code = code_from(&res);
+    let r = form_post(
+        &app,
+        "/oauth/token",
+        &[("dpop", dpop(&dkey, "POST", "/oauth/token", None))],
+        &[
+            ("grant_type", "authorization_code"),
+            ("code", &code),
+            ("redirect_uri", "https://app.example/cb"),
+            ("code_verifier", VERIFIER),
+            ("client_assertion_type", ASSERTION_TYPE),
+            ("client_assertion", &assertion(&client_key, &pkj_id, &token_url)),
+        ],
+    )
+    .await;
+    assert_eq!(r.status, StatusCode::OK, "{}", String::from_utf8_lossy(&r.body));
+    let at = r.json()["access_token"].as_str().unwrap().to_owned();
+    let rt = r.json()["refresh_token"].as_str().unwrap().to_owned();
+    let userinfo = |scheme: &'static str, proof: Option<String>| {
+        let (app, at) = (app.clone(), at.clone());
+        async move {
+            let mut h = vec![("authorization", format!("{scheme} {at}"))];
+            if let Some(p) = proof {
+                h.push(("dpop", p));
+            }
+            raw(&app, Method::GET, "/oauth/userinfo", &h, None).await
+        }
+    };
+    assert_eq!(userinfo("Bearer", None).await.status, StatusCode::UNAUTHORIZED, "a bound token is not a bearer token");
+    assert_eq!(userinfo("DPoP", None).await.status, StatusCode::UNAUTHORIZED, "a proof is required");
+    assert_eq!(userinfo("DPoP", Some(dpop(&dkey, "GET", "/oauth/userinfo", None))).await.status, StatusCode::UNAUTHORIZED, "ath is required");
+    assert_eq!(userinfo("DPoP", Some(dpop(&stranger, "GET", "/oauth/userinfo", Some(&at)))).await.status, StatusCode::UNAUTHORIZED, "another key");
+    let proof = dpop(&dkey, "GET", "/oauth/userinfo", Some(&at));
+    let r = userinfo("DPoP", Some(proof.clone())).await;
+    assert_eq!(r.status, StatusCode::OK, "{}", String::from_utf8_lossy(&r.body));
+    assert_eq!(r.json()["sub"], alice_id.as_str());
+    assert_eq!(userinfo("DPoP", Some(proof)).await.status, StatusCode::UNAUTHORIZED, "a proof is single-use");
+
+    // Confidential clients' refresh tokens are not key-bound; without a
+    // proof the new access token is a plain bearer token.
+    let r = form_post(
+        &app,
+        "/oauth/token",
+        &[],
+        &[
+            ("grant_type", "refresh_token"),
+            ("refresh_token", &rt),
+            ("client_assertion_type", ASSERTION_TYPE),
+            ("client_assertion", &assertion(&client_key, &pkj_id, &token_url)),
+        ],
+    )
+    .await;
+    assert_eq!(r.status, StatusCode::OK, "{}", String::from_utf8_lossy(&r.body));
+    assert_eq!(r.json()["token_type"], "Bearer");
+    let plain = r.json()["access_token"].as_str().unwrap().to_owned();
+    let r = raw(
+        &app,
+        Method::GET,
+        "/oauth/userinfo",
+        &[("authorization", format!("DPoP {plain}")), ("dpop", dpop(&dkey, "GET", "/oauth/userinfo", Some(&plain)))],
+        None,
+    )
+    .await;
+    assert_eq!(r.status, StatusCode::UNAUTHORIZED, "an unbound token must use the Bearer scheme");
+
+    // --- Token exchange -----------------------------------------------------
+    let exchange = |client: (&'static str, String), extra: Vec<(&'static str, String)>| {
+        let (app, plain) = (app.clone(), plain.clone());
+        async move {
+            let mut pairs: Vec<(&str, String)> = vec![
+                ("grant_type", "urn:ietf:params:oauth:grant-type:token-exchange".into()),
+                ("subject_token", plain),
+                ("subject_token_type", "urn:ietf:params:oauth:token-type:access_token".into()),
+            ];
+            pairs.extend(extra);
+            let p: Vec<(&str, &str)> = pairs.iter().map(|(k, v)| (*k, v.as_str())).collect();
+            form_post(&app, "/oauth/token", &[client], &p).await
+        }
+    };
+    let pkj_auth = || ("x-unused", String::new());
+    let with_assertion = |mut v: Vec<(&'static str, String)>| {
+        v.push(("client_assertion_type", ASSERTION_TYPE.into()));
+        v.push(("client_assertion", assertion(&client_key, &pkj_id, &token_url)));
+        v
+    };
+    let r = exchange(pkj_auth(), with_assertion(vec![("scope", "profile".into()), ("audience", tv_id.clone())])).await;
+    assert_eq!(r.status, StatusCode::OK, "{}", String::from_utf8_lossy(&r.body));
+    let x = r.json();
+    assert_eq!(x["issued_token_type"], "urn:ietf:params:oauth:token-type:access_token");
+    assert!(x.get("refresh_token").is_none() && x.get("id_token").is_none());
+    let (orig, exch) = (jwt_claims(&plain), jwt_claims(x["access_token"].as_str().unwrap()));
+    assert_eq!(exch["aud"], tv_id.as_str());
+    assert_eq!(exch["scope"], "profile");
+    assert_eq!(exch["sub"], orig["sub"]);
+    assert_eq!(exch["sid"], orig["sid"]);
+    assert!(exch["exp"].as_i64() <= orig["exp"].as_i64());
+    let r = exchange(pkj_auth(), with_assertion(vec![("scope", "phone".into())])).await;
+    assert_eq!(r.json()["error"], "invalid_scope", "no widening");
+    let r = exchange(pkj_auth(), with_assertion(vec![("actor_token", "x".into())])).await;
+    assert_eq!(r.json()["error"], "invalid_request");
+    let r = exchange(pkj_auth(), with_assertion(vec![("audience", "https://api.example".into())])).await;
+    assert_eq!(r.json()["error"], "invalid_target");
+    let r = exchange(basic(&other_id, &other_secret), vec![]).await;
+    assert_eq!(r.json()["error"], "invalid_grant", "another client's token");
+    let bound_pairs = with_assertion(vec![
+        ("grant_type", "urn:ietf:params:oauth:grant-type:token-exchange".into()),
+        ("subject_token", at.clone()),
+        ("subject_token_type", "urn:ietf:params:oauth:token-type:access_token".into()),
+    ]);
+    let p: Vec<(&str, &str)> = bound_pairs.iter().map(|(k, v)| (*k, v.as_str())).collect();
+    let r = form_post(&app, "/oauth/token", &[], &p).await;
+    assert_eq!(r.json()["error"], "invalid_grant", "DPoP-bound tokens are not exchanged");
+
+    // --- PAR ---------------------------------------------------------------
+    let par = |pairs: Vec<(&'static str, String)>| {
+        let app = app.clone();
+        let mut all = with_assertion(pairs);
+        all.push(("client_id", pkj_id.clone()));
+        async move {
+            let p: Vec<(&str, &str)> = all.iter().map(|(k, v)| (*k, v.as_str())).collect();
+            form_post(&app, "/oauth/par", &[], &p).await
+        }
+    };
+    let params = |redirect: &str| {
+        vec![
+            ("response_type", "code".to_owned()),
+            ("redirect_uri", redirect.to_owned()),
+            ("scope", "openid profile".into()),
+            ("state", "xyz".into()),
+            ("code_challenge", CHALLENGE.into()),
+            ("code_challenge_method", "S256".into()),
+            ("org_id", org_id.clone()),
+        ]
+    };
+    let r = par(params("https://evil.example/cb")).await;
+    assert_eq!(r.json()["error"], "invalid_request");
+    let r = par(params("https://app.example/cb")).await;
+    assert_eq!(r.status, StatusCode::CREATED, "{}", String::from_utf8_lossy(&r.body));
+    assert_eq!(r.json()["expires_in"], 60);
+    let uri = r.json()["request_uri"].as_str().unwrap().to_owned();
+    assert!(uri.starts_with("urn:ietf:params:oauth:request_uri:"));
+    let authz = |client: &str| format!("/oauth/authorize?client_id={client}&request_uri={}", urlencoding(&uri));
+    let r = raw(&app, Method::GET, &authz(&other_id), &[], None).await;
+    assert_eq!(r.status, StatusCode::BAD_REQUEST, "bound to the pushing client");
+    let r = raw(&app, Method::GET, &authz(&pkj_id), &[("cookie", session.clone())], None).await;
+    assert_eq!(r.status, StatusCode::SEE_OTHER, "{}", String::from_utf8_lossy(&r.body));
+    let to = r.location();
+    assert_eq!(to.host_str(), Some("app.example"), "SSO completes with the pushed parameters");
+    assert_eq!(query(&to, "state").as_deref(), Some("xyz"));
+    assert!(query(&to, "code").is_some());
+    let r = raw(&app, Method::GET, &authz(&pkj_id), &[("cookie", session.clone())], None).await;
+    assert_eq!(r.status, StatusCode::BAD_REQUEST, "a request_uri is single-use");
+
+    // --- Device authorization grant ----------------------------------------
+    let start = || {
+        let (app, tv_id) = (app.clone(), tv_id.clone());
+        async move { form_post(&app, "/oauth/device_authorization", &[], &[("client_id", &tv_id), ("scope", "openid profile offline_access")]).await }
+    };
+    let r = start().await;
+    assert_eq!(r.status, StatusCode::OK, "{}", String::from_utf8_lossy(&r.body));
+    let dv = r.json();
+    let device_code = dv["device_code"].as_str().unwrap().to_owned();
+    let user_code = dv["user_code"].as_str().unwrap().to_owned();
+    assert_eq!(user_code.len(), 9);
+    assert_eq!(dv["verification_uri"], format!("https://{BASE}/ui/device"));
+    let poll = |key: Option<&SigningKey>| {
+        let (app, tv_id, device_code) = (app.clone(), tv_id.clone(), device_code.clone());
+        let h: Vec<(&'static str, String)> = key.map(|k| vec![("dpop", dpop(k, "POST", "/oauth/token", None))]).unwrap_or_default();
+        async move { form_post(&app, "/oauth/token", &h, &[("grant_type", DEVICE_GRANT), ("device_code", &device_code), ("client_id", &tv_id)]).await }
+    };
+    let tv_key = SigningKey::generate(Alg::EdDSA).unwrap();
+    assert_eq!(poll(None).await.json()["error"], "invalid_dpop_proof", "this client requires DPoP");
+    assert_eq!(poll(Some(&tv_key)).await.json()["error"], "authorization_pending");
+    assert_eq!(poll(Some(&tv_key)).await.json()["error"], "slow_down");
+
+    let lookup = ui_call(&app, BASE, Method::POST, "/oauth/device/lookup", &session, Some(json!({"user_code": user_code.to_lowercase()}))).await;
+    assert_eq!(lookup.status, StatusCode::OK, "{}", String::from_utf8_lossy(&lookup.body));
+    assert_eq!(lookup.json()["client_name"], "TV");
+    let r =
+        hraw(&app, Method::POST, BASE, "/oauth/device/decide", &[("cookie", session.clone())], Some(json!({"user_code": user_code, "approve": true}))).await;
+    assert_eq!(r.status, StatusCode::FORBIDDEN, "CSRF header required");
+    let r = ui_call(&app, BASE, Method::POST, "/oauth/device/lookup", &session, Some(json!({"user_code": "BCDF-GHJK"}))).await;
+    assert_eq!(r.status, StatusCode::NOT_FOUND);
+    let r = ui_call(&app, BASE, Method::POST, "/oauth/device/decide", &session, Some(json!({"user_code": user_code, "approve": true}))).await;
+    assert_eq!(r.status, StatusCode::NO_CONTENT, "{}", String::from_utf8_lossy(&r.body));
+    let r = ui_call(&app, BASE, Method::POST, "/oauth/device/decide", &session, Some(json!({"user_code": user_code, "approve": false}))).await;
+    assert_eq!(r.status, StatusCode::NOT_FOUND, "decided once");
+    // Skip the polling interval.
+    sqlx::query("UPDATE device_codes SET last_polled_at = NULL").execute(&state.db).await.unwrap();
+    let r = poll(Some(&tv_key)).await;
+    assert_eq!(r.status, StatusCode::OK, "{}", String::from_utf8_lossy(&r.body));
+    let tokens = r.json();
+    assert_eq!(tokens["token_type"], "DPoP");
+    assert_eq!(jwt_claims(tokens["access_token"].as_str().unwrap())["sub"], alice_id.as_str());
+    assert!(tokens["id_token"].is_string());
+    assert_eq!(poll(Some(&tv_key)).await.json()["error"], "invalid_grant", "the device code is spent");
+    // A public client's refresh token is bound to its key.
+    let tv_rt = tokens["refresh_token"].as_str().unwrap().to_owned();
+    let refresh = |key: &SigningKey| {
+        let (app, tv_id, rt) = (app.clone(), tv_id.clone(), tv_rt.clone());
+        let proof = dpop(key, "POST", "/oauth/token", None);
+        async move { form_post(&app, "/oauth/token", &[("dpop", proof)], &[("grant_type", "refresh_token"), ("refresh_token", &rt), ("client_id", &tv_id)]).await }
+    };
+    assert_eq!(refresh(&stranger).await.json()["error"], "invalid_dpop_proof");
+    let r = refresh(&tv_key).await;
+    assert_eq!(r.status, StatusCode::OK, "{}", String::from_utf8_lossy(&r.body));
+
+    // Denied requests.
+    let dv2 = start().await.json();
+    let r = ui_call(&app, BASE, Method::POST, "/oauth/device/decide", &session, Some(json!({"user_code": dv2["user_code"], "approve": false}))).await;
+    assert_eq!(r.status, StatusCode::NO_CONTENT);
+    let r = form_post(
+        &app,
+        "/oauth/token",
+        &[("dpop", dpop(&tv_key, "POST", "/oauth/token", None))],
+        &[("grant_type", DEVICE_GRANT), ("device_code", dv2["device_code"].as_str().unwrap()), ("client_id", &tv_id)],
+    )
+    .await;
+    assert_eq!(r.json()["error"], "access_denied");
+    assert_eq!(r.status, StatusCode::BAD_REQUEST);
+
+    // --- DPoP on the management API ------------------------------------------
+    let (s, b) = call(&app, Method::PATCH, BASE, &format!("/api/v1/apps/{pkj_id}"), su, Some(json!({"allowed_scopes": ["openid", "oauthz:api"]}))).await;
+    assert_eq!(s, StatusCode::OK, "{b}");
+    let path = format!(
+        "/oauth/authorize?response_type=code&client_id={pkj_id}&redirect_uri=https%3A%2F%2Fapp.example%2Fcb&scope=openid%20oauthz%3Aapi\
+         &state=xyz&code_challenge={CHALLENGE}&code_challenge_method=S256&org_id={org_id}"
+    );
+    let r = raw(&app, Method::GET, &path, &[("cookie", session.clone())], None).await;
+    let flow = query(&r.location(), "flow").expect("consent flow");
+    let fc = r.cookies().into_iter().find(|c| c.starts_with("__Secure-oauthz_flow_")).unwrap();
+    let r = step(&app, &flow, &fc, "consent", json!({"approve": true})).await;
+    let code = code_from(&r);
+    let r = form_post(
+        &app,
+        "/oauth/token",
+        &[("dpop", dpop(&dkey, "POST", "/oauth/token", None))],
+        &[
+            ("grant_type", "authorization_code"),
+            ("code", &code),
+            ("redirect_uri", "https://app.example/cb"),
+            ("code_verifier", VERIFIER),
+            ("client_assertion_type", ASSERTION_TYPE),
+            ("client_assertion", &assertion(&client_key, &pkj_id, &token_url)),
+        ],
+    )
+    .await;
+    let api_at = r.json()["access_token"].as_str().unwrap().to_owned();
+    let r = raw(&app, Method::GET, "/api/v1/me", &[("authorization", format!("Bearer {api_at}"))], None).await;
+    assert_eq!(r.status, StatusCode::UNAUTHORIZED);
+    let r =
+        raw(&app, Method::GET, "/api/v1/me", &[("authorization", format!("DPoP {api_at}")), ("dpop", dpop(&dkey, "GET", "/api/v1/orgs", Some(&api_at)))], None)
+            .await;
+    assert_eq!(r.status, StatusCode::UNAUTHORIZED, "htu is the full request URL");
+    let r =
+        raw(&app, Method::GET, "/api/v1/me", &[("authorization", format!("DPoP {api_at}")), ("dpop", dpop(&dkey, "GET", "/api/v1/me", Some(&api_at)))], None)
+            .await;
+    assert_eq!(r.status, StatusCode::OK, "{}", String::from_utf8_lossy(&r.body));
+    let r = raw(&app, Method::GET, "/api/v1/me", &[("authorization", format!("DPoP {super_token}"))], None).await;
+    assert_eq!(r.status, StatusCode::UNAUTHORIZED, "PATs are not DPoP tokens");
+
+    // --- Front-channel logout ------------------------------------------------
+    let r = raw(&app, Method::GET, "/oauth/logout", &[("cookie", session.clone())], None).await;
+    assert_eq!(r.status, StatusCode::OK);
+    let html = String::from_utf8_lossy(&r.body).to_string();
+    let sid = jwt_claims(&plain)["sid"].as_str().unwrap().to_owned();
+    assert!(html.contains("<iframe src=\"https://app.example/fc?iss=https%3A%2F%2Fauth.example.com&amp;sid="), "{html}");
+    assert!(html.contains(&urlencoding(&sid)), "{html}");
+    let csp = r.headers.get("content-security-policy").unwrap().to_str().unwrap();
+    assert!(csp.contains("frame-src https://app.example"), "{csp}");
+    // The session is gone.
+    assert_eq!(userinfo("DPoP", Some(dpop(&dkey, "GET", "/oauth/userinfo", Some(&at)))).await.status, StatusCode::UNAUTHORIZED);
+}

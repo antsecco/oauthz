@@ -242,6 +242,19 @@ pub struct App {
     /// OIDC Back-Channel Logout endpoint.
     #[serde(default)]
     pub backchannel_logout_uri: Option<String>,
+    /// OIDC Front-Channel Logout endpoint (loaded in an iframe on logout).
+    #[serde(default)]
+    pub frontchannel_logout_uri: Option<String>,
+    /// The client's public keys (JWK set) for `private_key_jwt`.
+    #[serde(default)]
+    pub jwks: Option<serde_json::Value>,
+    /// `client_secret_basic`, `client_secret_post`, `private_key_jwt` or
+    /// `none`; unset means the default for the app type.
+    #[serde(default)]
+    pub token_endpoint_auth_method: Option<String>,
+    /// Tokens must be bound to a DPoP key (RFC 9449).
+    #[serde(default)]
+    pub require_dpop: bool,
     #[serde(default)]
     pub description: Option<String>,
 }

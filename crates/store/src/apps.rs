@@ -26,6 +26,10 @@ struct Row {
     allowed_orgs: Vec<String>,
     require_consent: bool,
     backchannel_logout_uri: Option<String>,
+    frontchannel_logout_uri: Option<String>,
+    jwks: Option<serde_json::Value>,
+    token_endpoint_auth_method: Option<String>,
+    require_dpop: bool,
     description: Option<String>,
 }
 
@@ -69,6 +73,10 @@ impl TryFrom<Row> for AppRecord {
                 allowed_orgs: r.allowed_orgs.iter().map(|o| id(o)).collect::<Result<_>>()?,
                 require_consent: r.require_consent,
                 backchannel_logout_uri: r.backchannel_logout_uri,
+                frontchannel_logout_uri: r.frontchannel_logout_uri,
+                jwks: r.jwks,
+                token_endpoint_auth_method: r.token_endpoint_auth_method,
+                require_dpop: r.require_dpop,
                 description: r.description,
             },
             secret_hash,
@@ -78,9 +86,62 @@ impl TryFrom<Row> for AppRecord {
 
 const COLS: &str = "id, tenant_id, project_id, name, app_type, client_secret_hash, redirect_uris, \
                     post_logout_redirect_uris, allowed_scopes, grant_types, allowed_orgs, require_consent, \
-                    backchannel_logout_uri, description";
+                    backchannel_logout_uri, frontchannel_logout_uri, jwks, token_endpoint_auth_method, \
+                    require_dpop, description";
 
-pub const GRANT_TYPES: [&str; 3] = ["authorization_code", "refresh_token", "client_credentials"];
+pub const DEVICE_CODE: &str = "urn:ietf:params:oauth:grant-type:device_code";
+pub const TOKEN_EXCHANGE: &str = "urn:ietf:params:oauth:grant-type:token-exchange";
+pub const GRANT_TYPES: [&str; 5] = ["authorization_code", "refresh_token", "client_credentials", DEVICE_CODE, TOKEN_EXCHANGE];
+pub const AUTH_METHODS: [&str; 4] = ["client_secret_basic", "client_secret_post", "private_key_jwt", "none"];
+
+/// Grant types an app of this kind may use.
+fn check_grant_types(confidential: bool, grant_types: &[String]) -> Result<()> {
+    for g in grant_types {
+        if !GRANT_TYPES.contains(&g.as_str()) {
+            return Err(StoreError::Invalid(format!("unsupported grant type {g:?}")));
+        }
+        if (g == "client_credentials" || g == TOKEN_EXCHANGE) && !confidential {
+            return Err(StoreError::Invalid(format!("{g} requires a confidential client")));
+        }
+    }
+    Ok(())
+}
+
+/// Client authentication settings: the method must suit the client type,
+/// and `private_key_jwt` needs a JWK set of public keys, each with a `kid`.
+pub fn check_auth(confidential: bool, method: Option<&str>, jwks: Option<&serde_json::Value>) -> Result<()> {
+    if let Some(m) = method {
+        if !AUTH_METHODS.contains(&m) {
+            return Err(StoreError::Invalid(format!("unsupported token_endpoint_auth_method {m:?}")));
+        }
+        if (m == "none") == confidential {
+            return Err(StoreError::Invalid(if confidential {
+                "confidential clients must authenticate".into()
+            } else {
+                "public clients cannot authenticate; use none".into()
+            }));
+        }
+        if m == "private_key_jwt" && jwks.is_none() {
+            return Err(StoreError::Invalid("private_key_jwt requires jwks".into()));
+        }
+    }
+    if let Some(set) = jwks {
+        let keys =
+            set.get("keys").and_then(serde_json::Value::as_array).ok_or_else(|| StoreError::Invalid("jwks must be a JWK set: {\"keys\": [...]}".into()))?;
+        if keys.is_empty() || keys.len() > 10 {
+            return Err(StoreError::Invalid("jwks must hold 1 to 10 keys".into()));
+        }
+        for k in keys {
+            if k.get("kid").and_then(serde_json::Value::as_str).is_none_or(str::is_empty) || k.get("kty").and_then(serde_json::Value::as_str).is_none() {
+                return Err(StoreError::Invalid("every key needs kty and kid".into()));
+            }
+            if ["d", "p", "q", "dp", "dq", "qi", "k", "oth"].iter().any(|m| k.get(m).is_some()) {
+                return Err(StoreError::Invalid("jwks must hold public keys only".into()));
+            }
+        }
+    }
+    Ok(())
+}
 
 pub struct NewApp {
     pub project_id: ProjectId,
@@ -91,6 +152,8 @@ pub struct NewApp {
     pub allowed_scopes: Vec<String>,
     pub grant_types: Option<Vec<String>>,
     pub allowed_orgs: Vec<OrgId>,
+    pub jwks: Option<serde_json::Value>,
+    pub token_endpoint_auth_method: Option<String>,
 }
 
 /// Creates an app; returns it with the plaintext client secret for
@@ -104,14 +167,8 @@ pub async fn create(tx: &mut AuditedTx, new: NewApp) -> Result<(App, Option<Stri
         AppType::Service => vec!["client_credentials".into()],
         _ => vec!["authorization_code".into(), "refresh_token".into()],
     });
-    for g in &grant_types {
-        if !GRANT_TYPES.contains(&g.as_str()) {
-            return Err(StoreError::Invalid(format!("unsupported grant type {g:?}")));
-        }
-        if g == "client_credentials" && !confidential {
-            return Err(StoreError::Invalid("client_credentials requires a confidential client".into()));
-        }
-    }
+    check_grant_types(confidential, &grant_types)?;
+    check_auth(confidential, new.token_endpoint_auth_method.as_deref(), new.jwks.as_ref())?;
     if grant_types.iter().any(|g| g == "authorization_code") && new.redirect_uris.is_empty() {
         return Err(StoreError::Invalid("authorization_code requires at least one redirect URI".into()));
     }
@@ -121,8 +178,8 @@ pub async fn create(tx: &mut AuditedTx, new: NewApp) -> Result<(App, Option<Stri
     let allowed_orgs: Vec<String> = new.allowed_orgs.iter().map(|o| o.to_string()).collect();
     let row: Row = sqlx::query_as(sqlx::AssertSqlSafe(format!(
         "INSERT INTO apps (id, tenant_id, project_id, name, app_type, client_secret_hash, redirect_uris,
-                           post_logout_redirect_uris, allowed_scopes, grant_types, allowed_orgs)
-         SELECT $1, $2, p.id, $4, $5, $6, $7, $8, $9, $10, $11 FROM projects p WHERE p.id = $3 AND p.tenant_id = $2
+                           post_logout_redirect_uris, allowed_scopes, grant_types, allowed_orgs, jwks, token_endpoint_auth_method)
+         SELECT $1, $2, p.id, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13 FROM projects p WHERE p.id = $3 AND p.tenant_id = $2
          RETURNING {COLS}"
     )))
     .bind(aid.to_string())
@@ -136,6 +193,8 @@ pub async fn create(tx: &mut AuditedTx, new: NewApp) -> Result<(App, Option<Stri
     .bind(&new.allowed_scopes)
     .bind(&grant_types)
     .bind(&allowed_orgs)
+    .bind(&new.jwks)
+    .bind(&new.token_endpoint_auth_method)
     .fetch_optional(tx.conn())
     .await?
     .ok_or(StoreError::NotFound)?;
@@ -205,6 +264,13 @@ pub struct AppPatch {
     pub require_consent: Option<bool>,
     #[serde(default, deserialize_with = "crate::double_option")]
     pub backchannel_logout_uri: Option<Option<String>>,
+    #[serde(default, deserialize_with = "crate::double_option")]
+    pub frontchannel_logout_uri: Option<Option<String>>,
+    #[serde(default, deserialize_with = "crate::double_option")]
+    pub jwks: Option<Option<serde_json::Value>>,
+    #[serde(default, deserialize_with = "crate::double_option")]
+    pub token_endpoint_auth_method: Option<Option<String>>,
+    pub require_dpop: Option<bool>,
 }
 
 /// Applies a patch, re-checking the same invariants as [`create`]. The
@@ -247,18 +313,24 @@ pub async fn update(tx: &mut AuditedTx, app_id: AppId, p: AppPatch) -> Result<Ap
     if let Some(v) = p.backchannel_logout_uri {
         app.backchannel_logout_uri = v;
     }
+    if let Some(v) = p.frontchannel_logout_uri {
+        app.frontchannel_logout_uri = v;
+    }
+    if let Some(v) = p.jwks {
+        app.jwks = v;
+    }
+    if let Some(v) = p.token_endpoint_auth_method {
+        app.token_endpoint_auth_method = v;
+    }
+    if let Some(v) = p.require_dpop {
+        app.require_dpop = v;
+    }
+    let confidential = is_confidential(app.app_type);
     if let Some(v) = p.grant_types {
-        let confidential = is_confidential(app.app_type);
-        for g in &v {
-            if !GRANT_TYPES.contains(&g.as_str()) {
-                return Err(StoreError::Invalid(format!("unsupported grant type {g:?}")));
-            }
-            if g == "client_credentials" && !confidential {
-                return Err(StoreError::Invalid("client_credentials requires a confidential client".into()));
-            }
-        }
+        check_grant_types(confidential, &v)?;
         app.grant_types = v;
     }
+    check_auth(confidential, app.token_endpoint_auth_method.as_deref(), app.jwks.as_ref())?;
     if app.grant_types.iter().any(|g| g == "authorization_code") && app.redirect_uris.is_empty() {
         return Err(StoreError::Invalid("authorization_code requires at least one redirect URI".into()));
     }
@@ -266,7 +338,8 @@ pub async fn update(tx: &mut AuditedTx, app_id: AppId, p: AppPatch) -> Result<Ap
     sqlx::query(
         "UPDATE apps SET name = $3, description = $4, redirect_uris = $5, post_logout_redirect_uris = $6,
                 allowed_scopes = $7, grant_types = $8, allowed_orgs = $9, require_consent = $10,
-                backchannel_logout_uri = $11, updated_at = now()
+                backchannel_logout_uri = $11, frontchannel_logout_uri = $12, jwks = $13,
+                token_endpoint_auth_method = $14, require_dpop = $15, updated_at = now()
           WHERE id = $1 AND tenant_id = $2",
     )
     .bind(app_id.to_string())
@@ -280,12 +353,20 @@ pub async fn update(tx: &mut AuditedTx, app_id: AppId, p: AppPatch) -> Result<Ap
     .bind(&allowed_orgs)
     .bind(app.require_consent)
     .bind(&app.backchannel_logout_uri)
+    .bind(&app.frontchannel_logout_uri)
+    .bind(&app.jwks)
+    .bind(&app.token_endpoint_auth_method)
+    .bind(app.require_dpop)
     .execute(tx.conn())
     .await?;
     tx.record(Event::new(EventType::AppUpdated).resource(app_id).data(json!({
         "name": app.name, "redirect_uris": app.redirect_uris, "grant_types": app.grant_types,
         "allowed_scopes": app.allowed_scopes, "allowed_orgs": app.allowed_orgs,
         "require_consent": app.require_consent, "backchannel_logout_uri": app.backchannel_logout_uri,
+        "frontchannel_logout_uri": app.frontchannel_logout_uri, "token_endpoint_auth_method": app.token_endpoint_auth_method,
+        "jwks_kids": app.jwks.as_ref().and_then(|j| j.get("keys")).and_then(serde_json::Value::as_array)
+            .map(|ks| ks.iter().filter_map(|k| k.get("kid").cloned()).collect::<Vec<_>>()),
+        "require_dpop": app.require_dpop,
     })));
     Ok(app)
 }

@@ -9,6 +9,7 @@ pub mod config;
 pub mod confine;
 pub mod credentials;
 pub mod dns;
+pub mod dpop;
 pub mod error;
 pub mod hardening;
 pub mod housekeeping;

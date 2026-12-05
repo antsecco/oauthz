@@ -21,7 +21,8 @@ use crate::state::AppState;
 use crate::tenancy::Tenancy;
 
 fn bearer_error(code: &str, desc: &str) -> Response {
-    let challenge = format!("Bearer error=\"{code}\", error_description=\"{desc}\"");
+    let algs = crate::signing::DEFAULT_ALG.as_str();
+    let challenge = format!("Bearer error=\"{code}\", error_description=\"{desc}\", DPoP algs=\"{algs}\"");
     let mut r = (StatusCode::UNAUTHORIZED, Json(json!({"error": code, "error_description": desc}))).into_response();
     if let Ok(v) = header::HeaderValue::from_str(&challenge) {
         r.headers_mut().insert(header::WWW_AUTHENTICATE, v);
@@ -29,16 +30,19 @@ fn bearer_error(code: &str, desc: &str) -> Response {
     r
 }
 
-pub async fn userinfo(State(s): State<AppState>, t: Tenancy, headers: HeaderMap) -> Response {
-    let Some(token) =
-        headers.get(header::AUTHORIZATION).and_then(|v| v.to_str().ok()).and_then(|v| v.strip_prefix("Bearer ").or_else(|| v.strip_prefix("bearer ")))
-    else {
+pub async fn userinfo(State(s): State<AppState>, t: Tenancy, method: axum::http::Method, headers: HeaderMap) -> Response {
+    let Some((scheme, token)) = crate::dpop::access_token(&headers) else {
         return bearer_error("invalid_request", "missing bearer token");
     };
-    let claims = match verify_access_token(&s, t.tenant_id, &t.issuer, token.trim()).await {
+    let claims = match verify_access_token(&s, t.tenant_id, &t.issuer, token).await {
         Ok(c) if access_token_live(&s, &t, &c).await => c,
         _ => return bearer_error("invalid_token", "invalid, expired or revoked access token"),
     };
+    if let Err(e) =
+        crate::dpop::check_presentation(&s, &t, &headers, &crate::dpop::Presented { scheme, token, method: &method, path: "/oauth/userinfo" }, &claims).await
+    {
+        return bearer_error("invalid_token", e);
+    }
     let scopes = scope::parse(claims.get("scope").and_then(Value::as_str).unwrap_or_default()).unwrap_or_default();
     if !scope::contains(&scopes, "openid") {
         return (StatusCode::FORBIDDEN, Json(json!({"error": "insufficient_scope", "error_description": "openid scope required"}))).into_response();
@@ -117,13 +121,22 @@ pub async fn logout(State(s): State<AppState>, t: Tenancy, Meta(meta): Meta, hea
         _ => None,
     };
 
-    if let Some(session) = current_session(&s, &t, &headers).await
-        && let Err(e) = super::end_session(&s, &t, &session, &meta).await
-    {
-        return e.into_response();
+    let mut frames = Vec::new();
+    if let Some(session) = current_session(&s, &t, &headers).await {
+        if let Ok(mut c) = s.db.acquire().await {
+            for uri in oauthz_store::oauth::frontchannel_targets(&mut c, session.id).await.unwrap_or_default() {
+                if let Ok(mut u) = url::Url::parse(&uri) {
+                    u.query_pairs_mut().append_pair("iss", &t.issuer).append_pair("sid", &session.id.to_string());
+                    frames.push(u);
+                }
+            }
+        }
+        if let Err(e) = super::end_session(&s, &t, &session, &meta).await {
+            return e.into_response();
+        }
     }
     let clear = set_cookie(&s, SESSION_COOKIE, "", "/", 0);
-    match redirect {
+    let next = match redirect {
         Some(uri) => {
             let mut u = match url::Url::parse(&uri) {
                 Ok(u) => u,
@@ -132,14 +145,41 @@ pub async fn logout(State(s): State<AppState>, t: Tenancy, Meta(meta): Meta, hea
             if let Some(st) = &p.state {
                 u.query_pairs_mut().append_pair("state", st);
             }
-            ([(header::SET_COOKIE, clear)], Redirect::to(u.as_str())).into_response()
+            Some(u)
         }
-        None => (
-            [(header::SET_COOKIE, clear)],
-            Html(format!("<!doctype html><meta charset=utf-8><title>Signed out</title><p>You have been signed out of {}.</p>", html_escape(&t.issuer))),
-        )
-            .into_response(),
+        None => None,
+    };
+    if frames.is_empty() {
+        return match next {
+            Some(u) => ([(header::SET_COOKIE, clear)], Redirect::to(u.as_str())).into_response(),
+            None => ([(header::SET_COOKIE, clear)], Html(signed_out(&t.issuer))).into_response(),
+        };
     }
+    frontchannel_page(&t.issuer, &frames, next.as_ref(), clear)
+}
+
+fn signed_out(issuer: &str) -> String {
+    format!("<!doctype html><meta charset=utf-8><title>Signed out</title><p>You have been signed out of {}.</p>", html_escape(issuer))
+}
+
+/// OIDC Front-Channel Logout 1.0: load each client's logout URI in a hidden
+/// iframe, then continue (meta refresh: the CSP allows no inline script).
+fn frontchannel_page(issuer: &str, frames: &[url::Url], next: Option<&url::Url>, clear: String) -> Response {
+    let iframes: String = frames.iter().map(|u| format!("<iframe src=\"{}\" hidden title=\"sign-out\"></iframe>", html_escape(u.as_str()))).collect();
+    let refresh = next.map(|u| format!("<meta http-equiv=\"refresh\" content=\"2;url={}\">", html_escape(u.as_str()))).unwrap_or_default();
+    let body = match next {
+        Some(u) => format!("<p>Signing you out… <a href=\"{}\">Continue</a></p>", html_escape(u.as_str())),
+        None => format!("<p>You have been signed out of {}.</p>", html_escape(issuer)),
+    };
+    let html = format!("<!doctype html><meta charset=utf-8>{refresh}<title>Signed out</title>{body}{iframes}");
+    let origins: Vec<String> = frames.iter().map(|u| u.origin().ascii_serialization()).collect();
+    let csp =
+        format!("default-src 'none'; frame-src {}; style-src 'unsafe-inline'; frame-ancestors 'none'; base-uri 'none'; form-action 'none'", origins.join(" "));
+    let mut r = ([(header::SET_COOKIE, clear)], Html(html)).into_response();
+    if let Ok(v) = header::HeaderValue::from_str(&csp) {
+        r.headers_mut().insert(header::CONTENT_SECURITY_POLICY, v);
+    }
+    r
 }
 
 /// The tenant's public keys. Ensures a default key exists first so the
