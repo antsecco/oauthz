@@ -87,9 +87,9 @@ pub async fn create_pat(
     } else {
         "service_accounts"
     };
-    let exists: Option<(i32,)> = sqlx::query_as(&format!(
+    let exists: Option<(i32,)> = sqlx::query_as(sqlx::AssertSqlSafe(format!(
         "SELECT 1 FROM {table} WHERE id = $1 AND tenant_id = $2"
-    ))
+    )))
     .bind(&owner_id)
     .bind(tenant_id.to_string())
     .fetch_optional(tx.conn())

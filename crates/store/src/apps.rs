@@ -114,12 +114,12 @@ pub async fn create(tx: &mut AuditedTx, new: NewApp) -> Result<(App, Option<Stri
     let aid = AppId::generate();
     let secret = confidential.then(|| generate_secret(SecretKind::Cs));
     let allowed_orgs: Vec<String> = new.allowed_orgs.iter().map(|o| o.to_string()).collect();
-    let row: Row = sqlx::query_as(&format!(
+    let row: Row = sqlx::query_as(sqlx::AssertSqlSafe(format!(
         "INSERT INTO apps (id, tenant_id, project_id, name, app_type, client_secret_hash, redirect_uris,
                            post_logout_redirect_uris, allowed_scopes, grant_types, allowed_orgs)
          SELECT $1, $2, p.id, $4, $5, $6, $7, $8, $9, $10, $11 FROM projects p WHERE p.id = $3 AND p.tenant_id = $2
          RETURNING {COLS}"
-    ))
+    )))
     .bind(aid.to_string())
     .bind(tenant_id.to_string())
     .bind(new.project_id.to_string())
@@ -163,7 +163,7 @@ pub async fn rotate_secret(tx: &mut AuditedTx, app_id: AppId) -> Result<String> 
 }
 
 pub async fn get(pool: &PgPool, tenant_id: TenantId, app_id: AppId) -> Result<AppRecord> {
-    sqlx::query_as::<_, Row>(&format!("SELECT {COLS} FROM apps WHERE id = $1 AND tenant_id = $2"))
+    sqlx::query_as::<_, Row>(sqlx::AssertSqlSafe(format!("SELECT {COLS} FROM apps WHERE id = $1 AND tenant_id = $2")))
         .bind(app_id.to_string())
         .bind(tenant_id.to_string())
         .fetch_one(pool)
@@ -172,9 +172,9 @@ pub async fn get(pool: &PgPool, tenant_id: TenantId, app_id: AppId) -> Result<Ap
 }
 
 pub async fn list(pool: &PgPool, tenant_id: TenantId, project_id: Option<ProjectId>) -> Result<Vec<App>> {
-    sqlx::query_as::<_, Row>(&format!(
+    sqlx::query_as::<_, Row>(sqlx::AssertSqlSafe(format!(
         "SELECT {COLS} FROM apps WHERE tenant_id = $1 AND ($2::text IS NULL OR project_id = $2) ORDER BY created_at"
-    ))
+    )))
     .bind(tenant_id.to_string())
     .bind(project_id.map(|p| p.to_string()))
     .fetch_all(pool)

@@ -54,9 +54,9 @@ pub fn validate_slug(slug: &str) -> Result<()> {
 pub async fn create(tx: &mut AuditedTx, slug: &str, name: &str) -> Result<Tenant> {
     validate_slug(slug)?;
     let tid = TenantId::generate();
-    let row: Row = sqlx::query_as(&format!(
+    let row: Row = sqlx::query_as(sqlx::AssertSqlSafe(format!(
         "INSERT INTO tenants (id, slug, name) VALUES ($1, $2, $3) RETURNING {COLS}"
-    ))
+    )))
     .bind(tid.to_string())
     .bind(slug)
     .bind(name)
@@ -81,7 +81,7 @@ pub async fn create(tx: &mut AuditedTx, slug: &str, name: &str) -> Result<Tenant
 }
 
 pub async fn get(pool: &PgPool, tenant_id: TenantId) -> Result<Tenant> {
-    sqlx::query_as::<_, Row>(&format!("SELECT {COLS} FROM tenants WHERE id = $1"))
+    sqlx::query_as::<_, Row>(sqlx::AssertSqlSafe(format!("SELECT {COLS} FROM tenants WHERE id = $1")))
         .bind(tenant_id.to_string())
         .fetch_one(pool)
         .await?
@@ -89,14 +89,14 @@ pub async fn get(pool: &PgPool, tenant_id: TenantId) -> Result<Tenant> {
 }
 
 pub async fn default_tenant(pool: &PgPool) -> Result<Tenant> {
-    sqlx::query_as::<_, Row>(&format!("SELECT {COLS} FROM tenants WHERE is_default"))
+    sqlx::query_as::<_, Row>(sqlx::AssertSqlSafe(format!("SELECT {COLS} FROM tenants WHERE is_default")))
         .fetch_one(pool)
         .await?
         .try_into()
 }
 
 pub async fn list(pool: &PgPool) -> Result<Vec<Tenant>> {
-    sqlx::query_as::<_, Row>(&format!("SELECT {COLS} FROM tenants ORDER BY created_at"))
+    sqlx::query_as::<_, Row>(sqlx::AssertSqlSafe(format!("SELECT {COLS} FROM tenants ORDER BY created_at")))
         .fetch_all(pool)
         .await?
         .into_iter()

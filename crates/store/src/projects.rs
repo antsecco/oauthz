@@ -53,11 +53,11 @@ pub async fn create(tx: &mut AuditedTx, org_id: OrgId, slug: &str, name: &str) -
     validate_slug(slug)?;
     let tenant_id = tx.ctx().tenant_id;
     let pid = ProjectId::generate();
-    let row: Row = sqlx::query_as(&format!(
+    let row: Row = sqlx::query_as(sqlx::AssertSqlSafe(format!(
         "INSERT INTO projects (id, tenant_id, org_id, slug, name)
          SELECT $1, $2, o.id, $4, $5 FROM orgs o WHERE o.id = $3 AND o.tenant_id = $2
          RETURNING {COLS}"
-    ))
+    )))
     .bind(pid.to_string())
     .bind(tenant_id.to_string())
     .bind(org_id.to_string())
@@ -74,7 +74,7 @@ pub async fn create(tx: &mut AuditedTx, org_id: OrgId, slug: &str, name: &str) -
 }
 
 pub async fn get(pool: &PgPool, tenant_id: TenantId, project_id: ProjectId) -> Result<Project> {
-    sqlx::query_as::<_, Row>(&format!("SELECT {COLS} FROM projects WHERE id = $1 AND tenant_id = $2"))
+    sqlx::query_as::<_, Row>(sqlx::AssertSqlSafe(format!("SELECT {COLS} FROM projects WHERE id = $1 AND tenant_id = $2")))
         .bind(project_id.to_string())
         .bind(tenant_id.to_string())
         .fetch_one(pool)
@@ -83,9 +83,9 @@ pub async fn get(pool: &PgPool, tenant_id: TenantId, project_id: ProjectId) -> R
 }
 
 pub async fn list(pool: &PgPool, tenant_id: TenantId, org_id: Option<OrgId>) -> Result<Vec<Project>> {
-    sqlx::query_as::<_, Row>(&format!(
+    sqlx::query_as::<_, Row>(sqlx::AssertSqlSafe(format!(
         "SELECT {COLS} FROM projects WHERE tenant_id = $1 AND ($2::text IS NULL OR org_id = $2) ORDER BY created_at"
-    ))
+    )))
     .bind(tenant_id.to_string())
     .bind(org_id.map(|o| o.to_string()))
     .fetch_all(pool)

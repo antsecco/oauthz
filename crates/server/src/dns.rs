@@ -15,7 +15,7 @@ pub struct HickoryResolver(hickory_resolver::TokioResolver);
 impl HickoryResolver {
     pub fn from_system() -> anyhow::Result<Self> {
         Ok(Self(
-            hickory_resolver::TokioResolver::builder_tokio()?.build(),
+            hickory_resolver::TokioResolver::builder_tokio()?.build()?,
         ))
     }
 }
@@ -25,12 +25,16 @@ impl TxtResolver for HickoryResolver {
         Box::pin(async move {
             match self.0.txt_lookup(name).await {
                 Ok(r) => Ok(r
+                    .answers()
                     .iter()
-                    .map(|txt| {
-                        txt.txt_data()
-                            .iter()
-                            .map(|d| String::from_utf8_lossy(d))
-                            .collect::<String>()
+                    .filter_map(|rec| match &rec.data {
+                        hickory_resolver::proto::rr::RData::TXT(txt) => Some(
+                            txt.txt_data
+                                .iter()
+                                .map(|d| String::from_utf8_lossy(d))
+                                .collect::<String>(),
+                        ),
+                        _ => None,
                     })
                     .collect()),
                 Err(e) if e.is_no_records_found() => Ok(Vec::new()),

@@ -105,10 +105,10 @@ pub async fn create(tx: &mut AuditedTx, new: &NewUser, password_hash: Option<&st
     validate(new)?;
     let tenant_id = tx.ctx().tenant_id;
     let uid = UserId::generate();
-    let row: Row = sqlx::query_as(&format!(
+    let row: Row = sqlx::query_as(sqlx::AssertSqlSafe(format!(
         "INSERT INTO users (id, tenant_id, username, email, email_verified, phone, display_name, given_name, family_name, locale, metadata)
          VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11) RETURNING {COLS}"
-    ))
+    )))
     .bind(uid.to_string())
     .bind(tenant_id.to_string())
     .bind(&new.username)
@@ -152,7 +152,7 @@ pub async fn set_password(tx: &mut AuditedTx, user_id: UserId, phc: &str) -> Res
 }
 
 pub async fn get(pool: &PgPool, tenant_id: TenantId, user_id: UserId) -> Result<User> {
-    sqlx::query_as::<_, Row>(&format!("SELECT {COLS} FROM users WHERE id = $1 AND tenant_id = $2"))
+    sqlx::query_as::<_, Row>(sqlx::AssertSqlSafe(format!("SELECT {COLS} FROM users WHERE id = $1 AND tenant_id = $2")))
         .bind(user_id.to_string())
         .bind(tenant_id.to_string())
         .fetch_one(pool)
@@ -161,7 +161,7 @@ pub async fn get(pool: &PgPool, tenant_id: TenantId, user_id: UserId) -> Result<
 }
 
 pub async fn list(pool: &PgPool, tenant_id: TenantId, limit: i64) -> Result<Vec<User>> {
-    sqlx::query_as::<_, Row>(&format!("SELECT {COLS} FROM users WHERE tenant_id = $1 ORDER BY created_at LIMIT $2"))
+    sqlx::query_as::<_, Row>(sqlx::AssertSqlSafe(format!("SELECT {COLS} FROM users WHERE tenant_id = $1 ORDER BY created_at LIMIT $2")))
         .bind(tenant_id.to_string())
         .bind(limit.clamp(1, 1000))
         .fetch_all(pool)
@@ -175,7 +175,7 @@ pub async fn list(pool: &PgPool, tenant_id: TenantId, limit: i64) -> Result<Vec<
 /// password hash (if it has one).
 pub async fn find_for_login(pool: &PgPool, tenant_id: TenantId, login: &str) -> Result<Option<(User, Option<String>)>> {
     let filter = if login.contains('@') { "email = $2 AND email_verified" } else { "username = $2" };
-    let Some(row) = sqlx::query_as::<_, Row>(&format!("SELECT {COLS} FROM users WHERE tenant_id = $1 AND {filter}"))
+    let Some(row) = sqlx::query_as::<_, Row>(sqlx::AssertSqlSafe(format!("SELECT {COLS} FROM users WHERE tenant_id = $1 AND {filter}")))
         .bind(tenant_id.to_string())
         .bind(login)
         .fetch_optional(pool)

@@ -49,7 +49,7 @@ pub async fn add(tx: &mut AuditedTx, org_id: OrgId, principal: Principal, role: 
     let pz = principal_zid(principal);
     // The principal must exist in this tenant.
     let table = match principal { Principal::User(_) => "users", Principal::ServiceAccount(_) => "service_accounts" };
-    let exists: Option<(i32,)> = sqlx::query_as(&format!("SELECT 1 FROM {table} WHERE id = $1 AND tenant_id = $2"))
+    let exists: Option<(i32,)> = sqlx::query_as(sqlx::AssertSqlSafe(format!("SELECT 1 FROM {table} WHERE id = $1 AND tenant_id = $2")))
         .bind(pz.to_string())
         .bind(tenant_id.to_string())
         .fetch_optional(tx.conn())

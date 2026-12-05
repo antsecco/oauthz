@@ -161,10 +161,10 @@ pub async fn create_target(
     let tid = TargetId::generate();
     let key = oauthz_domain::token::generate_secret(oauthz_domain::token::SecretKind::Cs).plaintext;
     let sealed = sealer.seal(&signing_key_context(tid), key.as_bytes());
-    let row: TargetRow = sqlx::query_as(&format!(
+    let row: TargetRow = sqlx::query_as(sqlx::AssertSqlSafe(format!(
         "INSERT INTO action_targets (id, tenant_id, name, target_type, endpoint, timeout_ms, interrupt_on_error, signing_key_sealed)
          VALUES ($1, $2, $3, $4, $5, $6, $7, $8) RETURNING {TCOLS}"
-    ))
+    )))
     .bind(tid.to_string())
     .bind(tx.ctx().tenant_id.to_string())
     .bind(&new.name)
@@ -185,9 +185,9 @@ pub async fn create_target(
 }
 
 pub async fn list_targets(pool: &PgPool, tenant_id: TenantId) -> Result<Vec<Target>> {
-    sqlx::query_as::<_, TargetRow>(&format!(
+    sqlx::query_as::<_, TargetRow>(sqlx::AssertSqlSafe(format!(
         "SELECT {TCOLS} FROM action_targets WHERE tenant_id = $1 ORDER BY name"
-    ))
+    )))
     .bind(tenant_id.to_string())
     .fetch_all(pool)
     .await?
@@ -197,9 +197,9 @@ pub async fn list_targets(pool: &PgPool, tenant_id: TenantId) -> Result<Vec<Targ
 }
 
 pub async fn get_target(pool: &PgPool, tenant_id: TenantId, target_id: TargetId) -> Result<Target> {
-    sqlx::query_as::<_, TargetRow>(&format!(
+    sqlx::query_as::<_, TargetRow>(sqlx::AssertSqlSafe(format!(
         "SELECT {TCOLS} FROM action_targets WHERE id = $1 AND tenant_id = $2"
-    ))
+    )))
     .bind(target_id.to_string())
     .bind(tenant_id.to_string())
     .fetch_one(pool)
@@ -333,7 +333,7 @@ pub async fn resolve_sync(
         let mut out = Vec::with_capacity(ids.len());
         for tid in ids {
             let r: Option<(TargetRow, Vec<u8>)> = sqlx::query_as::<_, (String, String, String, String, String, i32, bool, OffsetDateTime, Vec<u8>)>(
-                &format!("SELECT {TCOLS}, signing_key_sealed FROM action_targets WHERE id = $1 AND tenant_id = $2"),
+                sqlx::AssertSqlSafe(format!("SELECT {TCOLS}, signing_key_sealed FROM action_targets WHERE id = $1 AND tenant_id = $2")),
             )
             .bind(&tid)
             .bind(tenant_id.to_string())

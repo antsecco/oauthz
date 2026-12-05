@@ -20,7 +20,7 @@ oauthz-authn = { workspace = true }
 base64 = { workspace = true }
 sha2 = { workspace = true }
 reqwest = { workspace = true }
-hickory-resolver = "0.25"
+hickory-resolver = "0.26"
 uuid = { workspace = true, features = ["v4"] }
 ipnet = "2"
 futures = "0.3"

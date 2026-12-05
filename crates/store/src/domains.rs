@@ -75,10 +75,10 @@ pub async fn add(
         exists.ok_or(StoreError::NotFound)?;
     }
     let did = DomainId::generate();
-    let row: Row = sqlx::query_as(&format!(
+    let row: Row = sqlx::query_as(sqlx::AssertSqlSafe(format!(
         "INSERT INTO domains (id, tenant_id, org_id, hostname, verification_token)
          VALUES ($1, $2, $3, $4, $5) RETURNING {COLS}"
-    ))
+    )))
     .bind(did.to_string())
     .bind(tenant_id.to_string())
     .bind(org_id.map(|o| o.to_string()))
@@ -97,9 +97,9 @@ pub async fn add(
 }
 
 pub async fn get(pool: &PgPool, tenant_id: TenantId, domain_id: DomainId) -> Result<CustomDomain> {
-    sqlx::query_as::<_, Row>(&format!(
+    sqlx::query_as::<_, Row>(sqlx::AssertSqlSafe(format!(
         "SELECT {COLS} FROM domains WHERE id = $1 AND tenant_id = $2"
-    ))
+    )))
     .bind(domain_id.to_string())
     .bind(tenant_id.to_string())
     .fetch_one(pool)
@@ -112,9 +112,9 @@ pub async fn list(
     tenant_id: TenantId,
     org_id: Option<OrgId>,
 ) -> Result<Vec<CustomDomain>> {
-    sqlx::query_as::<_, Row>(&format!(
+    sqlx::query_as::<_, Row>(sqlx::AssertSqlSafe(format!(
         "SELECT {COLS} FROM domains WHERE tenant_id = $1 AND ($2::text IS NULL OR org_id = $2) ORDER BY hostname"
-    ))
+    )))
     .bind(tenant_id.to_string())
     .bind(org_id.map(|o| o.to_string()))
     .fetch_all(pool)
@@ -131,10 +131,10 @@ pub async fn set_verification(
     ok: bool,
     detail: &str,
 ) -> Result<CustomDomain> {
-    let row: Row = sqlx::query_as(&format!(
+    let row: Row = sqlx::query_as(sqlx::AssertSqlSafe(format!(
         "UPDATE domains SET status = $3, verified_at = CASE WHEN $3 = 'verified' THEN now() ELSE verified_at END
           WHERE id = $1 AND tenant_id = $2 RETURNING {COLS}"
-    ))
+    )))
     .bind(d.id.to_string())
     .bind(d.tenant_id.to_string())
     .bind(if ok { "verified" } else { "failed" })

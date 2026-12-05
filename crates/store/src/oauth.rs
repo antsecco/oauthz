@@ -67,10 +67,10 @@ pub async fn create_session(conn: &mut PgConnection, n: NewSession<'_>) -> Resul
 
 /// A live session of this tenant by cookie token hash.
 pub async fn session_by_token(pool: &PgPool, tenant_id: TenantId, hash: &[u8; 32]) -> Result<Option<Session>> {
-    let r: Option<SessionRow> = sqlx::query_as(&format!(
+    let r: Option<SessionRow> = sqlx::query_as(sqlx::AssertSqlSafe(format!(
         "UPDATE sessions SET last_seen_at = now() WHERE token_hash = $1 AND tenant_id = $2 AND {SESSION_LIVE}
          RETURNING {SESSION_COLS}"
-    ))
+    )))
     .bind(hash.as_slice())
     .bind(tenant_id.to_string())
     .fetch_optional(pool)
@@ -80,9 +80,9 @@ pub async fn session_by_token(pool: &PgPool, tenant_id: TenantId, hash: &[u8; 32
 
 /// A live session by id.
 pub async fn live_session(conn: &mut PgConnection, tenant_id: TenantId, sid: SessionId) -> Result<Option<Session>> {
-    let r: Option<SessionRow> = sqlx::query_as(&format!(
+    let r: Option<SessionRow> = sqlx::query_as(sqlx::AssertSqlSafe(format!(
         "SELECT {SESSION_COLS} FROM sessions WHERE id = $1 AND tenant_id = $2 AND {SESSION_LIVE}"
-    ))
+    )))
     .bind(sid.to_string())
     .bind(tenant_id.to_string())
     .fetch_optional(conn)
