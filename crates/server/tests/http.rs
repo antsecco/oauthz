@@ -1038,8 +1038,9 @@ async fn consent_and_self_registration() {
     assert_eq!(r.status, StatusCode::OK, "{}", String::from_utf8_lossy(&r.body));
     let mut r = r;
     if r.json()["flow"]["stage"] == "verify_email" {
+        // Registration already sent the code; an immediate resend is throttled.
         let s2 = step(&app, &flow, &fc, "otp/send", json!({"channel": "email"})).await;
-        assert_eq!(s2.status, StatusCode::OK, "{}", String::from_utf8_lossy(&s2.body));
+        assert_eq!(s2.status, StatusCode::TOO_MANY_REQUESTS, "{}", String::from_utf8_lossy(&s2.body));
         r = step(&app, &flow, &fc, "otp/verify", json!({"code": last_code(&state, "erin@acme.test")})).await;
     }
     assert_eq!(r.json()["status"], "complete", "{}", r.json());
@@ -2162,4 +2163,44 @@ async fn org_admins_cannot_take_over_accounts_outside_their_org() {
     assert_eq!(s, StatusCode::FORBIDDEN, "{b}");
     let (s, _) = req(Method::POST, "/api/v1/me/recovery-codes".into(), None).await;
     assert_eq!(s, StatusCode::FORBIDDEN);
+}
+
+#[tokio::test]
+async fn pat_scopes_and_code_send_throttling() {
+    let Ctx { app, super_token, _guard: _g, .. } = skip_without_db!();
+    let su = Some(super_token.as_str());
+    // --- PAT scopes: read-only tokens cannot change anything ------------------
+    let (_, org) = call(&app, Method::POST, BASE, "/api/v1/orgs", su, Some(json!({"slug": "scoped", "name": "Scoped"}))).await;
+    let org_id = org["id"].as_str().unwrap().to_owned();
+    let (_, sa) = call(&app, Method::POST, BASE, "/api/v1/service-accounts", su, Some(json!({"name": "reader", "org_id": org_id}))).await;
+    let sa_id = sa["id"].as_str().unwrap().to_owned();
+    let (s, _) = call(&app, Method::POST, BASE, "/api/v1/authz/tuples", su, Some(json!({"writes": [format!("org:{org_id}#admin@sa:{sa_id}")]}))).await;
+    assert_eq!(s, StatusCode::OK);
+    let tokens = format!("/api/v1/service-accounts/{sa_id}/tokens");
+    let (s, b) = call(&app, Method::POST, BASE, &tokens, su, Some(json!({"name": "bad", "scopes": ["admin"]}))).await;
+    assert_eq!(s, StatusCode::BAD_REQUEST, "unknown scopes are refused: {b}");
+    let (s, tok) = call(&app, Method::POST, BASE, &tokens, su, Some(json!({"name": "ro", "scopes": ["read"]}))).await;
+    assert_eq!(s, StatusCode::CREATED, "{tok}");
+    let ro = tok["token"].as_str().unwrap().to_owned();
+    let (s, tok) = call(&app, Method::POST, BASE, &tokens, su, Some(json!({"name": "rw", "scopes": ["read", "write"]}))).await;
+    assert_eq!(s, StatusCode::CREATED, "{tok}");
+    let rw = tok["token"].as_str().unwrap().to_owned();
+
+    assert_eq!(call(&app, Method::GET, BASE, &format!("/api/v1/orgs/{org_id}"), Some(&ro), None).await.0, StatusCode::OK);
+    let child = json!({"slug": "child", "name": "Child", "parent_id": org_id});
+    let (s, b) = call(&app, Method::POST, BASE, "/api/v1/orgs", Some(&ro), Some(child.clone())).await;
+    assert_eq!(s, StatusCode::FORBIDDEN, "{b}");
+    assert!(b["type"].as_str().unwrap_or_default().ends_with("insufficient_scope"), "{b}");
+    let check = json!({"object": format!("org:{org_id}"), "relation": "can_view", "subject": format!("sa:{sa_id}")});
+    let (s, b) = call(&app, Method::POST, BASE, "/api/v1/authz/check", Some(&ro), Some(check)).await;
+    assert!(!b["type"].as_str().unwrap_or_default().ends_with("insufficient_scope"), "permission checks are reads: {s} {b}");
+    assert_eq!(call(&app, Method::POST, BASE, "/api/v1/orgs", Some(&rw), Some(child)).await.0, StatusCode::CREATED);
+
+    // --- Code sending: a cooldown per destination -----------------------------
+    let (flow, fc) = local_flow(&app, &[]).await;
+    let r = step(&app, &flow, &fc, "otp/send", json!({"channel": "email", "login": "throttle@example.com"})).await;
+    assert_eq!(r.status, StatusCode::OK, "{}", String::from_utf8_lossy(&r.body));
+    let (flow, fc) = local_flow(&app, &[]).await;
+    let r = step(&app, &flow, &fc, "otp/send", json!({"channel": "email", "login": "THROTTLE@example.com"})).await;
+    assert_eq!(r.status, StatusCode::TOO_MANY_REQUESTS, "{}", String::from_utf8_lossy(&r.body));
 }

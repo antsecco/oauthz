@@ -31,6 +31,11 @@ pub struct Config {
     /// `OAUTHZ_TRUST_PROXY_HEADERS` (default false): take the client IP from
     /// `X-Forwarded-For` (only behind a trusted reverse proxy).
     pub trust_proxy_headers: bool,
+    /// `OAUTHZ_TRUSTED_PROXY_HOPS` (default 1): how many reverse proxies in
+    /// front of oauthz append to `X-Forwarded-For`. The client IP is the
+    /// entry this many places from the right; entries further left are
+    /// client-supplied and ignored.
+    pub trusted_proxy_hops: usize,
     /// `OAUTHZ_RUN_WORKERS` (default true): run background workers (webhook
     /// deliveries, purge, audit retention) in this process.
     pub run_workers: bool,
@@ -82,6 +87,7 @@ impl Config {
             master_key: var("OAUTHZ_MASTER_KEY").context("OAUTHZ_MASTER_KEY is required (generate with: openssl rand -base64 32)")?,
             bootstrap_pat_file: var("OAUTHZ_BOOTSTRAP_PAT_FILE").unwrap_or_else(|| "./bootstrap-admin.pat".into()).into(),
             trust_proxy_headers: var("OAUTHZ_TRUST_PROXY_HEADERS").is_some_and(|v| v == "true" || v == "1"),
+            trusted_proxy_hops: num(var("OAUTHZ_TRUSTED_PROXY_HOPS"), 1, "OAUTHZ_TRUSTED_PROXY_HOPS")?,
             run_workers: var("OAUTHZ_RUN_WORKERS").is_none_or(|v| v == "true" || v == "1"),
             email_provider: var("OAUTHZ_EMAIL_PROVIDER")
                 .map(|v| serde_json::from_str(&v))
@@ -120,6 +126,7 @@ impl Config {
             master_key: master_key.into(),
             bootstrap_pat_file: std::env::temp_dir().join(format!("oauthz-test-{}.pat", uuid::Uuid::new_v4())),
             trust_proxy_headers: false,
+            trusted_proxy_hops: 1,
             run_workers: false,
             email_provider: None,
             sms_provider: None,

@@ -59,6 +59,20 @@ struct CreateToken {
     expires_in_days: Option<i64>,
 }
 
+/// Scopes must come from the PAT vocabulary (de-duplicated).
+fn validated_scopes(scopes: Vec<String>) -> Result<Vec<String>, ApiError> {
+    let mut out: Vec<String> = Vec::new();
+    for sc in scopes {
+        if !crate::auth::PAT_SCOPES.contains(&sc.as_str()) {
+            return Err(ApiError::bad_request(format!("unknown scope {sc:?}; use {} (empty: full access)", crate::auth::PAT_SCOPES.join(" or "))));
+        }
+        if !out.contains(&sc) {
+            out.push(sc);
+        }
+    }
+    Ok(out)
+}
+
 async fn create_token(
     State(s): State<AppState>,
     auth: Auth,
@@ -66,6 +80,7 @@ async fn create_token(
     Json(req): Json<CreateToken>,
 ) -> Result<(StatusCode, Json<Value>), ApiError> {
     auth.forbid_impersonation("creating tokens")?;
+    let scopes = validated_scopes(req.scopes)?;
     let sa = principals::get_service_account(&s.db, auth.tenancy.tenant_id, id).await?;
     require_scope(&s, &auth, sa.org_id).await?;
     // An org-owned service account's tokens are confined to that org's subtree.
@@ -89,7 +104,7 @@ async fn create_token(
     };
     let mut tx = auth.begin(&s).await?;
     let (pat, secret) =
-        principals::create_pat(&mut tx, NewPat { owner: Principal::ServiceAccount(sa.id), name: &req.name, scopes: req.scopes, org_id, expires_at }).await?;
+        principals::create_pat(&mut tx, NewPat { owner: Principal::ServiceAccount(sa.id), name: &req.name, scopes, org_id, expires_at }).await?;
     tx.commit().await?;
     let mut v = serde_json::to_value(pat).unwrap_or_default();
     v["token"] = json!(secret.plaintext);
@@ -171,6 +186,7 @@ async fn my_tokens(State(s): State<AppState>, auth: Auth) -> Result<Json<Value>,
 /// create another PAT, and creation needs a recent sign-in.
 async fn create_my_token(State(s): State<AppState>, auth: Auth, Json(req): Json<CreateToken>) -> Result<(StatusCode, Json<Value>), ApiError> {
     auth.forbid_impersonation("creating tokens")?;
+    let scopes = validated_scopes(req.scopes)?;
     let uid = auth.user_id()?;
     if matches!(auth.cred, crate::auth::Credential::Pat(_)) {
         return Err(ApiError::forbidden("a personal access token cannot create tokens"));
@@ -185,7 +201,7 @@ async fn create_my_token(State(s): State<AppState>, auth: Auth, Json(req): Json<
     };
     let mut tx = auth.begin(&s).await?;
     let (pat, secret) =
-        principals::create_pat(&mut tx, NewPat { owner: Principal::User(uid), name: &req.name, scopes: req.scopes, org_id: req.org_id, expires_at }).await?;
+        principals::create_pat(&mut tx, NewPat { owner: Principal::User(uid), name: &req.name, scopes, org_id: req.org_id, expires_at }).await?;
     tx.commit().await?;
     let mut v = serde_json::to_value(pat).unwrap_or_default();
     v["token"] = json!(secret.plaintext);

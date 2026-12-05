@@ -465,7 +465,7 @@ export function CreateTokenButton({ path, orgs, onCreated }: { path: string; org
                   </Field>
                 ) : null}
               </div>
-              <Field label="Scopes" hint="Space separated. Leave empty for the owner's full access."><input value={f.scopes} onChange={(e) => setF({ ...f, scopes: e.target.value })} /></Field>
+              <Field label="Scopes" hint="read (read-only) or write. Leave empty for the owner's full access."><input value={f.scopes} onChange={(e) => setF({ ...f, scopes: e.target.value })} /></Field>
               <ErrorText error={a.error} />
               <div className="row end"><Button type="submit" kind="primary" busy={a.busy}>Create</Button></div>
             </form>

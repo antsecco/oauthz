@@ -32,7 +32,9 @@
   in the console, then clicks *Verify*. Use on-demand TLS with
   `GET /tls/ask?domain=<host>`: it answers 200 only for hosts that oauthz serves.
 * Set `OAUTHZ_TRUST_PROXY_HEADERS=true` only when every request comes through the
-  proxy, which must overwrite `X-Forwarded-For`.
+  proxy. Set `OAUTHZ_TRUSTED_PROXY_HOPS` to the number of proxies that append to
+  `X-Forwarded-For` (default 1: a single load balancer). oauthz takes the client IP
+  from that many entries from the right, so addresses a client prepends are ignored.
 
 ## Production checklist
 

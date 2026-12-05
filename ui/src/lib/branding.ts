@@ -61,12 +61,29 @@ export function apply(b: Branding) {
   const dark = vars(b.theme?.dark);
   // Values are validated server-side (no `;`, `{`, `}` or url()).
   style.textContent = `:root { ${light} } ${dark ? `@media (prefers-color-scheme: dark) { :root { ${dark} } }` : ""}`;
-  const custom = document.getElementById("oauthz-custom") ?? document.head.appendChild(Object.assign(document.createElement("style"), { id: "oauthz-custom" }));
-  custom.textContent = b.custom_css ?? "";
+  customCss = b.custom_css ?? "";
+  applyCustomCss();
   if (b.favicon_url) {
     const link = document.querySelector<HTMLLinkElement>("link[rel=icon]");
     if (link) link.href = b.favicon_url;
   }
+}
+
+let customCssSuppressed = false;
+let customCss = "";
+
+function applyCustomCss() {
+  const custom = document.getElementById("oauthz-custom") ?? document.head.appendChild(Object.assign(document.createElement("style"), { id: "oauthz-custom" }));
+  custom.textContent = customCssSuppressed ? "" : customCss;
+}
+
+/**
+ * Tenant CSS is switched off while someone is impersonating, so it cannot
+ * hide or restyle the impersonation banner and watermark.
+ */
+export function suppressCustomCss(on: boolean) {
+  customCssSuppressed = on;
+  applyCustomCss();
 }
 
 export function branding(): Branding {

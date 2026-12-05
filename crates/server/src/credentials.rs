@@ -141,6 +141,11 @@ fn purpose_str(p: Purpose) -> &'static str {
 
 /// Maximum codes sent to one destination per 10 minutes.
 pub const MAX_CODES_PER_WINDOW: i64 = 5;
+/// Per-destination send limits: a 30 s cooldown, 5 codes per 10 minutes
+/// per tenant and 20 per hour across tenants (one address used to bomb
+/// someone through many tenants).
+pub const SEND_LIMITS: oauthz_store::otp::SendLimits =
+    oauthz_store::otp::SendLimits { cooldown_secs: 30, per_window: MAX_CODES_PER_WINDOW, window_secs: 600, global_per_hour: 20 };
 
 /// Issues a challenge and sends the code. With `user = None` (unknown
 /// login) the challenge is recorded but nothing is sent, so responses do
@@ -154,9 +159,6 @@ pub async fn send_code(
     destination: &str,
     flow: Option<FlowId>,
 ) -> Result<OtpId, ApiError> {
-    if oauthz_store::otp::recent_count(&s.db, t.tenant_id, destination, 600).await? >= MAX_CODES_PER_WINDOW {
-        return Err(ApiError::new(axum::http::StatusCode::TOO_MANY_REQUESTS, "too_many_codes", "too many codes requested; wait a few minutes"));
-    }
     let oid = OtpId::generate();
     let policy = OtpPolicy::default();
     let now = time::OffsetDateTime::now_utc();
@@ -165,7 +167,7 @@ pub async fn send_code(
         Channel::Sms => "sms",
     };
     let (challenge, code) = OtpChallenge::issue(oid.to_string(), channel, purpose, destination.to_owned(), &policy, &code_hasher(s), now);
-    oauthz_store::otp::insert(
+    let throttled = oauthz_store::otp::insert_throttled(
         &s.db,
         NewChallenge {
             id: oid,
@@ -179,8 +181,22 @@ pub async fn send_code(
             expires_at: challenge.expires_at,
             flow_id: flow,
         },
+        SEND_LIMITS,
     )
     .await?;
+    match throttled {
+        Ok(()) => {}
+        Err(oauthz_store::otp::Throttled::Cooldown) => {
+            return Err(ApiError::new(
+                axum::http::StatusCode::TOO_MANY_REQUESTS,
+                "too_many_codes",
+                "a code was just sent; wait a moment before asking for another",
+            ));
+        }
+        Err(oauthz_store::otp::Throttled::Window) => {
+            return Err(ApiError::new(axum::http::StatusCode::TOO_MANY_REQUESTS, "too_many_codes", "too many codes requested; wait a few minutes"));
+        }
+    }
     if user.is_none() {
         return Ok(oid);
     }

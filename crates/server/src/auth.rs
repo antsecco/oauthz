@@ -32,17 +32,44 @@ pub const SYSTEM_OBJECT: &str = "system:platform";
 pub fn request_meta(parts: &Parts, state: &AppState) -> RequestMeta {
     let header = |name: &str| parts.headers.get(name).and_then(|v| v.to_str().ok());
     let request_id = header("x-request-id").filter(|v| v.len() <= 128).map(str::to_owned).unwrap_or_else(|| uuid::Uuid::new_v4().to_string());
-    let forwarded = state
-        .config
-        .trust_proxy_headers
-        .then(|| header("x-forwarded-for").and_then(|v| v.split(',').next()).and_then(|v| v.trim().parse::<IpAddr>().ok()))
-        .flatten();
+    let forwarded =
+        state.config.trust_proxy_headers.then(|| header("x-forwarded-for").and_then(|v| client_ip_from_xff(v, state.config.trusted_proxy_hops))).flatten();
     let peer = parts.extensions.get::<ConnectInfo<SocketAddr>>().map(|c| c.0.ip());
     RequestMeta {
         request_id: Some(request_id),
         ip: forwarded.or(peer),
         user_agent: parts.headers.get(USER_AGENT).and_then(|v| v.to_str().ok()).map(|s| s.chars().take(512).collect()),
     }
+}
+
+/// Scopes a personal access token may carry. A token with no scopes has
+/// the owner's full access (as before scopes were enforced).
+pub const PAT_SCOPES: &[&str] = &[PAT_SCOPE_READ, PAT_SCOPE_WRITE];
+/// Read-only requests: safe methods and permission checks.
+pub const PAT_SCOPE_READ: &str = "read";
+/// Every request the owner may make.
+pub const PAT_SCOPE_WRITE: &str = "write";
+
+/// Does a token with `scopes` cover this request? The owner's permissions
+/// are checked separately: scopes only narrow them.
+pub fn pat_scopes_allow(scopes: &[String], method: &axum::http::Method, path: &str) -> bool {
+    if scopes.is_empty() || scopes.iter().any(|s| s == PAT_SCOPE_WRITE) {
+        return true;
+    }
+    let read_only =
+        matches!(*method, axum::http::Method::GET | axum::http::Method::HEAD) || (*method == axum::http::Method::POST && path.ends_with("/authz/check"));
+    read_only && scopes.iter().any(|s| s == PAT_SCOPE_READ)
+}
+
+/// The client address in an `X-Forwarded-For` value behind `hops` trusted
+/// proxies: each proxy appends the address it received the request from, so
+/// the entry `hops` places from the right is the last one a trusted proxy
+/// wrote. Anything left of it may be forged by the client.
+pub fn client_ip_from_xff(value: &str, hops: usize) -> Option<IpAddr> {
+    let entries: Vec<&str> = value.split(',').map(str::trim).filter(|e| !e.is_empty()).collect();
+    let hops = hops.max(1);
+    let entry = if entries.len() >= hops { entries[entries.len() - hops] } else { entries.first()? };
+    entry.parse().ok()
 }
 
 /// Request metadata as an extractor (for unauthenticated endpoints).
@@ -211,6 +238,13 @@ impl FromRequestParts<AppState> for Auth {
                 if pat.tenant_id != tenancy.tenant_id {
                     return Err(ApiError::unauthorized("token does not belong to this tenant"));
                 }
+                if !pat_scopes_allow(&pat.scopes, &parts.method, parts.uri.path()) {
+                    return Err(ApiError::new(
+                        axum::http::StatusCode::FORBIDDEN,
+                        "insufficient_scope",
+                        "this token is read-only; it needs the write scope for this request",
+                    ));
+                }
                 (pat.owner, pat.org_id, Credential::Pat(pat))
             }
             Some(token) if token.matches('.').count() == 2 => {
@@ -310,5 +344,33 @@ impl FromRequestParts<AppState> for Auth {
         let impersonator = impersonation.as_ref().and_then(|i| i.actor_id.parse::<Zid>().ok());
         let audit = AuditCtx { tenant_id: tenancy.tenant_id, actor: Actor { kind, id: Some(principal_zid), cred_id, impersonator }, meta };
         Ok(Self { tenancy, principal, org_scope, cred, audit, impersonation })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{client_ip_from_xff, pat_scopes_allow};
+    use axum::http::Method;
+
+    #[test]
+    fn pat_scopes_narrow_access() {
+        let read = vec!["read".to_owned()];
+        assert!(pat_scopes_allow(&[], &Method::DELETE, "/api/v1/users/x"));
+        assert!(pat_scopes_allow(&read, &Method::GET, "/api/v1/users"));
+        assert!(pat_scopes_allow(&read, &Method::POST, "/api/v1/authz/check"));
+        assert!(!pat_scopes_allow(&read, &Method::POST, "/api/v1/users"));
+        assert!(!pat_scopes_allow(&read, &Method::POST, "/api/v1/authz/tuples"));
+        assert!(pat_scopes_allow(&["write".to_owned()], &Method::PATCH, "/api/v1/users/x"));
+        assert!(!pat_scopes_allow(&["other".to_owned()], &Method::GET, "/api/v1/users"));
+    }
+
+    #[test]
+    fn xff_takes_the_entry_written_by_the_trusted_proxy() {
+        // The client prepends a forged address; one trusted proxy appends the real one.
+        assert_eq!(client_ip_from_xff("1.1.1.1, 203.0.113.7", 1), Some("203.0.113.7".parse().unwrap()));
+        assert_eq!(client_ip_from_xff("1.1.1.1, 203.0.113.7, 10.0.0.2", 2), Some("203.0.113.7".parse().unwrap()));
+        assert_eq!(client_ip_from_xff("203.0.113.7", 2), Some("203.0.113.7".parse().unwrap()));
+        assert_eq!(client_ip_from_xff("garbage", 1), None);
+        assert_eq!(client_ip_from_xff("", 1), None);
     }
 }

@@ -127,7 +127,12 @@ pub async fn effective_branding(s: &AppState, t: &Tenancy) -> Result<Branding, A
         None => Vec::new(),
     };
     let layers = std::iter::once(&tenant_branding.0).chain(chain.iter().map(|r| &r.branding.0));
-    Ok(Branding::resolve(layers))
+    let mut b = Branding::resolve(layers);
+    // Stored before the current rules: serve none rather than unsafe CSS.
+    if b.custom_css.is_some() && (Branding { custom_css: b.custom_css.clone(), ..Default::default() }).validate().is_err() {
+        b.custom_css = None;
+    }
+    Ok(b)
 }
 
 async fn branding(State(s): State<AppState>, t: Tenancy) -> Result<Json<Branding>, ApiError> {

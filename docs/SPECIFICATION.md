@@ -428,7 +428,21 @@ Unless a section header says otherwise, every requirement in it is
 | REQ-IMP-006 | **When** the impersonator stops, signs out, the session is revoked, a tenant administrator ends it, or it expires, the system shall end it, revoke its session and tokens, and restore the impersonator's own session where it still exists. | T: `http::custom_roles_and_impersonation` |
 | REQ-IMP-007 | The hosted UI shall show, on every page while impersonating, a banner that cannot be dismissed and a full-screen watermark naming the impersonator and the user, with the reason, the time left and a "Stop impersonating" action. | R; browser smoke test |
 
-### 25.7 Planned
+### 25.7 Privilege boundaries and abuse limits (PRIV)
+
+| Id | Requirement | Verification |
+|---|---|---|
+| REQ-PRIV-001 | **If** an org-bound SCIM token changes the email, username, profile or state of a user, or deletes them, **then** the system shall refuse (403) unless every relationship of the user, followed through usersets, lies in the token's org subtree. Platform administrators shall never be manageable over SCIM. | T: `http::org_admins_cannot_take_over_accounts_outside_their_org` |
+| REQ-PRIV-002 | **If** an org-scoped identity provider would sign in or link an account that has access outside that org (or is a platform administrator), **then** the login shall fail. Linking by email shall require a verified local address, and JIT provisioning shall refuse an email held by any account, verified or not. | T: `http::org_admins_cannot_take_over_accounts_outside_their_org` |
+| REQ-PRIV-003 | Adding the `oauthz:api` scope to an app shall need tenant `can_manage`. Authorization requests for `oauthz:api` shall always need consent, and access tokens shall never act as super admin. | T: `http::org_admins_cannot_take_over_accounts_outside_their_org` |
+| REQ-PRIV-004 | Sensitive self-service changes shall need a sign-in within 15 minutes (session or access-token `auth_time`) and shall be refused for personal access tokens. | T: `http::org_admins_cannot_take_over_accounts_outside_their_org` |
+| REQ-PRIV-005 | Only super admins shall change the accounts (password, email, MFA, state, sessions, tokens, deletion) of platform administrators. | T: `http::org_admins_cannot_take_over_accounts_outside_their_org` |
+| REQ-PRIV-006 | A PAT shall carry no scopes (the owner's full access), `read` (GET/HEAD and permission checks only) or `write`. **If** a `read` token makes any other request, **then** the system shall respond 403 `insufficient_scope`; unknown scopes shall be refused at creation. | T: `auth::tests::pat_scopes_narrow_access`, `http::pat_scopes_and_code_send_throttling` |
+| REQ-PRIV-007 | The system shall send at most one code per destination per 30 s, 5 per 10 minutes per tenant and 20 per hour across tenants, serialized per destination. | T: `http::pat_scopes_and_code_send_throttling` |
+| REQ-PRIV-008 | **Where** proxy headers are trusted, the client IP shall be the `X-Forwarded-For` entry `OAUTHZ_TRUSTED_PROXY_HOPS` places from the right. | T: `auth::tests::xff_takes_the_entry_written_by_the_trusted_proxy` |
+| REQ-PRIV-009 | Custom CSS shall contain no markup, script, `url()`, `@import`, `image-set()` or backslash escapes (checked on save and on serve), and the hosted UI shall not apply it while impersonating. | T: `branding::tests::layering` |
+
+### 25.8 Planned
 
 | Id | Requirement |
 |---|---|
@@ -628,12 +642,15 @@ under proof.
 | `http::org_restrictions_key_rotation_and_membership_revocation` | ORG-008, KEY-005, CMB-08-1, CMB-09-1, CMB-12, STEP-001 |
 | `http::hosted_ui_is_served_with_spa_fallback` | UI-001, OPS-005 |
 | `http::custom_roles_and_impersonation` | ROLE-001, -002, IMP-002…006 |
+| `http::org_admins_cannot_take_over_accounts_outside_their_org` | PRIV-001…005, FED-001, -003 |
+| `http::pat_scopes_and_code_send_throttling` | PRIV-006, -007 |
 
 ## 28. Known gaps
 
 Requirements verified by review only, which should gain automated tests:
 
-- REQ-FED-001…003: an end-to-end federation test against a mock OIDC provider.
+- REQ-FED-002: JIT membership through a mock OIDC provider (the provider now exists in
+  the HTTP tests).
 - REQ-UI-002, REQ-UI-003, REQ-UI-005: browser tests are run manually (Playwright smoke
   scripts covering login, MFA enrollment and step-up, the full OIDC code flow through the
   hosted login, and every console page); they should run in CI.
