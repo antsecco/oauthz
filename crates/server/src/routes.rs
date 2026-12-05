@@ -15,6 +15,7 @@ pub fn router(state: AppState) -> Router {
         .route("/healthz", get(|| async { "ok" }))
         .route("/metrics", get(crate::hardening::metrics))
         .route("/readyz", get(readyz))
+        .route("/tls/ask", get(tls_ask))
         .route("/.well-known/openid-configuration", get(discovery))
         .route("/api/v1/context", get(context))
         .route("/api/v1/branding", get(branding))
@@ -23,9 +24,21 @@ pub fn router(state: AppState) -> Router {
         .merge(crate::login::router())
         .merge(crate::scim::router());
     if let Some(dir) = ui {
-        r = r.merge(crate::hardening::ui_service(&dir));
+        r = r
+            .merge(crate::hardening::ui_service(&dir))
+            .route("/", get(|| async { axum::response::Redirect::to("/ui/") }));
     }
     r.with_state(state)
+}
+
+#[derive(serde::Deserialize)]
+struct TlsAsk {
+    domain: String,
+}
+
+/// Caddy `on_demand_tls { ask … }`: 200 only for hosts this server serves.
+async fn tls_ask(State(s): State<AppState>, axum::extract::Query(q): axum::extract::Query<TlsAsk>) -> Result<axum::http::StatusCode, ApiError> {
+    Ok(if crate::tenancy::serves_host(&s, &q.domain).await? { axum::http::StatusCode::OK } else { axum::http::StatusCode::NOT_FOUND })
 }
 
 async fn readyz(State(s): State<AppState>) -> Result<&'static str, ApiError> {

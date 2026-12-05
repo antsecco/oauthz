@@ -1563,7 +1563,7 @@ async fn management_crud_teams_and_scim() {
     assert_eq!(s, StatusCode::NOT_FOUND);
     let (s, _) = req(Method::GET, format!("/api/v1/projects/{pid}"), None).await;
     assert_eq!(s, StatusCode::NOT_FOUND);
-    drop(su);
+    let _ = su;
 }
 
 #[tokio::test]
@@ -1650,5 +1650,34 @@ async fn org_restrictions_key_rotation_and_membership_revocation() {
     assert_eq!(s, StatusCode::FORBIDDEN, "org-scoped token cannot use its beta grant");
     let (s, _) = call(&app, Method::GET, BASE, "/api/v1/users", Some(&pat), None).await;
     assert_eq!(s, StatusCode::FORBIDDEN, "nor act tenant-wide");
-    drop(su);
+    let _ = su;
+}
+
+#[tokio::test]
+async fn hosted_ui_is_served_with_spa_fallback() {
+    let dir = std::env::temp_dir().join(format!("oauthz-ui-{}", uuid::Uuid::new_v4()));
+    std::fs::create_dir_all(dir.join("assets")).unwrap();
+    std::fs::write(dir.join("index.html"), "<!doctype html><div id=root></div>").unwrap();
+    std::fs::write(dir.join("assets/app-1.js"), "console.log(1)").unwrap();
+    let ui = dir.clone();
+    let Some(Ctx { app, _guard: _g, .. }) = setup_with(move |c| c.ui_dir = Some(ui)).await else {
+        return;
+    };
+    let r = raw(&app, Method::GET, "/", &[], None).await;
+    assert_eq!(r.location().path(), "/ui/");
+    for path in ["/ui/", "/ui/console/orgs/zid:x:org:1/members", "/ui/login?flow=abc"] {
+        let r = raw(&app, Method::GET, path, &[], None).await;
+        assert_eq!(r.status, StatusCode::OK, "{path}");
+        assert!(String::from_utf8_lossy(&r.body).contains("id=root"), "{path}");
+        assert_eq!(r.headers["cache-control"], "no-cache", "{path}");
+    }
+    let r = raw(&app, Method::GET, "/ui/assets/app-1.js", &[], None).await;
+    assert_eq!(r.status, StatusCode::OK);
+    assert!(r.headers["cache-control"].to_str().unwrap().contains("immutable"));
+    // The API is not shadowed by the UI.
+    let r = raw(&app, Method::GET, "/healthz", &[], None).await;
+    assert_eq!(r.status, StatusCode::OK);
+    let r = raw(&app, Method::GET, "/tls/ask?domain=unknown.example.net", &[], None).await;
+    assert_eq!(r.status, StatusCode::NOT_FOUND);
+    let _ = std::fs::remove_dir_all(dir);
 }

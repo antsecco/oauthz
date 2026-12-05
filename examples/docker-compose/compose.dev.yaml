@@ -1,0 +1,29 @@
+# Quick local trial: everything on http://localhost:8080, codes in the logs.
+#
+#   docker compose -f compose.dev.yaml up --build
+#   docker compose -f compose.dev.yaml exec oauthz cat /var/lib/oauthz/bootstrap-admin.pat
+
+name: oauthz-dev
+
+services:
+  postgres:
+    image: postgres:16
+    environment: { POSTGRES_USER: oauthz, POSTGRES_PASSWORD: oauthz, POSTGRES_DB: oauthz }
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U oauthz"]
+      interval: 3s
+      retries: 30
+
+  oauthz:
+    build: { context: ../.., dockerfile: Dockerfile }
+    ports: ["8080:8080"]
+    environment:
+      OAUTHZ_REGION: dev1
+      OAUTHZ_PUBLIC_URL: http://localhost:8080
+      DATABASE_URL: postgres://oauthz:oauthz@postgres:5432/oauthz
+      OAUTHZ_MASTER_KEY: ZGV2LW9ubHktbWFzdGVyLWtleS0zMi1ieXRlcyEhISE=
+      OAUTHZ_EMAIL_PROVIDER: '{"provider":"log"}'
+      OAUTHZ_SMS_PROVIDER: '{"provider":"log"}'
+      OAUTHZ_LOG_FORMAT: text
+    depends_on:
+      postgres: { condition: service_healthy }

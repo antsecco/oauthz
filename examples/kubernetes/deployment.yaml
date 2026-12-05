@@ -1,0 +1,117 @@
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: oauthz
+  namespace: oauthz
+  labels: { app.kubernetes.io/name: oauthz }
+spec:
+  replicas: 3
+  revisionHistoryLimit: 5
+  strategy:
+    type: RollingUpdate
+    rollingUpdate: { maxUnavailable: 0, maxSurge: 1 }
+  selector:
+    matchLabels: { app.kubernetes.io/name: oauthz }
+  template:
+    metadata:
+      labels: { app.kubernetes.io/name: oauthz }
+      annotations:
+        prometheus.io/scrape: "true"
+        prometheus.io/port: "8080"
+        prometheus.io/path: /metrics
+        # Configure the scrape job with the bearer token from OAUTHZ_METRICS_TOKEN.
+    spec:
+      automountServiceAccountToken: false
+      terminationGracePeriodSeconds: 40
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 65532
+        runAsGroup: 65532
+        fsGroup: 65532
+        seccompProfile: { type: RuntimeDefault }
+      topologySpreadConstraints:
+        - maxSkew: 1
+          topologyKey: topology.kubernetes.io/zone
+          whenUnsatisfiable: ScheduleAnyway
+          labelSelector:
+            matchLabels: { app.kubernetes.io/name: oauthz }
+      containers:
+        - name: oauthz
+          image: ghcr.io/antsecco/oauthz:0.1.0
+          imagePullPolicy: IfNotPresent
+          args: ["serve"]
+          ports:
+            - { name: http, containerPort: 8080 }
+          envFrom:
+            - configMapRef: { name: oauthz }
+            - secretRef: { name: oauthz }
+          readinessProbe:
+            httpGet: { path: /readyz, port: http }
+            periodSeconds: 5
+            failureThreshold: 3
+          livenessProbe:
+            httpGet: { path: /healthz, port: http }
+            periodSeconds: 10
+            failureThreshold: 6
+          startupProbe:
+            httpGet: { path: /readyz, port: http }
+            periodSeconds: 2
+            failureThreshold: 60
+          lifecycle:
+            # Let the load balancer drop the pod before SIGTERM (Kubernetes 1.30+;
+            # on older clusters remove this block).
+            preStop:
+              sleep: { seconds: 5 }
+          resources:
+            requests: { cpu: 100m, memory: 128Mi }
+            limits: { memory: 512Mi }
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities: { drop: [ALL] }
+          volumeMounts:
+            - { name: state, mountPath: /var/lib/oauthz }
+            - { name: tmp, mountPath: /tmp }
+      volumes:
+        # The bootstrap token is written here on the very first start only.
+        # Read it with: kubectl -n oauthz exec deploy/oauthz -- cat /var/lib/oauthz/bootstrap-admin.pat
+        # (or set OAUTHZ_BOOTSTRAP_PAT_FILE to a mounted path you control).
+        - name: state
+          emptyDir: {}
+        - name: tmp
+          emptyDir: { medium: Memory, sizeLimit: 16Mi }
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: oauthz
+  namespace: oauthz
+spec:
+  selector: { app.kubernetes.io/name: oauthz }
+  ports:
+    - { name: http, port: 80, targetPort: http }
+---
+apiVersion: policy/v1
+kind: PodDisruptionBudget
+metadata:
+  name: oauthz
+  namespace: oauthz
+spec:
+  minAvailable: 2
+  selector:
+    matchLabels: { app.kubernetes.io/name: oauthz }
+---
+apiVersion: autoscaling/v2
+kind: HorizontalPodAutoscaler
+metadata:
+  name: oauthz
+  namespace: oauthz
+spec:
+  scaleTargetRef: { apiVersion: apps/v1, kind: Deployment, name: oauthz }
+  minReplicas: 3
+  maxReplicas: 12
+  metrics:
+    - type: Resource
+      resource:
+        name: cpu
+        target: { type: Utilization, averageUtilization: 70 }

@@ -230,21 +230,27 @@ Implemented in `crates/authz`. Zanzibar-style:
 
 ## 11. UI
 
-- (planned) `ui/` contains a React + TypeScript monorepo built with Vite
-  and React Router with two apps, `login`
-  (hosted login/registration/account pages) and `console` (admin), plus a
-  shared `ui-kit` package.
-- The Rust server serves the built bundles (embedded in the binary in
-  release builds).
-- **Per-tenant/per-org customization**, resolved through org-tree
-  inheritance:
-  1. Theme tokens (colors, radius, fonts, logo, favicon, dark mode).
-  2. Text/i18n overrides for every string.
+- `ui/` is one React + TypeScript single-page app (Vite, React Router) with three areas
+  under the `/ui` base path:
+  - `/ui/login?flow=<id>`: the hosted login. It drives the browser login flow purely
+    through the JSON flow API (`/login/flows/{id}/…`), so a custom login UI hosted
+    elsewhere can do exactly the same.
+  - `/ui/account`: self-service (profile, verification, password, TOTP, passkeys,
+    recovery codes, sessions, connected apps, personal access tokens, activity).
+  - `/ui/console`: administration, gated by the permissions in `/api/v1/me`. The
+    server enforces every permission independently.
+- The server serves the built bundle from `OAUTHZ_UI_DIR` (the container image ships
+  it at `/usr/share/oauthz/ui`), with an SPA fallback and immutable caching for hashed
+  assets. The UI calls the management API with the session cookie and the
+  `X-OAuthz-CSRF` header; a `reauthentication_required` error sends the user through
+  `/login/start?prompt=login` and back.
+- **Per-tenant / per-org customization**, resolved through org-tree inheritance:
+  1. Theme tokens (colors, radius, fonts, logo, favicon, dark-mode overrides).
+  2. Text/i18n overrides for every string (`texts[locale][key]`).
   3. Custom CSS.
-  4. Page-level overrides: custom HTML templates for individual steps, or a
-     fully custom login app hosted elsewhere that talks to the flow API.
-- The login app fetches `GET /api/v1/branding` (resolved for the current
-  host) at boot, so a custom domain gets its org's look without a rebuild.
+  4. A fully custom login app hosted elsewhere (`custom_login_url`) that uses the flow API.
+- The UI fetches `GET /api/v1/branding` (resolved for the current host) at boot, so a
+  custom domain gets its org's look without a rebuild.
 
 ## 12. Storage
 
@@ -255,9 +261,9 @@ Implemented in `crates/authz`. Zanzibar-style:
   replaced here by ReBAC and audited transactions, and the hot paths
   (`SKIP LOCKED` outbox, partial unique indexes, GIN ancestry, tuple graph
   queries) are clearer in SQL.
-- Redis is optional, for session cache, rate limiting, one-time codes and
-  pub/sub cache invalidation across nodes. Without Redis, in-process caches
-  are invalidated through Postgres `LISTEN/NOTIFY`.
+- Redis is optional. Today it shares rate-limit windows across replicas
+  (falling back to per-process windows if it is unreachable). The Actions
+  worker is woken through Postgres `LISTEN/NOTIFY`.
 - See §15 for auditing and §16 for Actions.
 
 ## 13. Crate layout
@@ -337,13 +343,13 @@ Auditing is enforced by the write path, not left to convention:
 - **Signatures**: `Oauthz-Signature: t=<unix>,v1=<hex HMAC-SHA256(key, "t.body")>`.
   A verifier lives in `oauthz_domain::webhook`.
 
-## 17. SCIM 2.0 (planned)
+## 17. SCIM 2.0
 
-- An inbound SCIM server per org at `/scim/v2/orgs/{org}/`, covering
-  `Users`, `Groups` (mapped to teams), `ServiceProviderConfig`, `Schemas`
-  and `ResourceTypes`.
-- Authentication: an org-scoped service account token with the `scim`
-  scope.
-- Users are provisioned into the tenant and given org membership;
-  deprovisioning removes the membership and locks the user if no other
-  memberships remain. Every change is audited as `scim.provisioned`.
+- One SCIM endpoint per issuer at `/scim/v2/`, covering `Users`, `Groups`
+  (mapped to teams), `ServiceProviderConfig`, `Schemas` and `ResourceTypes`.
+- Authentication: a SCIM bearer token (`oaz_scim_…`, stored hashed), created
+  in the console. A tenant-wide token manages every user; an org-bound token
+  sees only that org's members, adds users it creates to the org (membership
+  source `scim`), maps Groups to the org's teams, and on DELETE removes the
+  membership only.
+- Every change runs in an audited transaction like any other mutation.

@@ -73,7 +73,9 @@ pub async fn redacted(s: &AppState, tenant_id: TenantId, kind: &str) -> Result<O
 }
 
 fn to_outbox(s: &AppState, o: crate::state::Outgoing) {
-    tracing::info!(to = %o.to, subject = ?o.subject, "log provider: message not sent (development delivery)");
+    // Development delivery: the message (including any one-time code) goes to
+    // the log so it can be read. Never configure the log provider in production.
+    tracing::warn!(to = %o.to, subject = ?o.subject, text = %o.text, "log provider: message not sent (development delivery)");
     let mut q = s.outbox.lock().expect("outbox lock");
     if q.len() >= 100 {
         q.pop_front();

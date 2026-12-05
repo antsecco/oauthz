@@ -37,6 +37,12 @@ pub async fn init(
     dns: Option<Arc<dyn dns::TxtResolver>>,
 ) -> anyhow::Result<AppState> {
     oauthz_zid::init_region(&config.region)?;
+    if config.public_url.scheme() == "https" {
+        use oauthz_authn::sender::{EmailProvider, SmsProvider};
+        if matches!(config.email_provider, Some(EmailProvider::Log)) || matches!(config.sms_provider, Some(SmsProvider::Log)) {
+            tracing::warn!("the `log` email/SMS provider writes one-time codes to the log: development only");
+        }
+    }
     let sealer = Sealer::from_base64(&config.master_key)?;
     let db = PgPoolOptions::new()
         .max_connections(config.db_max_connections)

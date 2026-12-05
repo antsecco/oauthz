@@ -6,11 +6,12 @@ platform, written in Rust, in the spirit of Zitadel and Keycloak.
 - **Multi-tenant**: isolated tenants (a default one plus any number more), each with its own users, keys, IdPs and domains.
 - **Nested organizations**, teams and projects inside each tenant. Settings, branding, policies and permissions inherit down the org tree.
 - **Relationship-based authorization** (Zanzibar-style) for per-entity entitlements.
-- **Every login method**: passwords, passkeys, OTP, social login, enterprise SSO (OIDC/SAML).
+- **Every login method**: passwords, passkeys, email/SMS OTP, TOTP, social login and enterprise SSO (OIDC / OAuth 2.0).
 - **Org membership policies**: SSO-only, frequent re-authentication, MFA, email domains, IP allow-lists. Unmet requirements trigger step-up.
 - **Service accounts** and **personal access tokens**.
 - **Custom domains** per tenant or org, each a standards-compliant issuer.
-- A **React UI** that can be customized per tenant and per org.
+- **SCIM 2.0**, first-class **auditing** and **Actions** (signed webhooks and token hooks).
+- A **React UI** (login, account, admin console) customizable per tenant and per org.
 
 See [`docs/ARCHITECTURE.md`](docs/ARCHITECTURE.md) for the design and
 [`docs/SPECIFICATION.md`](docs/SPECIFICATION.md) for the requirements: written in EARS,
@@ -24,77 +25,90 @@ Every entity has a **zid**: `zid:<region>:<type>:<id>`, for example
 (`OAUTHZ_REGION`). The id is a UUIDv7 in lowercase Crockford base32, so ids
 are time-ordered.
 
-## Status
+## Features
 
-| Area | State |
+| Area | What you get |
 |---|---|
-| `oauthz-zid`: identifiers | ✅ |
-| `oauthz-authz`: ReBAC schema DSL and check engine, platform schema (system, tenant, org tree, team, project, app) | ✅ |
-| `oauthz-domain`: entities, membership policies with step-up, branding inheritance, secrets, AES-GCM sealing, webhook signatures | ✅ |
-| `oauthz-store`: Postgres repositories; **audited transactions** (no commit without an audit event); append-only audit table; Actions outbox | ✅ |
-| `oauthz-authn`: Argon2id passwords, TOTP, email/SMS OTP, reCAPTCHA v2/v3, hCaptcha, Turnstile, passkeys, SMTP/Twilio/HTTP senders | ✅ (passwords wired into login; the rest are building blocks) |
-| `oauthz-logic`: dependency-free security decisions **proven with Kani** (redirect matching, PKCE, code/refresh redemption, OTP/TOTP, policy tightening, host routing, token windows, backoff) | ✅ |
-| `oauthz-oidc`: RS256/ES256/EdDSA keys (aws-lc-rs), JWKS, JWS/JWT, PKCE, redirect and scope rules | ✅ |
-| Server: Host → tenant/org routing, OIDC discovery, branding | ✅ |
-| Server: bootstrap super admin, PAT auth, management API | ✅ (see below) |
-| Actions v2: targets, executions, signed webhook delivery worker, sync `call` invoker | ✅ |
-| OAuth 2.1 / OIDC: authorize (PKCE S256), browser-bound login flow (password), token (code, rotating refresh with reuse detection, client credentials), userinfo, introspect, revoke, logout, JWKS, discovery; `function:pre_access_token` / `pre_id_token` / `pre_userinfo` hooks | ✅ |
+| **Tenancy** | Isolated tenants (only super admins create them), each its own OIDC issuer at `<tenant>.<base>`; root orgs at `<org>.<tenant>.<base>`; verified custom domains per tenant or org. Users are unique per tenant. |
+| **Directory** | Nested organizations, teams (usable as ReBAC usersets `team:<id>#member`), projects and apps; members with roles `member` / `admin` / `owner`; service accounts with PATs; personal access tokens. |
+| **Authorization** | Zanzibar-style ReBAC engine with a platform schema (system → tenant → org tree → project → app, teams); check and tuple write APIs. |
+| **Sign-in** | Passwords (Argon2id, lockout with backoff), passkeys (WebAuthn), email and SMS one-time codes, TOTP, recovery codes, social login and enterprise SSO (Google, Microsoft, GitHub, GitLab, any OIDC or OAuth 2.0 provider, with home-realm discovery and JIT users), self-registration, consent, reCAPTCHA v2/v3, hCaptcha and Turnstile. |
+| **Policies** | Tenant MFA mode (off / enrolled / required); per-org membership policies: SSO-only, allowed IdPs and methods, MFA, max auth age, email domains, IP allow-lists. Unmet requirements trigger **step-up** in the login flow. |
+| **OAuth 2.1 / OIDC** | Authorization code + PKCE S256, rotating refresh tokens with reuse detection, client credentials, userinfo, introspection, revocation, RP-initiated and **back-channel logout**, JWKS with RS256/ES256/EdDSA key rotation, `prompt` / `max_age`, org-restricted apps. |
+| **Provisioning** | SCIM 2.0 (`/scim/v2` Users and Groups, filters, PATCH), tenant-wide or org-scoped tokens; groups map to teams. |
+| **Auditing** | Every mutation runs in an *audited transaction*: it cannot commit without an audit event. Append-only, queryable, filterable, with per-tenant retention. |
+| **Actions v2** | Webhook / call / async targets with signed requests; executions on events (`event:user.*`), functions (`function:pre_access_token`, `pre_id_token`, `pre_userinfo`) and API requests; transactional outbox with retries. |
+| **Hosted UI** | React (Vite + React Router): login with every stage, account self-service (profile, password, TOTP, passkeys, recovery codes, sessions, connected apps, tokens, activity) and a full admin console. Themed per tenant and per org (colors, dark mode, logo, CSS, texts), or replaced by your own UI via the flow API. |
+| **Operations** | One static-ish binary plus Postgres (Redis optional), distroless non-root image, health/readiness probes, `oauthz healthcheck`, Prometheus metrics, JSON logs, graceful shutdown, rate limiting (shared through Redis), CORS per tenant, strict security headers, SSRF guard for outbound calls, background purge and audit retention. |
 
-### OAuth / OIDC endpoints (per issuer host)
+### Endpoints
 
-| Endpoint | Notes |
+| Path | |
 |---|---|
-| `GET /.well-known/openid-configuration` | advertises only what is implemented |
-| `GET /oauth/authorize` | `response_type=code`, PKCE S256 required, `prompt=none\|login`, `max_age`, `org_id` (or the org host) |
-| `GET /login?flow=…`, `GET /login/flows/{id}`, `POST /login/flows/{id}/password` | built-in page plus a JSON API for the hosted UI |
-| `POST /oauth/token` | `authorization_code`, `refresh_token`, `client_credentials`; `client_secret_basic\|post`, `none` |
-| `GET/POST /oauth/userinfo`, `POST /oauth/introspect`, `POST /oauth/revoke`, `GET /oauth/logout`, `GET /oauth/jwks` | |
+| `/.well-known/openid-configuration`, `/oauth/{authorize,token,userinfo,introspect,revoke,logout,jwks}` | OIDC provider (per issuer host) |
+| `/login/start`, `/login/flows/{id}/…`, `/login/callback` | browser login flow JSON API (drives the hosted UI or your own) |
+| `/api/v1/…` | management API (PAT, `oauthz:api` access token, or the browser session with `X-OAuthz-CSRF`) |
+| `/scim/v2/…` | SCIM 2.0 |
+| `/ui/…` | hosted UI (`/ui/login`, `/ui/account`, `/ui/console`) |
+| `/healthz`, `/readyz`, `/metrics`, `/tls/ask?domain=` | probes, Prometheus, on-demand TLS check for reverse proxies |
 
-### Management API (bearer PAT)
+The management API covers tenants, tenant settings and providers, orgs (+ members, policy, branding),
+domains, users (+ state, password, sessions, credentials, MFA reset, memberships, identities, tokens),
+teams, projects, apps, service accounts and tokens, IdPs, SCIM tokens, signing keys, ReBAC,
+Actions and audit. Browse it from the console, or see `crates/server/src/api/`.
 
-| Endpoint | Who |
+## Deploy
+
+The container image bundles the server and the hosted UI:
+
+```bash
+docker build -t oauthz .
+# behind a Docker Hub rate limit: docker build --build-arg BASE_REGISTRY=mirror.gcr.io/library -t oauthz .
+```
+
+Ready-made configurations live in [`examples/`](examples/):
+
+| | |
 |---|---|
-| `GET/POST /api/v1/system/tenants`, `GET /api/v1/system/tenants/{id}` | super admins |
-| `GET/POST /api/v1/orgs`, `GET /api/v1/orgs/{id}` (returns the org's sign-in `urls`) | tenant/org admins |
-| `GET/POST /api/v1/domains`, `GET/DELETE /api/v1/domains/{id}`, `POST /api/v1/domains/{id}/verify` (DNS TXT) | tenant/org admins |
-| `POST /api/v1/service-accounts`, `POST /api/v1/service-accounts/{id}/tokens` | tenant/org admins |
-| `POST /api/v1/authz/check`, `POST /api/v1/authz/tuples` | any principal / tenant admins |
-| `GET /api/v1/audit` | tenant admins (org admins with `org_id`) |
-| `GET /api/v1/actions/events`, `/actions/targets[/{id}[/deliveries]]`, `GET/PUT /actions/executions` | tenant admins |
-| `GET /api/v1/me` | any principal |
-| `GET/POST /api/v1/users`, `GET /api/v1/users/{id}`, `PUT /api/v1/users/{id}/password` | tenant admins (users can read themselves) |
-| `GET/POST /api/v1/orgs/{id}/members`, `DELETE /api/v1/orgs/{id}/members/{principal}` | org admins (owners grant `owner`) |
-| `GET/POST /api/v1/projects`, `GET /api/v1/projects/{id}`, `GET/POST /api/v1/projects/{id}/apps` | org admins / project editors |
-| `GET /api/v1/apps/{id}`, `POST /api/v1/apps/{id}/secret` | app viewers / admins |
-| `GET /api/v1/keys`, `POST /api/v1/keys/rotate` | tenant admins |
+| [`examples/env/`](examples/env/) | annotated production and development environment files |
+| [`examples/docker-compose/`](examples/docker-compose/) | Postgres + Redis + two replicas + Caddy; and a one-container trial |
+| [`examples/kubernetes/`](examples/kubernetes/) | Kustomize: Deployment (restricted PSS), Service, PDB, HPA, Ingress, NetworkPolicy, Redis |
+| [`examples/reverse-proxy/`](examples/reverse-proxy/) | Caddy (wildcard + on-demand TLS for custom domains) and nginx |
+| [`examples/webhook-receiver/`](examples/webhook-receiver/) | verifying signed Actions requests and adding token claims |
 
-### Roadmap
+See [`docs/OPERATIONS.md`](docs/OPERATIONS.md) for the production checklist, backups, key rotation, upgrades and monitoring.
 
-1. Login flow: passkey / OTP / TOTP / CAPTCHA steps, in-flow step-up from membership policies, consent, org picker.
-2. SCIM 2.0 server (Users, Groups → teams).
-3. React UI (Vite + React Router): hosted login with per-org theming, and the admin console.
-4. Social and SSO connectors (OIDC, OAuth2 presets, SAML).
-5. More OAuth: PAR, device grant, token exchange, `private_key_jwt`, DPoP, back-channel logout.
-6. Request/response Actions interception middleware; OpenAPI spec.
-7. Reverse index for `list_objects`; Redis integration; audit retention scheduler and export.
+First start: the server creates the default tenant and a super-admin service account and writes its
+token to `OAUTHZ_BOOTSTRAP_PAT_FILE` (mode 0600). Use it to create your first admin user:
+
+```bash
+PAT=$(cat bootstrap-admin.pat)
+curl -H "authorization: Bearer $PAT" -H 'content-type: application/json' https://auth.example.com/api/v1/users \
+     -d '{"email":"you@example.com","email_verified":true,"password":"<a long password>"}'
+TENANT=$(curl -s -H "authorization: Bearer $PAT" https://auth.example.com/api/v1/me | jq -r .tenant_id)
+curl -H "authorization: Bearer $PAT" -H 'content-type: application/json' https://auth.example.com/api/v1/authz/tuples \
+     -d "{\"writes\":[\"tenant:$TENANT#admin@user:<user id>\"]}"
+```
+
+Then sign in at `https://auth.example.com/ui/`.
 
 ## Development
 
 ```bash
-docker compose up -d          # Postgres + Redis
-cp .env.example .env && echo "OAUTHZ_MASTER_KEY=$(openssl rand -base64 32)" >> .env
-set -a && . ./.env && set +a
-cargo run -p oauthz-server    # binary: oauthz
-# First start writes the super admin token to ./bootstrap-admin.pat (mode 0600).
-curl -H "Authorization: Bearer $(cat bootstrap-admin.pat)" localhost:8080/api/v1/me
-curl -X POST -H "Authorization: Bearer $(cat bootstrap-admin.pat)" -H 'content-type: application/json' \
-     -d '{"slug":"acme","name":"Acme"}' localhost:8080/api/v1/system/tenants
+docker compose up -d                       # Postgres + Redis
+set -a && . examples/env/development.env && set +a
+(cd ui && npm ci && npm run build)         # or: npm run dev (proxies to :8080)
+cargo run -p oauthz-server                 # binary: oauthz, serves ./ui/dist at /ui
 ```
+
+With the development env, emails and SMS (including one-time codes) are written to the server log.
 
 Tests (the HTTP tests need a Postgres server and create a throwaway database):
 
 ```bash
 OAUTHZ_TEST_DATABASE_URL=postgres://oauthz:oauthz@localhost:5432/postgres cargo test --workspace
+cargo clippy --workspace --all-targets -- -D warnings
+(cd ui && npm run build)
 ```
 
 Formal verification with [Kani](https://model-checking.github.io/kani/)
@@ -104,6 +118,13 @@ Formal verification with [Kani](https://model-checking.github.io/kani/)
 cargo kani -p oauthz-logic   # security decision procedures
 cargo kani -p oauthz-zid     # identifier encoding
 ```
+
+### Roadmap
+
+- SAML 2.0 identity providers.
+- PAR, device authorization and token-exchange grants; `private_key_jwt`; DPoP; front-channel logout.
+- OpenAPI document for the management API.
+- Reverse index for `list_objects`; audit export.
 
 ## Layout
 
@@ -116,6 +137,8 @@ crates/authn    passwords, TOTP, OTP, CAPTCHA, passkeys, email/SMS
 crates/logic    Kani-verified security decisions (no dependencies)
 crates/oidc     keys, JWKS, JWT, PKCE, redirect/scope rules
 crates/server   HTTP server (binary `oauthz`)
+ui/             hosted UI (React, Vite, React Router)
 migrations/     Postgres migrations
-docs/           design documents
+examples/       deployment and integration samples
+docs/           design, specification, operations
 ```

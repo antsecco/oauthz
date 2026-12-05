@@ -89,7 +89,9 @@ pub async fn run_once(state: &AppState) -> anyhow::Result<usize> {
 
 /// Background loop: woken by NOTIFY on new deliveries, and polls every few
 /// seconds for retries and missed notifications.
-pub fn spawn_worker(state: AppState) -> tokio::task::JoinHandle<()> {
+/// Runs the delivery loop until `shutdown` flips to true. The in-flight round
+/// finishes first, so no claimed delivery is abandoned mid-send.
+pub fn spawn_worker(state: AppState, mut shutdown: tokio::sync::watch::Receiver<bool>) -> tokio::task::JoinHandle<()> {
     tokio::spawn(async move {
         let mut listener = match PgListener::connect_with(&state.db).await {
             Ok(mut l) => match l.listen(DELIVERY_CHANNEL).await {
@@ -104,20 +106,29 @@ pub fn spawn_worker(state: AppState) -> tokio::task::JoinHandle<()> {
                 None
             }
         };
-        loop {
+        while !*shutdown.borrow() {
             match run_once(&state).await {
                 Ok(n) if n > 0 => continue, // drain backlog
                 Ok(_) => {}
                 Err(e) => tracing::error!(error = %e, "delivery round failed"),
             }
             let wait = Duration::from_secs(5);
-            match listener.as_mut() {
-                Some(l) => {
-                    let _ = tokio::time::timeout(wait, l.recv()).await;
+            let idle = async {
+                match listener.as_mut() {
+                    Some(l) => {
+                        let _ = tokio::time::timeout(wait, l.recv()).await;
+                    }
+                    None => tokio::time::sleep(wait).await,
                 }
-                None => tokio::time::sleep(wait).await,
+            };
+            tokio::select! {
+                () = idle => {}
+                _ = shutdown.changed() => {}
             }
         }
+        // Release the LISTEN connection so the pool can close.
+        drop(listener);
+        tracing::info!("delivery worker stopped");
     })
 }
 

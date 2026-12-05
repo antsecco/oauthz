@@ -1,0 +1,14 @@
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: oauthz
+  namespace: oauthz
+data:
+  OAUTHZ_REGION: eu1
+  OAUTHZ_PUBLIC_URL: https://auth.example.com
+  OAUTHZ_TRUST_PROXY_HEADERS: "true"
+  REDIS_URL: redis://redis.oauthz.svc:6379/0
+  OAUTHZ_RATE_LIMIT_PER_MINUTE: "300"
+  OAUTHZ_DB_MAX_CONNECTIONS: "15"
+  OAUTHZ_LOG_FORMAT: json
+  RUST_LOG: info,sqlx=warn,tower_http=info

@@ -1,0 +1,12 @@
+target
+**/node_modules
+ui/dist
+.git
+.github
+*.pat
+.env
+**/.env
+examples
+docs
+Dockerfile
+.dockerignore

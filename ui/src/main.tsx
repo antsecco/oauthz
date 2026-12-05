@@ -1,0 +1,74 @@
+import { StrictMode, useCallback, useEffect, useState } from "react";
+import { createRoot } from "react-dom/client";
+import { createBrowserRouter, Navigate, Outlet } from "react-router";
+import { RouterProvider } from "react-router/dom";
+import "./styles.css";
+import { loadBranding } from "./lib/branding";
+import { api, ApiError } from "./lib/api";
+import { canAdmin, type Me, MeContext, useMe } from "./lib/me";
+import { Alert, Loading } from "./components/ui";
+import Login from "./login/Login";
+import { accountRoutes, AccountShell } from "./account/Account";
+import { consoleRoutes, ConsoleShell } from "./console/Console";
+
+/** Loads `/api/v1/me` (redirecting to sign-in if there is no session). */
+function Authed() {
+  const [me, setMe] = useState<Me | null>(null);
+  const [error, setError] = useState<string | null>(null);
+  const reload = useCallback(() => {
+    api
+      .get<Me>("/api/v1/me")
+      .then(setMe)
+      .catch((e) => {
+        if (!(e instanceof ApiError && e.status === 401)) setError((e as Error).message);
+      });
+  }, []);
+  useEffect(reload, [reload]);
+  if (error) return <div className="auth-wrap"><div className="auth-card"><Alert>{error}</Alert></div></div>;
+  if (!me) return <Loading />;
+  return (
+    <MeContext.Provider value={{ me, reload }}>
+      <Outlet />
+    </MeContext.Provider>
+  );
+}
+
+function Home() {
+  const { me } = useMe();
+  return <Navigate to={canAdmin(me) ? "/console" : "/account"} replace />;
+}
+
+function NotFound() {
+  return (
+    <div className="auth-wrap">
+      <div className="auth-card stack">
+        <h1>Page not found</h1>
+        <a className="btn primary" href="/ui/">Go home</a>
+      </div>
+    </div>
+  );
+}
+
+const router = createBrowserRouter(
+  [
+    { path: "/login", element: <Login /> },
+    {
+      element: <Authed />,
+      children: [
+        { index: true, element: <Home /> },
+        { path: "/account", element: <AccountShell />, children: accountRoutes },
+        { path: "/console", element: <ConsoleShell />, children: consoleRoutes },
+      ],
+    },
+    { path: "*", element: <NotFound /> },
+  ],
+  { basename: "/ui" },
+);
+
+void loadBranding().then(() => {
+  createRoot(document.getElementById("root")!).render(
+    <StrictMode>
+      <RouterProvider router={router} />
+    </StrictMode>,
+  );
+});

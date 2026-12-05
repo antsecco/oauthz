@@ -1,0 +1,27 @@
+# ingress-nginx + cert-manager. The wildcard certificate needs a DNS-01 issuer.
+# /metrics is protected by OAUTHZ_METRICS_TOKEN (see secret.example.yaml);
+# Prometheus scrapes the pods directly.
+apiVersion: networking.k8s.io/v1
+kind: Ingress
+metadata:
+  name: oauthz
+  namespace: oauthz
+  annotations:
+    cert-manager.io/cluster-issuer: letsencrypt-dns01
+    nginx.ingress.kubernetes.io/proxy-body-size: 2m
+    nginx.ingress.kubernetes.io/ssl-redirect: "true"
+spec:
+  ingressClassName: nginx
+  tls:
+    - hosts: [auth.example.com, "*.auth.example.com"]
+      secretName: oauthz-tls
+  rules:
+    - host: auth.example.com
+      http: &paths
+        paths:
+          - path: /
+            pathType: Prefix
+            backend:
+              service: { name: oauthz, port: { name: http } }
+    - host: "*.auth.example.com"
+      http: *paths

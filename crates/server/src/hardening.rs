@@ -75,10 +75,15 @@ fn bucket(path: &str, method: &Method) -> Option<(&'static str, u32)> {
     None
 }
 
+/// (bucket, client IP).
+type WindowKey = (&'static str, IpAddr);
+/// (window start in unix minutes, requests in that window).
+type Window = (u64, u32);
+
 /// Fixed one-minute windows per (bucket, client IP).
 #[derive(Default)]
 pub struct Limiter {
-    windows: Mutex<HashMap<(&'static str, IpAddr), (u64, u32)>>,
+    windows: Mutex<HashMap<WindowKey, Window>>,
     redis: Option<redis::aio::ConnectionManager>,
 }
 
@@ -367,8 +372,8 @@ pub fn ui_service(dir: &std::path::Path) -> axum::Router<AppState> {
         .nest_service("/ui/assets", ServeDir::new(dir.join("assets")))
         .layer(SetResponseHeaderLayer::overriding(header::CACHE_CONTROL, HeaderValue::from_static("public, max-age=31536000, immutable")));
     let rest = axum::Router::new()
+        // Unknown paths are client-side routes: serve the SPA shell.
         .nest_service("/ui", ServeDir::new(dir).fallback(ServeFile::new(&index)))
-        .route_service("/ui/", ServeFile::new(&index))
         .layer(SetResponseHeaderLayer::overriding(header::CACHE_CONTROL, HeaderValue::from_static("no-cache")));
     assets.merge(rest)
 }

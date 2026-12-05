@@ -7,13 +7,21 @@ use crate::state::AppState;
 
 const EVERY: Duration = Duration::from_secs(300);
 
-pub fn spawn(state: AppState) -> tokio::task::JoinHandle<()> {
+/// Runs housekeeping every five minutes until `shutdown` flips to true.
+pub fn spawn(state: AppState, mut shutdown: tokio::sync::watch::Receiver<bool>) -> tokio::task::JoinHandle<()> {
     tokio::spawn(async move {
         // Stagger replicas so they do not all purge at once.
-        tokio::time::sleep(Duration::from_secs(rand::random::<u64>() % 60)).await;
+        let mut delay = Duration::from_secs(rand::random::<u64>() % 60);
         loop {
+            tokio::select! {
+                () = tokio::time::sleep(delay) => {}
+                _ = shutdown.changed() => {}
+            }
+            if *shutdown.borrow() {
+                break;
+            }
             run_once(&state).await;
-            tokio::time::sleep(EVERY).await;
+            delay = EVERY;
         }
     })
 }

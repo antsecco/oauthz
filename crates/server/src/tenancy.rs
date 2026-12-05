@@ -183,6 +183,20 @@ impl FromRequestParts<AppState> for Tenancy {
     }
 }
 
+/// Whether this server answers for `host` (the canonical host, a tenant or
+/// root-org subdomain that exists, or a verified custom domain). Used by
+/// reverse proxies that issue TLS certificates on demand.
+pub async fn serves_host(state: &AppState, host: &str) -> Result<bool, ApiError> {
+    let Some(host) = normalize_hostname(host) else { return Ok(false) };
+    if host == state.config.base_domain() || Some(host.as_str()) == state.config.public_url.host_str() {
+        return Ok(true);
+    }
+    let t = Tenancy::resolve(state, Some(&host)).await?;
+    // Unknown hosts fall back to the default tenant at the canonical URL.
+    Ok(t.issuer != state.config.public_url.as_str().trim_end_matches('/'))
+}
+
+
 #[cfg(test)]
 mod tests {
     use super::*;
