@@ -1,0 +1,115 @@
+use axum::extract::{Path, Query, State};
+use axum::http::StatusCode;
+use axum::routing::get;
+use axum::{Json, Router};
+use oauthz_authz::ObjectRef;
+use oauthz_domain::{Branding, DomainStatus, MembershipPolicy, Org};
+use oauthz_store::orgs::{self, NewOrg};
+use oauthz_zid::OrgId;
+use serde::Deserialize;
+use serde_json::{Value, json};
+
+use crate::auth::Auth;
+use crate::error::ApiError;
+use crate::state::AppState;
+
+pub fn router() -> Router<AppState> {
+    Router::new()
+        .route("/orgs", get(list).post(create))
+        .route("/orgs/{id}", get(get_one))
+}
+
+#[derive(Deserialize)]
+struct CreateOrg {
+    slug: String,
+    name: String,
+    parent_id: Option<OrgId>,
+    #[serde(default)]
+    branding: Branding,
+    #[serde(default)]
+    policy: MembershipPolicy,
+}
+
+/// An org with the URLs users can sign in at: its subdomain (root orgs)
+/// and verified custom domains.
+async fn render(s: &AppState, auth: &Auth, org: &Org) -> Result<Value, ApiError> {
+    let mut urls = Vec::new();
+    if org.parent_id.is_none() {
+        let u = &s.config.public_url;
+        let port = u.port().map(|p| format!(":{p}")).unwrap_or_default();
+        urls.push(format!(
+            "{}://{}.{}.{}{port}",
+            u.scheme(),
+            org.slug,
+            auth.tenancy.tenant_slug,
+            s.config.base_domain()
+        ));
+    }
+    for d in oauthz_store::domains::list(&s.db, org.tenant_id, Some(org.id)).await? {
+        if d.status == DomainStatus::Verified {
+            urls.push(format!("https://{}", d.hostname));
+        }
+    }
+    let mut v = serde_json::to_value(org).map_err(|e| ApiError::internal(e.to_string()))?;
+    v["urls"] = json!(urls);
+    Ok(v)
+}
+
+async fn create(
+    State(s): State<AppState>,
+    auth: Auth,
+    Json(req): Json<CreateOrg>,
+) -> Result<(StatusCode, Json<Value>), ApiError> {
+    match req.parent_id {
+        Some(p) => {
+            auth.require(&s, &ObjectRef::from_zid(p), "can_manage")
+                .await?
+        }
+        None => auth.require_tenant(&s, "can_manage").await?,
+    }
+    let mut tx = auth.begin(&s).await?;
+    let org = orgs::create(
+        &mut tx,
+        NewOrg {
+            parent_id: req.parent_id,
+            slug: &req.slug,
+            name: &req.name,
+            branding: req.branding,
+            policy: req.policy,
+        },
+    )
+    .await?;
+    tx.commit().await?;
+    Ok((StatusCode::CREATED, Json(render(&s, &auth, &org).await?)))
+}
+
+async fn get_one(
+    State(s): State<AppState>,
+    auth: Auth,
+    Path(id): Path<OrgId>,
+) -> Result<Json<Value>, ApiError> {
+    let org = orgs::get(&s.db, auth.tenancy.tenant_id, id).await?;
+    auth.require(&s, &ObjectRef::from_zid(id), "can_view")
+        .await?;
+    Ok(Json(render(&s, &auth, &org).await?))
+}
+
+#[derive(Deserialize)]
+struct ListQuery {
+    parent_id: Option<OrgId>,
+}
+
+async fn list(
+    State(s): State<AppState>,
+    auth: Auth,
+    Query(q): Query<ListQuery>,
+) -> Result<Json<Value>, ApiError> {
+    let all = orgs::list(&s.db, auth.tenancy.tenant_id, q.parent_id).await?;
+    let mut out = Vec::new();
+    for o in &all {
+        if auth.can(&s, &ObjectRef::from_zid(o.id), "can_view").await? {
+            out.push(render(&s, &auth, o).await?);
+        }
+    }
+    Ok(Json(json!({"orgs": out})))
+}

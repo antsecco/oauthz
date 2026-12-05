@@ -16,6 +16,7 @@ pub fn router(state: AppState) -> Router {
         .route("/.well-known/openid-configuration", get(discovery))
         .route("/api/v1/context", get(context))
         .route("/api/v1/branding", get(branding))
+        .nest("/api/v1", crate::api::router())
         .with_state(state)
 }
 

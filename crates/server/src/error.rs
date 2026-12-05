@@ -41,6 +41,37 @@ impl ApiError {
     }
 }
 
+impl ApiError {
+    pub fn unauthorized(detail: impl Into<String>) -> Self {
+        Self::new(StatusCode::UNAUTHORIZED, "unauthorized", detail)
+    }
+    pub fn forbidden(detail: impl Into<String>) -> Self {
+        Self::new(StatusCode::FORBIDDEN, "forbidden", detail)
+    }
+}
+
+impl From<oauthz_store::StoreError> for ApiError {
+    fn from(e: oauthz_store::StoreError) -> Self {
+        use oauthz_store::StoreError as E;
+        match e {
+            E::NotFound => Self::not_found("resource not found"),
+            E::Conflict(m) => Self::new(StatusCode::CONFLICT, "conflict", m),
+            E::Invalid(m) => Self::bad_request(m),
+            other => Self::internal(other.to_string()),
+        }
+    }
+}
+
+impl From<oauthz_authz::AuthzError> for ApiError {
+    fn from(e: oauthz_authz::AuthzError) -> Self {
+        use oauthz_authz::AuthzError as E;
+        match e {
+            E::UnknownRelation { .. } | E::InvalidTuple { .. } => Self::bad_request(e.to_string()),
+            other => Self::internal(other.to_string()),
+        }
+    }
+}
+
 impl From<sqlx::Error> for ApiError {
     fn from(e: sqlx::Error) -> Self {
         Self::internal(format!("database error: {e}"))

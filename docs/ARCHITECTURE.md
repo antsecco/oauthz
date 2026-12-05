@@ -73,6 +73,13 @@ Deployment
         └── Child organizations
 ```
 
+- **Tenants are created only by super admins.** Super admins are principals
+  of the default tenant holding `system:platform#super_admin`. They use the
+  system API (`/api/v1/system/tenants`) and gain no implicit access inside
+  other tenants. On first start, a `bootstrap-admin` service account is made
+  super admin and its token is written to `OAUTHZ_BOOTSTRAP_PAT_FILE`
+  (mode 0600, never logged). Creating a tenant can also provision a
+  `tenant-admin` service account and return its token once.
 - **Tenant** is the hard isolation boundary. It has its own user pool, keys,
   IdPs, domains and settings. No query ever crosses tenants. One tenant is
   marked `is_default` and serves requests whose host matches no domain.
@@ -96,6 +103,11 @@ Every request is resolved to `(tenant, org?)` by its `Host` header:
 2. Otherwise, a match against the deployment's base domain pattern
    (`{tenant}.auth.example.com`, `{org}.{tenant}.auth.example.com`).
 3. Otherwise → the default tenant.
+
+Every org can have its own URL: root orgs get `{org}.{tenant}.{base}`
+automatically, and any org (nested ones included) can add custom domains.
+The org API returns each org's sign-in `urls`. Hostnames under the
+deployment base domain cannot be claimed as custom domains.
 
 Custom domains are verified with a DNS TXT record
 (`_oauthz-challenge.<domain>` = token) or HTTP-01. TLS can either be
@@ -150,7 +162,19 @@ Implemented in `crates/authz`. Zanzibar-style:
   password, passkey, choose IdP, MFA, consent, org picker, …) plus allowed
   actions. The UI only renders steps, so any UI (ours, a customized one, a
   native mobile app) can drive login safely.
-- **Passkeys**: `webauthn-rs`, discoverable credentials and conditional UI.
+- **Building blocks** (`crates/authn`, implemented and tested; not yet wired
+  into a login flow):
+  - TOTP (RFC 6238, verified against the RFC test vectors), with replay
+    protection: the last accepted time step is stored per credential.
+  - Email/SMS one-time codes. Codes are stored as an HMAC under a server-held
+    key, bound to the challenge id, with a TTL and an attempt limit.
+  - CAPTCHA: reCAPTCHA v2, reCAPTCHA v3 (score and action checks), hCaptcha,
+    Cloudflare Turnstile. Every provider also checks the hostname.
+  - Passkeys (`webauthn-rs`): registration, login, and usernameless login
+    with conditional UI. The relying party is the sign-in host, so each
+    custom domain is its own RP.
+  - Delivery: SMTP (lettre), Twilio, and a generic signed-HTTP provider for
+    email and SMS (any vendor), plus a log provider for development.
 - **Social / SSO**: generic OIDC and OAuth2 connectors, presets for common
   providers, SAML 2.0 SP (planned `samael`). IdPs can be tenant- or
   org-scoped. Account linking happens on verified email or an explicit link.
@@ -189,7 +213,8 @@ Implemented in `crates/authz`. Zanzibar-style:
 
 ## 11. UI
 
-- `ui/` contains a React + TypeScript (Vite) monorepo with two apps, `login`
+- (planned) `ui/` contains a React + TypeScript monorepo built with Vite
+  and React Router with two apps, `login`
   (hosted login/registration/account pages) and `console` (admin), plus a
   shared `ui-kit` package.
 - The Rust server serves the built bundles (embedded in the binary in
@@ -206,13 +231,17 @@ Implemented in `crates/authz`. Zanzibar-style:
 
 ## 12. Storage
 
-- PostgreSQL is the source of truth (`sqlx`, compile-time-checked queries,
-  migrations in `migrations/`).
+- PostgreSQL is the source of truth, accessed with plain `sqlx`
+  (migrations in `migrations/`). We considered an Ent-style ORM:
+  SeaORM 2.0 is the closest Rust match, with an entity-first schema. We
+  chose plain SQL anyway because Ent's privacy policies and hooks are
+  replaced here by ReBAC and audited transactions, and the hot paths
+  (`SKIP LOCKED` outbox, partial unique indexes, GIN ancestry, tuple graph
+  queries) are clearer in SQL.
 - Redis is optional, for session cache, rate limiting, one-time codes and
   pub/sub cache invalidation across nodes. Without Redis, in-process caches
   are invalidated through Postgres `LISTEN/NOTIFY`.
-- An audit log/event stream is stored in Postgres (append-only) and can be
-  exported through webhooks.
+- See §15 for auditing and §16 for Actions.
 
 ## 13. Crate layout
 
@@ -221,13 +250,74 @@ Implemented in `crates/authz`. Zanzibar-style:
 | `oauthz-zid`     | zid type: generation, parsing, serde                  |
 | `oauthz-authz`   | ReBAC schema, tuple store trait, check engine         |
 | `oauthz-domain`  | entities, policies, domain logic (storage-agnostic)   |
+| `oauthz-store`   | Postgres repositories, audited transactions, outbox   |
+| `oauthz-authn`   | TOTP, OTP, CAPTCHA, passkeys, email/SMS delivery      |
 | `oauthz-server`  | axum HTTP server, OIDC endpoints, API, config         |
-| *(planned)* `oauthz-store-pg`, `oauthz-oidc`, `oauthz-flows`, `oauthz-connectors`, `oauthz-cli` |
+| *(planned)* `oauthz-oidc`, `oauthz-flows`, `oauthz-scim`, `oauthz-cli` |
 
-## 14. Open questions
+## 14. Decisions log
 
-- Tenant-defined custom user attributes / profile schema?
-- Billing/usage metering hooks?
-- Event-sourced core (Zitadel-style) vs. CRUD with an audit log? The current
-  choice is CRUD + audit log, which is simpler to operate.
-- SCIM provisioning (inbound) from customer IdPs?
+- User profile: free-form `metadata` JSON (no per-tenant schema).
+- Storage: plain sqlx + Postgres (see §12).
+- Core model: CRUD plus a transactional audit log, not event sourcing.
+- UI: Vite + React Router.
+- SCIM 2.0 inbound provisioning is required (planned, §17).
+
+## 15. Auditing
+
+Auditing is enforced by the write path, not left to convention:
+
+- Every repository write takes an `AuditedTx`. Its `commit()` inserts the
+  recorded events **in the same transaction** as the change, and refuses to
+  commit a transaction that recorded no event (`StoreError::Unaudited`).
+- Each event stores: type (from a typed catalog, e.g. `org.created`),
+  tenant, org, actor (type, id, and the credential used, e.g. a PAT id),
+  resource (type and id), request id, client IP, user agent, payload, and
+  time.
+- `audit_events` is append-only at the database level: a trigger rejects
+  `UPDATE` and `DELETE`. Deletion happens only through retention
+  (`oauthz.audit_retention`) or when the tenant is deleted.
+- Security events with no data change (failed logins, OTP sent) use
+  `audit::record`.
+- Query API: `GET /api/v1/audit`, filterable by type or group (`org.*`),
+  actor, resource and org, with cursor pagination. Tenant admins see
+  everything; org admins see their org's events.
+- System operations (tenant creation) are recorded both in the system
+  tenant and in the affected tenant.
+
+## 16. Actions (webhooks), modeled on Zitadel Actions v2
+
+- **Targets**: an endpoint, a type, a timeout, `interrupt_on_error`, and an
+  HMAC signing key that is sealed at rest and shown once. Types:
+  - `webhook`: waits for a 2xx response.
+  - `call`: waits, and the response body replaces the payload.
+  - `async`: fire and forget.
+- **Executions**: a condition mapped to an ordered list of targets.
+  Conditions:
+  - `event:*`, `event:<group>.*`, `event:<type>`
+  - `function:<pre_userinfo|pre_access_token|pre_id_token|pre_saml_response>`
+  - `request:` / `response:` with `*`, `<service>.*` or `<operation>`
+- **Event delivery** uses a transactional outbox. Committing an
+  `AuditedTx` inserts one delivery row per matching target, in the same
+  transaction, and sends a NOTIFY. Workers claim deliveries with
+  `FOR UPDATE SKIP LOCKED` and a lease, so multiple nodes are safe and a
+  crashed worker's batch is retried. Failures back off exponentially
+  (5 s to 1 h, 10 attempts). Delivery history is exposed per target.
+- **Synchronous calls** (`invoke_sync`) run the most specific matching
+  execution's `call` targets in order, chaining the payload through them.
+  Function hooks are invoked from token/userinfo issuance (once those
+  exist). Request/response interception is defined in the model but not
+  yet wired into the API middleware.
+- **Signatures**: `Oauthz-Signature: t=<unix>,v1=<hex HMAC-SHA256(key, "t.body")>`.
+  A verifier lives in `oauthz_domain::webhook`.
+
+## 17. SCIM 2.0 (planned)
+
+- An inbound SCIM server per org at `/scim/v2/orgs/{org}/`, covering
+  `Users`, `Groups` (mapped to teams), `ServiceProviderConfig`, `Schemas`
+  and `ResourceTypes`.
+- Authentication: an org-scoped service account token with the `scim`
+  scope.
+- Users are provisioned into the tenant and given org membership;
+  deprovisioning removes the membership and locks the user if no other
+  memberships remain. Every change is audited as `scim.provisioned`.

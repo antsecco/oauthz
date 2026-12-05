@@ -8,9 +8,17 @@ pub const PLATFORM_SCHEMA: &str = r#"
 type user
 type sa
 
+# The deployment itself (one object: system:platform). Its tuples live in the
+# default tenant. Super admins manage tenants through the system API; they
+# do not implicitly gain access inside other tenants.
+type system
+  relation super_admin: [user, sa]
+
 type tenant
   relation admin: [user, sa]
   relation member: [user, sa] or admin
+  relation can_manage: admin
+  relation can_view_audit: admin
 
 type org
   relation tenant: [tenant]

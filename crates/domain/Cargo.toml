@@ -16,3 +16,6 @@ sha2 = "0.10"
 rand = "0.9"
 base64 = "0.22"
 subtle = "2"
+aes-gcm = "0.10"
+hmac = { workspace = true }
+hex = { workspace = true }

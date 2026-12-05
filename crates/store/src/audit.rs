@@ -1,0 +1,438 @@
+//! Auditing is built into the write path.
+//!
+//! Every mutation runs inside an [`AuditedTx`]. Its `commit` writes the
+//! recorded audit events **in the same database transaction** as the change
+//! and refuses to commit if no event was recorded. Committing also enqueues
+//! webhook deliveries for matching Actions executions (transactional outbox),
+//! so "changed but not audited" and "audited but webhook lost" cannot happen.
+//!
+//! Non-mutating security events (failed logins, token use, …) are written
+//! with [`record`].
+
+use std::net::IpAddr;
+
+use oauthz_zid::{EventId, OrgId, TenantId, Zid};
+use serde::{Deserialize, Serialize};
+use serde_json::{Value, json};
+use sqlx::{PgConnection, PgPool, Postgres, Transaction};
+use time::OffsetDateTime;
+
+use crate::error::{Result, StoreError};
+
+/// Channel notified after deliveries are enqueued.
+pub const DELIVERY_CHANNEL: &str = "oauthz_deliveries";
+
+macro_rules! event_types {
+    ($( $variant:ident => $s:literal, $doc:literal; )*) => {
+        /// The catalog of audit event types. Webhook executions subscribe to
+        /// these by exact name (`org.created`), group (`org.*`) or `*`.
+        #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+        pub enum EventType { $( #[doc = $doc] #[serde(rename = $s)] $variant, )* }
+
+        impl EventType {
+            pub const ALL: &'static [EventType] = &[ $( EventType::$variant, )* ];
+            pub const fn as_str(self) -> &'static str { match self { $( EventType::$variant => $s, )* } }
+            pub const fn description(self) -> &'static str { match self { $( EventType::$variant => $doc, )* } }
+            pub fn parse(s: &str) -> Option<Self> { match s { $( $s => Some(EventType::$variant), )* _ => None } }
+            /// The part before the first dot (`org` for `org.created`).
+            pub fn group(self) -> &'static str { self.as_str().split('.').next().unwrap_or("") }
+        }
+    };
+}
+
+event_types! {
+    TenantCreated          => "tenant.created",            "A tenant was created";
+    TenantUpdated          => "tenant.updated",            "A tenant was updated";
+    TenantDeleted          => "tenant.deleted",            "A tenant was deleted";
+    OrgCreated             => "org.created",               "An organization was created";
+    OrgUpdated             => "org.updated",               "An organization was updated";
+    OrgDeleted             => "org.deleted",               "An organization was deleted";
+    MemberAdded            => "member.added",              "A principal was added to an organization";
+    MemberRemoved          => "member.removed",            "A principal was removed from an organization";
+    TeamCreated            => "team.created",              "A team was created";
+    TeamDeleted            => "team.deleted",              "A team was deleted";
+    ProjectCreated         => "project.created",           "A project was created";
+    ProjectDeleted         => "project.deleted",           "A project was deleted";
+    DomainAdded            => "domain.added",              "A custom domain was added";
+    DomainVerified         => "domain.verified",           "A custom domain was verified";
+    DomainVerifyFailed     => "domain.verification_failed","Custom domain verification failed";
+    DomainRemoved          => "domain.removed",            "A custom domain was removed";
+    UserCreated            => "user.created",              "A user was created";
+    UserUpdated            => "user.updated",              "A user was updated";
+    UserDeleted            => "user.deleted",              "A user was deleted";
+    UserLocked             => "user.locked",               "A user was locked";
+    CredentialAdded        => "user.credential_added",     "A login credential (password, passkey, TOTP) was added";
+    CredentialRemoved      => "user.credential_removed",   "A login credential was removed";
+    LoginSucceeded         => "session.login_succeeded",   "A user signed in";
+    LoginFailed            => "session.login_failed",      "A sign-in attempt failed";
+    LoggedOut              => "session.logged_out",        "A session ended";
+    OtpSent                => "otp.sent",                  "A one-time code was sent";
+    ServiceAccountCreated  => "sa.created",                "A service account was created";
+    ServiceAccountDeleted  => "sa.deleted",                "A service account was deleted";
+    PatCreated             => "pat.created",               "A personal access token was created";
+    PatRevoked             => "pat.revoked",               "A personal access token was revoked";
+    AuthzTuplesWritten     => "authz.tuples_written",      "Authorization relationships were written or deleted";
+    TargetCreated          => "action.target_created",     "An action target was created";
+    TargetUpdated          => "action.target_updated",     "An action target was updated";
+    TargetDeleted          => "action.target_deleted",     "An action target was deleted";
+    ExecutionSet           => "action.execution_set",      "An action execution was set or removed";
+    ScimProvisioned        => "scim.provisioned",          "A SCIM client created or changed a resource";
+}
+
+impl std::fmt::Display for EventType {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ActorKind {
+    User,
+    Sa,
+    System,
+    Anonymous,
+}
+
+impl ActorKind {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::User => "user",
+            Self::Sa => "sa",
+            Self::System => "system",
+            Self::Anonymous => "anonymous",
+        }
+    }
+}
+
+/// Who performed an action.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct Actor {
+    pub kind: ActorKind,
+    pub id: Option<Zid>,
+    /// The credential used (PAT id, session id, …).
+    pub cred_id: Option<Zid>,
+}
+
+impl Actor {
+    pub fn system() -> Self {
+        Self {
+            kind: ActorKind::System,
+            id: None,
+            cred_id: None,
+        }
+    }
+    pub fn anonymous() -> Self {
+        Self {
+            kind: ActorKind::Anonymous,
+            id: None,
+            cred_id: None,
+        }
+    }
+}
+
+/// Request metadata attached to every event.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct RequestMeta {
+    pub request_id: Option<String>,
+    pub ip: Option<IpAddr>,
+    pub user_agent: Option<String>,
+}
+
+/// Context for recording events: the tenant they belong to, the actor and
+/// the request.
+#[derive(Debug, Clone)]
+pub struct AuditCtx {
+    pub tenant_id: TenantId,
+    pub actor: Actor,
+    pub meta: RequestMeta,
+}
+
+/// An event to record.
+#[derive(Debug, Clone)]
+pub struct Event {
+    pub event_type: EventType,
+    /// Defaults to the context's tenant.
+    pub tenant_id: Option<TenantId>,
+    pub org_id: Option<OrgId>,
+    pub resource: Option<Zid>,
+    pub data: Value,
+}
+
+impl Event {
+    pub fn new(event_type: EventType) -> Self {
+        Self {
+            event_type,
+            tenant_id: None,
+            org_id: None,
+            resource: None,
+            data: json!({}),
+        }
+    }
+    pub fn resource(mut self, z: impl Into<Zid>) -> Self {
+        self.resource = Some(z.into());
+        self
+    }
+    pub fn org(mut self, o: OrgId) -> Self {
+        self.org_id = Some(o);
+        self
+    }
+    pub fn org_opt(mut self, o: Option<OrgId>) -> Self {
+        self.org_id = o;
+        self
+    }
+    /// Record the event in a different tenant than the actor's.
+    pub fn in_tenant(mut self, t: TenantId) -> Self {
+        self.tenant_id = Some(t);
+        self
+    }
+    pub fn data(mut self, d: Value) -> Self {
+        self.data = d;
+        self
+    }
+}
+
+/// A database transaction that must record at least one audit event.
+pub struct AuditedTx {
+    tx: Transaction<'static, Postgres>,
+    ctx: AuditCtx,
+    pending: Vec<Event>,
+}
+
+impl AuditedTx {
+    pub async fn begin(pool: &PgPool, ctx: AuditCtx) -> Result<Self> {
+        Ok(Self {
+            tx: pool.begin().await?,
+            ctx,
+            pending: Vec::new(),
+        })
+    }
+
+    pub fn conn(&mut self) -> &mut PgConnection {
+        &mut self.tx
+    }
+
+    pub fn ctx(&self) -> &AuditCtx {
+        &self.ctx
+    }
+
+    pub fn record(&mut self, mut event: Event) {
+        // Pin the tenant now: a later `set_tenant` must not move this event.
+        event.tenant_id.get_or_insert(self.ctx.tenant_id);
+        self.pending.push(event);
+    }
+
+    /// Switches the tenant that subsequent writes and events belong to (the
+    /// actor is unchanged). Used by system operations such as provisioning a
+    /// tenant together with its first admin.
+    pub fn set_tenant(&mut self, tenant_id: TenantId) {
+        self.ctx.tenant_id = tenant_id;
+    }
+
+    /// Writes all events, enqueues webhook deliveries and commits.
+    /// Returns the ids of the recorded events.
+    pub async fn commit(mut self) -> Result<Vec<EventId>> {
+        if self.pending.is_empty() {
+            return Err(StoreError::Unaudited);
+        }
+        let events = std::mem::take(&mut self.pending);
+        let mut ids = Vec::with_capacity(events.len());
+        let mut enqueued = 0;
+        for ev in &events {
+            let (eid, n) = insert_event(&mut self.tx, &self.ctx, ev).await?;
+            ids.push(eid);
+            enqueued += n;
+        }
+        if enqueued > 0 {
+            sqlx::query("SELECT pg_notify($1, '')")
+                .bind(DELIVERY_CHANNEL)
+                .execute(&mut *self.tx)
+                .await?;
+        }
+        self.tx.commit().await?;
+        Ok(ids)
+    }
+}
+
+/// Records standalone events (no accompanying data change).
+pub async fn record(
+    pool: &PgPool,
+    ctx: AuditCtx,
+    events: impl IntoIterator<Item = Event>,
+) -> Result<Vec<EventId>> {
+    let mut tx = AuditedTx::begin(pool, ctx).await?;
+    for e in events {
+        tx.record(e);
+    }
+    tx.commit().await
+}
+
+/// Inserts one event and its outbox rows. Returns the event id and the
+/// number of deliveries enqueued.
+async fn insert_event(
+    conn: &mut PgConnection,
+    ctx: &AuditCtx,
+    ev: &Event,
+) -> Result<(EventId, u64)> {
+    let event_id = EventId::generate();
+    let tenant_id = ev.tenant_id.unwrap_or(ctx.tenant_id);
+    let (created_at,): (OffsetDateTime,) = sqlx::query_as(
+        "INSERT INTO audit_events
+            (id, tenant_id, org_id, event_type, actor_type, actor_id, actor_cred_id,
+             resource_type, resource_id, request_id, ip, user_agent, data)
+         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13)
+         RETURNING created_at",
+    )
+    .bind(event_id.to_string())
+    .bind(tenant_id.to_string())
+    .bind(ev.org_id.map(|o| o.to_string()))
+    .bind(ev.event_type.as_str())
+    .bind(ctx.actor.kind.as_str())
+    .bind(ctx.actor.id.map(|z| z.to_string()))
+    .bind(ctx.actor.cred_id.map(|z| z.to_string()))
+    .bind(ev.resource.map(|z| z.kind().as_str()))
+    .bind(ev.resource.map(|z| z.to_string()))
+    .bind(&ctx.meta.request_id)
+    .bind(ctx.meta.ip.map(ipnet::IpNet::from))
+    .bind(&ctx.meta.user_agent)
+    .bind(&ev.data)
+    .fetch_one(&mut *conn)
+    .await?;
+
+    // Outbox: one delivery per target of every matching event execution.
+    let payload = json!({
+        "event_id": event_id,
+        "event_type": ev.event_type,
+        "tenant_id": tenant_id,
+        "org_id": ev.org_id,
+        "resource": ev.resource.map(|z| json!({"type": z.kind().as_str(), "id": z})),
+        "actor": {"type": ctx.actor.kind, "id": ctx.actor.id},
+        "request_id": ctx.meta.request_id,
+        "created_at": created_at.format(&time::format_description::well_known::Rfc3339).unwrap_or_default(),
+        "data": ev.data,
+    });
+    let conditions = [
+        "event:*".to_owned(),
+        format!("event:{}.*", ev.event_type.group()),
+        format!("event:{}", ev.event_type.as_str()),
+    ];
+    let res = sqlx::query(
+        "INSERT INTO action_deliveries (tenant_id, target_id, event_id, payload)
+         SELECT DISTINCT e.tenant_id, t.id, $3, $4
+           FROM action_executions e
+           CROSS JOIN LATERAL unnest(e.target_ids) AS tid(id)
+           JOIN action_targets t ON t.id = tid.id AND t.tenant_id = e.tenant_id
+          WHERE e.tenant_id = $1 AND e.condition = ANY($2)",
+    )
+    .bind(tenant_id.to_string())
+    .bind(&conditions[..])
+    .bind(event_id.to_string())
+    .bind(&payload)
+    .execute(&mut *conn)
+    .await?;
+    Ok((event_id, res.rows_affected()))
+}
+
+// ---------------------------------------------------------------------------
+// Querying
+// ---------------------------------------------------------------------------
+
+#[derive(Debug, Clone, Serialize, sqlx::FromRow)]
+pub struct AuditRecord {
+    pub seq: i64,
+    pub id: String,
+    pub tenant_id: String,
+    pub org_id: Option<String>,
+    pub event_type: String,
+    pub actor_type: String,
+    pub actor_id: Option<String>,
+    pub actor_cred_id: Option<String>,
+    pub resource_type: Option<String>,
+    pub resource_id: Option<String>,
+    pub request_id: Option<String>,
+    pub ip: Option<ipnet::IpNet>,
+    pub user_agent: Option<String>,
+    pub data: Value,
+    #[serde(with = "time::serde::rfc3339")]
+    pub created_at: OffsetDateTime,
+}
+
+#[derive(Debug, Clone, Default, Deserialize)]
+pub struct AuditQuery {
+    /// Exact type (`org.created`) or group prefix (`org.*`).
+    pub event_type: Option<String>,
+    pub actor_id: Option<String>,
+    pub resource_id: Option<String>,
+    pub org_id: Option<String>,
+    /// Return events with `seq` lower than this (pagination cursor).
+    pub before_seq: Option<i64>,
+    pub limit: Option<i64>,
+}
+
+/// Newest-first audit events of a tenant.
+pub async fn query(pool: &PgPool, tenant_id: TenantId, q: &AuditQuery) -> Result<Vec<AuditRecord>> {
+    let limit = q.limit.unwrap_or(50).clamp(1, 500);
+    let (type_exact, type_prefix) = match q.event_type.as_deref() {
+        Some(t) if t.ends_with(".*") => (None, Some(format!("{}.%", &t[..t.len() - 2]))),
+        Some("*") | None => (None, None),
+        Some(t) => (Some(t.to_owned()), None),
+    };
+    Ok(sqlx::query_as(
+        "SELECT seq, id, tenant_id, org_id, event_type, actor_type, actor_id, actor_cred_id,
+                resource_type, resource_id, request_id, ip, user_agent, data, created_at
+           FROM audit_events
+          WHERE tenant_id = $1
+            AND ($2::text IS NULL OR event_type = $2)
+            AND ($3::text IS NULL OR event_type LIKE $3)
+            AND ($4::text IS NULL OR actor_id = $4)
+            AND ($5::text IS NULL OR resource_id = $5)
+            AND ($6::text IS NULL OR org_id = $6)
+            AND ($7::bigint IS NULL OR seq < $7)
+          ORDER BY seq DESC
+          LIMIT $8",
+    )
+    .bind(tenant_id.to_string())
+    .bind(type_exact)
+    .bind(type_prefix)
+    .bind(&q.actor_id)
+    .bind(&q.resource_id)
+    .bind(&q.org_id)
+    .bind(q.before_seq)
+    .bind(limit)
+    .fetch_all(pool)
+    .await?)
+}
+
+/// Deletes events older than `older_than` for a tenant (retention).
+pub async fn apply_retention(
+    pool: &PgPool,
+    tenant_id: TenantId,
+    older_than: OffsetDateTime,
+) -> Result<u64> {
+    let mut tx = pool.begin().await?;
+    sqlx::query("SELECT set_config('oauthz.audit_retention', 'on', true)")
+        .execute(&mut *tx)
+        .await?;
+    let n = sqlx::query("DELETE FROM audit_events WHERE tenant_id = $1 AND created_at < $2")
+        .bind(tenant_id.to_string())
+        .bind(older_than)
+        .execute(&mut *tx)
+        .await?
+        .rows_affected();
+    tx.commit().await?;
+    Ok(n)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::EventType;
+
+    #[test]
+    fn catalog_is_consistent() {
+        for e in EventType::ALL {
+            assert_eq!(EventType::parse(e.as_str()), Some(*e));
+            assert!(e.as_str().contains('.'), "{e}");
+            assert_eq!(serde_json::to_value(e).unwrap(), e.as_str());
+        }
+    }
+}

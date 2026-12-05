@@ -1,0 +1,18 @@
+[package]
+name = "oauthz-store"
+description = "Postgres persistence for oauthz, with audited transactions"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+oauthz-zid = { workspace = true }
+oauthz-domain = { workspace = true }
+oauthz-authz = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+sqlx = { workspace = true }
+thiserror = { workspace = true }
+time = { workspace = true }
+tracing = { workspace = true }
+ipnet = { version = "2", features = ["serde"] }

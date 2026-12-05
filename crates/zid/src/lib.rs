@@ -172,6 +172,10 @@ kinds! {
     Member         => "member",  MemberId,         MemberM;
     Flow           => "flow",    FlowId,           FlowM;
     Credential     => "cred",    CredentialId,     CredentialM;
+    Event          => "event",   EventId,          EventM;
+    Target         => "target",  TargetId,         TargetM;
+    Otp            => "otp",     OtpId,            OtpM;
+    System         => "system",  SystemId,         SystemM;
 }
 
 impl fmt::Display for Kind {

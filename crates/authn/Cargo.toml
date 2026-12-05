@@ -1,0 +1,29 @@
+[package]
+name = "oauthz-authn"
+description = "Authentication building blocks: TOTP, one-time codes, CAPTCHA, passkeys, email/SMS delivery"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+oauthz-domain = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+thiserror = { workspace = true }
+time = { workspace = true }
+tokio = { workspace = true }
+tracing = { workspace = true }
+reqwest = { workspace = true, features = ["json", "rustls-tls"] }
+hmac = { workspace = true }
+sha2 = { workspace = true }
+rand = { workspace = true }
+uuid = { workspace = true }
+sha1 = "0.10"
+subtle = "2"
+data-encoding = "2"
+url = "2"
+webauthn-rs = { version = "0.6.2", features = ["danger-allow-state-serialisation", "conditional-ui"] }
+lettre = { version = "0.11.25", default-features = false, features = ["builder", "smtp-transport", "tokio1", "tokio1-rustls-tls", "hostname"] }
+
+[dev-dependencies]
+axum.workspace = true

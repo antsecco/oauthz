@@ -22,6 +22,18 @@ pub struct Config {
     /// `OAUTHZ_DEFAULT_TENANT_SLUG` (default `default`): slug used when
     /// bootstrapping the default tenant on first start.
     pub default_tenant_slug: String,
+    /// `OAUTHZ_MASTER_KEY` (required): 32 bytes, base64. Seals secrets at rest.
+    /// Generate one with `openssl rand -base64 32`.
+    pub master_key: String,
+    /// `OAUTHZ_BOOTSTRAP_PAT_FILE` (default `./bootstrap-admin.pat`): where the
+    /// first super admin's token is written on first start (mode 0600).
+    pub bootstrap_pat_file: std::path::PathBuf,
+    /// `OAUTHZ_TRUST_PROXY_HEADERS` (default false): take the client IP from
+    /// `X-Forwarded-For` (only behind a trusted reverse proxy).
+    pub trust_proxy_headers: bool,
+    /// `OAUTHZ_RUN_WORKERS` (default true): run background workers (webhook
+    /// deliveries) in this process.
+    pub run_workers: bool,
 }
 
 impl Config {
@@ -43,6 +55,15 @@ impl Config {
             public_url,
             default_tenant_slug: var("OAUTHZ_DEFAULT_TENANT_SLUG")
                 .unwrap_or_else(|| "default".into()),
+            master_key: var("OAUTHZ_MASTER_KEY").context(
+                "OAUTHZ_MASTER_KEY is required (generate with: openssl rand -base64 32)",
+            )?,
+            bootstrap_pat_file: var("OAUTHZ_BOOTSTRAP_PAT_FILE")
+                .unwrap_or_else(|| "./bootstrap-admin.pat".into())
+                .into(),
+            trust_proxy_headers: var("OAUTHZ_TRUST_PROXY_HEADERS")
+                .is_some_and(|v| v == "true" || v == "1"),
+            run_workers: var("OAUTHZ_RUN_WORKERS").is_none_or(|v| v == "true" || v == "1"),
         })
     }
 

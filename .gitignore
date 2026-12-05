@@ -2,3 +2,5 @@
 node_modules/
 dist/
 .env
+bootstrap-admin.pat
+*.pat

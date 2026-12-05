@@ -13,6 +13,12 @@ path = "src/main.rs"
 oauthz-zid = { workspace = true }
 oauthz-authz = { workspace = true }
 oauthz-domain = { workspace = true }
+oauthz-store = { workspace = true }
+reqwest = { workspace = true }
+hickory-resolver = "0.25"
+uuid = { workspace = true, features = ["v4"] }
+ipnet = "2"
+futures = "0.3"
 axum = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }
