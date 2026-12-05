@@ -1057,3 +1057,279 @@ async fn oauth_authorization_code_flow_end_to_end() {
     }
     drop(state);
 }
+
+// ---------------------------------------------------------------------------
+// Multi-step login, self-service and management CRUD
+// ---------------------------------------------------------------------------
+
+/// Starts a local (non-OAuth) sign-in: returns (flow id, flow cookie).
+async fn local_flow(app: &axum::Router, extra: &[(&str, String)]) -> (String, String) {
+    let r = raw(app, Method::GET, "/login/start?return_to=%2Fui%2Faccount", extra, None).await;
+    assert_eq!(r.status, StatusCode::SEE_OTHER, "{}", String::from_utf8_lossy(&r.body));
+    let flow = query(&r.location(), "flow").expect("flow id");
+    let cookie = r.cookies().into_iter().find(|c| c.starts_with("oauthz_flow_")).expect("flow cookie");
+    (flow, cookie)
+}
+
+async fn step(app: &axum::Router, flow: &str, cookie: &str, path: &str, body: Value) -> Raw {
+    raw(
+        app,
+        Method::POST,
+        &format!("/login/flows/{flow}/{path}"),
+        &[("content-type", "application/json".into()), ("cookie", cookie.to_owned())],
+        Some(body.to_string()),
+    )
+    .await
+}
+
+fn session_cookie(r: &Raw) -> String {
+    r.cookies()
+        .into_iter()
+        .find(|c| c.starts_with("oauthz_session=") && c.len() > "oauthz_session=".len())
+        .expect("session cookie")
+}
+
+/// The newest 6-digit code sent to `to` through the log provider.
+fn last_code(state: &oauthz_server::AppState, to: &str) -> String {
+    let outbox = state.outbox.lock().unwrap();
+    let msg = outbox.iter().rev().find(|m| m.to == to).expect("message sent");
+    msg.text
+        .split(|c: char| !c.is_ascii_digit())
+        .find(|w| w.len() == 6)
+        .expect("6-digit code in message")
+        .to_owned()
+}
+
+fn totp_code(secret_b32: &str) -> String {
+    let t = oauthz_authn::totp::Totp {
+        secret: data_encoding::BASE32_NOPAD.decode(secret_b32.as_bytes()).unwrap(),
+        algorithm: oauthz_authn::totp::Algorithm::Sha1,
+        digits: 6,
+        period: 30,
+        skew: 1,
+    };
+    t.code_at(time::OffsetDateTime::now_utc().unix_timestamp() as u64)
+}
+
+#[tokio::test]
+async fn mfa_otp_recovery_lockout_and_session_api() {
+    let Ctx { app, state, super_token, _guard: _g, .. } = skip_without_db!();
+    let su = Some(super_token.as_str());
+
+    // Everyone must complete MFA.
+    let (s, mut settings) = call(&app, Method::GET, BASE, "/api/v1/tenant/settings", su, None).await;
+    assert_eq!(s, StatusCode::OK, "{settings}");
+    settings["login"]["mfa"] = json!("required");
+    // Without email codes a user with no second factor must enroll TOTP.
+    settings["login"]["email_otp"] = json!(false);
+    let (s, b) = call(&app, Method::PUT, BASE, "/api/v1/tenant/settings", su, Some(settings.clone())).await;
+    assert_eq!(s, StatusCode::OK, "{b}");
+    let mut bad = settings.clone();
+    bad["session_ttl_secs"] = json!(1);
+    let (s, _) = call(&app, Method::PUT, BASE, "/api/v1/tenant/settings", su, Some(bad)).await;
+    assert_eq!(s, StatusCode::BAD_REQUEST, "settings are validated");
+
+    let (s, carol) = call(&app, Method::POST, BASE, "/api/v1/users", su, Some(json!({
+        "username": "carol", "email": "carol@acme.test", "email_verified": true, "password": "carol's long password",
+    }))).await;
+    assert_eq!(s, StatusCode::CREATED, "{carol}");
+    let carol_id = carol["id"].as_str().unwrap().to_owned();
+
+    // 1. Password, then TOTP enrollment is required before completing.
+    let (flow, fc) = local_flow(&app, &[]).await;
+    let r = step(&app, &flow, &fc, "password", json!({"username": "carol", "password": "carol's long password"})).await;
+    assert_eq!(r.status, StatusCode::OK, "{}", String::from_utf8_lossy(&r.body));
+    assert_eq!(r.json()["status"], "continue");
+    assert_eq!(r.json()["flow"]["stage"], "enroll_totp", "{}", r.json());
+    // Enrollment is only offered at that stage, and only after identification.
+    let r = step(&app, &flow, &fc, "totp/enroll", json!({})).await;
+    assert_eq!(r.status, StatusCode::OK, "{}", String::from_utf8_lossy(&r.body));
+    let secret = r.json()["secret"].as_str().unwrap().to_owned();
+    assert!(r.json()["uri"].as_str().unwrap().starts_with("otpauth://totp/"));
+    let bad = step(&app, &flow, &fc, "totp", json!({"code": "000000"})).await;
+    assert_eq!(bad.status, StatusCode::UNAUTHORIZED);
+    let r = step(&app, &flow, &fc, "totp", json!({"code": totp_code(&secret)})).await;
+    assert_eq!(r.status, StatusCode::OK, "{}", String::from_utf8_lossy(&r.body));
+    assert_eq!(r.json()["status"], "complete", "{}", r.json());
+    assert_eq!(r.json()["redirect_to"], "/ui/account");
+    let codes: Vec<String> = serde_json::from_value(r.json()["extra"]["recovery_codes"].clone()).expect("recovery codes shown once");
+    assert!(codes.len() >= 8);
+    let session = session_cookie(&r);
+
+    // 2. The browser session authenticates the API; writes need the CSRF header.
+    let r = raw(&app, Method::GET, "/api/v1/me", &[("cookie", session.clone())], None).await;
+    assert_eq!(r.status, StatusCode::FORBIDDEN, "every cookie-authenticated request carries the CSRF header");
+    let me = raw(&app, Method::GET, "/api/v1/me", &[("cookie", session.clone()), ("x-oauthz-csrf", "1".into())], None).await;
+    assert_eq!(me.status, StatusCode::OK, "{}", String::from_utf8_lossy(&me.body));
+    assert_eq!(me.json()["user"]["id"], carol_id);
+    assert_eq!(me.json()["mfa"]["totp"], true, "{}", me.json());
+    let patch = Some(json!({"display_name": "Carol C."}).to_string());
+    let no_csrf = raw(&app, Method::PATCH, "/api/v1/me", &[("cookie", session.clone()), ("content-type", "application/json".into())], patch.clone()).await;
+    assert_eq!(no_csrf.status, StatusCode::FORBIDDEN, "cookie-authenticated writes need the CSRF header");
+    let ok = raw(&app, Method::PATCH, "/api/v1/me", &[("cookie", session.clone()), ("content-type", "application/json".into()), ("x-oauthz-csrf", "1".into())], patch).await;
+    assert_eq!(ok.status, StatusCode::OK, "{}", String::from_utf8_lossy(&ok.body));
+    assert_eq!(ok.json()["display_name"], "Carol C.");
+    // Users cannot change admin-managed fields about themselves.
+    let r = raw(&app, Method::PATCH, "/api/v1/me", &[("cookie", session.clone()), ("content-type", "application/json".into()), ("x-oauthz-csrf", "1".into())],
+        Some(json!({"email_verified": true}).to_string())).await;
+    assert!(r.status.is_client_error());
+    // A session cannot reach tenant administration.
+    let r = raw(&app, Method::GET, "/api/v1/users", &[("cookie", session.clone()), ("x-oauthz-csrf", "1".into())], None).await;
+    assert_eq!(r.status, StatusCode::FORBIDDEN);
+    let sessions = raw(&app, Method::GET, "/api/v1/me/sessions", &[("cookie", session.clone()), ("x-oauthz-csrf", "1".into())], None).await.json();
+    assert_eq!(sessions["sessions"].as_array().map(Vec::len), Some(1), "{sessions}");
+
+    // 3. Password + email OTP (second factor by code).
+    settings["login"]["email_otp"] = json!(true);
+    let (s, _) = call(&app, Method::PUT, BASE, "/api/v1/tenant/settings", su, Some(settings.clone())).await;
+    assert_eq!(s, StatusCode::OK);
+    let (flow, fc) = local_flow(&app, &[]).await;
+    let r = step(&app, &flow, &fc, "password", json!({"username": "carol", "password": "carol's long password"})).await;
+    let f = r.json()["flow"].clone();
+    assert_eq!(f["stage"], "step_up", "{f}");
+    let methods: Vec<String> = serde_json::from_value(f["methods"].clone()).unwrap();
+    for m in ["totp", "email_otp", "recovery_code"] {
+        assert!(methods.contains(&m.to_owned()), "{m} offered: {methods:?}");
+    }
+    assert!(!methods.contains(&"password".to_owned()), "a factor is not offered twice");
+    let r = step(&app, &flow, &fc, "otp/send", json!({"channel": "email"})).await;
+    assert_eq!(r.status, StatusCode::OK, "{}", String::from_utf8_lossy(&r.body));
+    let code = last_code(&state, "carol@acme.test");
+    let wrong = if code == "123456" { "654321" } else { "123456" };
+    assert_eq!(step(&app, &flow, &fc, "otp/verify", json!({"code": wrong})).await.status, StatusCode::UNAUTHORIZED);
+    let r = step(&app, &flow, &fc, "otp/verify", json!({"code": code})).await;
+    assert_eq!(r.json()["status"], "complete", "{}", r.json());
+
+    // 4. Password + recovery code; a code works once.
+    let (flow, fc) = local_flow(&app, &[]).await;
+    step(&app, &flow, &fc, "password", json!({"username": "carol", "password": "carol's long password"})).await;
+    let r = step(&app, &flow, &fc, "recovery", json!({"code": codes[0]})).await;
+    assert_eq!(r.json()["status"], "complete", "{}", r.json());
+    let (flow, fc) = local_flow(&app, &[]).await;
+    step(&app, &flow, &fc, "password", json!({"username": "carol", "password": "carol's long password"})).await;
+    let r = step(&app, &flow, &fc, "recovery", json!({"code": codes[0]})).await;
+    assert_eq!(r.status, StatusCode::UNAUTHORIZED, "recovery codes are single use");
+
+    // 5. An identified flow cannot switch accounts, and OTP cannot identify an
+    //    unknown account (nothing is sent).
+    let before = state.outbox.lock().unwrap().len();
+    let (flow, fc) = local_flow(&app, &[]).await;
+    let r = step(&app, &flow, &fc, "otp/send", json!({"channel": "email", "login": "nobody@acme.test"})).await;
+    assert_eq!(r.status, StatusCode::OK, "no account enumeration");
+    assert_eq!(state.outbox.lock().unwrap().len(), before);
+
+    // 6. Lockout: five failures lock the account even with the right password;
+    //    an admin unlock clears it.
+    let (_, dave) = call(&app, Method::POST, BASE, "/api/v1/users", su, Some(json!({"username": "dave", "password": "dave's long password"}))).await;
+    let dave_id = dave["id"].as_str().unwrap().to_owned();
+    for _ in 0..5 {
+        let (flow, fc) = local_flow(&app, &[]).await;
+        let r = step(&app, &flow, &fc, "password", json!({"username": "dave", "password": "not the password"})).await;
+        assert_eq!(r.status, StatusCode::UNAUTHORIZED);
+    }
+    let (flow, fc) = local_flow(&app, &[]).await;
+    let r = step(&app, &flow, &fc, "password", json!({"username": "dave", "password": "dave's long password"})).await;
+    assert_eq!(r.status, StatusCode::TOO_MANY_REQUESTS, "{}", String::from_utf8_lossy(&r.body));
+    assert!(r.json()["type"].as_str().is_some_and(|t| t.ends_with("account_locked")), "{}", r.json());
+    let (s, u) = call(&app, Method::GET, BASE, &format!("/api/v1/users/{dave_id}"), su, None).await;
+    assert_eq!(s, StatusCode::OK);
+    assert!(u["locked_until"].is_string(), "{u}");
+    let (s, _) = call(&app, Method::POST, BASE, &format!("/api/v1/users/{dave_id}/unlock"), su, None).await;
+    assert_eq!(s, StatusCode::NO_CONTENT);
+    let (flow, fc) = local_flow(&app, &[]).await;
+    let r = step(&app, &flow, &fc, "password", json!({"username": "dave", "password": "dave's long password"})).await;
+    assert_eq!(r.status, StatusCode::OK, "{}", String::from_utf8_lossy(&r.body));
+    assert_eq!(r.json()["flow"]["stage"], "enroll_totp", "MFA still required");
+
+    // 7. Admin MFA reset: carol must enroll again (email codes off again).
+    settings["login"]["email_otp"] = json!(false);
+    call(&app, Method::PUT, BASE, "/api/v1/tenant/settings", su, Some(settings.clone())).await;
+    let (s, b) = call(&app, Method::DELETE, BASE, &format!("/api/v1/users/{carol_id}/mfa"), su, None).await;
+    assert_eq!(s, StatusCode::OK, "{b}");
+    let (flow, fc) = local_flow(&app, &[]).await;
+    let r = step(&app, &flow, &fc, "password", json!({"username": "carol", "password": "carol's long password"})).await;
+    assert_eq!(r.json()["flow"]["stage"], "enroll_totp");
+
+    // 8. Disabling a user ends their sessions.
+    let (s, _) = call(&app, Method::PUT, BASE, &format!("/api/v1/users/{carol_id}/state"), su, Some(json!({"state": "disabled"}))).await;
+    assert_eq!(s, StatusCode::NO_CONTENT);
+    let me = raw(&app, Method::GET, "/api/v1/me", &[("cookie", session), ("x-oauthz-csrf", "1".into())], None).await;
+    assert_eq!(me.status, StatusCode::UNAUTHORIZED);
+
+    let (_, audit) = call(&app, Method::GET, BASE, "/api/v1/audit?limit=500", su, None).await;
+    let types: Vec<&str> = audit["events"].as_array().unwrap().iter().filter_map(|e| e["event_type"].as_str()).collect();
+    for t in ["user.credential_enrollment_started", "user.credential_added", "user.mfa_reset", "user.locked"] {
+        assert!(types.contains(&t), "missing audit event {t}: {types:?}");
+    }
+}
+
+#[tokio::test]
+async fn consent_and_self_registration() {
+    let Ctx { app, state, super_token, _guard: _g, .. } = skip_without_db!();
+    let su = Some(super_token.as_str());
+    let (_, org) = call(&app, Method::POST, BASE, "/api/v1/orgs", su, Some(json!({"slug": "acme", "name": "Acme"}))).await;
+    let org_id = org["id"].as_str().unwrap().to_owned();
+    let (_, proj) = call(&app, Method::POST, BASE, "/api/v1/projects", su, Some(json!({"org_id": org_id, "slug": "p", "name": "P"}))).await;
+    let pid = proj["id"].as_str().unwrap().to_owned();
+    let (s, web) = call(&app, Method::POST, BASE, &format!("/api/v1/projects/{pid}/apps"), su, Some(json!({
+        "name": "Third party", "app_type": "web", "redirect_uris": ["https://app.example/cb"], "require_consent": true,
+    }))).await;
+    assert_eq!(s, StatusCode::CREATED, "{web}");
+    assert_eq!(web["require_consent"], true);
+    let client_id = web["client_id"].as_str().unwrap().to_owned();
+
+    // Self-registration is off by default.
+    let (flow, fc) = local_flow(&app, &[]).await;
+    let r = step(&app, &flow, &fc, "register", json!({"email": "erin@acme.test", "password": "erin's long password"})).await;
+    assert_eq!(r.status, StatusCode::FORBIDDEN);
+    let (_, mut settings) = call(&app, Method::GET, BASE, "/api/v1/tenant/settings", su, None).await;
+    settings["login"]["registration"] = json!(true);
+    settings["login"]["mfa"] = json!("off");
+    call(&app, Method::PUT, BASE, "/api/v1/tenant/settings", su, Some(settings)).await;
+
+    // Register on the hosted page; a new address is verified by code.
+    let (flow, fc) = local_flow(&app, &[]).await;
+    let r = step(&app, &flow, &fc, "register", json!({"email": "erin@acme.test", "password": "erin's long password", "given_name": "Erin"})).await;
+    assert_eq!(r.status, StatusCode::OK, "{}", String::from_utf8_lossy(&r.body));
+    let mut r = r;
+    if r.json()["flow"]["stage"] == "verify_email" {
+        let s2 = step(&app, &flow, &fc, "otp/send", json!({"channel": "email"})).await;
+        assert_eq!(s2.status, StatusCode::OK, "{}", String::from_utf8_lossy(&s2.body));
+        r = step(&app, &flow, &fc, "otp/verify", json!({"code": last_code(&state, "erin@acme.test")})).await;
+    }
+    assert_eq!(r.json()["status"], "complete", "{}", r.json());
+    let session = session_cookie(&r);
+    let me = raw(&app, Method::GET, "/api/v1/me", &[("cookie", session.clone()), ("x-oauthz-csrf", "1".into())], None).await.json();
+    assert_eq!(me["user"]["email_verified"], true, "{me}");
+    let erin = me["user"]["id"].as_str().unwrap().to_owned();
+    // Registration is not membership: the org denies until an admin adds her.
+    let r = raw(&app, Method::GET, &authorize_url(&client_id, &org_id, ""), &[("cookie", session.clone())], None).await;
+    assert_eq!(query(&r.location(), "error").as_deref(), Some("access_denied"));
+    let (s, _) = call(&app, Method::POST, BASE, &format!("/api/v1/orgs/{org_id}/members"), su, Some(json!({"principal_id": erin}))).await;
+    assert_eq!(s, StatusCode::NO_CONTENT);
+
+    // The existing session needs consent for this client.
+    let r = raw(&app, Method::GET, &authorize_url(&client_id, &org_id, ""), &[("cookie", session.clone())], None).await;
+    assert_eq!(r.status, StatusCode::SEE_OTHER);
+    let flow = query(&r.location(), "flow").expect("consent flow");
+    let fc = r.cookies().into_iter().find(|c| c.starts_with("oauthz_flow_")).unwrap();
+    let f = raw(&app, Method::GET, &format!("/login/flows/{flow}"), &[("cookie", fc.clone())], None).await.json();
+    assert_eq!(f["stage"], "consent", "{f}");
+    assert!(f["scopes"].as_array().is_some_and(|s| s.iter().any(|x| x == "email")));
+    assert_eq!(f["client"]["name"], "Third party");
+    let r = step(&app, &flow, &fc, "consent", json!({"approve": true})).await;
+    assert_eq!(r.status, StatusCode::OK, "{}", String::from_utf8_lossy(&r.body));
+    let _ = code_from(&r);
+
+    // Remembered: the next authorization skips the prompt.
+    let r = raw(&app, Method::GET, &authorize_url(&client_id, &org_id, ""), &[("cookie", session.clone())], None).await;
+    assert_eq!(r.location().host_str(), Some("app.example"));
+    assert!(query(&r.location(), "code").is_some());
+    // Revoking consent brings it back; prompt=none then fails with consent_required.
+    let consents = raw(&app, Method::GET, "/api/v1/me/consents", &[("cookie", session.clone()), ("x-oauthz-csrf", "1".into())], None).await.json();
+    assert_eq!(consents["consents"].as_array().map(Vec::len), Some(1), "{consents}");
+    let r = raw(&app, Method::DELETE, &format!("/api/v1/me/consents/{client_id}"), &[("cookie", session.clone()), ("x-oauthz-csrf", "1".into())], None).await;
+    assert_eq!(r.status, StatusCode::NO_CONTENT, "{}", String::from_utf8_lossy(&r.body));
+    let r = raw(&app, Method::GET, &authorize_url(&client_id, &org_id, "&prompt=none"), &[("cookie", session)], None).await;
+    assert_eq!(query(&r.location(), "error").as_deref(), Some("consent_required"));
+}

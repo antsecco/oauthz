@@ -192,6 +192,14 @@ impl Auth {
         }
     }
 
+    pub async fn can_tenant(&self, state: &AppState, relation: &str) -> Result<bool, ApiError> {
+        // Org-scoped tokens never act tenant-wide.
+        if self.org_scope.is_some() {
+            return Ok(false);
+        }
+        self.can(state, &ObjectRef::from_zid(self.tenancy.tenant_id), relation).await
+    }
+
     pub async fn require_tenant(&self, state: &AppState, relation: &str) -> Result<(), ApiError> {
         self.require(
             state,

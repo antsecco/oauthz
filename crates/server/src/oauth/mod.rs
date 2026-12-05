@@ -157,3 +157,30 @@ pub async fn backchannel_logout(
         });
     }
 }
+
+/// Back-channel logout targets of every live session of a user, collected
+/// before the sessions are revoked in an admin transaction; send them with
+/// [`notify_logouts`] once it commits.
+pub async fn logout_targets(
+    s: &AppState,
+    tenant_id: oauthz_zid::TenantId,
+    user_id: oauthz_zid::UserId,
+) -> Result<Vec<(oauthz_zid::SessionId, Vec<(String, String)>)>, crate::error::ApiError> {
+    let mut conn = s.db.acquire().await?;
+    let mut out = Vec::new();
+    for sid in oauthz_store::oauth::user_session_ids(&mut conn, tenant_id, user_id).await? {
+        out.push((sid, oauthz_store::oauth::backchannel_targets(&mut conn, sid).await?));
+    }
+    Ok(out)
+}
+
+pub async fn notify_logouts(
+    s: &AppState,
+    t: &crate::tenancy::Tenancy,
+    user_id: oauthz_zid::UserId,
+    targets: Vec<(oauthz_zid::SessionId, Vec<(String, String)>)>,
+) {
+    for (sid, tg) in targets {
+        backchannel_logout(s, t, user_id, sid, tg).await;
+    }
+}

@@ -177,6 +177,7 @@ kinds! {
     Target         => "target",  TargetId,         TargetM;
     Otp            => "otp",     OtpId,            OtpM;
     System         => "system",  SystemId,         SystemM;
+    Scim           => "scim",    ScimTokenId,      ScimM;
 }
 
 impl fmt::Display for Kind {

@@ -4,7 +4,7 @@ use axum::routing::get;
 use axum::{Json, Router};
 use oauthz_authz::ObjectRef;
 use oauthz_domain::{Branding, DomainStatus, MembershipPolicy, Org};
-use oauthz_store::orgs::{self, NewOrg};
+use oauthz_store::orgs::{self, NewOrg, OrgPatch};
 use oauthz_zid::OrgId;
 use serde::Deserialize;
 use serde_json::{Value, json};
@@ -16,7 +16,7 @@ use crate::state::AppState;
 pub fn router() -> Router<AppState> {
     Router::new()
         .route("/orgs", get(list).post(create))
-        .route("/orgs/{id}", get(get_one))
+        .route("/orgs/{id}", get(get_one).patch(update).delete(remove))
 }
 
 #[derive(Deserialize)]
@@ -67,6 +67,7 @@ async fn create(
         }
         None => auth.require_tenant(&s, "can_manage").await?,
     }
+    req.branding.validate().map_err(ApiError::bad_request)?;
     let mut tx = auth.begin(&s).await?;
     let org = orgs::create(
         &mut tx,
@@ -112,4 +113,35 @@ async fn list(
         }
     }
     Ok(Json(json!({"orgs": out})))
+}
+
+async fn update(
+    State(s): State<AppState>,
+    auth: Auth,
+    Path(id): Path<OrgId>,
+    Json(req): Json<OrgPatch>,
+) -> Result<Json<Value>, ApiError> {
+    orgs::get(&s.db, auth.tenancy.tenant_id, id).await?;
+    auth.require(&s, &ObjectRef::from_zid(id), "can_manage").await?;
+    if let Some(b) = &req.branding {
+        b.validate().map_err(ApiError::bad_request)?;
+    }
+    let mut tx = auth.begin(&s).await?;
+    let org = orgs::update(&mut tx, id, &req).await?;
+    tx.commit().await?;
+    Ok(Json(render(&s, &auth, &org).await?))
+}
+
+/// Deleting an org removes its whole subtree, so it needs management rights
+/// one level up: on the parent, or on the tenant for a root org.
+async fn remove(State(s): State<AppState>, auth: Auth, Path(id): Path<OrgId>) -> Result<StatusCode, ApiError> {
+    let org = orgs::get(&s.db, auth.tenancy.tenant_id, id).await?;
+    match org.parent_id {
+        Some(p) => auth.require(&s, &ObjectRef::from_zid(p), "can_manage").await?,
+        None => auth.require_tenant(&s, "can_manage").await?,
+    }
+    let mut tx = auth.begin(&s).await?;
+    orgs::delete(&mut tx, id).await?;
+    tx.commit().await?;
+    Ok(StatusCode::NO_CONTENT)
 }

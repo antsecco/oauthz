@@ -1,12 +1,13 @@
-//! Users of the tenant.
+//! Users of the tenant (administration). Self-service lives in `me.rs`.
 
 use axum::extract::{Path, Query, State};
 use axum::http::StatusCode;
-use axum::routing::{get, put};
+use axum::routing::{delete, get, post, put};
 use axum::{Json, Router};
-use oauthz_domain::User;
-use oauthz_store::users::{self, NewUser};
-use oauthz_zid::UserId;
+use oauthz_domain::{Principal, User, UserState};
+use oauthz_store::credentials;
+use oauthz_store::users::{self, NewUser, UserPatch};
+use oauthz_zid::{CredentialId, SessionId, UserId};
 use serde::Deserialize;
 use serde_json::{Value, json};
 
@@ -17,8 +18,19 @@ use crate::state::AppState;
 pub fn router() -> Router<AppState> {
     Router::new()
         .route("/users", get(list).post(create))
-        .route("/users/{id}", get(get_one))
+        .route("/users/{id}", get(get_one).patch(update).delete(remove))
         .route("/users/{id}/password", put(set_password))
+        .route("/users/{id}/state", put(set_state))
+        .route("/users/{id}/sessions", get(sessions).delete(end_sessions))
+        .route("/users/{id}/sessions/{sid}", delete(end_session))
+        .route("/users/{id}/credentials", get(list_credentials))
+        .route("/users/{id}/credentials/{cid}", delete(remove_credential))
+        .route("/users/{id}/mfa", delete(reset_mfa))
+        .route("/users/{id}/unlock", post(unlock))
+        .route("/users/{id}/memberships", get(memberships))
+        .route("/users/{id}/identities", get(identities))
+        .route("/users/{id}/tokens", get(tokens))
+        .route("/users/{id}/tokens/{tid}", delete(revoke_token))
 }
 
 #[derive(Deserialize)]
@@ -28,11 +40,16 @@ struct CreateUser {
     password: Option<String>,
 }
 
-async fn hash_password(password: String) -> Result<String, ApiError> {
+pub(crate) async fn hash_password(password: String) -> Result<String, ApiError> {
     oauthz_authn::password::check_policy(&password).map_err(|e| ApiError::bad_request(e.to_string()))?;
     tokio::task::spawn_blocking(move || oauthz_authn::password::hash(&password))
         .await
         .map_err(|e| ApiError::internal(e.to_string()))
+}
+
+async fn admin(s: &AppState, auth: &Auth, id: UserId) -> Result<User, ApiError> {
+    auth.require_tenant(s, "can_manage").await?;
+    Ok(users::get(&s.db, auth.tenancy.tenant_id, id).await?)
 }
 
 async fn create(State(s): State<AppState>, auth: Auth, Json(req): Json<CreateUser>) -> Result<(StatusCode, Json<User>), ApiError> {
@@ -50,6 +67,13 @@ async fn create(State(s): State<AppState>, auth: Auth, Json(req): Json<CreateUse
 #[derive(Deserialize)]
 struct SetPassword {
     password: String,
+    /// End the user's sessions (default true).
+    #[serde(default = "yes")]
+    end_sessions: bool,
+}
+
+fn yes() -> bool {
+    true
 }
 
 async fn set_password(
@@ -58,30 +82,221 @@ async fn set_password(
     Path(id): Path<UserId>,
     Json(req): Json<SetPassword>,
 ) -> Result<StatusCode, ApiError> {
-    auth.require_tenant(&s, "can_manage").await?;
-    users::get(&s.db, auth.tenancy.tenant_id, id).await?;
+    admin(&s, &auth, id).await?;
     let phc = hash_password(req.password).await?;
+    let targets = if req.end_sessions { crate::oauth::logout_targets(&s, auth.tenancy.tenant_id, id).await? } else { vec![] };
     let mut tx = auth.begin(&s).await?;
     users::set_password(&mut tx, id, &phc).await?;
+    if req.end_sessions {
+        users::end_all_sessions(&mut tx, id).await?;
+    }
     tx.commit().await?;
+    crate::oauth::notify_logouts(&s, &auth.tenancy, id, targets).await;
     Ok(StatusCode::NO_CONTENT)
 }
 
-async fn get_one(State(s): State<AppState>, auth: Auth, Path(id): Path<UserId>) -> Result<Json<User>, ApiError> {
+async fn get_one(State(s): State<AppState>, auth: Auth, Path(id): Path<UserId>) -> Result<Json<Value>, ApiError> {
     // Users may read themselves; otherwise tenant admins.
     if auth.principal_zid() != id.untyped() {
         auth.require_tenant(&s, "can_manage").await?;
     }
-    Ok(Json(users::get(&s.db, auth.tenancy.tenant_id, id).await?))
+    let user = users::get(&s.db, auth.tenancy.tenant_id, id).await?;
+    let (failed, locked_until) = users::lockout_state(&s.db, id).await?;
+    let mut v = serde_json::to_value(&user).map_err(|e| ApiError::internal(e.to_string()))?;
+    v["failed_logins"] = json!(failed);
+    v["locked_until"] = json!(locked_until.and_then(|t| t.format(&time::format_description::well_known::Rfc3339).ok()));
+    v["mfa"] = json!(credentials::kinds(&s.db, id).await?);
+    Ok(Json(v))
+}
+
+async fn update(
+    State(s): State<AppState>,
+    auth: Auth,
+    Path(id): Path<UserId>,
+    Json(req): Json<UserPatch>,
+) -> Result<Json<User>, ApiError> {
+    admin(&s, &auth, id).await?;
+    let mut tx = auth.begin(&s).await?;
+    let u = users::update(&mut tx, id, &req).await?;
+    tx.commit().await?;
+    Ok(Json(u))
+}
+
+async fn remove(State(s): State<AppState>, auth: Auth, Path(id): Path<UserId>) -> Result<StatusCode, ApiError> {
+    admin(&s, &auth, id).await?;
+    if auth.principal_zid() == id.untyped() {
+        return Err(ApiError::bad_request("you cannot delete yourself"));
+    }
+    let targets = crate::oauth::logout_targets(&s, auth.tenancy.tenant_id, id).await?;
+    let mut tx = auth.begin(&s).await?;
+    users::end_all_sessions(&mut tx, id).await?;
+    users::delete(&mut tx, id).await?;
+    tx.commit().await?;
+    crate::oauth::notify_logouts(&s, &auth.tenancy, id, targets).await;
+    Ok(StatusCode::NO_CONTENT)
+}
+
+#[derive(Deserialize)]
+struct SetState {
+    state: UserState,
+}
+
+async fn set_state(
+    State(s): State<AppState>,
+    auth: Auth,
+    Path(id): Path<UserId>,
+    Json(req): Json<SetState>,
+) -> Result<StatusCode, ApiError> {
+    admin(&s, &auth, id).await?;
+    if auth.principal_zid() == id.untyped() && req.state != UserState::Active {
+        return Err(ApiError::bad_request("you cannot deactivate yourself"));
+    }
+    let targets = if req.state != UserState::Active {
+        crate::oauth::logout_targets(&s, auth.tenancy.tenant_id, id).await?
+    } else {
+        vec![]
+    };
+    let mut tx = auth.begin(&s).await?;
+    users::set_state(&mut tx, id, req.state).await?;
+    tx.commit().await?;
+    crate::oauth::notify_logouts(&s, &auth.tenancy, id, targets).await;
+    Ok(StatusCode::NO_CONTENT)
+}
+
+/// Clears a temporary lockout after failed sign-ins.
+async fn unlock(State(s): State<AppState>, auth: Auth, Path(id): Path<UserId>) -> Result<StatusCode, ApiError> {
+    let u = admin(&s, &auth, id).await?;
+    let mut tx = auth.begin(&s).await?;
+    // set_state resets the failure counter and lock deadline.
+    let state = if u.state == UserState::Locked { UserState::Active } else { u.state };
+    users::set_state(&mut tx, id, state).await?;
+    tx.commit().await?;
+    Ok(StatusCode::NO_CONTENT)
+}
+
+async fn sessions(State(s): State<AppState>, auth: Auth, Path(id): Path<UserId>) -> Result<Json<Value>, ApiError> {
+    admin(&s, &auth, id).await?;
+    Ok(Json(json!({"sessions": oauthz_store::oauth::user_sessions(&s.db, auth.tenancy.tenant_id, id).await?})))
+}
+
+async fn end_sessions(State(s): State<AppState>, auth: Auth, Path(id): Path<UserId>) -> Result<Json<Value>, ApiError> {
+    admin(&s, &auth, id).await?;
+    let targets = crate::oauth::logout_targets(&s, auth.tenancy.tenant_id, id).await?;
+    let mut tx = auth.begin(&s).await?;
+    let n = users::end_all_sessions(&mut tx, id).await?;
+    tx.commit().await?;
+    crate::oauth::notify_logouts(&s, &auth.tenancy, id, targets).await;
+    Ok(Json(json!({"ended": n})))
+}
+
+async fn end_session(
+    State(s): State<AppState>,
+    auth: Auth,
+    Path((id, sid)): Path<(UserId, SessionId)>,
+) -> Result<StatusCode, ApiError> {
+    admin(&s, &auth, id).await?;
+    let mut tx = auth.begin(&s).await?;
+    let sess = oauthz_store::oauth::live_session(tx.conn(), auth.tenancy.tenant_id, sid)
+        .await?
+        .filter(|x| x.user_id == id)
+        .ok_or_else(|| ApiError::not_found("session not found"))?;
+    let targets = oauthz_store::oauth::backchannel_targets(tx.conn(), sess.id).await?;
+    oauthz_store::oauth::revoke_session(tx.conn(), auth.tenancy.tenant_id, sess.id).await?;
+    tx.record(
+        oauthz_store::Event::new(oauthz_store::EventType::SessionRevoked)
+            .resource(id)
+            .data(json!({"session_id": sid})),
+    );
+    tx.commit().await?;
+    crate::oauth::backchannel_logout(&s, &auth.tenancy, id, sid, targets).await;
+    Ok(StatusCode::NO_CONTENT)
+}
+
+async fn list_credentials(State(s): State<AppState>, auth: Auth, Path(id): Path<UserId>) -> Result<Json<Value>, ApiError> {
+    admin(&s, &auth, id).await?;
+    let has_password = users::password_hash(&s.db, id).await?.is_some();
+    Ok(Json(json!({
+        "password": has_password,
+        "credentials": credentials::list_info(&s.db, auth.tenancy.tenant_id, id).await?,
+    })))
+}
+
+async fn remove_credential(
+    State(s): State<AppState>,
+    auth: Auth,
+    Path((id, cid)): Path<(UserId, CredentialId)>,
+) -> Result<StatusCode, ApiError> {
+    admin(&s, &auth, id).await?;
+    let mut tx = auth.begin(&s).await?;
+    credentials::remove(&mut tx, id, cid).await?;
+    tx.commit().await?;
+    Ok(StatusCode::NO_CONTENT)
+}
+
+/// Removes all second factors (lost device). The user enrolls again at the
+/// next sign-in if the tenant requires MFA.
+async fn reset_mfa(State(s): State<AppState>, auth: Auth, Path(id): Path<UserId>) -> Result<Json<Value>, ApiError> {
+    admin(&s, &auth, id).await?;
+    let mut tx = auth.begin(&s).await?;
+    let n = credentials::reset_mfa(&mut tx, id).await?;
+    tx.commit().await?;
+    Ok(Json(json!({"removed": n})))
+}
+
+async fn memberships(State(s): State<AppState>, auth: Auth, Path(id): Path<UserId>) -> Result<Json<Value>, ApiError> {
+    admin(&s, &auth, id).await?;
+    Ok(Json(json!({"memberships": oauthz_store::members::of_principal(&s.db, auth.tenancy.tenant_id, &id.to_string()).await?})))
+}
+
+async fn identities(State(s): State<AppState>, auth: Auth, Path(id): Path<UserId>) -> Result<Json<Value>, ApiError> {
+    admin(&s, &auth, id).await?;
+    let rows: Vec<(String, String, String, time::OffsetDateTime)> = sqlx::query_as(
+        "SELECT ui.idp_id, i.name, ui.external_sub, ui.created_at FROM user_identities ui
+           JOIN identity_providers i ON i.id = ui.idp_id WHERE ui.user_id = $1 AND ui.tenant_id = $2",
+    )
+    .bind(id.to_string())
+    .bind(auth.tenancy.tenant_id.to_string())
+    .fetch_all(&s.db)
+    .await?;
+    let out: Vec<Value> = rows
+        .into_iter()
+        .map(|r| json!({"idp_id": r.0, "idp_name": r.1, "subject": r.2, "linked_at": r.3.format(&time::format_description::well_known::Rfc3339).ok()}))
+        .collect();
+    Ok(Json(json!({"identities": out})))
+}
+
+async fn tokens(State(s): State<AppState>, auth: Auth, Path(id): Path<UserId>) -> Result<Json<Value>, ApiError> {
+    if auth.principal_zid() != id.untyped() {
+        auth.require_tenant(&s, "can_manage").await?;
+    }
+    Ok(Json(json!({"tokens": oauthz_store::principals::list_pats(&s.db, auth.tenancy.tenant_id, Principal::User(id)).await?})))
+}
+
+async fn revoke_token(
+    State(s): State<AppState>,
+    auth: Auth,
+    Path((id, tid)): Path<(UserId, oauthz_zid::PatId)>,
+) -> Result<StatusCode, ApiError> {
+    if auth.principal_zid() != id.untyped() {
+        auth.require_tenant(&s, "can_manage").await?;
+    }
+    let mut tx = auth.begin(&s).await?;
+    oauthz_store::principals::revoke_pat(&mut tx, Principal::User(id), tid).await?;
+    tx.commit().await?;
+    Ok(StatusCode::NO_CONTENT)
 }
 
 #[derive(Deserialize)]
 struct ListQuery {
+    q: Option<String>,
     limit: Option<i64>,
+    offset: Option<i64>,
 }
 
 async fn list(State(s): State<AppState>, auth: Auth, Query(q): Query<ListQuery>) -> Result<Json<Value>, ApiError> {
     auth.require_tenant(&s, "can_manage").await?;
-    let users = users::list(&s.db, auth.tenancy.tenant_id, q.limit.unwrap_or(100)).await?;
-    Ok(Json(json!({"users": users})))
+    let limit = q.limit.unwrap_or(50).clamp(1, 500);
+    let offset = q.offset.unwrap_or(0).max(0);
+    let (users, total) = users::search(&s.db, auth.tenancy.tenant_id, q.q.as_deref(), limit, offset).await?;
+    Ok(Json(json!({"users": users, "total": total, "limit": limit, "offset": offset})))
 }

@@ -218,3 +218,148 @@ pub async fn get_service_account(
         created_at: r.5,
     })
 }
+
+type SaRow = (String, Option<String>, String, Option<String>, bool, OffsetDateTime);
+
+fn sa_from(tenant_id: TenantId, r: SaRow) -> Result<ServiceAccount> {
+    Ok(ServiceAccount {
+        id: id(&r.0)?,
+        tenant_id,
+        org_id: r.1.as_deref().map(id).transpose()?,
+        name: r.2,
+        description: r.3,
+        disabled: r.4,
+        created_at: r.5,
+    })
+}
+
+/// Service accounts of the tenant; `org` = `Some(None)` lists tenant-level
+/// ones only, `Some(Some(o))` those of one org, `None` all.
+pub async fn list_service_accounts(
+    pool: &PgPool,
+    tenant_id: TenantId,
+    org: Option<Option<OrgId>>,
+) -> Result<Vec<ServiceAccount>> {
+    let rows: Vec<SaRow> = sqlx::query_as(
+        "SELECT id, org_id, name, description, disabled, created_at FROM service_accounts
+          WHERE tenant_id = $1
+            AND (NOT $2 OR ($3::text IS NULL AND org_id IS NULL) OR org_id = $3)
+          ORDER BY name",
+    )
+    .bind(tenant_id.to_string())
+    .bind(org.is_some())
+    .bind(org.flatten().map(|o| o.to_string()))
+    .fetch_all(pool)
+    .await?;
+    rows.into_iter().map(|r| sa_from(tenant_id, r)).collect()
+}
+
+#[derive(Debug, Default, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SaPatch {
+    pub name: Option<String>,
+    #[serde(default, deserialize_with = "crate::double_option")]
+    pub description: Option<Option<String>>,
+    pub disabled: Option<bool>,
+}
+
+pub async fn update_service_account(tx: &mut AuditedTx, sa_id: ServiceAccountId, p: &SaPatch) -> Result<ServiceAccount> {
+    if let Some(n) = &p.name
+        && (n.trim().is_empty() || n.len() > 200)
+    {
+        return Err(StoreError::Invalid("name must be 1-200 characters".into()));
+    }
+    let tenant_id = tx.ctx().tenant_id;
+    let r: SaRow = sqlx::query_as(
+        "UPDATE service_accounts SET name = COALESCE($3, name),
+                description = CASE WHEN $4 THEN $5 ELSE description END,
+                disabled = COALESCE($6, disabled)
+          WHERE id = $1 AND tenant_id = $2
+          RETURNING id, org_id, name, description, disabled, created_at",
+    )
+    .bind(sa_id.to_string())
+    .bind(tenant_id.to_string())
+    .bind(&p.name)
+    .bind(p.description.is_some())
+    .bind(p.description.clone().flatten())
+    .bind(p.disabled)
+    .fetch_one(tx.conn())
+    .await?;
+    let sa = sa_from(tenant_id, r)?;
+    tx.record(
+        Event::new(EventType::ServiceAccountUpdated)
+            .resource(sa.id)
+            .org_opt(sa.org_id)
+            .data(json!({"name": p.name, "disabled": p.disabled})),
+    );
+    Ok(sa)
+}
+
+pub async fn delete_service_account(tx: &mut AuditedTx, sa_id: ServiceAccountId) -> Result<()> {
+    let tenant_id = tx.ctx().tenant_id.to_string();
+    let row: Option<(Option<String>,)> =
+        sqlx::query_as("DELETE FROM service_accounts WHERE id = $1 AND tenant_id = $2 RETURNING org_id")
+            .bind(sa_id.to_string())
+            .bind(&tenant_id)
+            .fetch_optional(tx.conn())
+            .await?;
+    let Some((org,)) = row else { return Err(StoreError::NotFound) };
+    let sid = sa_id.to_string();
+    crate::tuples::delete_object(tx.conn(), &tenant_id, &sid).await?;
+    for table in ["memberships WHERE tenant_id = $1 AND principal_id = $2", "personal_access_tokens WHERE tenant_id = $1 AND owner_id = $2"] {
+        sqlx::query(sqlx::AssertSqlSafe(format!("DELETE FROM {table}")))
+            .bind(&tenant_id)
+            .bind(&sid)
+            .execute(tx.conn())
+            .await?;
+    }
+    let org: Option<OrgId> = org.as_deref().map(id).transpose()?;
+    tx.record(Event::new(EventType::ServiceAccountDeleted).resource(sa_id).org_opt(org));
+    Ok(())
+}
+
+/// PATs of an owner (no secret material), newest first, revoked included.
+pub async fn list_pats(pool: &PgPool, tenant_id: TenantId, owner: Principal) -> Result<Vec<serde_json::Value>> {
+    let (_, owner_id) = principal_parts(owner);
+    #[allow(clippy::type_complexity)]
+    let rows: Vec<(String, String, Vec<String>, Option<String>, Option<OffsetDateTime>, Option<OffsetDateTime>, Option<OffsetDateTime>, OffsetDateTime)> =
+        sqlx::query_as(
+            "SELECT id, name, scopes, org_id, expires_at, last_used_at, revoked_at, created_at
+               FROM personal_access_tokens WHERE tenant_id = $1 AND owner_id = $2 ORDER BY created_at DESC",
+        )
+        .bind(tenant_id.to_string())
+        .bind(&owner_id)
+        .fetch_all(pool)
+        .await?;
+    let ts = |t: Option<OffsetDateTime>| {
+        t.and_then(|t| t.format(&time::format_description::well_known::Rfc3339).ok())
+    };
+    Ok(rows
+        .into_iter()
+        .map(|r| {
+            json!({
+                "id": r.0, "name": r.1, "scopes": r.2, "org_id": r.3,
+                "expires_at": ts(r.4), "last_used_at": ts(r.5), "revoked_at": ts(r.6), "created_at": ts(Some(r.7)),
+                "active": r.6.is_none() && r.4.is_none_or(|e| e > OffsetDateTime::now_utc()),
+            })
+        })
+        .collect())
+}
+
+/// Revokes one of an owner's PATs.
+pub async fn revoke_pat(tx: &mut AuditedTx, owner: Principal, pat_id: PatId) -> Result<()> {
+    let (_, owner_id) = principal_parts(owner);
+    let row: Option<(Option<String>,)> = sqlx::query_as(
+        "UPDATE personal_access_tokens SET revoked_at = now()
+          WHERE id = $1 AND tenant_id = $2 AND owner_id = $3 AND revoked_at IS NULL RETURNING org_id",
+    )
+    .bind(pat_id.to_string())
+    .bind(tx.ctx().tenant_id.to_string())
+    .bind(&owner_id)
+    .fetch_optional(tx.conn())
+    .await?;
+    let Some((org,)) = row else { return Err(StoreError::NotFound) };
+    let org: Option<OrgId> = org.as_deref().map(id).transpose()?;
+    tx.record(Event::new(EventType::PatRevoked).resource(pat_id).org_opt(org).data(json!({"owner": owner_id})));
+    Ok(())
+}

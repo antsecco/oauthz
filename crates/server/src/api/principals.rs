@@ -2,12 +2,13 @@
 
 use axum::extract::{Path, State};
 use axum::http::StatusCode;
-use axum::routing::{get, post};
+use axum::extract::Query;
+use axum::routing::{delete, get};
 use axum::{Json, Router};
 use oauthz_authz::ObjectRef;
 use oauthz_domain::Principal;
-use oauthz_store::principals::{self, NewPat};
-use oauthz_zid::{OrgId, ServiceAccountId};
+use oauthz_store::principals::{self, NewPat, SaPatch};
+use oauthz_zid::{OrgId, PatId, ServiceAccountId};
 use serde::Deserialize;
 use serde_json::{Value, json};
 use time::{Duration, OffsetDateTime};
@@ -18,21 +19,12 @@ use crate::state::AppState;
 
 pub fn router() -> Router<AppState> {
     Router::new()
-        .route("/me", get(me))
-        .route("/service-accounts", post(create_sa))
-        .route("/service-accounts/{id}/tokens", post(create_token))
-}
-
-async fn me(auth: Auth) -> Json<Value> {
-    Json(json!({
-        "principal": auth.principal(),
-        "tenant_id": auth.tenancy.tenant_id,
-        "token": match &auth.cred {
-            crate::auth::Credential::Pat(p) => json!({"type": "pat", "id": p.pat_id, "scopes": p.scopes, "org_id": p.org_id}),
-            crate::auth::Credential::Session { session_id } => json!({"type": "session", "id": session_id}),
-            crate::auth::Credential::AccessToken { jti, client_id } => json!({"type": "access_token", "jti": jti, "client_id": client_id, "org_id": auth.org_scope}),
-        },
-    }))
+        .route("/service-accounts", get(list_sa).post(create_sa))
+        .route("/service-accounts/{id}", get(get_sa).patch(update_sa).delete(delete_sa))
+        .route("/service-accounts/{id}/tokens", get(list_tokens).post(create_token))
+        .route("/service-accounts/{id}/tokens/{tid}", delete(revoke_token))
+        .route("/me/tokens", get(my_tokens).post(create_my_token))
+        .route("/me/tokens/{tid}", delete(revoke_my_token))
 }
 
 async fn require_scope(s: &AppState, auth: &Auth, org: Option<OrgId>) -> Result<(), ApiError> {
@@ -127,4 +119,122 @@ async fn create_token(
     let mut v = serde_json::to_value(pat).unwrap_or_default();
     v["token"] = json!(secret.plaintext);
     Ok((StatusCode::CREATED, Json(v)))
+}
+
+#[derive(Deserialize)]
+struct ListSa {
+    org_id: Option<OrgId>,
+}
+
+async fn list_sa(State(s): State<AppState>, auth: Auth, Query(q): Query<ListSa>) -> Result<Json<Value>, ApiError> {
+    let all = principals::list_service_accounts(&s.db, auth.tenancy.tenant_id, q.org_id.map(Some)).await?;
+    let tenant_admin = auth.can_tenant(&s, "can_manage").await?;
+    let mut out = Vec::new();
+    for sa in all {
+        let ok = match sa.org_id {
+            _ if tenant_admin => true,
+            Some(o) => auth.can(&s, &ObjectRef::from_zid(o), "can_manage").await?,
+            None => false,
+        };
+        if ok {
+            out.push(sa);
+        }
+    }
+    Ok(Json(json!({"service_accounts": out})))
+}
+
+async fn get_sa(State(s): State<AppState>, auth: Auth, Path(id): Path<ServiceAccountId>) -> Result<Json<Value>, ApiError> {
+    let sa = principals::get_service_account(&s.db, auth.tenancy.tenant_id, id).await?;
+    require_scope(&s, &auth, sa.org_id).await?;
+    Ok(Json(serde_json::to_value(sa).unwrap_or_default()))
+}
+
+async fn update_sa(
+    State(s): State<AppState>,
+    auth: Auth,
+    Path(id): Path<ServiceAccountId>,
+    Json(req): Json<SaPatch>,
+) -> Result<Json<Value>, ApiError> {
+    let sa = principals::get_service_account(&s.db, auth.tenancy.tenant_id, id).await?;
+    require_scope(&s, &auth, sa.org_id).await?;
+    if auth.principal_zid() == id.untyped() && req.disabled == Some(true) {
+        return Err(ApiError::bad_request("a service account cannot disable itself"));
+    }
+    let mut tx = auth.begin(&s).await?;
+    let sa = principals::update_service_account(&mut tx, id, &req).await?;
+    tx.commit().await?;
+    Ok(Json(serde_json::to_value(sa).unwrap_or_default()))
+}
+
+async fn delete_sa(State(s): State<AppState>, auth: Auth, Path(id): Path<ServiceAccountId>) -> Result<StatusCode, ApiError> {
+    let sa = principals::get_service_account(&s.db, auth.tenancy.tenant_id, id).await?;
+    require_scope(&s, &auth, sa.org_id).await?;
+    if auth.principal_zid() == id.untyped() {
+        return Err(ApiError::bad_request("a service account cannot delete itself"));
+    }
+    let mut tx = auth.begin(&s).await?;
+    principals::delete_service_account(&mut tx, id).await?;
+    tx.commit().await?;
+    Ok(StatusCode::NO_CONTENT)
+}
+
+async fn list_tokens(State(s): State<AppState>, auth: Auth, Path(id): Path<ServiceAccountId>) -> Result<Json<Value>, ApiError> {
+    let sa = principals::get_service_account(&s.db, auth.tenancy.tenant_id, id).await?;
+    require_scope(&s, &auth, sa.org_id).await?;
+    Ok(Json(json!({"tokens": principals::list_pats(&s.db, auth.tenancy.tenant_id, Principal::ServiceAccount(id)).await?})))
+}
+
+async fn revoke_token(
+    State(s): State<AppState>,
+    auth: Auth,
+    Path((id, tid)): Path<(ServiceAccountId, PatId)>,
+) -> Result<StatusCode, ApiError> {
+    let sa = principals::get_service_account(&s.db, auth.tenancy.tenant_id, id).await?;
+    require_scope(&s, &auth, sa.org_id).await?;
+    let mut tx = auth.begin(&s).await?;
+    principals::revoke_pat(&mut tx, Principal::ServiceAccount(id), tid).await?;
+    tx.commit().await?;
+    Ok(StatusCode::NO_CONTENT)
+}
+
+async fn my_tokens(State(s): State<AppState>, auth: Auth) -> Result<Json<Value>, ApiError> {
+    Ok(Json(json!({"tokens": principals::list_pats(&s.db, auth.tenancy.tenant_id, auth.principal()).await?})))
+}
+
+/// Users mint their own PATs (for CLIs and scripts). A PAT can never
+/// create another PAT, and creation needs a recent sign-in.
+async fn create_my_token(
+    State(s): State<AppState>,
+    auth: Auth,
+    Json(req): Json<CreateToken>,
+) -> Result<(StatusCode, Json<Value>), ApiError> {
+    let uid = auth.user_id()?;
+    if matches!(auth.cred, crate::auth::Credential::Pat(_)) {
+        return Err(ApiError::forbidden("a personal access token cannot create tokens"));
+    }
+    super::me::require_recent_auth(&s, &auth).await?;
+    if let Some(o) = req.org_id {
+        auth.require(&s, &ObjectRef::from_zid(o), "can_view").await?;
+    }
+    let expires_at = match req.expires_in_days.unwrap_or(90) {
+        d @ 1..=365 => Some(OffsetDateTime::now_utc() + Duration::days(d)),
+        _ => return Err(ApiError::bad_request("expires_in_days must be between 1 and 365")),
+    };
+    let mut tx = auth.begin(&s).await?;
+    let (pat, secret) = principals::create_pat(
+        &mut tx,
+        NewPat { owner: Principal::User(uid), name: &req.name, scopes: req.scopes, org_id: req.org_id, expires_at },
+    )
+    .await?;
+    tx.commit().await?;
+    let mut v = serde_json::to_value(pat).unwrap_or_default();
+    v["token"] = json!(secret.plaintext);
+    Ok((StatusCode::CREATED, Json(v)))
+}
+
+async fn revoke_my_token(State(s): State<AppState>, auth: Auth, Path(tid): Path<PatId>) -> Result<StatusCode, ApiError> {
+    let mut tx = auth.begin(&s).await?;
+    principals::revoke_pat(&mut tx, auth.principal(), tid).await?;
+    tx.commit().await?;
+    Ok(StatusCode::NO_CONTENT)
 }

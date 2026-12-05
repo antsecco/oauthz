@@ -19,6 +19,7 @@ pub fn router(state: AppState) -> Router {
         .nest("/api/v1", crate::api::router())
         .merge(crate::oauth::router())
         .merge(crate::login::router())
+        .merge(crate::scim::router())
         .with_state(state)
 }
 

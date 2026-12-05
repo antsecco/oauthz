@@ -17,6 +17,8 @@ pub mod otp;
 pub mod principals;
 pub mod projects;
 pub mod providers;
+pub mod scim;
+pub mod teams;
 pub mod tenants;
 pub mod tuples;
 pub mod users;

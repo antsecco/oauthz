@@ -20,7 +20,7 @@ use crate::state::AppState;
 pub fn router() -> Router<AppState> {
     Router::new()
         .route("/tenants", get(list).post(create))
-        .route("/tenants/{id}", get(get_one))
+        .route("/tenants/{id}", get(get_one).patch(update).delete(remove))
 }
 
 #[derive(Deserialize)]
@@ -120,4 +120,50 @@ async fn get_one(
 ) -> Result<Json<Value>, ApiError> {
     auth.require_super_admin(&s).await?;
     Ok(Json(with_urls(&s, &tenants::get(&s.db, id).await?)))
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct UpdateTenant {
+    name: Option<String>,
+    branding: Option<oauthz_domain::Branding>,
+}
+
+async fn update(
+    State(s): State<AppState>,
+    auth: Auth,
+    Path(id): Path<TenantId>,
+    Json(req): Json<UpdateTenant>,
+) -> Result<Json<Value>, ApiError> {
+    auth.require_super_admin(&s).await?;
+    if let Some(b) = &req.branding {
+        b.validate().map_err(ApiError::bad_request)?;
+    }
+    let mut tx = auth.begin(&s).await?;
+    let t = tenants::update(&mut tx, id, req.name.as_deref(), req.branding.as_ref()).await?;
+    tx.commit().await?;
+    Ok(Json(with_urls(&s, &t)))
+}
+
+#[derive(Deserialize)]
+struct DeleteQuery {
+    /// Must repeat the tenant's slug: deletion is irreversible.
+    confirm: String,
+}
+
+async fn remove(
+    State(s): State<AppState>,
+    auth: Auth,
+    Path(id): Path<TenantId>,
+    axum::extract::Query(q): axum::extract::Query<DeleteQuery>,
+) -> Result<StatusCode, ApiError> {
+    auth.require_super_admin(&s).await?;
+    let t = tenants::get(&s.db, id).await?;
+    if q.confirm != t.slug {
+        return Err(ApiError::bad_request("pass ?confirm=<tenant slug> to delete a tenant"));
+    }
+    let mut tx = auth.begin(&s).await?;
+    tenants::delete(&mut tx, id).await?;
+    tx.commit().await?;
+    Ok(StatusCode::NO_CONTENT)
 }

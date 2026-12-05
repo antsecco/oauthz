@@ -24,6 +24,8 @@ pub enum SecretKind {
     Rt,
     /// Client secret.
     Cs,
+    /// SCIM provisioning bearer token.
+    Scim,
 }
 
 impl SecretKind {
@@ -32,6 +34,7 @@ impl SecretKind {
             Self::Pat => "oaz_pat_",
             Self::Rt => "oaz_rt_",
             Self::Cs => "oaz_cs_",
+            Self::Scim => "oaz_scim_",
         }
     }
 }

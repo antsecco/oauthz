@@ -94,3 +94,44 @@ pub async fn list(pool: &PgPool, tenant_id: TenantId, org_id: Option<OrgId>) -> 
     .map(Project::try_from)
     .collect()
 }
+
+pub async fn update(tx: &mut AuditedTx, project_id: ProjectId, name: &str) -> Result<Project> {
+    if name.trim().is_empty() || name.len() > 200 {
+        return Err(StoreError::Invalid("name must be 1-200 characters".into()));
+    }
+    let tenant_id = tx.ctx().tenant_id;
+    let row: Row = sqlx::query_as(sqlx::AssertSqlSafe(format!(
+        "UPDATE projects SET name = $3 WHERE id = $1 AND tenant_id = $2 RETURNING {COLS}"
+    )))
+    .bind(project_id.to_string())
+    .bind(tenant_id.to_string())
+    .bind(name)
+    .fetch_one(tx.conn())
+    .await?;
+    let p = Project::try_from(row)?;
+    tx.record(Event::new(EventType::ProjectUpdated).resource(p.id).org(p.org_id).data(json!({"name": name})));
+    Ok(p)
+}
+
+/// Deletes a project and its apps; tuples naming any of them are removed.
+pub async fn delete(tx: &mut AuditedTx, project_id: ProjectId) -> Result<()> {
+    let tenant_id = tx.ctx().tenant_id.to_string();
+    let apps: Vec<(String,)> = sqlx::query_as("SELECT id FROM apps WHERE project_id = $1 AND tenant_id = $2")
+        .bind(project_id.to_string())
+        .bind(&tenant_id)
+        .fetch_all(tx.conn())
+        .await?;
+    let row: Option<(String,)> = sqlx::query_as("DELETE FROM projects WHERE id = $1 AND tenant_id = $2 RETURNING org_id")
+        .bind(project_id.to_string())
+        .bind(&tenant_id)
+        .fetch_optional(tx.conn())
+        .await?;
+    let Some((org,)) = row else { return Err(StoreError::NotFound) };
+    crate::tuples::delete_object(tx.conn(), &tenant_id, &project_id.to_string()).await?;
+    for (a,) in &apps {
+        crate::tuples::delete_object(tx.conn(), &tenant_id, a).await?;
+    }
+    let org: OrgId = id(&org)?;
+    tx.record(Event::new(EventType::ProjectDeleted).resource(project_id).org(org).data(json!({"apps": apps.len()})));
+    Ok(())
+}

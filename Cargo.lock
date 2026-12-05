@@ -2206,6 +2206,7 @@ dependencies = [
  "anyhow",
  "axum",
  "base64 0.22.1",
+ "data-encoding",
  "futures",
  "hex",
  "hickory-resolver",

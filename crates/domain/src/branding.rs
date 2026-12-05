@@ -63,7 +63,65 @@ impl Theme {
     }
 }
 
+fn css_value_ok(v: &str) -> bool {
+    v.len() <= 200 && !v.chars().any(|c| matches!(c, ';' | '{' | '}' | '<' | '>' | '"' | '\\') || c.is_control())
+}
+
+impl Theme {
+    fn validate(&self) -> Result<(), String> {
+        for (k, v) in [
+            ("primary_color", &self.primary_color),
+            ("background_color", &self.background_color),
+            ("text_color", &self.text_color),
+            ("error_color", &self.error_color),
+            ("font_family", &self.font_family),
+            ("border_radius", &self.border_radius),
+        ] {
+            if let Some(v) = v
+                && !css_value_ok(v)
+            {
+                return Err(format!("theme.{k} contains characters not allowed in a CSS value"));
+            }
+        }
+        if let Some(d) = &self.dark {
+            d.validate()?;
+        }
+        Ok(())
+    }
+}
+
 impl Branding {
+    /// Rejects values that could inject script or markup into the hosted UI.
+    pub fn validate(&self) -> Result<(), String> {
+        for (k, v) in [
+            ("logo_url", &self.logo_url),
+            ("logo_dark_url", &self.logo_dark_url),
+            ("favicon_url", &self.favicon_url),
+            ("terms_url", &self.terms_url),
+            ("privacy_url", &self.privacy_url),
+            ("custom_login_url", &self.custom_login_url),
+        ] {
+            if let Some(u) = v {
+                let ok = u.len() <= 2048
+                    && (u.starts_with("https://") || u.starts_with("http://") || (u.starts_with('/') && !u.starts_with("//")) || u.starts_with("data:image/"))
+                    && !u.chars().any(|c| c.is_control() || c == '"' || c == '<' || c == '>');
+                if !ok {
+                    return Err(format!("{k} must be an http(s) URL, a same-origin path or a data:image URL"));
+                }
+            }
+        }
+        if let Some(css) = &self.custom_css {
+            let lower = css.to_ascii_lowercase();
+            if css.len() > 64 * 1024 || lower.contains("</style") || lower.contains("<script") || lower.contains("javascript:") || lower.contains("expression(") {
+                return Err("custom_css must be plain CSS (max 64 KiB, no markup or script)".into());
+            }
+        }
+        if self.display_name.as_ref().is_some_and(|n| n.len() > 200) {
+            return Err("display_name is too long".into());
+        }
+        self.theme.validate()
+    }
+
     /// Returns `self` overridden by every field set in `top`.
     pub fn layer(&self, top: &Branding) -> Branding {
         let mut texts = self.texts.clone();

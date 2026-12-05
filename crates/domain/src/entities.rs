@@ -244,6 +244,14 @@ pub struct App {
     pub grant_types: Vec<String>,
     /// Restrict sign-in to members of these orgs (and their descendants).
     pub allowed_orgs: Vec<OrgId>,
+    /// Ask users to grant the requested scopes before the first sign-in.
+    #[serde(default)]
+    pub require_consent: bool,
+    /// OIDC Back-Channel Logout endpoint.
+    #[serde(default)]
+    pub backchannel_logout_uri: Option<String>,
+    #[serde(default)]
+    pub description: Option<String>,
 }
 
 #[cfg(test)]

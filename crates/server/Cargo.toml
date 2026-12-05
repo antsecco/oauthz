@@ -44,3 +44,4 @@ serde_urlencoded = "0.7"
 [dev-dependencies]
 tower = { version = "0.5", features = ["util"] }
 http-body-util = "0.1"
+data-encoding = "2"

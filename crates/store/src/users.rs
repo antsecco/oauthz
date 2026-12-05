@@ -466,3 +466,52 @@ pub async fn search(pool: &PgPool, tenant_id: TenantId, q: Option<&str>, limit: 
     .collect::<Result<_>>()?;
     Ok((users, total))
 }
+
+/// Attributes SCIM clients filter users by (`attr eq "value"`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ScimAttr {
+    UserName,
+    ExternalId,
+    Email,
+}
+
+/// Users for SCIM listing: optionally only members of `org`, optionally
+/// matching one equality filter; `start` is 0-based. Returns the page and
+/// the total number of matches.
+pub async fn scim_query(
+    pool: &PgPool,
+    tenant_id: TenantId,
+    org: Option<oauthz_zid::OrgId>,
+    filter: Option<(ScimAttr, &str)>,
+    start: i64,
+    count: i64,
+) -> Result<(Vec<User>, i64)> {
+    let cond = match filter.map(|f| f.0) {
+        None => "TRUE",
+        // userName is the username, or the email for users without one.
+        Some(ScimAttr::UserName) => "(username = $3::citext OR (username IS NULL AND email = $3::citext))",
+        Some(ScimAttr::ExternalId) => "external_id = $3",
+        Some(ScimAttr::Email) => "email = $3::citext",
+    };
+    let base = format!(
+        "FROM users WHERE tenant_id = $1
+           AND ($2::text IS NULL OR id IN (SELECT principal_id FROM memberships WHERE org_id = $2))
+           AND {cond}"
+    );
+    let value = filter.map(|f| f.1).unwrap_or("");
+    let (total,): (i64,) = sqlx::query_as(sqlx::AssertSqlSafe(format!("SELECT count(*) {base}")))
+        .bind(tenant_id.to_string())
+        .bind(org.map(|o| o.to_string()))
+        .bind(value)
+        .fetch_one(pool)
+        .await?;
+    let rows: Vec<Row> = sqlx::query_as(sqlx::AssertSqlSafe(format!("SELECT {COLS} {base} ORDER BY created_at, id LIMIT $4 OFFSET $5")))
+        .bind(tenant_id.to_string())
+        .bind(org.map(|o| o.to_string()))
+        .bind(value)
+        .bind(count.clamp(0, 500))
+        .bind(start.max(0))
+        .fetch_all(pool)
+        .await?;
+    Ok((rows.into_iter().map(User::try_from).collect::<Result<_>>()?, total))
+}
