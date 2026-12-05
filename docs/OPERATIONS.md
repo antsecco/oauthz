@@ -112,6 +112,27 @@ Logs: `OAUTHZ_LOG_FORMAT=json`, one event per line with `request_id`. Secrets an
 tokens are never logged; one-time codes appear only with the `log` provider, which
 is for development.
 
+## Audit log integrity and personal data
+
+* The `audit_events` table is append-only (a trigger refuses updates and deletes
+  outside retention). Each event is also hash-chained to the previous event of its
+  tenant: `GET /api/v1/audit/verify` recomputes the chain and lists events whose
+  content or link no longer matches, so edits made with database superuser access
+  are detected.
+* `GET /api/v1/audit/export?after_seq=N` streams every event as NDJSON with its
+  `prev_hash` and `hash`. Ship it regularly (or every event, with an Actions
+  webhook on `event:*`) to WORM storage or your SIEM: an attacker who controls the
+  database can rebuild the whole chain, but not the copy you already hold. Keep the
+  last exported `hash` to anchor the next export.
+* Retention (`audit_retention_days`) deletes the oldest events; the chain then
+  starts at the oldest remaining event. Events written before chaining existed
+  have no hash and are reported as `unchained`.
+* Audit events hold personal data: IP addresses, user agents and the changed
+  fields (emails, names). They are kept to meet security and accountability
+  obligations. Set a retention period that matches your policy. Deleting a user
+  does not rewrite past events (that would break the chain); answer erasure
+  requests by expiring them through retention, or by deleting the tenant.
+
 ## Incident playbook
 
 | Situation | Action |

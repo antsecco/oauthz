@@ -292,11 +292,19 @@ pub async fn record(pool: &PgPool, ctx: AuditCtx, events: impl IntoIterator<Item
 async fn insert_event(conn: &mut PgConnection, ctx: &AuditCtx, ev: &Event) -> Result<(EventId, u64)> {
     let event_id = EventId::generate();
     let tenant_id = ev.tenant_id.unwrap_or(ctx.tenant_id);
+    // Chain to the tenant's previous event. The lock is held until commit,
+    // so the chain stays linear under concurrent transactions.
+    sqlx::query("SELECT pg_advisory_xact_lock(hashtextextended('audit:' || $1, 0))").bind(tenant_id.to_string()).execute(&mut *conn).await?;
+    let prev: Option<(Vec<u8>,)> = sqlx::query_as("SELECT hash FROM audit_events WHERE tenant_id = $1 AND hash IS NOT NULL ORDER BY seq DESC LIMIT 1")
+        .bind(tenant_id.to_string())
+        .fetch_optional(&mut *conn)
+        .await?;
     let (created_at,): (OffsetDateTime,) = sqlx::query_as(
         "INSERT INTO audit_events
             (id, tenant_id, org_id, event_type, actor_type, actor_id, actor_cred_id,
-             resource_type, resource_id, request_id, ip, user_agent, data, impersonator_id)
-         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14)
+             resource_type, resource_id, request_id, ip, user_agent, data, impersonator_id, created_at, prev_hash, hash)
+         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, now(), $15,
+                 audit_event_digest($15, $1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, now()))
          RETURNING created_at",
     )
     .bind(event_id.to_string())
@@ -313,6 +321,7 @@ async fn insert_event(conn: &mut PgConnection, ctx: &AuditCtx, ev: &Event) -> Re
     .bind(&ctx.meta.user_agent)
     .bind(&ev.data)
     .bind(ctx.actor.impersonator.map(|z| z.to_string()))
+    .bind(prev.map(|(h,)| h))
     .fetch_one(&mut *conn)
     .await?;
 
@@ -447,4 +456,62 @@ mod tests {
             assert_eq!(serde_json::to_value(e).unwrap(), e.as_str());
         }
     }
+}
+
+/// Result of checking a tenant's audit chain.
+#[derive(Debug, serde::Serialize)]
+pub struct ChainReport {
+    /// Events carrying a hash (written since chaining was introduced).
+    pub chained: i64,
+    /// Events without a hash (older).
+    pub unchained: i64,
+    /// `seq` of events whose content no longer matches their hash, or whose
+    /// `prev_hash` is not the previous event's hash (first 20).
+    pub broken: Vec<i64>,
+    pub ok: bool,
+}
+
+/// Recomputes every hash of a tenant's chain in the database.
+pub async fn verify_chain(pool: &PgPool, tenant_id: TenantId) -> Result<ChainReport> {
+    let (chained, unchained): (i64, i64) =
+        sqlx::query_as("SELECT count(*) FILTER (WHERE hash IS NOT NULL), count(*) FILTER (WHERE hash IS NULL) FROM audit_events WHERE tenant_id = $1")
+            .bind(tenant_id.to_string())
+            .fetch_one(pool)
+            .await?;
+    let broken: Vec<(i64,)> = sqlx::query_as(
+        "SELECT seq FROM (
+            SELECT seq, hash,
+                   audit_event_digest(prev_hash, id, tenant_id, org_id, event_type, actor_type, actor_id, actor_cred_id,
+                                      resource_type, resource_id, request_id, ip, user_agent, data, impersonator_id, created_at) AS digest,
+                   prev_hash, lag(hash) OVER (ORDER BY seq) AS prev, row_number() OVER (ORDER BY seq) AS n
+              FROM audit_events WHERE tenant_id = $1 AND hash IS NOT NULL
+         ) c
+         WHERE digest <> hash OR (n > 1 AND prev_hash IS DISTINCT FROM prev)
+         ORDER BY seq LIMIT 20",
+    )
+    .bind(tenant_id.to_string())
+    .fetch_all(pool)
+    .await?;
+    let broken: Vec<i64> = broken.into_iter().map(|(s,)| s).collect();
+    Ok(ChainReport { chained, unchained, ok: broken.is_empty(), broken })
+}
+
+/// Oldest-first events after `after_seq`, with their chain hashes (hex),
+/// for export.
+pub async fn export_page(pool: &PgPool, tenant_id: TenantId, after_seq: i64, limit: i64) -> Result<Vec<serde_json::Value>> {
+    let rows: Vec<(serde_json::Value,)> = sqlx::query_as(
+        "SELECT jsonb_build_object(
+                'seq', seq, 'id', id, 'tenant_id', tenant_id, 'org_id', org_id, 'event_type', event_type,
+                'actor_type', actor_type, 'actor_id', actor_id, 'actor_cred_id', actor_cred_id,
+                'resource_type', resource_type, 'resource_id', resource_id, 'request_id', request_id,
+                'ip', ip::text, 'user_agent', user_agent, 'data', data, 'impersonator_id', impersonator_id,
+                'created_at', created_at, 'prev_hash', encode(prev_hash, 'hex'), 'hash', encode(hash, 'hex'))
+           FROM audit_events WHERE tenant_id = $1 AND seq > $2 ORDER BY seq LIMIT $3",
+    )
+    .bind(tenant_id.to_string())
+    .bind(after_seq)
+    .bind(limit)
+    .fetch_all(pool)
+    .await?;
+    Ok(rows.into_iter().map(|(v,)| v).collect())
 }

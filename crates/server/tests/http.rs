@@ -2267,3 +2267,37 @@ async fn session_idle_timeout_and_token_lifetimes() {
     sqlx::query("UPDATE sessions SET last_seen_at = now() - interval '11 minutes' WHERE idle_timeout_secs = 600").execute(&state.db).await.unwrap();
     assert_eq!(ui_call(&app, BASE, Method::GET, "/api/v1/me", &cookie, None).await.status, StatusCode::UNAUTHORIZED);
 }
+
+#[tokio::test]
+async fn audit_chain_detects_tampering_and_exports() {
+    let Ctx { app, state, super_token, _guard: _g, .. } = skip_without_db!();
+    let su = Some(super_token.as_str());
+    for i in 0..3 {
+        call(&app, Method::POST, BASE, "/api/v1/orgs", su, Some(json!({"slug": format!("chain{i}"), "name": "Chain"}))).await;
+    }
+    let (s, v) = call(&app, Method::GET, BASE, "/api/v1/audit/verify", su, None).await;
+    assert_eq!(s, StatusCode::OK, "{v}");
+    assert_eq!(v["ok"], true, "{v}");
+    assert!(v["chained"].as_i64().unwrap() >= 3, "{v}");
+
+    let r = hraw(&app, Method::GET, BASE, "/api/v1/audit/export", &[("authorization", format!("Bearer {super_token}"))], None).await;
+    assert_eq!(r.status, StatusCode::OK);
+    let body = String::from_utf8_lossy(&r.body).to_string();
+    let lines: Vec<Value> = body.lines().map(|l| serde_json::from_str(l).unwrap()).collect();
+    assert!(lines.len() >= 3);
+    for w in lines.windows(2) {
+        if w[0]["hash"].is_string() && w[1]["hash"].is_string() {
+            assert_eq!(w[1]["prev_hash"], w[0]["hash"], "export carries the chain");
+        }
+    }
+
+    // Someone with database access rewrites an event: verification notices.
+    let victim = lines.iter().rev().find(|l| l["event_type"] == "org.created").unwrap()["seq"].as_i64().unwrap();
+    let mut tx = state.db.begin().await.unwrap();
+    sqlx::query("SET LOCAL session_replication_role = replica").execute(&mut *tx).await.unwrap();
+    sqlx::query("UPDATE audit_events SET data = '{\"name\": \"Forged\"}' WHERE seq = $1").bind(victim).execute(&mut *tx).await.unwrap();
+    tx.commit().await.unwrap();
+    let (_, v) = call(&app, Method::GET, BASE, "/api/v1/audit/verify", su, None).await;
+    assert_eq!(v["ok"], false, "{v}");
+    assert_eq!(v["broken"], json!([victim]), "{v}");
+}
