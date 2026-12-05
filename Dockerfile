@@ -41,7 +41,7 @@ FROM gcr.io/distroless/cc-debian12:nonroot
 LABEL org.opencontainers.image.title="oauthz" \
       org.opencontainers.image.description="OIDC provider, ReBAC authorization and identity management" \
       org.opencontainers.image.source="https://github.com/antsecco/oauthz" \
-      org.opencontainers.image.licenses="Apache-2.0"
+      org.opencontainers.image.licenses="Elastic-2.0"
 COPY --from=server /out/oauthz /usr/local/bin/oauthz
 COPY --from=server --chown=65532:65532 /out/var/lib/oauthz /var/lib/oauthz
 COPY --from=ui /ui/dist /usr/share/oauthz/ui
