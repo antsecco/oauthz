@@ -7,6 +7,10 @@ automatically on start).
 
 ## Unreleased
 
+- Build everything with [Minimal](https://minimal.dev) as well as with Docker:
+  `scripts/minimal-build.sh` (`minimal.toml`, `packages/oauthz/`), checked on
+  amd64 and arm64 in CI.
+
 ## 0.1.0-alpha.1
 
 The first public pre-release.

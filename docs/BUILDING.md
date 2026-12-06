@@ -37,6 +37,7 @@ hot reload, proxying the API to `:8080`.
 | `make package` | `dist/oauthz-<version>-<target>.tar.gz`: binary, UI, examples |
 | `make helm-package` | `dist/oauthz-<version>.tgz` |
 | `make dist` | both |
+| `make minimal` | the image and binary built with [Minimal](#building-with-minimal), in `dist/minimal/` |
 
 The image build needs no local toolchain: `docker build -t oauthz .` (behind a
 Docker Hub rate limit add `--build-arg BASE_REGISTRY=mirror.gcr.io/library`).
@@ -45,6 +46,45 @@ distroless runtime image.
 
 The binary takes a subcommand: `serve` (default), `healthcheck`, `rekey`,
 `bootstrap-token` and `version`.
+
+## Building with Minimal
+
+[Minimal](https://minimal.dev) is a second way to build everything, next to
+the Dockerfile. Every tool (Rust, Node, the C toolchain, glibc) comes from a
+pinned commit of the Minimal package registry (`minimal.toml`), and the UI and
+server are compiled from source in Minimal's hermetic build box
+(`packages/oauthz/`). The output is an OCI image and the server binary:
+
+```bash
+# Linux only; install Minimal from https://minimal.dev (provides mip)
+scripts/minimal-build.sh        # or: make minimal
+```
+
+| File in `dist/minimal/` | |
+|---|---|
+| `oauthz-<version>-image-linux-<arch>.tar` | OCI image archive: `docker load -i …`, or push it with `skopeo`/`crane` |
+| `oauthz-<version>-linux-<arch>` | the server binary (it uses Minimal's glibc, so run it from the image) |
+| `SHA256SUMS-<arch>` | checksums |
+
+Minimal builds natively: it builds for the machine's architecture, so build
+the arm64 image on an arm64 machine. The build uses the files git tracks or
+would track, committed or not, and the same tree reuses the cached build.
+
+The image has the same layout, entrypoint and environment as the Docker one
+(`/usr/bin/oauthz` instead of `/usr/local/bin/oauthz`), but it records no
+user and no writable state directory. Run it as `65532` with a writable
+`/var/lib/oauthz`, as the Helm chart does:
+
+```bash
+docker run --user 65532:65532 --read-only --tmpfs /var/lib/oauthz:uid=65532,gid=65532 \
+  -p 8080:8080 --env-file production.env <image>
+```
+
+The project's tasks run in Minimal's sandbox too: `mip run build` (release
+build), `mip run ui`, `mip run lint`, `mip run test`. The `Minimal build`
+workflow (`.github/workflows/minimal.yml`) builds on amd64 and arm64 on every
+push and runs the image against Postgres. Published images still come from the
+Dockerfile.
 
 ## Test
 

@@ -121,6 +121,10 @@ helm-package: ## Package the chart into dist/
 .PHONY: dist
 dist: package helm-package ## Binary tarball and chart
 
+.PHONY: minimal
+minimal: ## Image and binary built with Minimal (minimal.dev) in dist/minimal/
+	scripts/minimal-build.sh
+
 .PHONY: set-version
 set-version: ## Set the release version everywhere (make set-version V=0.1.0-alpha.2)
 	scripts/set-version.sh $(V)

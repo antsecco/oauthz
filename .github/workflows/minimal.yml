@@ -1,0 +1,95 @@
+name: Minimal build
+
+# Builds the server, UI and image with Minimal (minimal.toml,
+# packages/oauthz) on amd64 and arm64, and runs the image against Postgres.
+# The published images still come from the Dockerfile (ci.yml).
+
+on:
+  push:
+    branches: ["**"]
+  pull_request:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: minimal-${{ github.event_name }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}
+
+env:
+  # mip, pinned with the checksums from the release's components manifest
+  # (https://storage.googleapis.com/minimal-one/versions/<version>/components).
+  MIP_VERSION: 0.7.4
+  MIP_SHA256_AMD64: d2af3955e081b11c5d88692c47bdf24e19909e61c4d05437e009425bdc751ded
+  MIP_SHA256_ARM64: ef7c66dfd379db948612584dd8e54986f577e15602b6a1c0774150ee858ecf38
+
+jobs:
+  build:
+    name: build (${{ matrix.arch }})
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - arch: amd64
+            runner: ubuntu-24.04
+          - arch: arm64
+            runner: ubuntu-24.04-arm
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 90
+    services:
+      postgres:
+        image: postgres:16
+        env:
+          POSTGRES_PASSWORD: postgres
+        ports: ["5432:5432"]
+        options: >-
+          --health-cmd pg_isready --health-interval 5s --health-timeout 5s --health-retries 10
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install mip
+        env:
+          ARCH: ${{ matrix.arch }}
+        run: |
+          case $ARCH in amd64) sum=$MIP_SHA256_AMD64 ;; arm64) sum=$MIP_SHA256_ARM64 ;; esac
+          mkdir -p "$RUNNER_TEMP/bin"
+          curl --proto '=https' --tlsv1.2 --retry 3 -fsSL -o "$RUNNER_TEMP/bin/mip" \
+            "https://storage.googleapis.com/minimal-one/versions/$MIP_VERSION/mip-linux-$ARCH"
+          echo "$sum  $RUNNER_TEMP/bin/mip" | sha256sum -c -
+          chmod +x "$RUNNER_TEMP/bin/mip"
+          echo "$RUNNER_TEMP/bin" >> "$GITHUB_PATH"
+          # Ubuntu 24.04 stops unprivileged user namespaces, which Minimal's
+          # build sandbox is made of. This runner is thrown away afterwards.
+          sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0
+      - name: Build
+        run: scripts/minimal-build.sh
+      - name: Run the image
+        env:
+          ARCH: ${{ matrix.arch }}
+        run: |
+          img=$(docker load -i dist/minimal/*-image-linux-"$ARCH".tar | sed -nE 's/^Loaded image( ID)?: //p' | tail -1)
+          echo "image: $img"
+          docker image inspect "$img" --format '{{.Architecture}} {{json .Config.Entrypoint}} {{json .Config.Cmd}}'
+          docker run --rm "$img" --version
+          # As in the chart: non-root, read-only root, state on a writable mount.
+          docker run -d --name oauthz --network host --read-only --user 65532:65532 \
+            --tmpfs /var/lib/oauthz:uid=65532,gid=65532 \
+            -e OAUTHZ_REGION=ci1 -e OAUTHZ_PUBLIC_URL=http://localhost:8080 \
+            -e DATABASE_URL=postgres://postgres:postgres@localhost:5432/postgres \
+            -e OAUTHZ_MASTER_KEY="$(openssl rand -base64 32)" \
+            "$img"
+          for _ in $(seq 1 60); do
+            curl -fsS http://localhost:8080/readyz > /dev/null 2>&1 && break
+            sleep 2
+          done
+          curl -fsS http://localhost:8080/readyz
+          curl -fsS http://localhost:8080/.well-known/openid-configuration | jq -e .issuer
+          curl -fsS http://localhost:8080/ui/ | grep -qi '<div id="root"'
+          test -n "$(docker exec oauthz /usr/bin/oauthz bootstrap-token)"
+      - name: Server log
+        if: always()
+        run: docker logs oauthz 2>&1 | tail -n 100 || true
+      - uses: actions/upload-artifact@v4
+        with:
+          name: minimal-${{ matrix.arch }}
+          path: dist/minimal/
+          retention-days: 7

@@ -6,3 +6,5 @@ bootstrap-admin.pat
 *.pat
 test-results/
 e2e-report/
+# Source snapshot for the Minimal build (scripts/minimal-build.sh)
+/packages/oauthz/source.tar.gz
