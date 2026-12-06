@@ -66,10 +66,16 @@ jobs:
         env:
           ARCH: ${{ matrix.arch }}
         run: |
-          # docker load does not read Minimal's OCI archive layout; skopeo does.
+          # Neither docker load nor skopeo's oci-archive: reader takes mip's
+          # archive as is (it carries owners they try to chown to), so unpack
+          # it as an OCI layout and copy that into Docker.
           command -v skopeo > /dev/null || { sudo apt-get update -q && sudo apt-get install -y -q skopeo; }
+          archive=$(ls dist/minimal/*-image-linux-"$ARCH".tar)
+          tar -tvf "$archive" | head -n 20
+          mkdir -p "$RUNNER_TEMP/oci" && tar -xf "$archive" -C "$RUNNER_TEMP/oci" --no-same-owner --no-same-permissions
+          cat "$RUNNER_TEMP/oci/index.json"; echo
           img=oauthz-minimal:ci
-          skopeo copy "oci-archive:$(ls dist/minimal/*-image-linux-"$ARCH".tar)" "docker-daemon:$img"
+          skopeo copy "oci:$RUNNER_TEMP/oci" "docker-daemon:$img"
           docker image inspect "$img" --format '{{.Architecture}} {{json .Config.Entrypoint}} {{json .Config.Cmd}}'
           docker run --rm "$img" --version
           # As in the chart: non-root, read-only root, state on a writable mount.
@@ -91,6 +97,7 @@ jobs:
         if: always()
         run: docker logs oauthz 2>&1 | tail -n 100 || true
       - uses: actions/upload-artifact@v4
+        if: always()
         with:
           name: minimal-${{ matrix.arch }}
           path: dist/minimal/
