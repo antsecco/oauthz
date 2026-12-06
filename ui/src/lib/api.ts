@@ -1,3 +1,5 @@
+import { pub } from "./routes";
+
 // Same-origin API client. The browser session cookie authenticates; every
 // request carries the CSRF header the server requires for cookie auth.
 
@@ -35,7 +37,7 @@ function messageOf(body: unknown, status: number): string {
 export async function request<T = any>(method: string, path: string, body?: unknown, opts: { redirectOn401?: boolean } = {}): Promise<T> {
   const headers: Record<string, string> = { [CSRF_HEADER]: "1", Accept: "application/json" };
   if (body !== undefined) headers["Content-Type"] = "application/json";
-  const res = await fetch(path, {
+  const res = await fetch(pub(path), {
     method,
     headers,
     credentials: "same-origin",
@@ -56,9 +58,9 @@ export async function request<T = any>(method: string, path: string, body?: unkn
       reauthenticate();
     } else if (code === "impersonation_ended" && opts.redirectOn401 !== false) {
       // The impersonation expired or was revoked: give the impersonator their own session back.
-      void fetch("/login/impersonate/restore", { method: "POST", credentials: "same-origin", headers: { [CSRF_HEADER]: "1" } })
+      void fetch(pub("/login/impersonate/restore"), { method: "POST", credentials: "same-origin", headers: { [CSRF_HEADER]: "1" } })
         .catch(() => undefined)
-        .then(() => window.location.assign("/ui/"));
+        .then(() => window.location.assign(pub("/ui/")));
     } else if (res.status === 401 && path.startsWith("/api/") && opts.redirectOn401 !== false) {
       signIn();
     }
@@ -93,12 +95,12 @@ function here(): string {
 
 /** Sends the browser through the hosted sign-in and back here. */
 export function signIn(returnTo = here()) {
-  window.location.assign(`/login/start?return_to=${encodeURIComponent(returnTo)}`);
+  window.location.assign(pub(`/login/start?return_to=`) + `${encodeURIComponent(returnTo)}`);
 }
 
 /** Sensitive changes need a fresh sign-in. */
 export function reauthenticate(returnTo = here()) {
-  window.location.assign(`/login/start?prompt=login&return_to=${encodeURIComponent(returnTo)}`);
+  window.location.assign(pub(`/login/start?prompt=login&return_to=`) + `${encodeURIComponent(returnTo)}`);
 }
 
 /**
@@ -108,7 +110,7 @@ export function reauthenticate(returnTo = here()) {
 export function signOut() {
   const f = document.createElement("form");
   f.method = "POST";
-  f.action = "/login/logout";
+  f.action = pub("/login/logout");
   document.body.appendChild(f);
   f.submit();
 }

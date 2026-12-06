@@ -1,0 +1,181 @@
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: {{ include "oauthz.fullname" . }}
+  labels:
+    {{- include "oauthz.labels" . | nindent 4 }}
+spec:
+  {{- if not .Values.autoscaling.enabled }}
+  replicas: {{ .Values.replicaCount }}
+  {{- end }}
+  revisionHistoryLimit: 5
+  strategy:
+    type: RollingUpdate
+    rollingUpdate: { maxUnavailable: 0, maxSurge: 1 }
+  selector:
+    matchLabels:
+      {{- include "oauthz.selectorLabels" . | nindent 6 }}
+  template:
+    metadata:
+      labels:
+        {{- include "oauthz.selectorLabels" . | nindent 8 }}
+        {{- with .Values.podLabels }}
+        {{- toYaml . | nindent 8 }}
+        {{- end }}
+      annotations:
+        checksum/config: {{ include (print $.Template.BasePath "/configmap.yaml") . | sha256sum }}
+        {{- with .Values.podAnnotations }}
+        {{- toYaml . | nindent 8 }}
+        {{- end }}
+    spec:
+      serviceAccountName: {{ include "oauthz.serviceAccountName" . }}
+      automountServiceAccountToken: {{ .Values.serviceAccount.automountServiceAccountToken }}
+      {{- with .Values.imagePullSecrets }}
+      imagePullSecrets:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      {{- with .Values.priorityClassName }}
+      priorityClassName: {{ . }}
+      {{- end }}
+      terminationGracePeriodSeconds: {{ .Values.terminationGracePeriodSeconds }}
+      securityContext:
+        {{- toYaml .Values.podSecurityContext | nindent 8 }}
+      {{- if and .Values.postgresql.enabled .Values.waitForDatabase }}
+      initContainers:
+        - name: wait-for-postgres
+          image: "{{ .Values.postgresql.image.repository }}:{{ .Values.postgresql.image.tag }}"
+          imagePullPolicy: {{ .Values.postgresql.image.pullPolicy }}
+          command: ["sh", "-c", "until pg_isready -q -h \"$PGHOST\" -p 5432 -U \"$PGUSER\"; do echo waiting for postgres; sleep 2; done"]
+          env:
+            - { name: PGHOST, value: {{ include "oauthz.postgresql.fullname" . | quote }} }
+            - { name: PGUSER, value: {{ .Values.postgresql.auth.username | quote }} }
+          securityContext:
+            {{- toYaml .Values.securityContext | nindent 12 }}
+          resources:
+            requests: { cpu: 10m, memory: 16Mi }
+            limits: { memory: 64Mi }
+      {{- end }}
+      containers:
+        - name: oauthz
+          image: {{ include "oauthz.image" . | quote }}
+          imagePullPolicy: {{ .Values.image.pullPolicy }}
+          args: ["serve"]
+          ports:
+            - { name: http, containerPort: 8080, protocol: TCP }
+            {{- if .Values.tls.enabled }}
+            - { name: https, containerPort: {{ .Values.tls.containerPort }}, protocol: TCP }
+            {{- end }}
+          envFrom:
+            - configMapRef:
+                name: {{ include "oauthz.fullname" . }}
+            - secretRef:
+                name: {{ include "oauthz.secretName" . }}
+            {{- with .Values.extraEnvFrom }}
+            {{- toYaml . | nindent 12 }}
+            {{- end }}
+          env:
+            {{- if .Values.masterKey.existingSecret }}
+            - name: OAUTHZ_MASTER_KEYS
+              valueFrom:
+                secretKeyRef: { name: {{ .Values.masterKey.existingSecret | quote }}, key: {{ .Values.masterKey.existingSecretKey | quote }} }
+            {{- end }}
+            {{- if and .Values.metrics.enabled .Values.metrics.existingSecret }}
+            - name: OAUTHZ_METRICS_TOKEN
+              valueFrom:
+                secretKeyRef: { name: {{ .Values.metrics.existingSecret | quote }}, key: {{ .Values.metrics.existingSecretKey | quote }} }
+            {{- end }}
+            {{- if .Values.postgresql.enabled }}
+            - name: OAUTHZ_DB_PASSWORD
+              valueFrom:
+                secretKeyRef: { name: {{ include "oauthz.postgresql.secretName" . | quote }}, key: {{ .Values.postgresql.auth.existingSecretKey | quote }} }
+            - name: DATABASE_URL
+              value: {{ printf "postgres://%s:$(OAUTHZ_DB_PASSWORD)@%s:5432/%s" .Values.postgresql.auth.username (include "oauthz.postgresql.fullname" .) .Values.postgresql.auth.database | quote }}
+            {{- else if .Values.externalDatabase.existingSecret }}
+            - name: DATABASE_URL
+              valueFrom:
+                secretKeyRef: { name: {{ .Values.externalDatabase.existingSecret | quote }}, key: {{ .Values.externalDatabase.existingSecretKey | quote }} }
+            {{- end }}
+            {{- if .Values.redis.enabled }}
+            - name: REDIS_URL
+              value: {{ printf "redis://%s:6379/0" (include "oauthz.redis.fullname" .) | quote }}
+            {{- else if .Values.redis.existingSecret }}
+            - name: REDIS_URL
+              valueFrom:
+                secretKeyRef: { name: {{ .Values.redis.existingSecret | quote }}, key: {{ .Values.redis.existingSecretKey | quote }} }
+            {{- end }}
+            {{- with .Values.extraEnv }}
+            {{- toYaml . | nindent 12 }}
+            {{- end }}
+          {{- with .Values.startupProbe }}
+          startupProbe:
+            {{- toYaml . | nindent 12 }}
+          {{- end }}
+          {{- with .Values.readinessProbe }}
+          readinessProbe:
+            {{- toYaml . | nindent 12 }}
+          {{- end }}
+          {{- with .Values.livenessProbe }}
+          livenessProbe:
+            {{- toYaml . | nindent 12 }}
+          {{- end }}
+          {{- if gt (int .Values.preStopSleepSeconds) 0 }}
+          lifecycle:
+            preStop:
+              sleep: { seconds: {{ .Values.preStopSleepSeconds }} }
+          {{- end }}
+          resources:
+            {{- toYaml .Values.resources | nindent 12 }}
+          securityContext:
+            {{- toYaml .Values.securityContext | nindent 12 }}
+          volumeMounts:
+            # The first start writes the bootstrap token here; read it with
+            # `kubectl exec deploy/<release> -- oauthz bootstrap-token`.
+            - { name: state, mountPath: /var/lib/oauthz }
+            - { name: tmp, mountPath: /tmp }
+            {{- if and .Values.tls.enabled .Values.tls.existingSecret }}
+            - { name: tls, mountPath: /etc/oauthz/tls, readOnly: true }
+            {{- end }}
+            {{- with .Values.extraVolumeMounts }}
+            {{- toYaml . | nindent 12 }}
+            {{- end }}
+      volumes:
+        - name: state
+          emptyDir: {}
+        - name: tmp
+          emptyDir: { medium: Memory, sizeLimit: 16Mi }
+        {{- if and .Values.tls.enabled .Values.tls.existingSecret }}
+        - name: tls
+          secret: { secretName: {{ .Values.tls.existingSecret | quote }} }
+        {{- end }}
+        {{- with .Values.extraVolumes }}
+        {{- toYaml . | nindent 8 }}
+        {{- end }}
+      {{- with .Values.nodeSelector }}
+      nodeSelector:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      {{- with .Values.tolerations }}
+      tolerations:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      {{- with .Values.affinity }}
+      affinity:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      topologySpreadConstraints:
+        {{- if .Values.topologySpreadConstraints }}
+        {{- toYaml .Values.topologySpreadConstraints | nindent 8 }}
+        {{- else }}
+        - maxSkew: 1
+          topologyKey: topology.kubernetes.io/zone
+          whenUnsatisfiable: ScheduleAnyway
+          labelSelector:
+            matchLabels:
+              {{- include "oauthz.selectorLabels" . | nindent 14 }}
+        - maxSkew: 1
+          topologyKey: kubernetes.io/hostname
+          whenUnsatisfiable: ScheduleAnyway
+          labelSelector:
+            matchLabels:
+              {{- include "oauthz.selectorLabels" . | nindent 14 }}
+        {{- end }}

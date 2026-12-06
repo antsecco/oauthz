@@ -106,7 +106,7 @@ async fn restore(State(s): State<AppState>, t: Tenancy, headers: HeaderMap) -> R
     } else {
         cookies.push(set_cookie(&s, SESSION_COOKIE, "", "/", 0));
     }
-    let mut resp = Json(json!({"restored": restored, "redirect": "/ui/"})).into_response();
+    let mut resp = Json(json!({"restored": restored, "redirect": s.config.routes.public("/ui/")})).into_response();
     for c in cookies {
         if let Ok(v) = c.parse() {
             resp.headers_mut().append(header::SET_COOKIE, v);
@@ -260,10 +260,11 @@ struct StartReq {
     return_to: Option<String>,
 }
 
-fn safe_return_path(p: Option<&str>, default: &str) -> String {
+fn safe_return_path(routes: &crate::paths::Routes, p: Option<&str>, default: &str) -> String {
+    let ui = format!("{}/", routes.get("ui"));
     match p {
-        Some(p) if p.starts_with("/ui/") && !p.contains("//") && !p.contains('\\') && p.len() <= 512 => p.to_owned(),
-        _ => default.to_owned(),
+        Some(p) if (p.starts_with("/ui/") || p.starts_with(&ui)) && !p.contains("//") && !p.contains('\\') && p.len() <= 512 => p.to_owned(),
+        _ => routes.public(default),
     }
 }
 
@@ -315,7 +316,7 @@ async fn issue_ticket(
     )
     .await?;
     tx.commit().await?;
-    let mut url = url::Url::parse(&format!("{target_base}/login/impersonate")).map_err(|e| ApiError::internal(e.to_string()))?;
+    let mut url = url::Url::parse(&s.config.routes.public_url(target_base, "/login/impersonate")).map_err(|e| ApiError::internal(e.to_string()))?;
     url.query_pairs_mut().append_pair("ticket", &ticket);
     Ok(json!({
         "impersonation": i,
@@ -330,7 +331,7 @@ async fn start(State(s): State<AppState>, auth: Auth, Path(id): Path<UserId>, Js
     let target = oauthz_store::users::get(&s.db, auth.tenancy.tenant_id, id).await?;
     let via = authorize(&s, &auth, &target).await?;
     let actor = actor_user(&s, &auth).await?;
-    let return_path = safe_return_path(req.return_to.as_deref(), &format!("/ui/console/users/{id}"));
+    let return_path = safe_return_path(&s.config.routes, req.return_to.as_deref(), &format!("/ui/console/users/{id}"));
     // The impersonation runs on the host the request came to.
     let body = issue_ticket(&s, &auth, &actor, &target, &auth.tenancy.issuer.clone(), &via, &req, &return_path).await?;
     Ok((StatusCode::CREATED, Json(body)))
@@ -380,7 +381,7 @@ async fn start_platform(
         return Err(denied("super admins cannot be impersonated"));
     }
     let actor = actor_user(&s, &auth).await?;
-    let return_path = safe_return_path(req.inner.return_to.as_deref(), "/ui/console/system");
+    let return_path = safe_return_path(&s.config.routes, req.inner.return_to.as_deref(), "/ui/console/system");
     let base = tenant_base_url(&s.config, &tenant.slug, tenant.is_default);
     let body = issue_ticket(&s, &auth, &actor, &target, &base, &Via::Platform, &req.inner, &return_path).await?;
     Ok((StatusCode::CREATED, Json(body)))
@@ -540,7 +541,7 @@ async fn stop(State(s): State<AppState>, auth: Auth, headers: HeaderMap) -> Resu
     }
     end(&s, &i, "stopped", &auth.audit).await?;
     let cookies = restore_cookies(&s, &auth.tenancy, &headers, &i).await;
-    let redirect = i.return_url.clone().unwrap_or_else(|| "/ui/".into());
+    let redirect = i.return_url.clone().unwrap_or_else(|| s.config.routes.public("/ui/"));
     let mut resp = Json(json!({"redirect": redirect})).into_response();
     for c in cookies {
         if let Ok(v) = c.parse() {
@@ -578,7 +579,7 @@ fn error_page(status: StatusCode, msg: &str) -> Response {
 async fn redeem(State(s): State<AppState>, t: Tenancy, Meta(meta): Meta, headers: HeaderMap, Query(q): Query<RedeemQuery>) -> Response {
     match redeem_inner(&s, &t, &meta, &headers, &q.ticket).await {
         Ok(cookies) => {
-            let mut resp = Redirect::to("/ui/").into_response();
+            let mut resp = Redirect::to(&s.config.routes.public("/ui/")).into_response();
             *resp.status_mut() = StatusCode::SEE_OTHER;
             for c in cookies {
                 if let Ok(v) = c.parse() {

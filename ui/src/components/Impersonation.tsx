@@ -3,6 +3,7 @@ import { api, CSRF_HEADER, request } from "../lib/api";
 import { suppressCustomCss } from "../lib/branding";
 import { Alert, Button, ErrorText, Field, Modal, useAction, useLoad } from "./ui";
 import type { Impersonation } from "../lib/me";
+import { pub } from "../lib/routes";
 
 function who(p: { name: string | null; email: string | null; id: string }): string {
   if (p.name && p.email) return `${p.name} (${p.email})`;
@@ -22,7 +23,7 @@ function remaining(expiresAt: number, now: number): string {
 export async function stopImpersonation() {
   try {
     const r = await api.del<{ redirect?: string }>("/api/v1/me/impersonation");
-    window.location.assign(r?.redirect || "/ui/");
+    window.location.assign(r?.redirect || pub("/ui/"));
   } catch {
     await restoreOwnSession();
   }
@@ -30,8 +31,8 @@ export async function stopImpersonation() {
 
 /** After an impersonation ended on its own: get the impersonator's session back. */
 export async function restoreOwnSession() {
-  await fetch("/login/impersonate/restore", { method: "POST", credentials: "same-origin", headers: { [CSRF_HEADER]: "1" } }).catch(() => undefined);
-  window.location.assign("/ui/");
+  await fetch(pub("/login/impersonate/restore"), { method: "POST", credentials: "same-origin", headers: { [CSRF_HEADER]: "1" } }).catch(() => undefined);
+  window.location.assign(pub("/ui/"));
 }
 
 /** A tiled, rotated SVG watermark naming both people. */

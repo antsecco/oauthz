@@ -149,7 +149,7 @@ impl FromRequestParts<AppState> for ScimAuth {
             actor: Actor { kind: ActorKind::System, id: None, cred_id: Some(token.id.into()), impersonator: None },
             meta: request_meta(parts, s),
         };
-        let base = format!("{}/scim/v2", tenancy.issuer.trim_end_matches('/'));
+        let base = s.config.routes.url(&tenancy.issuer, "scim");
         Ok(Self { tenancy, token, ctx, base })
     }
 }

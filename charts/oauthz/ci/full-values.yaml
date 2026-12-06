@@ -1,0 +1,49 @@
+# Exercises most options for `helm lint` / `helm template` in CI.
+replicaCount: 3
+config:
+  publicUrl: https://auth.example.com
+  region: eu1
+  emailProvider:
+    provider: smtp
+    host: smtp.example.com
+    port: 587
+    security: starttls
+    username: oauthz
+    password: secret
+    from: Login <login@example.com>
+routes:
+  token: /connect/token
+  authorize: /connect/authorize
+  ui: /portal
+  api: /manage/v1
+masterKey:
+  existingSecret: oauthz-master-key
+metrics:
+  serviceMonitor:
+    enabled: true
+postgresql:
+  enabled: false
+externalDatabase:
+  existingSecret: oauthz-db
+redis:
+  enabled: true
+ingress:
+  enabled: true
+  className: nginx
+  hosts:
+    - host: auth.example.com
+      paths: [{ path: /, pathType: Prefix }]
+    - host: "*.auth.example.com"
+      paths: [{ path: /, pathType: Prefix }]
+  tls:
+    - secretName: oauthz-tls
+      hosts: [auth.example.com, "*.auth.example.com"]
+autoscaling:
+  enabled: true
+  minReplicas: 3
+  maxReplicas: 12
+networkPolicy:
+  enabled: true
+extraEnv:
+  - name: OTEL_EXPORTER_OTLP_ENDPOINT
+    value: http://otel-collector:4318

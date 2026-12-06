@@ -1,0 +1,43 @@
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: {{ include "oauthz.fullname" . }}
+  labels:
+    {{- include "oauthz.labels" . | nindent 4 }}
+data:
+  OAUTHZ_PUBLIC_URL: {{ include "oauthz.publicUrl" . | quote }}
+  OAUTHZ_REGION: {{ .Values.config.region | quote }}
+  OAUTHZ_DEFAULT_TENANT_SLUG: {{ .Values.config.defaultTenantSlug | quote }}
+  OAUTHZ_LISTEN: "0.0.0.0:8080"
+  OAUTHZ_BOOTSTRAP_PAT_FILE: /var/lib/oauthz/bootstrap-admin.pat
+  OAUTHZ_TRUST_PROXY_HEADERS: {{ .Values.config.trustProxyHeaders | quote }}
+  OAUTHZ_TRUSTED_PROXY_HOPS: {{ .Values.config.trustedProxyHops | quote }}
+  OAUTHZ_LOG_FORMAT: {{ .Values.config.logFormat | quote }}
+  RUST_LOG: {{ .Values.config.rustLog | quote }}
+  OAUTHZ_RATE_LIMIT_PER_MINUTE: {{ .Values.config.rateLimitPerMinute | quote }}
+  OAUTHZ_REQUEST_TIMEOUT_SECS: {{ .Values.config.requestTimeoutSecs | quote }}
+  OAUTHZ_MAX_BODY_BYTES: {{ .Values.config.maxBodyBytes | int64 | quote }}
+  OAUTHZ_CACHE_TTL_SECS: {{ .Values.config.cacheTtlSecs | quote }}
+  OAUTHZ_DB_MAX_CONNECTIONS: {{ .Values.config.dbMaxConnections | quote }}
+  OAUTHZ_DPOP_NONCE: {{ .Values.config.dpopNonce | quote }}
+  OAUTHZ_ALLOW_PRIVATE_OUTBOUND: {{ .Values.config.allowPrivateOutbound | quote }}
+  OAUTHZ_RUN_WORKERS: {{ .Values.config.runWorkers | quote }}
+  OAUTHZ_METRICS: {{ .Values.metrics.enabled | quote }}
+  {{- range $name, $path := .Values.routes }}
+  OAUTHZ_ROUTE_{{ upper $name }}: {{ $path | quote }}
+  {{- end }}
+  {{- if .Values.tls.enabled }}
+  OAUTHZ_TLS_LISTEN: {{ printf "0.0.0.0:%d" (int .Values.tls.containerPort) | quote }}
+  OAUTHZ_HTTP_REDIRECT: {{ .Values.tls.httpRedirect | quote }}
+  {{- if .Values.tls.existingSecret }}
+  OAUTHZ_TLS_CERT_FILE: /etc/oauthz/tls/tls.crt
+  OAUTHZ_TLS_KEY_FILE: /etc/oauthz/tls/tls.key
+  {{- else }}
+  {{- with .Values.tls.acme.email }}
+  OAUTHZ_ACME_EMAIL: {{ . | quote }}
+  {{- end }}
+  {{- with .Values.tls.acme.directory }}
+  OAUTHZ_ACME_DIRECTORY: {{ . | quote }}
+  {{- end }}
+  {{- end }}
+  {{- end }}

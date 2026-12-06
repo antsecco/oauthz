@@ -11,6 +11,7 @@ import { ImpersonationBanner, ImpersonationBannerLoader } from "./components/Imp
 import Login from "./login/Login";
 import Invite from "./login/Invite";
 import Device from "./login/Device";
+import { pub, routes } from "./lib/routes";
 import { accountRoutes, AccountShell } from "./account/Account";
 import { consoleRoutes, ConsoleShell } from "./console/Console";
 
@@ -53,7 +54,7 @@ function NotFound() {
     <div className="auth-wrap">
       <div className="auth-card stack">
         <h1>Page not found</h1>
-        <a className="btn primary" href="/ui/">Go home</a>
+        <a className="btn primary" href={pub("/ui/")}>Go home</a>
       </div>
     </div>
   );
@@ -82,7 +83,7 @@ const router = createBrowserRouter(
     },
     { path: "*", element: <NotFound /> },
   ],
-  { basename: "/ui" },
+  { basename: routes.ui },
 );
 
 void loadBranding().then(() => {

@@ -121,7 +121,10 @@ pub async fn authenticate_client(s: &AppState, t: &Tenancy, headers: &HeaderMap,
         }
         let keys: Vec<Value> = app.app.jwks.as_ref().and_then(|j| j.get("keys")).and_then(Value::as_array).cloned().unwrap_or_default();
         let base = t.issuer.trim_end_matches('/');
-        let endpoints: Vec<String> = ["token", "par", "introspect", "revoke", "device_authorization"].iter().map(|e| format!("{base}/oauth/{e}")).collect();
+        // The endpoint URLs as advertised, and their internal aliases.
+        let mut endpoints: Vec<String> = ["token", "par", "introspect", "revoke", "device_authorization"].iter().map(|e| format!("{base}/oauth/{e}")).collect();
+        endpoints.extend(["token", "par", "introspect", "revoke", "device_authorization"].iter().map(|e| s.config.routes.url(base, e)));
+        endpoints.dedup();
         let mut audiences: Vec<&str> = endpoints.iter().map(String::as_str).collect();
         audiences.push(&t.issuer);
         let verified = oauthz_oidc::proof::verify_client_assertion(assertion, &keys, &claimed, &audiences, now().unix_timestamp()).map_err(|e| {
@@ -192,7 +195,7 @@ async fn token_inner(s: &AppState, t: &Tenancy, meta: RequestMeta, headers: &Hea
         return Err(OAuthError::new(OAuthErrorCode::UnauthorizedClient, format!("client may not use {grant_type}")));
     }
     // RFC 9449: a proof binds the issued tokens to its key.
-    let dpop = crate::dpop::proof(s, t, headers, &axum::http::Method::POST, &crate::dpop::request_url(t, "/oauth/token"), None)
+    let dpop = crate::dpop::proof(s, t, headers, &axum::http::Method::POST, &crate::dpop::request_url(s, t, "/oauth/token"), None)
         .await
         .map_err(crate::dpop::oauth_error)?;
     if app.app.require_dpop && dpop.is_none() {

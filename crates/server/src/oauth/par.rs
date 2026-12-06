@@ -55,7 +55,7 @@ async fn push_inner(s: &AppState, t: &Tenancy, headers: &HeaderMap, body: &[u8])
         params.remove(*k);
     }
     // RFC 9449 §10.1: a proof on the pushed request binds the code to its key.
-    let proof = crate::dpop::proof(s, t, headers, &axum::http::Method::POST, &crate::dpop::request_url(t, "/oauth/par"), None)
+    let proof = crate::dpop::proof(s, t, headers, &axum::http::Method::POST, &crate::dpop::request_url(s, t, "/oauth/par"), None)
         .await
         .map_err(crate::dpop::oauth_error)?;
     if let Some(jkt) = proof {

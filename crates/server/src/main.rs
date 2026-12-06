@@ -14,11 +14,20 @@ async fn main() -> anyhow::Result<()> {
             println!("{}", serde_json::to_string_pretty(&report)?);
             return Ok(());
         }
+        Some("bootstrap-token") => {
+            // Prints the first-start super-admin token written on this
+            // instance (containers without a shell cannot `cat` it).
+            let path = std::env::var("OAUTHZ_BOOTSTRAP_PAT_FILE").ok().filter(|v| !v.is_empty()).unwrap_or_else(|| "./bootstrap-admin.pat".into());
+            let token = std::fs::read_to_string(&path)
+                .map_err(|e| anyhow::anyhow!("no bootstrap token at {path} ({e}): it is written once, by the instance that first started on this database"))?;
+            println!("{}", token.trim());
+            return Ok(());
+        }
         Some("version" | "--version" | "-V") => {
             println!("oauthz {}", env!("CARGO_PKG_VERSION"));
             return Ok(());
         }
-        Some(other) => anyhow::bail!("unknown command {other:?} (expected: serve, healthcheck, rekey, version)"),
+        Some(other) => anyhow::bail!("unknown command {other:?} (expected: serve, healthcheck, rekey, bootstrap-token, version)"),
     }
     let config = oauthz_server::Config::from_env()?;
     let filter = EnvFilter::try_from_default_env().unwrap_or_else(|_| "info,sqlx=warn,tower_http=info".into());
@@ -62,7 +71,8 @@ async fn main() -> anyhow::Result<()> {
         }
         tls_server = Some(tokio::spawn(tls.serve(tls_listener, router, serving_stopped.clone())));
         if state.config.http_redirect {
-            plain = plain.layer(axum::middleware::from_fn(move |req, next| oauthz_server::tls::redirect_to_https(tls_port, req, next)));
+            let routes = std::sync::Arc::new(state.config.routes.clone());
+            plain = plain.layer(axum::middleware::from_fn(move |req, next| oauthz_server::tls::redirect_to_https(tls_port, routes.clone(), req, next)));
         }
     }
     drop(state);

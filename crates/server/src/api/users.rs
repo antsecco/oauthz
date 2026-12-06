@@ -130,7 +130,7 @@ async fn invite(State(s): State<AppState>, auth: Auth, Path(id): Path<UserId>) -
     let expires_at = time::OffsetDateTime::now_utc() + INVITE_TTL;
     let mut tx = auth.begin(&s).await?;
     let iid = oauthz_store::invitations::create(&mut tx, id, &crate::oauth::hash(&token), expires_at).await?;
-    let link = format!("{}/ui/invite?token={token}", auth.tenancy.issuer.trim_end_matches('/'));
+    let link = s.config.routes.public_url(&auth.tenancy.issuer, &format!("/ui/invite?token={token}"));
     let tenant = oauthz_store::tenants::get(&s.db, auth.tenancy.tenant_id).await?;
     // Send before committing: if delivery fails, no invitation is left behind.
     crate::providers::send_email(

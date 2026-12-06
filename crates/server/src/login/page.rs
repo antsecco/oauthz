@@ -39,7 +39,7 @@ fn form(action: &str, fields: &str, button: &str) -> String {
 
 pub async fn page(State(s): State<AppState>, t: Tenancy, Meta(meta): Meta, headers: HeaderMap, Query(q): Query<PageQuery>) -> Response {
     let Some(flow) = q.flow else {
-        return Redirect::to("/login/start").into_response();
+        return Redirect::to(&s.config.routes.public("/login/start")).into_response();
     };
     // Prefer the hosted UI when installed (keep errors on the fallback).
     if s.config.ui_dir.is_some() && q.error.is_none() {
@@ -53,7 +53,7 @@ pub async fn page(State(s): State<AppState>, t: Tenancy, Meta(meta): Meta, heade
         Ok(a) => a,
         Err(e) => return e.into_response(),
     };
-    let base = format!("/login/flows/{}", html_escape(&flow));
+    let base = html_escape(&s.config.routes.public(&format!("/login/flows/{}", url::form_urlencoded::byte_serialize(flow.as_bytes()).collect::<String>())));
     let mut body = String::from("<h1>Sign in</h1>");
     if let Some(e) = &q.error {
         body.push_str(&format!("<p role=alert class=err>{}</p>", html_escape(e)));

@@ -430,7 +430,7 @@ pub async fn start(State(s): State<AppState>, t: Tenancy, headers: HeaderMap, Pa
         let state = random_token();
         let nonce = random_token();
         let (verifier, challenge) = pkce_pair();
-        let redirect_uri = format!("{}/login/callback", t.issuer);
+        let redirect_uri = s.config.routes.public_url(&t.issuer, "/login/callback");
         sqlx::query(
             "INSERT INTO federation_states (state_hash, tenant_id, flow_id, idp_id, nonce, pkce_verifier, redirect_uri, expires_at)
              VALUES ($1, $2, $3, $4, $5, $6, $7, now() + make_interval(secs => $8))",
@@ -471,7 +471,7 @@ pub async fn start(State(s): State<AppState>, t: Tenancy, headers: HeaderMap, Pa
     .await;
     match r {
         Ok(url) => Redirect::to(&url).into_response(),
-        Err(e) => reply.error(&id, e),
+        Err(e) => reply.error(&s, &id, e),
     }
 }
 
@@ -494,11 +494,11 @@ pub struct CallbackQuery {
 /// which carries no `SameSite=Lax` flow cookie, so it is passed on to the
 /// callback as a top-level GET, which does. The code is single use and
 /// PKCE-bound, so it may travel in the URL.
-pub async fn callback_form_post(Form(f): Form<CallbackQuery>) -> Response {
+pub async fn callback_form_post(State(s): State<AppState>, Form(f): Form<CallbackQuery>) -> Response {
     let mut f = f;
     f.user = f.user.filter(|u| u.len() <= 2048);
     match serde_urlencoded::to_string(&f) {
-        Ok(q) => Redirect::to(&format!("/login/callback?{q}")).into_response(),
+        Ok(q) => Redirect::to(&s.config.routes.public(&format!("/login/callback?{q}"))).into_response(),
         Err(_) => ApiError::bad_request("malformed callback").into_response(),
     }
 }
@@ -949,7 +949,7 @@ pub async fn callback(State(s): State<AppState>, t: Tenancy, Meta(meta): Meta, h
     .await;
     match r {
         Ok(()) => advance(&s, &t, &flow_id, &headers, &meta, reply, None).await,
-        Err(e) => reply.error(&flow_id, e),
+        Err(e) => reply.error(&s, &flow_id, e),
     }
 }
 
@@ -968,8 +968,9 @@ pub async fn callback(State(s): State<AppState>, t: Tenancy, Meta(meta): Meta, h
 // the browser that started it.
 
 /// This SP's entityID for an IdP, and the tenant's ACS URL.
-pub fn saml_sp(t: &Tenancy, idp: IdpId) -> (String, String) {
-    (format!("{}/login/saml/{idp}", t.issuer), format!("{}/login/saml/acs", t.issuer))
+pub fn saml_sp(s: &AppState, t: &Tenancy, idp: IdpId) -> (String, String) {
+    let r = &s.config.routes;
+    (r.public_url(&t.issuer, &format!("/login/saml/{idp}")), r.public_url(&t.issuer, "/login/saml/acs"))
 }
 
 pub(super) fn saml_err(e: saml::SamlError) -> ApiError {
@@ -981,7 +982,7 @@ pub(super) fn saml_err(e: saml::SamlError) -> ApiError {
 
 async fn saml_start(s: &AppState, t: &Tenancy, ctx: &FlowCtx, idp: &Idp) -> Result<String, ApiError> {
     let sso = idp.config.saml_sso_url.as_deref().ok_or_else(|| ApiError::bad_request("saml_sso_url is not configured"))?;
-    let (sp_entity, acs) = saml_sp(t, idp.id);
+    let (sp_entity, acs) = saml_sp(s, t, idp.id);
     let relay = random_token();
     let request_id = format!("_{}", random_token());
     sqlx::query(
@@ -1010,9 +1011,9 @@ pub async fn saml_metadata(State(s): State<AppState>, t: Tenancy, Path(idp_id): 
         if idp.kind != "saml" {
             return Err(ApiError::not_found("identity provider not found"));
         }
-        let (entity, acs) = saml_sp(&t, idp.id);
+        let (entity, acs) = saml_sp(&s, &t, idp.id);
         let key = super::saml_sp::sp_key(&s, &t, idp.id).await?;
-        Ok::<_, ApiError>(saml::sp_metadata(&entity, &acs, Some(&key.certificate_b64()), Some(&super::saml_sp::slo_url(&t, idp.id))))
+        Ok::<_, ApiError>(saml::sp_metadata(&entity, &acs, Some(&key.certificate_b64()), Some(&super::saml_sp::slo_url(&s, &t, idp.id))))
     }
     .await;
     match r {
@@ -1102,7 +1103,7 @@ pub async fn saml_acs(State(s): State<AppState>, t: Tenancy, Form(f): Form<AcsFo
         }
         let xml = saml::decode_post(f.saml_response.as_deref().unwrap_or_default()).map_err(saml_err)?;
         let keys = idp.config.saml_certificates.iter().map(|c| saml::key_from_certificate(c)).collect::<Result<Vec<_>, _>>().map_err(saml_err)?;
-        let (sp_entity, _) = saml_sp(&t, idp.id);
+        let (sp_entity, _) = saml_sp(&s, &t, idp.id);
         let sp_key = super::saml_sp::sp_key(&s, &t, idp.id).await?;
         let expect = saml::Expect {
             idp_entity_id: idp.config.saml_entity_id.as_deref().unwrap_or_default(),
@@ -1131,8 +1132,8 @@ pub async fn saml_acs(State(s): State<AppState>, t: Tenancy, Form(f): Form<AcsFo
     }
     .await;
     match r {
-        Ok(token) => Redirect::to(&format!("/login/saml/continue?c={token}")).into_response(),
-        Err(e) => Reply::Form.error(&flow_id, e),
+        Ok(token) => Redirect::to(&s.config.routes.public(&format!("/login/saml/continue?c={token}"))).into_response(),
+        Err(e) => Reply::Form.error(&s, &flow_id, e),
     }
 }
 
@@ -1177,6 +1178,6 @@ pub async fn saml_continue(State(s): State<AppState>, t: Tenancy, Meta(meta): Me
     .await;
     match r {
         Ok(()) => advance(&s, &t, &flow_id, &headers, &meta, reply, None).await,
-        Err(e) => reply.error(&flow_id, e),
+        Err(e) => reply.error(&s, &flow_id, e),
     }
 }

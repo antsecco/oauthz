@@ -1,0 +1,13 @@
+# Built-in HTTPS with ACME behind a LoadBalancer.
+config:
+  publicUrl: https://auth.example.com
+service:
+  type: LoadBalancer
+  externalTrafficPolicy: Local
+tls:
+  enabled: true
+  acme:
+    email: ops@example.com
+postgresql:
+  persistence:
+    enabled: false

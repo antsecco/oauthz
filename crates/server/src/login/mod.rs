@@ -161,14 +161,15 @@ pub async fn start_flow(s: &AppState, t: &Tenancy, target: Target, step_up: Opti
         Ok(f) => f,
         Err(e) => return ApiError::from(e).into_response(),
     };
-    let cookie = set_cookie(s, &flow_cookie_name(&flow.to_string()), &binding, "/login", FLOW_TTL_SECS);
+    let cookie = set_cookie(s, &flow_cookie_name(&flow.to_string()), &binding, s.config.routes.get("login"), FLOW_TTL_SECS);
     ([(header::SET_COOKIE, cookie)], Redirect::to(&login_page_url(s, &flow.to_string()))).into_response()
 }
 
 /// The hosted UI's login page if it is installed, else the built-in page.
 pub fn login_page_url(s: &AppState, flow: &str) -> String {
     let flow = url::form_urlencoded::byte_serialize(flow.as_bytes()).collect::<String>();
-    if s.config.ui_dir.is_some() { format!("/ui/login?flow={flow}") } else { format!("/login?flow={flow}") }
+    let internal = if s.config.ui_dir.is_some() { format!("/ui/login?flow={flow}") } else { format!("/login?flow={flow}") };
+    s.config.routes.public(&internal)
 }
 
 #[derive(Deserialize)]
@@ -180,7 +181,7 @@ pub struct StartQuery {
 
 /// First-party sign-in to the hosted UI (console, account pages).
 async fn start_local(State(s): State<AppState>, t: Tenancy, headers: HeaderMap, Query(q): Query<StartQuery>) -> Response {
-    let return_to = q.return_to.as_deref().and_then(safe_return_to).unwrap_or_else(|| "/ui/account".into());
+    let return_to = q.return_to.as_deref().and_then(safe_return_to).unwrap_or_else(|| s.config.routes.public("/ui/account"));
     if q.prompt.as_deref() != Some("login") && crate::oauth::authorize::current_session(&s, &t, &headers).await.is_some() {
         return Redirect::to(&return_to).into_response();
     }
@@ -191,7 +192,8 @@ async fn start_local(State(s): State<AppState>, t: Tenancy, headers: HeaderMap, 
 pub async fn load(s: &AppState, t: &Tenancy, headers: &HeaderMap, id: &str) -> Result<FlowCtx, ApiError> {
     let fid: FlowId = id.parse().map_err(|_| ApiError::not_found("unknown login flow"))?;
     let flow = store::get_flow(&s.db, t.tenant_id, fid).await.map_err(|_| ApiError::not_found("unknown login flow"))?;
-    let bound = cookie(s, headers, &flow_cookie_name(id), "/login").is_some_and(|c| oauthz_logic::pkce::ct_eq(&hash(c), &flow.binding_hash));
+    let bound =
+        cookie(s, headers, &flow_cookie_name(id), s.config.routes.get("login")).is_some_and(|c| oauthz_logic::pkce::ct_eq(&hash(c), &flow.binding_hash));
     if !bound {
         return Err(ApiError::forbidden("this login flow was started in another browser"));
     }
@@ -199,7 +201,7 @@ pub async fn load(s: &AppState, t: &Tenancy, headers: &HeaderMap, id: &str) -> R
         return Err(ApiError::new(StatusCode::GONE, "flow_expired", "this login flow has expired; start again"));
     }
     let target = if flow.kind == "local" {
-        let rt = flow.request.get("return_to").and_then(Value::as_str).and_then(safe_return_to).unwrap_or_else(|| "/ui/account".into());
+        let rt = flow.request.get("return_to").and_then(Value::as_str).and_then(safe_return_to).unwrap_or_else(|| s.config.routes.public("/ui/account"));
         Target::Local { return_to: rt }
     } else {
         Target::Authorize(Box::new(serde_json::from_value(flow.request.clone()).map_err(|e| ApiError::internal(e.to_string()))?))
@@ -549,13 +551,13 @@ impl Reply {
         }
     }
 
-    pub fn error(self, flow_id: &str, e: ApiError) -> Response {
+    pub fn error(self, s: &AppState, flow_id: &str, e: ApiError) -> Response {
         match self {
             Reply::Json => e.into_response(),
             Reply::Form => {
                 let msg = url::form_urlencoded::byte_serialize(e.detail.as_bytes()).collect::<String>();
                 let id = url::form_urlencoded::byte_serialize(flow_id.as_bytes()).collect::<String>();
-                Redirect::to(&format!("/login?flow={id}&error={msg}")).into_response()
+                Redirect::to(&s.config.routes.public(&format!("/login?flow={id}&error={msg}"))).into_response()
             }
         }
     }
@@ -566,17 +568,20 @@ impl Reply {
 pub async fn advance(s: &AppState, t: &Tenancy, id: &str, headers: &HeaderMap, meta: &RequestMeta, reply: Reply, extra: Option<Value>) -> Response {
     let ctx = match load(s, t, headers, id).await {
         Ok(c) => c,
-        Err(e) => return reply.error(id, e),
+        Err(e) => return reply.error(s, id, e),
     };
     let a = match assess(s, t, &ctx, meta).await {
         Ok(a) => a,
-        Err(e) => return reply.error(id, e),
+        Err(e) => return reply.error(s, id, e),
     };
     match a.stage {
         StageName::Complete => complete(s, t, ctx, meta, reply, extra).await,
         StageName::Denied => deny(s, t, &ctx, reply, a.message.as_deref().unwrap_or("access denied")).await,
         _ => match reply {
-            Reply::Form => Redirect::to(&format!("/login?flow={}", url::form_urlencoded::byte_serialize(id.as_bytes()).collect::<String>())).into_response(),
+            Reply::Form => {
+                Redirect::to(&s.config.routes.public(&format!("/login?flow={}", url::form_urlencoded::byte_serialize(id.as_bytes()).collect::<String>())))
+                    .into_response()
+            }
             Reply::Json => match describe(s, t, &ctx, meta).await {
                 Ok(mut d) => {
                     if let Some(x) = extra {
@@ -610,7 +615,7 @@ async fn deny(s: &AppState, t: &Tenancy, ctx: &FlowCtx, reply: Reply, message: &
         Err(e) => return ApiError::from(e).into_response(),
     };
     let _ = store::complete_flow(&mut conn, ctx.flow.id).await;
-    let clear = set_cookie(s, &flow_cookie_name(&ctx.id()), "", "/login", 0);
+    let clear = set_cookie(s, &flow_cookie_name(&ctx.id()), "", s.config.routes.get("login"), 0);
     match &ctx.target {
         Target::Authorize(req) => {
             let r = error_redirect(&req.redirect_uri, req.state.as_deref(), &t.issuer, &OAuthError::new(OAuthErrorCode::AccessDenied, message));
@@ -690,9 +695,9 @@ async fn complete(s: &AppState, t: &Tenancy, ctx: FlowCtx, meta: &RequestMeta, r
     .await;
     let (session, token) = match result {
         Ok(v) => v,
-        Err(e) => return reply.error(&ctx.id(), e),
+        Err(e) => return reply.error(s, &ctx.id(), e),
     };
-    let mut cookies = vec![set_cookie(s, &flow_cookie_name(&ctx.id()), "", "/login", 0)];
+    let mut cookies = vec![set_cookie(s, &flow_cookie_name(&ctx.id()), "", s.config.routes.get("login"), 0)];
     if let Some(token) = &token {
         cookies.push(set_cookie(s, SESSION_COOKIE, token, "/", ttl));
     }
@@ -722,7 +727,7 @@ async fn cancel(State(s): State<AppState>, t: Tenancy, headers: HeaderMap, Path(
     let reply = Reply::from_headers(&headers);
     match load(&s, &t, &headers, &id).await {
         Ok(ctx) => deny(&s, &t, &ctx, reply, "the user cancelled the sign-in").await,
-        Err(e) => reply.error(&id, e),
+        Err(e) => reply.error(&s, &id, e),
     }
 }
 
@@ -790,7 +795,7 @@ async fn consent(State(s): State<AppState>, t: Tenancy, Meta(meta): Meta, header
     match r {
         Ok(None) => advance(&s, &t, &id, &headers, &meta, reply, None).await,
         Ok(Some(ctx)) => deny(&s, &t, &ctx, reply, "the user denied access").await,
-        Err(e) => reply.error(&id, e),
+        Err(e) => reply.error(&s, &id, e),
     }
 }
 
@@ -819,7 +824,7 @@ async fn logout(State(s): State<AppState>, t: Tenancy, Meta(meta): Meta, headers
     }
     let mut cookies = vec![set_cookie(&s, SESSION_COOKIE, "", "/", 0)];
     let mut frames = Vec::new();
-    let home = format!("{}/ui/", t.issuer.trim_end_matches('/'));
+    let home = s.config.routes.public_url(&t.issuer, "/ui/");
     let mut saml_next = None;
     if let Some(sess) = crate::oauth::authorize::current_session(&s, &t, &headers).await {
         frames = crate::oauth::userinfo::frontchannel_frames(&s, &t, &sess).await;
@@ -842,7 +847,7 @@ async fn logout(State(s): State<AppState>, t: Tenancy, Meta(meta): Meta, headers
     let mut resp = if !page {
         StatusCode::NO_CONTENT.into_response()
     } else if frames.is_empty() {
-        Redirect::to(saml_next.as_deref().unwrap_or("/ui/")).into_response()
+        Redirect::to(saml_next.as_deref().unwrap_or(&s.config.routes.public("/ui/"))).into_response()
     } else {
         let next = url::Url::parse(saml_next.as_deref().unwrap_or(&home)).ok();
         let mut r = crate::oauth::userinfo::frontchannel_page(&t.issuer, &frames, next.as_ref(), String::new());

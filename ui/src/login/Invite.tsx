@@ -3,6 +3,7 @@ import { useSearchParams } from "react-router";
 import { request } from "../lib/api";
 import { branding } from "../lib/branding";
 import { Alert, Button, Field, errMsg } from "../components/ui";
+import { pub } from "../lib/routes";
 
 /** Accepting an emailed invitation: the user chooses their password. */
 export default function Invite() {
@@ -46,7 +47,7 @@ export default function Invite() {
         ) : done !== null ? (
           <>
             <Alert kind="success">Your password is set{done ? <> for <strong>{done}</strong></> : null}. You can now sign in.</Alert>
-            <Button kind="primary" block onClick={() => window.location.assign("/ui/")}>Sign in</Button>
+            <Button kind="primary" block onClick={() => window.location.assign(pub("/ui/"))}>Sign in</Button>
           </>
         ) : (
           <form onSubmit={submit} className="stack">

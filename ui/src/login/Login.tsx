@@ -5,6 +5,7 @@ import { ApiError } from "../lib/api";
 import { branding, t } from "../lib/branding";
 import { getPasskey, passkeysSupported } from "../lib/webauthn";
 import { Alert, Button, Field, Loading, Spinner } from "../components/ui";
+import { pub } from "../lib/routes";
 
 type Method = "password" | "passkey" | "email_otp" | "sms_otp" | "totp" | "recovery_code";
 type Stage = "identify" | "step_up" | "enroll_totp" | "verify_email" | "consent" | "denied" | "complete";
@@ -42,7 +43,7 @@ type StepResult =
   | { status: "code_sent"; channel: string };
 
 async function flowCall<T = any>(method: string, path: string, body?: unknown): Promise<T> {
-  const res = await fetch(path, {
+  const res = await fetch(pub(path), {
     method,
     credentials: "same-origin",
     headers: body === undefined ? { Accept: "application/json" } : { "Content-Type": "application/json", Accept: "application/json" },
@@ -157,7 +158,7 @@ export default function Login() {
     return shell(
       <div className="stack">
         <p className="muted">{t("login.no_flow", "Start signing in from the application you want to use, or open your account.")}</p>
-        <a className="btn primary block" href="/login/start?return_to=%2Fui%2Faccount">
+        <a className="btn primary block" href={pub("/login/start?return_to=") + encodeURIComponent(pub("/ui/account"))}>
           {t("login.to_account", "Sign in to your account")}
         </a>
       </div>,
@@ -405,7 +406,7 @@ function Identify({ flow, busy, step, setError }: { flow: Flow; busy: boolean; s
           </Button>
         ) : null}
         {flow.idps.map((i) => (
-          <a key={i.id} className="btn block" href={`/login/flows/${encodeURIComponent(flow.id)}/idp/${encodeURIComponent(i.id)}`}>
+          <a key={i.id} className="btn block" href={pub(`/login/flows/${encodeURIComponent(flow.id)}/idp/${encodeURIComponent(i.id)}`)}>
             {i.label}
           </a>
         ))}
