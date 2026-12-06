@@ -1,16 +1,22 @@
 # Brand assets
 
+The mark is an ant's face, `` `o' ``: a white ring for the head and two
+orange antennae. Ant Security uses it as is; oauthz adds a keyhole inside
+the head.
+
 | File | Use |
 |---|---|
-| `icon.svg`, `icon-512.png` | the mark on its own: avatars, favicons, app icons |
-| `logo.svg`, `logo.png` | mark and wordmark, for light backgrounds |
-| `logo-dark.svg`, `logo-dark.png` | mark and wordmark, for dark backgrounds |
+| `icon.svg`, `icon-512.png` | the oauthz mark on its own: avatars, favicons, app icons |
+| `logo.svg`, `logo.png` | oauthz mark and wordmark, for light backgrounds |
+| `logo-dark.svg`, `logo-dark.png` | oauthz mark and wordmark, for dark backgrounds |
+| `ant-security/icon.svg`, `ant-security/icon-512.png` | the Ant Security mark |
+| `ant-security/logo.svg`, `ant-security/logo.png` | Ant Security mark and wordmark, light backgrounds |
+| `ant-security/logo-dark.svg`, `ant-security/logo-dark.png` | Ant Security mark and wordmark, dark backgrounds |
 
-The mark is an open ring around a keyhole, with a dot in the gap: sign-in
-(the keyhole) and a relationship to something else (the dot), which is what
-ReBAC decides. The wordmark is drawn as strokes, so it needs no font.
+Colours: background `#292524` to `#0C0A09`; head white; antennae, keyhole
+and the `z` of oauthz amber `#F59E0B`. Wordmark text is `#1C1917` on light
+backgrounds and `#FAFAF9` on dark ones; "security" is `#A8A29E` on both.
 
-Colours: indigo `#4F46E5` to violet `#7C3AED`; text `#1E1B4B` (light) or
-`#F5F3FF` (dark); the `z` is `#7C3AED` (light) or `#A78BFA` (dark).
-
-The PNGs are rendered from the SVGs; re-export them after changing one.
+The antennae are as thick as the head's ring. The wordmarks are drawn as
+strokes, so they need no font. The PNGs are rendered from the SVGs;
+re-export them after changing one.
