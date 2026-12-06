@@ -67,8 +67,10 @@ GitHub code scanning runs CodeQL.
 
 **Coverage only goes up.** The tests run under `cargo llvm-cov`, and CI fails
 when line coverage drops below `.coverage-min` (target: 100%). New code comes
-with tests that cover it; when coverage rises, raise `.coverage-min` to match
-(two decimals, rounded down). `make coverage` shows it per crate and writes an
+with tests that cover it; when coverage rises, raise `.coverage-min` to CI's
+figure rounded down to one decimal (CI's toolchain is the reference; a local
+run can count lines slightly differently, and timing-dependent paths vary a
+little between runs). `make coverage` shows it per crate and writes an
 HTML report to `coverage-html/`. On `main`, CI publishes the results to the
 `quality` branch, which the README's badges and Quality section read.
 

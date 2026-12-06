@@ -56,6 +56,8 @@ jobs:
           OAUTHZ_TEST_CACHE_TTL_SECS: "10"
       - name: Coverage (fails below .coverage-min)
         run: |
+          # Without pipefail, tee would hide the check's exit code.
+          set -o pipefail
           cargo llvm-cov report --lcov --output-path lcov.info
           cargo llvm-cov report --json --summary-only --output-path coverage.json
           cargo llvm-cov report --html --output-dir coverage-html
