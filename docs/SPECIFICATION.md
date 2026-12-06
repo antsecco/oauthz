@@ -297,7 +297,7 @@ Unless a section header says otherwise, every requirement in it is
 | REQ-LOGIN-005 | **If** the credentials are wrong, the account is unknown or the account is inactive, **then** the system shall answer with one generic message and record `session.login_failed` with the reason. | T: `http::oauth_authorization_code_flow_end_to_end` |
 | REQ-LOGIN-006 | **When** the password step succeeds, the system shall do three things in one audited transaction: create a session that records the authentication event, mark the flow completed (single use), and record `session.login_succeeded`. It shall then set the session cookie. | T: `http::oauth_authorization_code_flow_end_to_end` |
 | REQ-LOGIN-007 | **When** the login completes, the system shall continue the frozen authorization request: membership, policy, code issuance (§16). | T: `http::oauth_authorization_code_flow_end_to_end` |
-| REQ-LOGIN-008 | The system shall serve a built-in HTML login page, and JSON endpoints that a hosted UI can drive with the same guarantees. | T: `http::oauth_authorization_code_flow_end_to_end` |
+| REQ-LOGIN-008 | The system shall serve a built-in HTML login page, and JSON endpoints that a hosted UI can drive with the same guarantees. | T: `http::oauth_authorization_code_flow_end_to_end`, `login_page::fallback_page`, `login_page::hosted_ui_takes_over`, unit `login::page::tests::every_stage_renders_its_forms` |
 
 ## 18. Token endpoint — client authentication (OAUTH-CLIENT)
 
