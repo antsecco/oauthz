@@ -224,6 +224,13 @@ jobs:
             for f in "$p"-scan-*.json; do
               t=$(basename "$f" .json); t=${t#"oauthz-$VERSION-scan-"}
               [ "$t" = chart ] && continue
+              # Trivy reports no results at all when it finds nothing it can
+              # read (no package database, e.g. the Minimal image): say so
+              # rather than print a row of zeros.
+              if [ "$(jq '[.Results[]?] | length' "$f")" = 0 ]; then
+                echo "| \`$t\` | – | – | – | – | – | no packages Trivy can read |"
+                continue
+              fi
               jq -r --arg t "$t" '
                 [.Results[]?.Vulnerabilities[]?] | unique_by([.VulnerabilityID, .PkgName, .InstalledVersion])
                 | def n(s): map(select(.Severity==s))|length;
@@ -255,6 +262,10 @@ jobs:
                 else "| Severity | ID | Check |\n|---|---|---|\n" + ($m | unique_by(.ID) | map("| \(.Severity) | \(.ID) | \(.Title | gsub("[|]"; "/")) |") | join("\n")) end' \
               "$p-scan-chart.json"
             echo
+            if [ -n "$MINIMAL_DIGEST" ]; then
+              echo "The Minimal image has no package database, so Trivy cannot list its OS packages (glibc, libgcc, CA certificates, time zones); oauthz's own Rust and npm dependencies are scanned under \`dependencies\`."
+              echo
+            fi
             echo "Scanned with Trivy $TRIVY_VERSION on $(date -u +%Y-%m-%d). Reports: \`oauthz-$VERSION-scan-*.txt\` (readable), \`.json\` (Trivy), SARIF in \`oauthz-$VERSION-scan-sarif.tar.gz\`."
           } > "$p-security-summary.md"
           cat "$p-security-summary.md" >> "$GITHUB_STEP_SUMMARY"
