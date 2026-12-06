@@ -1,6 +1,6 @@
 # oauthz
 
-[![CI](https://github.com/antsecco/oauthz/actions/workflows/ci.yml/badge.svg?branch=main)](https://github.com/antsecco/oauthz/actions/workflows/ci.yml?query=branch%3Amain) [![Coverage](https://img.shields.io/endpoint?url=https%3A%2F%2Fraw.githubusercontent.com%2Fantsecco%2Foauthz%2Fquality%2Fbadges%2Fcoverage.json)](https://github.com/antsecco/oauthz/blob/quality/QUALITY.md) [![CodeQL](https://github.com/antsecco/oauthz/actions/workflows/codeql.yml/badge.svg?branch=main)](https://github.com/antsecco/oauthz/actions/workflows/codeql.yml) [![CodeQL alerts](https://img.shields.io/endpoint?url=https%3A%2F%2Fraw.githubusercontent.com%2Fantsecco%2Foauthz%2Fquality%2Fbadges%2Fcodeql.json)](https://github.com/antsecco/oauthz/blob/quality/QUALITY.md)
+[![CI](https://github.com/antsecco/oauthz/actions/workflows/ci.yml/badge.svg?branch=main)](https://github.com/antsecco/oauthz/actions/workflows/ci.yml?query=branch%3Amain) [![Coverage](https://img.shields.io/endpoint?url=https%3A%2F%2Fraw.githubusercontent.com%2Fantsecco%2Foauthz%2Fquality%2Fbadges%2Fcoverage.json)](https://github.com/antsecco/oauthz/blob/quality/QUALITY.md) [![CodeQL alerts](https://img.shields.io/endpoint?url=https%3A%2F%2Fraw.githubusercontent.com%2Fantsecco%2Foauthz%2Fquality%2Fbadges%2Fcodeql.json)](https://github.com/antsecco/oauthz/blob/quality/QUALITY.md)
 
 A self-hostable, multi-tenant OpenID Connect and OAuth 2.1 provider with
 relationship-based authorization, written in Rust. One container plus
@@ -70,7 +70,7 @@ the full report (coverage per crate, open alerts), rebuilt on every merge.
 | | Tool | Result |
 |---|---|---|
 | Rust lints | `cargo clippy -D warnings`, `rustfmt` | [![Rust tests](https://img.shields.io/endpoint?url=https%3A%2F%2Fraw.githubusercontent.com%2Fantsecco%2Foauthz%2Fquality%2Fbadges%2Frust-tests.json)](https://github.com/antsecco/oauthz/blob/quality/QUALITY.md) |
-| Security analysis | CodeQL `security-extended` on Rust, TypeScript, Actions, Python | [![CodeQL alerts](https://img.shields.io/endpoint?url=https%3A%2F%2Fraw.githubusercontent.com%2Fantsecco%2Foauthz%2Fquality%2Fbadges%2Fcodeql.json)](https://github.com/antsecco/oauthz/blob/quality/QUALITY.md) |
+| Security analysis | CodeQL (GitHub code scanning) on every push and weekly | [![CodeQL alerts](https://img.shields.io/endpoint?url=https%3A%2F%2Fraw.githubusercontent.com%2Fantsecco%2Foauthz%2Fquality%2Fbadges%2Fcodeql.json)](https://github.com/antsecco/oauthz/blob/quality/QUALITY.md) |
 | UI lints | oxlint (correctness, suspicious, React hooks, jsx-a11y), `tsc` | [![UI lint](https://img.shields.io/endpoint?url=https%3A%2F%2Fraw.githubusercontent.com%2Fantsecco%2Foauthz%2Fquality%2Fbadges%2Fui-lint.json)](https://github.com/antsecco/oauthz/blob/quality/QUALITY.md) |
 | Formal proofs | Kani model checking of the security decisions (`oauthz-logic`, `zid`) | [![Kani](https://img.shields.io/endpoint?url=https%3A%2F%2Fraw.githubusercontent.com%2Fantsecco%2Foauthz%2Fquality%2Fbadges%2Fkani.json)](https://github.com/antsecco/oauthz/blob/quality/QUALITY.md) |
 | Dependencies | `cargo audit`, `cargo deny` (advisories, licences, sources), `npm audit` | [![Dependencies](https://img.shields.io/endpoint?url=https%3A%2F%2Fraw.githubusercontent.com%2Fantsecco%2Foauthz%2Fquality%2Fbadges%2Fdependencies.json)](https://github.com/antsecco/oauthz/blob/quality/QUALITY.md) |

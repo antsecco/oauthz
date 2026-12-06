@@ -63,7 +63,7 @@ OAUTHZ_TEST_DATABASE_URL=postgres://oauthz:oauthz@localhost:5432/postgres cargo 
 `make check` runs all of them. CI (`.github/workflows/ci.yml`) also runs the HTTP
 tests with `OAUTHZ_TEST_CACHE_TTL_SECS=10`, the UI build with `npm audit`, the
 browser tests, `cargo audit`, `cargo deny`, Kani and the Helm checks, and
-CodeQL (`codeql.yml`) analyses Rust, TypeScript, Actions and Python.
+GitHub code scanning runs CodeQL.
 
 **Coverage only goes up.** The tests run under `cargo llvm-cov`, and CI fails
 when line coverage drops below `.coverage-min` (target: 100%). New code comes
