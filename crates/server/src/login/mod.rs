@@ -71,7 +71,7 @@ pub fn router() -> Router<AppState> {
         .route("/login/flows/{id}/continue", post(continue_flow))
         .route("/login/flows/{id}/consent", post(consent))
         .route("/login/flows/{id}/idp/{idp}", get(federation::start))
-        .route("/login/callback", get(federation::callback))
+        .route("/login/callback", get(federation::callback).post(federation::callback_form_post))
         .route("/login/saml/acs", post(federation::saml_acs))
         .route("/login/saml/continue", get(federation::saml_continue))
         .route("/login/saml/{idp}/metadata", get(federation::saml_metadata))

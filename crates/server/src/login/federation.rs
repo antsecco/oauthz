@@ -31,7 +31,7 @@ use crate::oauth::{hash, now, random_token};
 use crate::state::AppState;
 use crate::tenancy::Tenancy;
 
-pub const KINDS: [&str; 7] = ["oidc", "oauth2", "google", "microsoft", "github", "gitlab", "saml"];
+pub const KINDS: [&str; 8] = ["oidc", "oauth2", "google", "microsoft", "github", "gitlab", "apple", "saml"];
 
 const STATE_TTL_SECS: i64 = 600;
 
@@ -58,6 +58,11 @@ pub struct IdpConfig {
     pub button_label: Option<String>,
     /// Microsoft: directory (tenant) id, or `common` / `organizations`.
     pub microsoft_tenant: Option<String>,
+    /// Apple: the developer team ID (issuer of the client secret JWT).
+    pub apple_team_id: Option<String>,
+    /// Apple: the ID of the Sign in with Apple key, whose `.p8` private key
+    /// is the provider's client secret.
+    pub apple_key_id: Option<String>,
     /// SAML: the IdP's entityID (the expected `Issuer`).
     pub saml_entity_id: Option<String>,
     /// SAML: the IdP's HTTP-Redirect `SingleSignOnService` URL.
@@ -211,6 +216,7 @@ fn preset(kind: &str, cfg: &IdpConfig) -> Result<(Option<String>, Vec<String>), 
             (Some(format!("https://login.microsoftonline.com/{tenant}/v2.0")), std())
         }
         "oidc" => (Some(cfg.issuer.clone().ok_or_else(|| ApiError::bad_request("oidc providers need an issuer"))?), std()),
+        "apple" => (Some(cfg.issuer.clone().unwrap_or_else(|| APPLE_ISSUER.into())), vec!["openid".into(), "email".into(), "name".into()]),
         "github" | "oauth2" => (None, vec![]),
         other => return Err(ApiError::bad_request(format!("unknown identity provider kind {other:?}"))),
     })
@@ -331,6 +337,14 @@ pub fn prepare_config(kind: &str, cfg: &mut IdpConfig) -> Result<(), ApiError> {
         return Err(ApiError::bad_request("client_id is required"));
     }
     preset(kind, cfg)?;
+    if kind == "apple" {
+        for (v, name) in [(&cfg.apple_team_id, "apple_team_id"), (&cfg.apple_key_id, "apple_key_id")] {
+            let ok = v.as_deref().is_some_and(|x| !x.is_empty() && x.len() <= 32 && x.chars().all(|c| c.is_ascii_alphanumeric()));
+            if !ok {
+                return Err(ApiError::bad_request(format!("apple providers need {name}")));
+            }
+        }
+    }
     if kind == "oauth2" && (cfg.authorization_endpoint.is_none() || cfg.token_endpoint.is_none() || cfg.userinfo_endpoint.is_none()) {
         return Err(ApiError::bad_request("oauth2 providers need authorization_endpoint, token_endpoint and userinfo_endpoint"));
     }
@@ -394,6 +408,10 @@ pub async fn start(State(s): State<AppState>, t: Tenancy, headers: HeaderMap, Pa
             if ep.oidc {
                 q.append_pair("nonce", &nonce);
             }
+            if idp.kind == "apple" {
+                // Apple requires form_post when name or email is requested.
+                q.append_pair("response_mode", "form_post");
+            }
             if let Some(hint) = ctx.user.as_ref().and_then(|u| u.email.clone()) {
                 q.append_pair("login_hint", &hint);
             }
@@ -407,12 +425,78 @@ pub async fn start(State(s): State<AppState>, t: Tenancy, headers: HeaderMap, Pa
     }
 }
 
-#[derive(Deserialize)]
+#[derive(Deserialize, Serialize)]
 pub struct CallbackQuery {
+    #[serde(skip_serializing_if = "Option::is_none")]
     state: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     code: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     error: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     error_description: Option<String>,
+    /// Apple: the user's name (JSON), sent on the first sign-in only.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    user: Option<String>,
+}
+
+/// `response_mode=form_post` (Apple): the IdP POSTs the result cross-site,
+/// which carries no `SameSite=Lax` flow cookie, so it is passed on to the
+/// callback as a top-level GET, which does. The code is single use and
+/// PKCE-bound, so it may travel in the URL.
+pub async fn callback_form_post(Form(f): Form<CallbackQuery>) -> Response {
+    let mut f = f;
+    f.user = f.user.filter(|u| u.len() <= 2048);
+    match serde_urlencoded::to_string(&f) {
+        Ok(q) => Redirect::to(&format!("/login/callback?{q}")).into_response(),
+        Err(_) => ApiError::bad_request("malformed callback").into_response(),
+    }
+}
+
+/// Apple sends the user's name only once, outside the ID token, in the
+/// `user` form field (unsigned: used for the profile name only).
+fn apple_name(ext: &mut External, user: Option<&str>) {
+    let Some(v) = user.and_then(|u| serde_json::from_str::<Value>(u).ok()) else { return };
+    let part =
+        |k: &str| v.get("name").and_then(|n| n.get(k)).and_then(Value::as_str).map(str::trim).filter(|x| !x.is_empty() && x.len() <= 200).map(str::to_owned);
+    ext.given_name = ext.given_name.take().or_else(|| part("firstName"));
+    ext.family_name = ext.family_name.take().or_else(|| part("lastName"));
+    if ext.name.is_none() {
+        let full = [ext.given_name.clone(), ext.family_name.clone()].into_iter().flatten().collect::<Vec<_>>().join(" ");
+        ext.name = (!full.is_empty()).then_some(full);
+    }
+}
+
+const APPLE_ISSUER: &str = "https://appleid.apple.com";
+
+/// Apple's client secret: an ES256 JWT signed with the provider's `.p8`
+/// key (the stored client secret), valid for five minutes.
+fn apple_client_secret(idp: &Idp, p8: &str, audience: &str) -> Result<String, ApiError> {
+    use base64::engine::general_purpose::STANDARD;
+    let body: String = p8.lines().filter(|l| !l.starts_with("-----")).flat_map(|l| l.chars()).filter(|c| !c.is_whitespace()).collect();
+    let der = STANDARD.decode(body).map_err(|_| ApiError::bad_request("the Apple key (client secret) is not a PEM .p8 key"))?;
+    let mut key = oauthz_oidc::SigningKey::from_pkcs8(oauthz_oidc::Alg::ES256, der)
+        .map_err(|_| ApiError::bad_request("the Apple key (client secret) is not a P-256 key"))?;
+    key.kid = idp.config.apple_key_id.clone().unwrap_or_default();
+    let iat = now().unix_timestamp();
+    let claims = json!({"iss": idp.config.apple_team_id, "iat": iat, "exp": iat + 300, "aud": audience, "sub": idp.config.client_id});
+    oauthz_oidc::jwt::encode(&key, "JWT", &claims).map_err(|e| ApiError::internal(e.to_string()))
+}
+
+/// Checks that an Apple provider's client secret is a usable `.p8` key.
+pub fn check_apple_key(p8: &str) -> Result<(), ApiError> {
+    let probe = Idp {
+        id: IdpId::generate(),
+        tenant_id: TenantId::generate(),
+        org_id: None,
+        kind: "apple".into(),
+        name: String::new(),
+        config: IdpConfig::default(),
+        email_domains: vec![],
+        enabled: true,
+        client_secret_sealed: None,
+    };
+    apple_client_secret(&probe, p8, APPLE_ISSUER).map(|_| ())
 }
 
 /// Normalized identity asserted by the IdP.
@@ -470,7 +554,11 @@ async fn exchange(s: &AppState, idp: &Idp, ep: &Endpoints, code: &str, verifier:
         ("client_id", idp.config.client_id.clone()),
         ("code_verifier", verifier.to_owned()),
     ];
-    if let Some(sec) = &secret {
+    if idp.kind == "apple" {
+        let p8 = secret.as_deref().ok_or_else(|| ApiError::bad_request("the Apple provider has no key (client secret)"))?;
+        let aud = ep.issuer.clone().unwrap_or_else(|| APPLE_ISSUER.into());
+        form.push(("client_secret", apple_client_secret(idp, p8, &aud)?));
+    } else if let Some(sec) = &secret {
         form.push(("client_secret", sec.clone()));
     }
     crate::outbound::check_url(&s.config, &ep.token).await?;
@@ -801,7 +889,10 @@ pub async fn callback(State(s): State<AppState>, t: Tenancy, Meta(meta): Meta, h
             return Err(ApiError::forbidden("identity provider is disabled"));
         }
         let ep = endpoints(&s, &idp).await?;
-        let ext = exchange(&s, &idp, &ep, code, &verifier, &redirect_uri, &nonce).await?;
+        let mut ext = exchange(&s, &idp, &ep, code, &verifier, &redirect_uri, &nonce).await?;
+        if idp.kind == "apple" {
+            apple_name(&mut ext, q.user.as_deref());
+        }
         finish(&s, &t, &meta, &ctx, &idp, &ext).await?;
         Ok::<_, ApiError>(())
     }

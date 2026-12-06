@@ -199,7 +199,7 @@ export function SaDetail() {
 // ---------------------------------------------------------------------------
 // Identity providers
 
-const IDP_KINDS: [string, string][] = [["google", "Google"], ["microsoft", "Microsoft Entra ID"], ["github", "GitHub"], ["gitlab", "GitLab"], ["oidc", "OpenID Connect (generic)"], ["oauth2", "OAuth 2.0 (generic)"], ["saml", "SAML 2.0"]];
+const IDP_KINDS: [string, string][] = [["google", "Google"], ["microsoft", "Microsoft Entra ID"], ["github", "GitHub"], ["gitlab", "GitLab"], ["apple", "Sign in with Apple"], ["oidc", "OpenID Connect (generic)"], ["oauth2", "OAuth 2.0 (generic)"], ["saml", "SAML 2.0"]];
 
 /** PEM blocks (or bare base64 certificates, one per paragraph). */
 const certs = (s: string) => s.split(/(?<=-----END CERTIFICATE-----)|\n\s*\n/).map((x) => x.trim()).filter(Boolean);
@@ -218,6 +218,8 @@ function IdpForm({ idp, orgId, onDone }: { idp?: any; orgId?: string; onDone: ()
     scopes: (c.scopes ?? []).join(" "),
     button_label: c.button_label ?? "",
     microsoft_tenant: c.microsoft_tenant ?? "",
+    apple_team_id: c.apple_team_id ?? "",
+    apple_key_id: c.apple_key_id ?? "",
     saml_metadata: "",
     saml_entity_id: c.saml_entity_id ?? "",
     saml_sso_url: c.saml_sso_url ?? "",
@@ -247,6 +249,8 @@ function IdpForm({ idp, orgId, onDone }: { idp?: any; orgId?: string; onDone: ()
         scopes: f.scopes.split(/[\s,]+/).filter(Boolean),
         button_label: nul(f.button_label),
         microsoft_tenant: nul(f.microsoft_tenant),
+        apple_team_id: nul(f.apple_team_id),
+        apple_key_id: nul(f.apple_key_id),
         ...(saml
           ? f.saml_metadata.trim()
             ? { saml_metadata: f.saml_metadata }
@@ -294,9 +298,15 @@ function IdpForm({ idp, orgId, onDone }: { idp?: any; orgId?: string; onDone: ()
       ) : (
         <div className="grid2">
           <Field label="Client ID"><input required value={f.client_id} onChange={set("client_id")} /></Field>
-          <Field label="Client secret" hint={idp?.has_client_secret ? "Leave empty to keep the current secret." : undefined}><input type="password" autoComplete="off" value={f.client_secret} onChange={set("client_secret")} /></Field>
+          <Field label={f.kind === "apple" ? "Private key (.p8)" : "Client secret"} hint={idp?.has_client_secret ? "Leave empty to keep the current secret." : undefined}>{f.kind === "apple" ? <textarea rows={4} autoComplete="off" value={f.client_secret} onChange={set("client_secret")} /> : <input type="password" autoComplete="off" value={f.client_secret} onChange={set("client_secret")} />}</Field>
         </div>
       )}
+      {f.kind === "apple" ? (
+        <div className="grid2">
+          <Field label="Team ID"><input required value={f.apple_team_id} onChange={set("apple_team_id")} /></Field>
+          <Field label="Key ID" hint="The Sign in with Apple key; paste its .p8 file as the client secret, and use the Services ID as client ID."><input required value={f.apple_key_id} onChange={set("apple_key_id")} /></Field>
+        </div>
+      ) : null}
       {f.kind === "microsoft" ? <Field label="Directory (tenant) ID" hint="Or common / organizations."><input value={f.microsoft_tenant} onChange={set("microsoft_tenant")} /></Field> : null}
       {generic || f.kind === "gitlab" ? <Field label="Issuer URL" hint={f.kind === "oidc" ? "Endpoints are discovered from the issuer." : "Self-managed GitLab: your instance URL."}><input type="url" value={f.issuer} onChange={set("issuer")} /></Field> : null}
       {f.kind === "oauth2" ? (

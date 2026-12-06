@@ -85,6 +85,9 @@ async fn create(State(s): State<AppState>, auth: Auth, Json(mut req): Json<Creat
     federation::prepare_config(&req.kind, &mut req.config)?;
     let domains = check_domains(&req.email_domains)?;
     let id = IdpId::generate();
+    if req.kind == "apple" {
+        federation::check_apple_key(req.client_secret.as_deref().unwrap_or_default())?;
+    }
     let sealed = req.client_secret.filter(|c| !c.is_empty()).map(|c| s.sealer.seal(&federation::secret_context(id), c.as_bytes()));
     let mut tx = auth.begin(&s).await?;
     sqlx::query(
@@ -180,7 +183,12 @@ async fn update(State(s): State<AppState>, auth: Auth, Path(id): Path<IdpId>, Js
     match req.client_secret.as_deref() {
         None => {}
         Some("") => i.client_secret_sealed = None,
-        Some(c) => i.client_secret_sealed = Some(s.sealer.seal(&federation::secret_context(id), c.as_bytes())),
+        Some(c) => {
+            if i.kind == "apple" {
+                federation::check_apple_key(c)?;
+            }
+            i.client_secret_sealed = Some(s.sealer.seal(&federation::secret_context(id), c.as_bytes()))
+        }
     }
     let mut tx = auth.begin(&s).await?;
     sqlx::query(

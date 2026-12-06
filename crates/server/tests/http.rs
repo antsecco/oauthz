@@ -1967,6 +1967,8 @@ struct MockIdp {
     issuer: String,
     /// Claims of the next ID token (the test fills in `nonce`, `sub`, …).
     next: Arc<Mutex<Value>>,
+    /// The form of the last token request.
+    last_token_request: Arc<Mutex<Vec<(String, String)>>>,
 }
 
 async fn mock_idp() -> MockIdp {
@@ -1974,7 +1976,8 @@ async fn mock_idp() -> MockIdp {
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let issuer = format!("http://127.0.0.1:{}", listener.local_addr().unwrap().port());
     let next = Arc::new(Mutex::new(json!({})));
-    let (iss, k1, k2, n) = (issuer.clone(), key.clone(), key.clone(), next.clone());
+    let last_token_request = Arc::new(Mutex::new(Vec::new()));
+    let (iss, k1, k2, n, ltr) = (issuer.clone(), key.clone(), key.clone(), next.clone(), last_token_request.clone());
     let app = axum::Router::new()
         .route(
             "/.well-known/openid-configuration",
@@ -1991,8 +1994,9 @@ async fn mock_idp() -> MockIdp {
         .route("/jwks", axum::routing::get(move || async move { axum::Json(json!({"keys": [k1.public_jwk()]})) }))
         .route(
             "/token",
-            axum::routing::post(move || {
+            axum::routing::post(move |axum::Form(form): axum::Form<Vec<(String, String)>>| {
                 let (k, n) = (k2.clone(), n.clone());
+                *ltr.lock().unwrap() = form;
                 async move {
                     let claims = n.lock().unwrap().clone();
                     let idt = oauthz_oidc::jwt::encode(&k, "JWT", &claims).unwrap();
@@ -2001,7 +2005,7 @@ async fn mock_idp() -> MockIdp {
             }),
         );
     tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
-    MockIdp { issuer, next }
+    MockIdp { issuer, next, last_token_request }
 }
 
 impl MockIdp {
@@ -2018,6 +2022,68 @@ impl MockIdp {
         let state = query(&to, "state").unwrap();
         raw(app, Method::GET, &format!("/login/callback?state={state}&code=c"), &[("cookie", flow_cookie.to_owned())], None).await
     }
+}
+
+#[tokio::test]
+async fn apple_sign_in() {
+    use base64::Engine as _;
+    let Ctx { app, super_token, _guard: _g, .. } = skip_without_db!();
+    let su = Some(super_token.as_str());
+    let idp = mock_idp().await;
+    let apple_key = oauthz_oidc::SigningKey::generate(oauthz_oidc::Alg::ES256).unwrap();
+    let p8 = format!("-----BEGIN PRIVATE KEY-----\n{}\n-----END PRIVATE KEY-----\n", base64::engine::general_purpose::STANDARD.encode(apple_key.pkcs8()));
+    let config = json!({"client_id": "mock-client", "issuer": idp.issuer, "apple_team_id": "TEAM123", "apple_key_id": "KEY123", "jit_users": true});
+    // The team and key IDs and a usable key are required.
+    let mut no_team = config.clone();
+    no_team["apple_team_id"] = Value::Null;
+    for (cfg, secret, want) in [(no_team, p8.as_str(), "apple_team_id"), (config.clone(), "not a key", "Apple key")] {
+        let (s, b) =
+            call(&app, Method::POST, BASE, "/api/v1/idps", su, Some(json!({"kind": "apple", "name": "Apple", "config": cfg, "client_secret": secret}))).await;
+        assert_eq!(s, StatusCode::BAD_REQUEST, "{b}");
+        assert!(b.to_string().contains(want), "{want}: {b}");
+    }
+    let (s, b) =
+        call(&app, Method::POST, BASE, "/api/v1/idps", su, Some(json!({"kind": "apple", "name": "Apple", "config": config, "client_secret": p8}))).await;
+    assert_eq!(s, StatusCode::CREATED, "{b}");
+    let idp_id = b["id"].as_str().unwrap().to_owned();
+
+    let r = hraw(&app, Method::GET, BASE, "/login/start?return_to=%2Fui%2F", &[], None).await;
+    let flow = query(&r.location(), "flow").unwrap();
+    let fc = r.cookies().into_iter().find(|c| c.starts_with("__Secure-oauthz_flow_")).unwrap();
+    let r = raw(&app, Method::GET, &format!("/login/flows/{flow}/idp/{idp_id}"), &[("cookie", fc.clone())], None).await;
+    let to = r.location();
+    assert_eq!(query(&to, "response_mode").as_deref(), Some("form_post"));
+    assert_eq!(query(&to, "scope").as_deref(), Some("openid email name"));
+    let now = time::OffsetDateTime::now_utc().unix_timestamp();
+    *idp.next.lock().unwrap() = json!({
+        "iss": idp.issuer, "aud": "mock-client", "sub": "001234.apple", "email": "ann@privaterelay.appleid.com", "email_verified": "true",
+        "is_private_email": "true", "nonce": query(&to, "nonce").unwrap(), "iat": now, "exp": now + 300,
+    });
+    // Apple POSTs cross-site (no flow cookie); it is passed on as a GET.
+    let user = r#"{"name":{"firstName":"Ann","lastName":"Apple"},"email":"ann@privaterelay.appleid.com"}"#;
+    let r = form_post(&app, "/login/callback", &[], &[("state", &query(&to, "state").unwrap()), ("code", "c"), ("user", user)]).await;
+    assert_eq!(r.status, StatusCode::SEE_OTHER);
+    let next = r.location();
+    assert_eq!(next.path(), "/login/callback");
+    let r = raw(&app, Method::GET, &format!("{}?{}", next.path(), next.query().unwrap()), &[("cookie", fc)], None).await;
+    assert_eq!(login_error(&r), None, "{}", String::from_utf8_lossy(&r.body));
+    assert!(r.cookies().iter().any(|c| c.starts_with("__Host-oauthz_session=") && c.len() > 25), "signed in");
+    let (_, users) = call(&app, Method::GET, BASE, "/api/v1/users?q=ann%40privaterelay", su, None).await;
+    assert_eq!(users["users"][0]["display_name"], "Ann Apple", "{users}");
+    assert_eq!(users["users"][0]["email_verified"], true);
+
+    // The client secret was an ES256 JWT from the team, signed with the key.
+    let form = idp.last_token_request.lock().unwrap().clone();
+    let secret = form.iter().find(|(k, _)| k == "client_secret").map(|(_, v)| v.clone()).expect("client_secret");
+    let parts: Vec<&str> = secret.split('.').collect();
+    let header: Value = serde_json::from_slice(&base64::engine::general_purpose::URL_SAFE_NO_PAD.decode(parts[0]).unwrap()).unwrap();
+    assert_eq!((header["alg"].as_str(), header["kid"].as_str()), (Some("ES256"), Some("KEY123")));
+    let claims = jwt_claims(&secret);
+    assert_eq!(claims["iss"], "TEAM123");
+    assert_eq!(claims["sub"], "mock-client");
+    assert_eq!(claims["aud"], idp.issuer.as_str());
+    let sig = base64::engine::general_purpose::URL_SAFE_NO_PAD.decode(parts[2]).unwrap();
+    assert!(oauthz_oidc::keys::verify_with_jwk(apple_key.public_jwk(), oauthz_oidc::Alg::ES256, format!("{}.{}", parts[0], parts[1]).as_bytes(), &sig));
 }
 
 /// Starts an authorization request for `client_id` in `org`; returns (flow, flow cookie).

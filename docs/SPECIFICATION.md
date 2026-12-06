@@ -381,10 +381,11 @@ Unless a section header says otherwise, every requirement in it is
 
 | Id | Requirement | Verification |
 |---|---|---|
-| REQ-FED-001 | **Where** an identity provider (OIDC, OAuth 2.0, or a Google / Microsoft / GitHub / GitLab preset) is enabled for the tenant or the flow's org, the login flow shall offer it and record `AuthMethod::Federated` with the IdP id. | R |
+| REQ-FED-001 | **Where** an identity provider (OIDC, OAuth 2.0, or a Google / Microsoft / GitHub / GitLab / Apple preset) is enabled for the tenant or the flow's org, the login flow shall offer it and record `AuthMethod::Federated` with the IdP id. | R |
 | REQ-FED-002 | **Where** an org policy has `jit_provisioning`, **when** a federated user without membership signs in, the system shall add the membership with source `jit`. | T: `http::federation_jit_membership` |
 | REQ-FED-003 | **Where** an IdP has `link_by_email`, the system shall link a federated identity to an existing user only when the IdP asserts the email is verified. | R |
 | REQ-FED-004 | The system shall store IdP client secrets sealed with the master key (context `idp_secret:<id>`) and never return them from the API. | T: `http::management_crud_teams_and_scim` |
+| REQ-FED-005 | A Sign in with Apple provider shall be configured with its Services ID (client ID), team ID, key ID and `.p8` private key (stored as the client secret; refused unless it is a P-256 key). Sign-in shall request `openid email name` with `response_mode=form_post`; the cross-site POST to `/login/callback` shall be passed on as a top-level GET so the flow cookie binds it. The token request shall carry a client secret JWT (ES256, `kid` the key ID, `iss` the team ID, `sub` the client ID, `aud` Apple's issuer, valid five minutes). The name Apple sends once in the `user` field shall fill only the profile name. | T: `http::apple_sign_in` |
 
 ### 25.3 Step-up (STEP)
 
