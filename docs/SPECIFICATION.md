@@ -223,7 +223,7 @@ Unless a section header says otherwise, every requirement in it is
 
 | Id | Requirement | Verification |
 |---|---|---|
-| REQ-PK-001 | The system shall register and authenticate WebAuthn passkeys, including discoverable credentials, with the relying-party id bound to the origin. | T: `passkey::tests::*` |
+| REQ-PK-001 | The system shall register and authenticate WebAuthn passkeys, including discoverable credentials, with the relying-party id bound to the origin. | T: `passkey::tests::*`, `factors::usernameless_passkey_sign_in`, `factors::passkey_as_second_factor` |
 | REQ-PK-002 | **If** the relying-party id does not match the origin, **then** the system shall refuse to configure the passkey service. | T: `passkey::tests::rp_must_match_origin` |
 
 ## 12. Membership policy (POL)
@@ -294,7 +294,7 @@ Unless a section header says otherwise, every requirement in it is
 | REQ-LOGIN-002 | **If** a flow request arrives without the matching binding cookie, **then** the system shall reject it with 403. This protects against flow theft and login CSRF. | T: `http::oauth_authorization_code_flow_end_to_end` |
 | REQ-LOGIN-003 | **If** a flow is completed or expired, **then** the system shall reject further steps with 410. | R: `oauth::login::load_bound_flow` |
 | REQ-LOGIN-004 | The system shall allow at most 5 credential attempts per flow. | R: `oauth::login::password` |
-| REQ-LOGIN-005 | **If** the credentials are wrong, the account is unknown or the account is inactive, **then** the system shall answer with one generic message and record `session.login_failed` with the reason. | T: `http::oauth_authorization_code_flow_end_to_end` |
+| REQ-LOGIN-005 | **If** the credentials are wrong, the account is unknown or the account is inactive, **then** the system shall answer with one generic message and record `session.login_failed` with the reason. | T: `http::oauth_authorization_code_flow_end_to_end`, `factors::password_and_code_refusals`, `factors::usernameless_passkey_sign_in` |
 | REQ-LOGIN-006 | **When** the password step succeeds, the system shall do three things in one audited transaction: create a session that records the authentication event, mark the flow completed (single use), and record `session.login_succeeded`. It shall then set the session cookie. | T: `http::oauth_authorization_code_flow_end_to_end` |
 | REQ-LOGIN-007 | **When** the login completes, the system shall continue the frozen authorization request: membership, policy, code issuance (§16). | T: `http::oauth_authorization_code_flow_end_to_end` |
 | REQ-LOGIN-008 | The system shall serve a built-in HTML login page, and JSON endpoints that a hosted UI can drive with the same guarantees. | T: `http::oauth_authorization_code_flow_end_to_end`, `login_page::fallback_page`, `login_page::hosted_ui_takes_over`, unit `login::page::tests::every_stage_renders_its_forms` |
@@ -393,7 +393,7 @@ Unless a section header says otherwise, every requirement in it is
 
 | Id | Requirement | Verification |
 |---|---|---|
-| REQ-STEP-001 | **When** a policy's unmet requirements are all step-up kinds, the login flow shall ask for the missing factor (TOTP, email/SMS OTP, passkey, recovery code or re-authentication) instead of denying access. | T: `http::mfa_otp_recovery_lockout_and_session_api`, `http::org_restrictions_key_rotation_and_membership_revocation` |
+| REQ-STEP-001 | **When** a policy's unmet requirements are all step-up kinds, the login flow shall ask for the missing factor (TOTP, email/SMS OTP, passkey, recovery code or re-authentication) instead of denying access. | T: `http::mfa_otp_recovery_lockout_and_session_api`, `http::org_restrictions_key_rotation_and_membership_revocation`, `factors::passkey_as_second_factor`, `factors::totp_steps` |
 | REQ-STEP-002 | **Where** the tenant MFA mode is `required`, **when** a user without a second factor signs in, the login flow shall enroll TOTP (or use a verified email code when email OTP is enabled) before completing. | T: `http::mfa_otp_recovery_lockout_and_session_api` |
 
 ### 25.4 Hosted UI (UI)
@@ -740,6 +740,7 @@ under proof.
 | `federation::*` (mock OpenID provider) | FED-001, FED-003, FED-007, FED-008 |
 | `login_page::fallback_page`, `login_page::hosted_ui_takes_over` | LOGIN-008 |
 | `me::*` (software passkey authenticator) | ACCT-008, contact verification, sessions, consents |
+| `factors::*` (software passkey authenticator) | LOGIN-005, STEP-001, PK-001 |
 | `ui/e2e/console.spec.ts` (Playwright, `scripts/e2e.sh`) | UI-003 (password, refusal, reset), ACCT-001, ACCT-002, OPS-001, DEV-001, DEV-002 (hosted device page), FCL-002 |
 | `ui/e2e/stages.spec.ts` | UI-003 (TOTP enrollment and step-up, recovery code, email code, passkey with a virtual authenticator, consent) |
 | `ui/e2e/admin.spec.ts` | UI-002, UI-005, IMP-007, UI-003 (external OIDC IdP) |
