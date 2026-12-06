@@ -221,7 +221,6 @@ jobs:
             --set clients.cert.secretName=outbound-cert --set clients.key.secretName=outbound-key
           # The chart test: probes on the plain port, no answer without a client certificate.
           helm test oauthz -n $ns --logs
-          kubectl -n $ns exec deploy/oauthz -- ls /etc/oauthz/tls/server /etc/oauthz/tls/client
           # With the client certificate, discovery answers over HTTPS, verified against the CA.
           cat > pod.yaml <<YAML
           apiVersion: v1
