@@ -1,18 +1,31 @@
 name: Release
 
-# Pushing a version tag (v0.1.0-alpha.1, v0.1.0, ...) releases the image CI
-# already built, tested and pushed for that commit: it is re-tagged, never
-# rebuilt. See docs/RELEASING.md.
+# Releases the image CI already built, tested and pushed for a commit on main:
+# it is re-tagged, never rebuilt. See docs/RELEASING.md.
+#
+# Start it either way:
+#   * Actions -> Release -> Run workflow (optionally naming a commit; main by
+#     default): the version comes from that commit's Cargo.toml, and the
+#     workflow creates the tag v<version> itself;
+#   * push a tag v<version> by hand.
+# A tag created with the workflow's token starts no other workflow, which is
+# why the dispatch path tags and releases in the same run.
 
 on:
   push:
     tags: ["v*"]
+  workflow_dispatch:
+    inputs:
+      commit:
+        description: Commit on main to release (default the newest)
+        type: string
+        default: main
 
 permissions:
   contents: read
 
 concurrency:
-  group: release-${{ github.ref }}
+  group: release
   cancel-in-progress: false
 
 jobs:
@@ -20,32 +33,46 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 210
     permissions:
-      contents: read
+      contents: write # creates the version tag on dispatch
       packages: write
     outputs:
       version: ${{ steps.v.outputs.version }}
       prerelease: ${{ steps.v.outputs.prerelease }}
+      sha: ${{ steps.v.outputs.sha }}
+      tag: ${{ steps.v.outputs.tag }}
       digest: ${{ steps.tag.outputs.digest }}
     env:
       IMAGE: ghcr.io/${{ github.repository }}
     steps:
       - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event_name == 'workflow_dispatch' && inputs.commit || github.ref }}
+          fetch-depth: 0
       - id: v
         name: Version
+        env:
+          EVENT: ${{ github.event_name }}
         run: |
-          version=${GITHUB_REF_NAME#v}
+          sha=$(git rev-parse HEAD)
           cargo=$(grep -m1 '^version = ' Cargo.toml | cut -d'"' -f2)
-          if [ "$version" != "$cargo" ]; then
-            echo "::error::tag $GITHUB_REF_NAME does not match the workspace version $cargo (run scripts/set-version.sh first)"
-            exit 1
-          fi
           chart=$(sed -nE 's/^version: (.*)/\1/p' charts/oauthz/Chart.yaml)
-          if [ "$version" != "$chart" ]; then
-            echo "::error::tag $GITHUB_REF_NAME does not match the chart version $chart"
+          if [ "$cargo" != "$chart" ]; then
+            echo "::error::workspace version $cargo and chart version $chart differ (run scripts/set-version.sh)"
             exit 1
           fi
-          echo "version=$version" >> "$GITHUB_OUTPUT"
-          if [[ $version == *-* ]]; then echo "prerelease=true"; else echo "prerelease=false"; fi >> "$GITHUB_OUTPUT"
+          if [ "$EVENT" = push ]; then
+            if [ "${GITHUB_REF_NAME#v}" != "$cargo" ]; then
+              echo "::error::tag $GITHUB_REF_NAME does not match the workspace version $cargo (run scripts/set-version.sh first)"
+              exit 1
+            fi
+          else
+            git merge-base --is-ancestor "$sha" origin/main || { echo "::error::$sha is not on main"; exit 1; }
+            if [[ $cargo == *-dev* ]]; then echo "::error::$cargo is a dev version"; exit 1; fi
+          fi
+          echo "sha=$sha" >> "$GITHUB_OUTPUT"
+          echo "tag=v$cargo" >> "$GITHUB_OUTPUT"
+          echo "version=$cargo" >> "$GITHUB_OUTPUT"
+          if [[ $cargo == *-* ]]; then echo "prerelease=true"; else echo "prerelease=false"; fi >> "$GITHUB_OUTPUT"
       - uses: docker/setup-buildx-action@v3
       - uses: docker/login-action@v3
         with:
@@ -53,26 +80,47 @@ jobs:
           username: ${{ github.actor }}
           password: ${{ secrets.GITHUB_TOKEN }}
       - name: Wait for the image CI built for this commit
+        env:
+          SHA: ${{ steps.v.outputs.sha }}
         run: |
-          # CI may still be building it when the tag is pushed right after a merge.
+          # CI may still be building it when the release starts right after a merge.
           for _ in $(seq 1 190); do
-            if docker buildx imagetools inspect "$IMAGE:sha-$GITHUB_SHA" > /dev/null 2>&1; then exit 0; fi
-            echo "waiting for $IMAGE:sha-$GITHUB_SHA"
+            if docker buildx imagetools inspect "$IMAGE:sha-$SHA" > /dev/null 2>&1; then exit 0; fi
+            echo "waiting for $IMAGE:sha-$SHA"
             sleep 60
           done
-          echo "::error::$IMAGE:sha-$GITHUB_SHA was not published: did CI pass for this commit on main?"
+          echo "::error::$IMAGE:sha-$SHA was not published: did CI pass for this commit on main?"
           exit 1
+      - name: Create the version tag
+        if: github.event_name == 'workflow_dispatch'
+        env:
+          SHA: ${{ steps.v.outputs.sha }}
+          TAG: ${{ steps.v.outputs.tag }}
+          VERSION: ${{ steps.v.outputs.version }}
+        run: |
+          git fetch -q --tags origin
+          if existing=$(git rev-parse -q --verify "refs/tags/$TAG^{commit}"); then
+            # Re-running a release is fine; moving one is not.
+            [ "$existing" = "$SHA" ] || { echo "::error::$TAG already points at $existing"; exit 1; }
+            echo "$TAG already at $SHA"
+            exit 0
+          fi
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git tag -a "$TAG" "$SHA" -m "oauthz $VERSION"
+          git push origin "refs/tags/$TAG"
       - id: tag
         name: Add the release tags
         env:
+          SHA: ${{ steps.v.outputs.sha }}
           VERSION: ${{ steps.v.outputs.version }}
           PRERELEASE: ${{ steps.v.outputs.prerelease }}
         run: |
           tags=(-t "$IMAGE:$VERSION")
           [ "$PRERELEASE" = false ] && tags+=(-t "$IMAGE:latest")
-          docker buildx imagetools create "${tags[@]}" "$IMAGE:sha-$GITHUB_SHA"
+          docker buildx imagetools create "${tags[@]}" "$IMAGE:sha-$SHA"
           digest=$(docker buildx imagetools inspect "$IMAGE:$VERSION" --format '{{json .Manifest}}' | jq -r .digest)
-          [ "$digest" = "$(docker buildx imagetools inspect "$IMAGE:sha-$GITHUB_SHA" --format '{{json .Manifest}}' | jq -r .digest)" ]
+          [ "$digest" = "$(docker buildx imagetools inspect "$IMAGE:sha-$SHA" --format '{{json .Manifest}}' | jq -r .digest)" ]
           echo "digest=$digest" >> "$GITHUB_OUTPUT"
           echo "$IMAGE:$VERSION -> $digest"
 
@@ -86,7 +134,8 @@ jobs:
     uses: ./.github/workflows/publish.yml
     with:
       version: ${{ needs.tag-image.outputs.version }}
-      image_tag: sha-${{ github.sha }}
+      ref: ${{ needs.tag-image.outputs.sha }}
+      image_tag: sha-${{ needs.tag-image.outputs.sha }}
       digest: ${{ needs.tag-image.outputs.digest }}
-      release_tag: ${{ github.ref_name }}
+      release_tag: ${{ needs.tag-image.outputs.tag }}
       prerelease: ${{ needs.tag-image.outputs.prerelease == 'true' }}

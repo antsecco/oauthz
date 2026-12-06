@@ -118,6 +118,6 @@ browser tests, `cargo audit`, Kani and the Helm checks.
 * Commit messages: imperative subject, a body that says why.
 * User-visible changes get a line under `Unreleased` in `docs/CHANGELOG.md`.
 * Every merge to `main` publishes the `dev` image, chart and pre-release;
-  releases re-tag that image when a `v<version>` tag is pushed
-  (`docs/RELEASING.md`, `scripts/set-version.sh`). Don't add a rebuild to the
-  release path.
+  releases re-tag that image: the `Release` workflow, run from the Actions tab
+  or by pushing a `v<version>` tag (`docs/RELEASING.md`,
+  `scripts/set-version.sh`). Don't add a rebuild to the release path.

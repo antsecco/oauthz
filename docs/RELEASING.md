@@ -1,7 +1,7 @@
 # Releasing
 
 oauthz publishes two kinds of builds: a **dev** build of every commit that
-lands on `main`, and **releases** cut by pushing a version tag. A release never
+lands on `main`, and **releases**, cut whenever you decide to. A release never
 rebuilds: it adds tags to the image that was already built, tested and scanned
 for its commit.
 
@@ -49,8 +49,11 @@ overtakes an older one.
    `version` and `appVersion`, and the image tag in the examples. Move the
    `Unreleased` entries in [CHANGELOG.md](CHANGELOG.md) under a heading with the
    version. Open a pull request and merge it.
-3. Wait for the `CI` run of the merge commit on `main` to finish (it publishes
-   the image `sha-<commit>`), then tag that commit and push the tag:
+3. Start the release: in GitHub, **Actions → Release → Run workflow**
+   (or `gh workflow run release.yml`). It releases the newest commit on
+   `main` unless you name another commit of `main`, takes the version from
+   that commit's `Cargo.toml` and creates the tag `v<version>` itself. Pushing
+   the tag by hand does the same:
 
    ```bash
    git fetch origin main
@@ -60,11 +63,14 @@ overtakes an older one.
 
 The `Release` workflow (`.github/workflows/release.yml`) then:
 
-1. checks that the tag matches the workspace version;
+1. checks that the tag matches the workspace and chart versions (on a manual
+   run: that the commit is on `main` and its version is not a dev version);
 2. waits for `ghcr.io/antsecco/oauthz:sha-<commit>` (if CI is still running);
-3. adds the tag `0.1.0-alpha.2` to that image, and `latest` when the version
+3. on a manual run, creates the tag `v0.1.0-alpha.2` (a tag that already
+   points elsewhere stops the run);
+4. adds the tag `0.1.0-alpha.2` to that image, and `latest` when the version
    is not a pre-release: the digest stays the same;
-4. runs the publish workflow for the version: the chart
+5. runs the publish workflow for the version: the chart
    `oci://ghcr.io/antsecco/charts/oauthz` version `0.1.0-alpha.2`, the
    binaries, the scans, and a GitHub release named after the tag (marked as a
    pre-release for `-alpha`, `-beta` and `-rc` versions) whose notes hold the
