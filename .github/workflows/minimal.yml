@@ -66,8 +66,10 @@ jobs:
         env:
           ARCH: ${{ matrix.arch }}
         run: |
-          img=$(docker load -i dist/minimal/*-image-linux-"$ARCH".tar | sed -nE 's/^Loaded image( ID)?: //p' | tail -1)
-          echo "image: $img"
+          # docker load does not read Minimal's OCI archive layout; skopeo does.
+          command -v skopeo > /dev/null || { sudo apt-get update -q && sudo apt-get install -y -q skopeo; }
+          img=oauthz-minimal:ci
+          skopeo copy "oci-archive:$(ls dist/minimal/*-image-linux-"$ARCH".tar)" "docker-daemon:$img"
           docker image inspect "$img" --format '{{.Architecture}} {{json .Config.Entrypoint}} {{json .Config.Cmd}}'
           docker run --rm "$img" --version
           # As in the chart: non-root, read-only root, state on a writable mount.

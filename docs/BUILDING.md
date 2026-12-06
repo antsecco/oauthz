@@ -62,7 +62,7 @@ scripts/minimal-build.sh        # or: make minimal
 
 | File in `dist/minimal/` | |
 |---|---|
-| `oauthz-<version>-image-linux-<arch>.tar` | OCI image archive: `docker load -i …`, or push it with `skopeo`/`crane` |
+| `oauthz-<version>-image-linux-<arch>.tar` | OCI image archive: `skopeo copy oci-archive:<file> docker-daemon:oauthz:minimal` loads it into Docker; `skopeo copy oci-archive:<file> docker://<registry>/<image>:<tag>` pushes it |
 | `oauthz-<version>-linux-<arch>` | the server binary (it uses Minimal's glibc, so run it from the image) |
 | `SHA256SUMS-<arch>` | checksums |
 
