@@ -7,10 +7,6 @@ automatically on start).
 
 ## Unreleased
 
-- Build everything with [Minimal](https://minimal.dev) as well as with Docker:
-  `scripts/minimal-build.sh` (`minimal.toml`, `packages/oauthz/`), checked on
-  amd64 and arm64 in CI.
-
 ## 0.1.0-alpha.1
 
 The first public pre-release.
@@ -69,5 +65,9 @@ The first public pre-release.
 - Prometheus metrics, JSON logs, OpenTelemetry traces, Redis-shared rate
   limits, SSRF guard, security headers, graceful shutdown, master key rotation
   (`oauthz rekey`).
-- Release pipeline: `dev` builds from every merge, releases that re-tag the
-  tested image, and vulnerability reports and SBOMs attached to each release.
+- Release pipeline: `dev` builds from every merge, releases (started from the
+  Actions tab or by a version tag) that re-tag the tested image, and
+  vulnerability reports and SBOMs attached to each release.
+- Build everything with [Minimal](https://minimal.dev) as well as with Docker:
+  `scripts/minimal-build.sh` (`minimal.toml`, `packages/oauthz/`), checked on
+  amd64 and arm64 in CI.
