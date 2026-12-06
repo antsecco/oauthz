@@ -58,6 +58,7 @@ pub fn router() -> Router<AppState> {
         .route("/login/flows/{id}/password", post(factors::password))
         .route("/login/flows/{id}/otp/send", post(factors::otp_send))
         .route("/login/flows/{id}/otp/verify", post(factors::otp_verify))
+        .route("/login/flows/{id}/otp/link", get(factors::otp_link))
         .route("/login/flows/{id}/totp", post(factors::totp))
         .route("/login/flows/{id}/totp/enroll", post(factors::totp_enroll))
         .route("/login/flows/{id}/recovery", post(factors::recovery))

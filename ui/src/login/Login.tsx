@@ -373,7 +373,7 @@ function Identify({ flow, busy, step, setError }: { flow: Flow; busy: boolean; s
           </Field>
           {codeSent ? (
             <>
-              <Alert kind="info">{t("login.code_sent", "If an account exists for this address, we sent it a code.")}</Alert>
+              <Alert kind="info">{t("login.code_sent", "If an account exists for this address, we sent it a code and a sign-in link. Enter the code, or open the link in this browser.")}</Alert>
               <Field label={t("login.code", "Code")}>
                 <input className="code" inputMode="numeric" autoComplete="one-time-code" autoFocus value={code} onChange={(e) => setCode(e.target.value)} maxLength={10} required />
               </Field>

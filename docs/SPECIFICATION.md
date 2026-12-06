@@ -211,6 +211,7 @@ Unless a section header says otherwise, every requirement in it is
 | REQ-OTP-004 | **If** a consumed challenge receives another submission, **then** the system shall answer `AlreadyUsed` and leave the challenge unchanged. | K: `logic::otp::proofs::single_step_safety` |
 | REQ-OTP-005 | Over any sequence of submissions, the system shall accept at most one, and shall compare at most `max_attempts` codes. This bounds online guessing. | K: `logic::otp::proofs::sequence_bounds` |
 | REQ-OTP-006 | The invariant `attempts ≤ max_attempts` shall hold after every submission, and attempts shall never decrease. | K: `logic::otp::proofs::single_step_safety` |
+| REQ-OTP-007 | **Where** magic links are on (tenant setting `login.magic_link`, default on, with email codes on), a sign-in code email shall also carry a link `/login/flows/{flow}/otp/link?code=…` to the flow's current challenge. Opening it shall complete the email step (`amr` `otp`, method `magic_link`) only in the browser holding the flow cookie, under the same attempt budget and single use as the code; a request without the flow cookie (a forwarded link, a mail scanner) shall be refused without spending an attempt. | T: `http::mfa_otp_recovery_lockout_and_session_api` |
 
 ### 11.4 CAPTCHA (CAP)
 

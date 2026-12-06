@@ -76,7 +76,7 @@ pub async fn register(State(s): State<AppState>, t: Tenancy, Meta(meta): Meta, h
         tx.commit().await?;
         step_done(&s, &ctx, &user, AuthMethod::Password, None).await?;
         // Require email verification before the flow can complete.
-        let oid = crate::credentials::send_code(&s, &t, Some(&user), Channel::Email, Purpose::VerifyEmail, &email, Some(ctx.flow.id)).await?;
+        let oid = crate::credentials::send_code(&s, &t, Some(&user), Channel::Email, Purpose::VerifyEmail, &email, Some(ctx.flow.id), None).await?;
         oauthz_store::oauth::set_flow_state(&s.db, ctx.flow.id, &json!({"verify_email": true, "otp": oid})).await?;
         Ok::<_, ApiError>(())
     }

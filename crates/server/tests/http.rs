@@ -963,6 +963,49 @@ async fn mfa_otp_recovery_lockout_and_session_api() {
     let r = step(&app, &flow, &fc, "otp/verify", json!({"code": code})).await;
     assert_eq!(r.json()["status"], "complete", "{}", r.json());
 
+    // 3b. Magic link: the emailed sign-in link completes the email step in
+    //     the browser that started the flow, once.
+    // (past the per-address resend cooldown)
+    sqlx::query("UPDATE otp_challenges SET created_at = created_at - interval '2 minutes' WHERE destination = 'carol@acme.test'")
+        .execute(&state.db)
+        .await
+        .unwrap();
+    let (flow, fc) = local_flow(&app, &[]).await;
+    let r = step(&app, &flow, &fc, "otp/send", json!({"channel": "email", "login": "carol"})).await;
+    assert_eq!(r.status, StatusCode::OK, "{}", String::from_utf8_lossy(&r.body));
+    let text = state.outbox.lock().unwrap().iter().rev().find(|m| m.to == "carol@acme.test").unwrap().text.clone();
+    let link = text.split_whitespace().find(|w| w.contains("/otp/link?code=")).expect("sign-in link in the email").to_owned();
+    assert!(link.starts_with(&format!("https://{BASE}/login/flows/{}/otp/link?code=", urlencoding(&flow))), "{link}");
+    let path = link.trim_start_matches(&format!("https://{BASE}")).to_owned();
+    // Another browser (no flow cookie) gets nowhere and spends no attempt.
+    let r = raw(&app, Method::GET, &path, &[], None).await;
+    assert!(r.status.is_client_error() || login_error(&r).is_some(), "{:?}", r.status);
+    let r = raw(&app, Method::GET, &path, &[("cookie", fc.clone())], None).await;
+    assert_eq!(login_error(&r), None, "{}", String::from_utf8_lossy(&r.body));
+    assert_eq!(r.status, StatusCode::SEE_OTHER);
+    // MFA is enrolled, so the second factor is asked for next; the email
+    // factor counts as done.
+    let r = step(&app, &flow, &fc, "otp/verify", json!({"code": "000000"})).await;
+    assert!(r.status.is_client_error(), "the code is spent");
+    let r = step(&app, &flow, &fc, "recovery", json!({"code": codes[1]})).await;
+    assert_eq!(r.json()["status"], "complete", "{}", r.json());
+    // Turned off, the email carries no link and the link is refused.
+    settings["login"]["magic_link"] = json!(false);
+    call(&app, Method::PUT, BASE, "/api/v1/tenant/settings", su, Some(settings.clone())).await;
+    sqlx::query("UPDATE otp_challenges SET created_at = created_at - interval '2 minutes' WHERE destination = 'carol@acme.test'")
+        .execute(&state.db)
+        .await
+        .unwrap();
+    let (flow2, fc2) = local_flow(&app, &[]).await;
+    step(&app, &flow2, &fc2, "otp/send", json!({"channel": "email", "login": "carol"})).await;
+    let text = state.outbox.lock().unwrap().iter().rev().find(|m| m.to == "carol@acme.test").unwrap().text.clone();
+    assert!(!text.contains("/otp/link"), "{text}");
+    let r =
+        raw(&app, Method::GET, &format!("/login/flows/{flow2}/otp/link?code={}", last_code(&state, "carol@acme.test")), &[("cookie", fc2.clone())], None).await;
+    assert!(login_error(&r).is_some() || r.status.is_client_error(), "{:?}", r.status);
+    settings["login"]["magic_link"] = json!(true);
+    call(&app, Method::PUT, BASE, "/api/v1/tenant/settings", su, Some(settings.clone())).await;
+
     // 4. Password + recovery code; a code works once.
     let (flow, fc) = local_flow(&app, &[]).await;
     step(&app, &flow, &fc, "password", json!({"username": "carol", "password": "carol's long password"})).await;
