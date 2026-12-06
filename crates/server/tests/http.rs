@@ -2642,18 +2642,26 @@ async fn master_key_rotation_reseals_secrets() {
     };
     assert_eq!(token(app.clone()).await, StatusCode::OK, "signing key created and sealed");
     let derived = state.sealer.derive_key("otp-codes");
+    // A stored TLS certificate key (built-in HTTPS).
+    sqlx::query("INSERT INTO tls_certificates (host, chain_pem, key_sealed, not_after) VALUES ($1, 'x', $2, now() + interval '60 days')")
+        .bind(BASE)
+        .bind(state.sealer.seal(&format!("tls_key:{BASE}"), b"pkcs8"))
+        .execute(&state.db)
+        .await
+        .unwrap();
 
     // Rotate: new key first, re-seal, then run with the new key alone.
     let new_key = oauthz_domain::crypto::Sealer::generate_key();
     let mut config = (*state.config).clone();
     config.master_key = format!("{new_key},{}", state.config.master_key);
     let report = oauthz_server::rekey(&config).await.unwrap();
-    for kind in ["signing_keys", "tenant_providers", "deployment_secrets"] {
+    for kind in ["signing_keys", "tenant_providers", "deployment_secrets", "tls_certificates"] {
         assert!(report.resealed.get(kind).copied().unwrap_or(0) >= 1, "{kind}: {report:?}");
     }
     let again = oauthz_server::rekey(&config).await.unwrap();
     assert!(again.resealed.is_empty(), "a second run has nothing to do: {again:?}");
 
+    let new_key_copy = new_key.clone();
     config.master_key = new_key;
     let rotated = oauthz_server::init(config, Some(Arc::new(StaticResolver::default()))).await.unwrap();
     assert_eq!(rotated.sealer.derive_key("otp-codes"), derived, "OTP and recovery-code hashes stay valid");
@@ -2662,6 +2670,9 @@ async fn master_key_rotation_reseals_secrets() {
     let (s, b) = call(&app2, Method::GET, BASE, "/api/v1/tenant/providers", su, None).await;
     assert_eq!(s, StatusCode::OK, "{b}");
     assert_eq!(b["email"]["config"]["signing_key"], "***", "{b}");
+    let sealed: Vec<u8> = sqlx::query_scalar("SELECT key_sealed FROM tls_certificates").fetch_one(&state.db).await.unwrap();
+    let new_sealer = oauthz_domain::crypto::Sealer::from_base64(&new_key_copy).unwrap();
+    assert_eq!(new_sealer.open(&format!("tls_key:{BASE}"), &sealed).unwrap(), b"pkcs8");
 }
 
 /// Follows `next` cursors; every row of a paginated list.
@@ -4467,4 +4478,263 @@ async fn ldap_sign_in() {
     .await;
     assert_eq!(r.status, StatusCode::UNAUTHORIZED);
     assert!(dir.binds.lock().unwrap().iter().any(|(d, _)| d.starts_with("uid=lee\\,ou\\=people,")), "{:?}", dir.binds.lock().unwrap());
+}
+
+// --- Built-in TLS -------------------------------------------------------------
+
+struct TlsReply {
+    status: u16,
+    body: String,
+    /// The server's leaf certificate (DER).
+    leaf: Vec<u8>,
+    alpn: Option<Vec<u8>>,
+}
+
+fn roots_of(pems: &[&str]) -> Arc<rustls::RootCertStore> {
+    let mut roots = rustls::RootCertStore::empty();
+    for pem in pems {
+        use rustls::pki_types::pem::PemObject as _;
+        for c in rustls::pki_types::CertificateDer::pem_slice_iter(pem.as_bytes()) {
+            roots.add(c.unwrap()).unwrap();
+        }
+    }
+    Arc::new(roots)
+}
+
+/// A TLS client connection to `addr` with server name `sni`, verifying the
+/// server's certificate against `roots`.
+async fn tls_connect(
+    addr: std::net::SocketAddr,
+    sni: &str,
+    alpn: &[&[u8]],
+    roots: Arc<rustls::RootCertStore>,
+) -> Result<tokio_rustls::client::TlsStream<tokio::net::TcpStream>, String> {
+    let mut cfg = rustls::ClientConfig::builder_with_provider(Arc::new(rustls::crypto::aws_lc_rs::default_provider()))
+        .with_safe_default_protocol_versions()
+        .unwrap()
+        .with_root_certificates(roots)
+        .with_no_client_auth();
+    cfg.alpn_protocols = alpn.iter().map(|a| a.to_vec()).collect();
+    let tcp = tokio::net::TcpStream::connect(addr).await.map_err(|e| e.to_string())?;
+    let name = rustls::pki_types::ServerName::try_from(sni.to_owned()).map_err(|e| e.to_string())?;
+    tokio_rustls::TlsConnector::from(Arc::new(cfg)).connect(name, tcp).await.map_err(|e| e.to_string())
+}
+
+/// One HTTP/1.1 GET over a verified TLS connection.
+async fn tls_get(addr: std::net::SocketAddr, sni: &str, alpn: &[&[u8]], roots: Arc<rustls::RootCertStore>, host: &str, path: &str) -> Result<TlsReply, String> {
+    use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+    let mut s = tls_connect(addr, sni, alpn, roots).await?;
+    let (_, conn) = s.get_ref();
+    let leaf = conn.peer_certificates().and_then(|c| c.first()).map(|c| c.to_vec()).unwrap_or_default();
+    let negotiated = conn.alpn_protocol().map(<[u8]>::to_vec);
+    if negotiated.as_deref() == Some(b"h2") {
+        return Ok(TlsReply { status: 0, body: String::new(), leaf, alpn: negotiated });
+    }
+    s.write_all(format!("GET {path} HTTP/1.1\r\nHost: {host}\r\nConnection: close\r\n\r\n").as_bytes()).await.map_err(|e| e.to_string())?;
+    let mut buf = Vec::new();
+    let _ = s.read_to_end(&mut buf).await;
+    let text = String::from_utf8_lossy(&buf).to_string();
+    let status = text.get(9..12).and_then(|c| c.parse().ok()).ok_or_else(|| format!("no HTTP response: {text:?}"))?;
+    let body = text.split_once("\r\n\r\n").map(|(_, b)| b.to_owned()).unwrap_or_default();
+    Ok(TlsReply { status, body, leaf, alpn: negotiated })
+}
+
+fn san_dns(der: &[u8]) -> Vec<String> {
+    let (_, cert) = x509_parser::parse_x509_certificate(der).unwrap();
+    cert.subject_alternative_name()
+        .unwrap()
+        .map(|s| {
+            s.value
+                .general_names
+                .iter()
+                .filter_map(|n| if let x509_parser::extensions::GeneralName::DNSName(d) = n { Some((*d).to_owned()) } else { None })
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+async fn start_tls(state: &oauthz_server::AppState, source: oauthz_server::tls::CertSource) -> (std::net::SocketAddr, Arc<oauthz_server::tls::Tls>) {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let tls = oauthz_server::tls::Tls::new(state.clone(), oauthz_server::tls::TlsSettings { listen: addr, source }).unwrap();
+    let (stop, stopped) = tokio::sync::watch::channel(false);
+    std::mem::forget(stop);
+    tokio::spawn(tls.clone().serve(listener, oauthz_server::app(state.clone()), stopped));
+    (addr, tls)
+}
+
+#[tokio::test]
+async fn builtin_tls_serving_and_refusals() {
+    use oauthz_server::tls::CertSource;
+    let Ctx { state, _guard, .. } = skip_without_db!();
+    // A fixed certificate, served for every host.
+    let key = rcgen::KeyPair::generate().unwrap();
+    let cert = rcgen::CertificateParams::new(vec![BASE.to_owned()]).unwrap().self_signed(&key).unwrap();
+    let (cert_file, key_file) = (_guard.dir.join("tls.pem"), _guard.dir.join("tls-key.pem"));
+    std::fs::write(&cert_file, cert.pem()).unwrap();
+    std::fs::write(&key_file, key.serialize_pem()).unwrap();
+    let roots = roots_of(&[&cert.pem()]);
+    let (addr, _) = start_tls(&state, CertSource::Files { cert: cert_file, key: key_file }).await;
+    // HTTP/2 is offered by ALPN.
+    let r = tls_get(addr, BASE, &[b"h2", b"http/1.1"], roots.clone(), BASE, "/").await.unwrap();
+    assert_eq!(r.alpn.as_deref(), Some(&b"h2"[..]));
+    let r = tls_get(addr, BASE, &[b"http/1.1"], roots.clone(), BASE, "/.well-known/openid-configuration").await.unwrap();
+    assert_eq!(r.status, 200, "{}", r.body);
+    assert!(r.body.contains(&format!("\"issuer\":\"https://{BASE}\"")), "{}", r.body);
+    assert_eq!(r.leaf, cert.der().to_vec());
+    // The Host must name the TLS server name.
+    let r = tls_get(addr, BASE, &[b"http/1.1"], roots.clone(), "other.example.org", "/healthz").await.unwrap();
+    assert_eq!(r.status, 421);
+    let r = tls_get(addr, BASE, &[b"http/1.1"], roots.clone(), &format!("{BASE}:443"), "/healthz").await.unwrap();
+    assert_eq!(r.status, 200);
+
+    // ACME: hosts this server does not serve never reach the CA …
+    let unreachable = CertSource::Acme { directory: "https://127.0.0.1:9/directory".into(), contact: None, ca_file: None };
+    let (addr, _) = start_tls(&state, unreachable).await;
+    assert!(tls_get(addr, "unknown.example.org", &[], roots.clone(), "unknown.example.org", "/").await.is_err());
+    let leases: i64 = sqlx::query_scalar("SELECT count(*) FROM acme_leases").fetch_one(&state.db).await.unwrap();
+    assert_eq!(leases, 0, "no order for a host that is not served");
+    // … a challenge connection without a pending order is refused …
+    assert!(tls_connect(addr, BASE, &[b"acme-tls/1"], roots.clone()).await.is_err());
+    // … and a failed order backs off instead of retrying on every connection.
+    assert!(tls_get(addr, BASE, &[], roots.clone(), BASE, "/").await.is_err());
+    let (failures, error): (i32, Option<String>) =
+        sqlx::query_as("SELECT failures, last_error FROM acme_leases WHERE host = $1").bind(BASE).fetch_one(&state.db).await.unwrap();
+    assert_eq!(failures, 1);
+    assert!(error.is_some_and(|e| e.contains("ACME")));
+    let t = std::time::Instant::now();
+    assert!(tls_get(addr, BASE, &[], roots.clone(), BASE, "/").await.is_err());
+    assert!(t.elapsed() < std::time::Duration::from_secs(5), "backing off answers at once");
+    let failures: i32 = sqlx::query_scalar("SELECT failures FROM acme_leases WHERE host = $1").bind(BASE).fetch_one(&state.db).await.unwrap();
+    assert_eq!(failures, 1, "no second order while backing off");
+
+    // The plain listener redirects to HTTPS, except health and metrics.
+    let plain = oauthz_server::app(state.clone()).layer(axum::middleware::from_fn(|req, next| oauthz_server::tls::redirect_to_https(8443, req, next)));
+    let r = hraw(&plain, Method::GET, BASE, "/login/start?x=1", &[], None).await;
+    assert_eq!(r.status, StatusCode::PERMANENT_REDIRECT);
+    assert_eq!(r.headers["location"], format!("https://{BASE}:8443/login/start?x=1").as_str());
+    assert_eq!(hraw(&plain, Method::GET, BASE, "/healthz", &[], None).await.status, StatusCode::OK);
+}
+
+/// A DNS server answering every A query with 127.0.0.1 (for Pebble).
+async fn loopback_dns() -> std::net::SocketAddr {
+    let sock = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+    let addr = sock.local_addr().unwrap();
+    tokio::spawn(async move {
+        let mut buf = [0u8; 512];
+        loop {
+            let Ok((n, from)) = sock.recv_from(&mut buf).await else { return };
+            if n < 17 {
+                continue;
+            }
+            // The question ends after the name's zero byte, then type and class.
+            let Some(end) = buf[12..n].iter().position(|b| *b == 0).map(|p| 12 + p + 5) else { continue };
+            if end > n {
+                continue;
+            }
+            let a = u16::from_be_bytes([buf[end - 4], buf[end - 3]]) == 1;
+            let mut out = buf[..end].to_vec();
+            out[2] = 0x81;
+            out[3] = 0x80;
+            out[6..8].copy_from_slice(&[0, u8::from(a)]);
+            out[8..12].copy_from_slice(&[0, 0, 0, 0]);
+            if a {
+                out.extend_from_slice(&[0xc0, 0x0c, 0, 1, 0, 1, 0, 0, 0, 60, 0, 4, 127, 0, 0, 1]);
+            }
+            let _ = sock.send_to(&out, from).await;
+        }
+    });
+    addr
+}
+
+fn free_port() -> u16 {
+    std::net::TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port()
+}
+
+/// Issues, serves and renews a certificate from Pebble (Let's Encrypt's
+/// test CA), validated with TLS-ALPN-01 on the TLS listener. Needs the
+/// Pebble binary in `OAUTHZ_TEST_PEBBLE`.
+#[tokio::test]
+async fn builtin_tls_acme_issuance_with_pebble() {
+    let Some(pebble) = std::env::var("OAUTHZ_TEST_PEBBLE").ok() else {
+        eprintln!("OAUTHZ_TEST_PEBBLE not set; skipping");
+        return;
+    };
+    let Ctx { state, _guard, .. } = skip_without_db!();
+    // Pebble's own HTTPS certificate, trusted for its directory.
+    let key = rcgen::KeyPair::generate().unwrap();
+    let mut params = rcgen::CertificateParams::new(vec!["localhost".to_owned()]).unwrap();
+    params.subject_alt_names.push(rcgen::SanType::IpAddress("127.0.0.1".parse().unwrap()));
+    let cert = params.self_signed(&key).unwrap();
+    let dir = &_guard.dir;
+    std::fs::write(dir.join("pebble.pem"), cert.pem()).unwrap();
+    std::fs::write(dir.join("pebble-key.pem"), key.serialize_pem()).unwrap();
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let (acme_port, mgmt_port) = (free_port(), free_port());
+    let config = json!({"pebble": {
+        "listenAddress": format!("127.0.0.1:{acme_port}"), "managementListenAddress": format!("127.0.0.1:{mgmt_port}"),
+        "certificate": dir.join("pebble.pem"), "privateKey": dir.join("pebble-key.pem"),
+        "httpPort": free_port(), "tlsPort": addr.port(), "ocspResponderURL": "", "externalAccountBindingRequired": false,
+    }});
+    std::fs::write(dir.join("pebble.json"), config.to_string()).unwrap();
+    let dns = loopback_dns().await;
+    let mut child = tokio::process::Command::new(pebble)
+        .args(["-config", dir.join("pebble.json").to_str().unwrap(), "-dnsserver", &dns.to_string()])
+        .env("PEBBLE_VA_NOSLEEP", "1")
+        .env("PEBBLE_WFE_NONCEREJECT", "0")
+        .env("PEBBLE_AUTHZREUSE", "0")
+        .kill_on_drop(true)
+        .stdout(std::process::Stdio::null())
+        .spawn()
+        .expect("start pebble");
+    for _ in 0..100 {
+        if tokio::net::TcpStream::connect(("127.0.0.1", mgmt_port)).await.is_ok() {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+    }
+    // The root Pebble issues under, from its management interface.
+    let mgmt: std::net::SocketAddr = format!("127.0.0.1:{mgmt_port}").parse().unwrap();
+    let r = tls_get(mgmt, "localhost", &[b"http/1.1"], roots_of(&[&cert.pem()]), "localhost", "/roots/0").await.unwrap();
+    assert_eq!(r.status, 200, "{}", r.body);
+    let issuing_root = r.body;
+
+    let source = oauthz_server::tls::CertSource::Acme {
+        directory: format!("https://127.0.0.1:{acme_port}/dir"),
+        contact: Some("ops@example.com".into()),
+        ca_file: Some(dir.join("pebble.pem")),
+    };
+    let tls = oauthz_server::tls::Tls::new(state.clone(), oauthz_server::tls::TlsSettings { listen: addr, source }).unwrap();
+    let (stop, stopped) = tokio::sync::watch::channel(false);
+    tokio::spawn(tls.clone().serve(listener, oauthz_server::app(state.clone()), stopped));
+
+    // The first connection orders the certificate and is served with it;
+    // it verifies against Pebble's root for this host name.
+    let roots = roots_of(&[&issuing_root]);
+    let r = tls_get(addr, BASE, &[b"http/1.1"], roots.clone(), BASE, "/.well-known/openid-configuration").await.unwrap();
+    assert_eq!(r.status, 200, "{}", r.body);
+    assert_eq!(san_dns(&r.leaf), vec![BASE.to_owned()]);
+    let (chain, sealed): (String, Vec<u8>) =
+        sqlx::query_as("SELECT chain_pem, key_sealed FROM tls_certificates WHERE host = $1").bind(BASE).fetch_one(&state.db).await.unwrap();
+    assert!(chain.contains("BEGIN CERTIFICATE"));
+    assert!(!String::from_utf8_lossy(&sealed).contains("PRIVATE KEY"), "the key is sealed");
+    let challenges: i64 = sqlx::query_scalar("SELECT count(*) FROM acme_challenges").fetch_one(&state.db).await.unwrap();
+    assert_eq!(challenges, 0, "challenge certificates are removed");
+    let accounts: i64 = sqlx::query_scalar("SELECT count(*) FROM acme_accounts").fetch_one(&state.db).await.unwrap();
+    assert_eq!(accounts, 1);
+
+    // Due for renewal: a new certificate replaces it (same account).
+    sqlx::query("UPDATE tls_certificates SET not_after = now() + interval '10 days'").execute(&state.db).await.unwrap();
+    assert_eq!(tls.renew_due().await.unwrap(), (1, 0));
+    let (new_chain, not_after): (String, time::OffsetDateTime) =
+        sqlx::query_as("SELECT chain_pem, not_after FROM tls_certificates WHERE host = $1").bind(BASE).fetch_one(&state.db).await.unwrap();
+    assert_ne!(new_chain, chain);
+    assert!(not_after > time::OffsetDateTime::now_utc() + time::Duration::days(30));
+    let r = tls_get(addr, BASE, &[b"http/1.1"], roots, BASE, "/healthz").await.unwrap();
+    assert_eq!(r.status, 200);
+    let accounts: i64 = sqlx::query_scalar("SELECT count(*) FROM acme_accounts").fetch_one(&state.db).await.unwrap();
+    assert_eq!(accounts, 1);
+    let _ = stop.send(true);
+    let _ = child.kill().await;
 }

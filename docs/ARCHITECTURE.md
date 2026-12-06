@@ -112,8 +112,9 @@ deployment base domain cannot be claimed as custom domains.
 
 Custom domains are verified with a DNS TXT record
 (`_oauthz-challenge.<domain>` = token) or HTTP-01. TLS can either be
-terminated by a fronting proxy or handled by the built-in ACME client
-(planned, `rustls-acme`). The OIDC issuer is **per host**, so each custom
+terminated by a fronting proxy or by oauthz itself (`OAUTHZ_TLS_LISTEN`),
+which orders certificates on demand from an ACME CA with TLS-ALPN-01 for every
+host it serves and keeps them, sealed, in Postgres for all replicas. The OIDC issuer is **per host**, so each custom
 domain is a fully standards-compliant issuer with its own discovery document.
 Tokens carry `tenant_id` and `org_id` claims.
 

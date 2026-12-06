@@ -1,8 +1,7 @@
 # oauthz — Requirements Specification (EARS)
 
 Status: living document, tracks the code on this branch.
-Scope: the oauthz server (`crates/server`), its libraries, and the
-planned components named in §25.
+Scope: the oauthz server (`crates/server`) and its libraries.
 
 ## 0. How to read this document
 
@@ -29,8 +28,7 @@ component.
 
 - Requirement ids are `REQ-<AREA>-<NNN>`. Combination requirements, where
   flows interact, are `REQ-CMB-<NN>-<n>`.
-- **Status** is either *Implemented* or *Planned*. A planned requirement
-  describes intended behaviour; nothing currently verifies it.
+- Every requirement is implemented; none is planned (§28).
 - **Verification** names what checks the requirement:
   - **K:** a Kani proof harness (`crate::module::proofs::name`). Run with
     `cargo kani -p <crate>`. A harness proves the property for *all*
@@ -419,6 +417,8 @@ Unless a section header says otherwise, every requirement in it is
 | REQ-OPS-007 | The system shall purge expired flows, codes, OTPs, sessions, tokens, used JWT ids, pushed requests, device codes and invitations, and apply per-tenant audit retention periodically. | T: `http::housekeeping_purges_and_applies_retention` |
 | REQ-OPS-008 | The system shall serve an OpenAPI 3.1 document of the management API at `/api/v1/openapi.json`, generated from the router (`scripts/gen-openapi.py`); every routed operation shall be documented, with its response body schema, and every documented operation routed. Every successful response the test suite sees shall match its documented schema. | T: `routes::tests::openapi_documents_every_route_and_nothing_else`, every `http::*` test (response check), `http::api_tour`; CI `gen-openapi.py --check` |
 | REQ-OPS-009 | **Where** `OTEL_EXPORTER_OTLP_ENDPOINT` (or `…_TRACES_ENDPOINT`) is set, the system shall export request spans over OTLP/HTTP, continue an incoming W3C `traceparent`, and send `traceparent` on outgoing Actions calls. Span names and attributes shall carry the method and path only, never the query string. | T: `telemetry::traces_are_exported_and_propagated` |
+| REQ-OPS-010 | **Where** built-in HTTPS is on (`OAUTHZ_TLS_LISTEN`) with ACME, **when** a TLS connection names a host the server serves (the canonical host, an existing tenant or root-org subdomain, a verified custom domain) and no valid certificate is stored, the system shall order one (TLS-ALPN-01 on the HTTPS listener) and serve it on that connection; it shall not contact the CA for a host it does not serve, nor answer a TLS-ALPN-01 connection without a pending order. Certificates, the account key and challenge certificates shall be stored in Postgres, keys sealed (and re-sealed by `oauthz rekey`); one order per host shall run at a time across instances, and a failed order shall back off (1 minute doubling to 6 hours). Certificates shall be renewed 30 days before expiry and dropped once their host is no longer served. | T: `http::builtin_tls_serving_and_refusals`, `http::builtin_tls_acme_issuance_with_pebble` (with `OAUTHZ_TEST_PEBBLE`), `http::master_key_rotation_reseals_secrets`, unit `tls::tests::challenge_certificate_carries_the_acme_identifier` |
+| REQ-OPS-011 | **Where** built-in HTTPS is on, the system shall offer HTTP/2 and HTTP/1.1 by ALPN, answer 421 to a request whose `Host` differs from the TLS server name, and (unless `OAUTHZ_HTTP_REDIRECT=false`) redirect plain-HTTP requests to HTTPS with 308, except `/healthz`, `/readyz` and `/metrics`. **Where** `OAUTHZ_TLS_CERT_FILE` and `OAUTHZ_TLS_KEY_FILE` are set, that certificate shall be served for every host instead of ACME. | T: `http::builtin_tls_serving_and_refusals` |
 
 ### 25.6 Custom roles (ROLE) and impersonation (IMP)
 

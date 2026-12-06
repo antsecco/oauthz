@@ -36,6 +36,41 @@
   `X-Forwarded-For` (default 1: a single load balancer). oauthz takes the client IP
   from that many entries from the right, so addresses a client prepends are ignored.
 
+### Built-in HTTPS (no proxy)
+
+oauthz can terminate TLS itself and get certificates from an ACME CA:
+
+```
+OAUTHZ_PUBLIC_URL=https://auth.example.com
+OAUTHZ_TLS_LISTEN=0.0.0.0:443
+OAUTHZ_LISTEN=0.0.0.0:80            # redirects to HTTPS (health/metrics stay plain)
+OAUTHZ_ACME_EMAIL=ops@example.com   # optional account contact
+# OAUTHZ_ACME_DIRECTORY=https://acme-staging-v02.api.letsencrypt.org/directory
+# OAUTHZ_ACME_CA_FILE=/etc/oauthz/acme-ca.pem   # private ACME CA (e.g. step-ca)
+# OAUTHZ_HTTP_REDIRECT=false                    # keep the plain listener serving
+```
+
+* Certificates are ordered **on demand** on the first TLS connection that names a
+  host oauthz serves (the canonical host, existing tenant and root-org subdomains,
+  verified custom domains; the same rule as `/tls/ask`), so no wildcard or DNS-01
+  is needed. Other names never reach the CA. The first visit to a new host waits a
+  few seconds for its certificate.
+* Validation is TLS-ALPN-01 on the HTTPS port: port 443 must reach oauthz directly
+  (a TCP load balancer is fine; a TLS-terminating one is not).
+* The ACME account, certificates and keys (sealed with the master key, re-sealed
+  by `oauthz rekey`) are stored in Postgres and shared by every replica; one
+  replica orders while the others wait for the result, and a failed order backs
+  off (1 minute doubling to 6 hours) instead of hitting CA rate limits.
+* Certificates are renewed 30 days before expiry by the workers
+  (`OAUTHZ_RUN_WORKERS`); certificates of hosts no longer served (a removed custom
+  domain) are dropped.
+* A request whose `Host` differs from the TLS server name is answered 421.
+* The container runs as a non-root user: listen on high ports
+  (`OAUTHZ_TLS_LISTEN=0.0.0.0:8443`, `OAUTHZ_LISTEN=0.0.0.0:8080`) and publish
+  them as 443 and 80.
+* With your own certificate instead: `OAUTHZ_TLS_CERT_FILE` and
+  `OAUTHZ_TLS_KEY_FILE` (PEM; served for every host, typically a wildcard).
+
 ## Production checklist
 
 - [ ] `OAUTHZ_MASTER_KEY` (or `OAUTHZ_MASTER_KEYS`): 32 random bytes, stored in a

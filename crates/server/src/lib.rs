@@ -25,6 +25,7 @@ pub mod signing;
 pub mod state;
 pub mod telemetry;
 pub mod tenancy;
+pub mod tls;
 
 use std::sync::Arc;
 

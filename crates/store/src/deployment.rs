@@ -95,6 +95,33 @@ pub async fn rekey(pool: &PgPool, sealer: &Sealer) -> Result<RekeyReport> {
         }
         report.count("identity_providers", new.is_some());
     }
+    let rows: Vec<(String, Vec<u8>)> =
+        sqlx::query_as("SELECT id, sp_key_sealed FROM identity_providers WHERE sp_key_sealed IS NOT NULL FOR UPDATE").fetch_all(&mut *tx).await?;
+    for (id, sealed) in rows {
+        let new = sealer.reseal(&format!("idp_sp_key:{id}"), &sealed)?;
+        if let Some(n) = &new {
+            sqlx::query("UPDATE identity_providers SET sp_key_sealed = $2 WHERE id = $1").bind(&id).bind(n).execute(&mut *tx).await?;
+        }
+        report.count("saml_sp_keys", new.is_some());
+    }
+    let rows: Vec<(String, Vec<u8>)> = sqlx::query_as("SELECT directory, credentials_sealed FROM acme_accounts FOR UPDATE").fetch_all(&mut *tx).await?;
+    for (dir, sealed) in rows {
+        let new = sealer.reseal(&format!("acme_account:{dir}"), &sealed)?;
+        if let Some(n) = &new {
+            sqlx::query("UPDATE acme_accounts SET credentials_sealed = $2 WHERE directory = $1").bind(&dir).bind(n).execute(&mut *tx).await?;
+        }
+        report.count("acme_accounts", new.is_some());
+    }
+    let rows: Vec<(String, Vec<u8>)> = sqlx::query_as("SELECT host, key_sealed FROM tls_certificates FOR UPDATE").fetch_all(&mut *tx).await?;
+    for (host, sealed) in rows {
+        let new = sealer.reseal(&format!("tls_key:{host}"), &sealed)?;
+        if let Some(n) = &new {
+            sqlx::query("UPDATE tls_certificates SET key_sealed = $2 WHERE host = $1").bind(&host).bind(n).execute(&mut *tx).await?;
+        }
+        report.count("tls_certificates", new.is_some());
+    }
+    // Challenge keys live minutes; stale ones are simply dropped.
+    sqlx::query("DELETE FROM acme_challenges").execute(&mut *tx).await?;
     use base64::Engine as _;
     use base64::engine::general_purpose::STANDARD;
     let rows: Vec<(String, String, Value)> =
