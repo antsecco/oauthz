@@ -127,6 +127,9 @@ jobs:
           trivy config --format json -o reports/misconfig-chart.json charts/oauthz
           for f in reports/vulns-*.json reports/misconfig-*.json; do
             trivy convert --format table -o "${f%.json}.txt" "$f"
+            # The table is empty when nothing was found, and GitHub refuses
+            # empty release assets.
+            [ -s "${f%.json}.txt" ] || echo "No findings." > "${f%.json}.txt"
             trivy convert --format sarif -o "${f%.json}.sarif" "$f"
           done
       - name: Summary
@@ -278,4 +281,6 @@ jobs:
             gh release create "$TAG" --verify-tag "${flags[@]}"
           fi
           rm -f out/reports/summary.md
-          gh release upload "$TAG" --clobber out/packages/* out/reports/*
+          # GitHub refuses empty assets (HTTP 400 Bad Content-Length).
+          mapfile -t files < <(find out/packages out/reports -type f -size +0 | sort)
+          gh release upload "$TAG" --clobber "${files[@]}"
