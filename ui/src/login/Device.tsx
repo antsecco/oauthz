@@ -2,6 +2,7 @@ import { useEffect, useState } from "react";
 import { useSearchParams } from "react-router";
 import { ApiError, request, signIn } from "../lib/api";
 import { branding } from "../lib/branding";
+import { Logo } from "../components/Brand";
 import { Alert, Button, Field, errMsg } from "../components/ui";
 import { pub } from "../lib/routes";
 
@@ -73,7 +74,7 @@ export default function Device() {
     <div className="auth-wrap">
       <main className="auth-card">
         <div className="brand">
-          {b.logo_url ? <img src={b.logo_url} alt={b.display_name ?? ""} /> : null}
+          <Logo b={b} size={48} alt={b.display_name ?? ""} />
           <h1>Sign in a device</h1>
           <div className="muted">Enter the code shown on your device.</div>
         </div>
