@@ -23,7 +23,7 @@ use super::{SamlError, c14n};
 pub const DSIG_NS: &str = "http://www.w3.org/2000/09/xmldsig#";
 const EXC_C14N: &str = "http://www.w3.org/2001/10/xml-exc-c14n#";
 const ENVELOPED: &str = "http://www.w3.org/2000/09/xmldsig#enveloped-signature";
-const RSA_SHA256: &str = "http://www.w3.org/2001/04/xmldsig-more#rsa-sha256";
+pub const RSA_SHA256: &str = "http://www.w3.org/2001/04/xmldsig-more#rsa-sha256";
 const RSA_SHA512: &str = "http://www.w3.org/2001/04/xmldsig-more#rsa-sha512";
 const ECDSA_SHA256: &str = "http://www.w3.org/2001/04/xmldsig-more#ecdsa-sha256";
 const SHA256: &str = "http://www.w3.org/2001/04/xmlenc#sha256";
@@ -174,14 +174,24 @@ pub fn verify(signed: Node<'_, '_>, sig: Node<'_, '_>, keys: &[Key]) -> Result<(
     }
     let signed_info = c14n::canonicalize(si, None, &inclusive_prefixes(cm));
     let value = b64(ds_child(sig, "SignatureValue").and_then(|v| v.text()).unwrap_or_default())?;
+    verify_raw(sm, signed_info.as_bytes(), &value, keys)
+}
+
+/// Verifies a raw signature (`sig_alg` an XML-DSig algorithm URI) over
+/// `data` with any of `keys`; used by the HTTP-Redirect binding, which signs
+/// the query string. SHA-1 is refused.
+pub fn verify_raw(sig_alg: &str, data: &[u8], value: &[u8], keys: &[Key]) -> Result<(), SamlError> {
+    if !matches!(sig_alg, RSA_SHA256 | RSA_SHA512 | ECDSA_SHA256) {
+        return Err(SamlError::signature("unsupported signature algorithm (SHA-1 is refused)"));
+    }
     let ok = keys.iter().any(|k| {
-        let (alg, key): (&'static dyn VerificationAlgorithm, &[u8]) = match (sm, k) {
+        let (alg, key): (&'static dyn VerificationAlgorithm, &[u8]) = match (sig_alg, k) {
             (RSA_SHA256, Key::Rsa(k)) => (&signature::RSA_PKCS1_2048_8192_SHA256, k),
             (RSA_SHA512, Key::Rsa(k)) => (&signature::RSA_PKCS1_2048_8192_SHA512, k),
             (ECDSA_SHA256, Key::P256(k)) => (&signature::ECDSA_P256_SHA256_FIXED, k),
             _ => return false,
         };
-        UnparsedPublicKey::new(alg, key).verify(signed_info.as_bytes(), &value).is_ok()
+        UnparsedPublicKey::new(alg, key).verify(data, value).is_ok()
     });
     if !ok {
         return Err(SamlError::signature("the signature does not verify with the configured certificate"));

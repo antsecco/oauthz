@@ -65,8 +65,13 @@ pub struct IdpConfig {
     /// SAML: the IdP's signing certificates (PEM or base64 DER); several
     /// during a rotation.
     pub saml_certificates: Vec<String>,
-    /// SAML: IdP metadata XML. On save it fills in the three fields above
-    /// and is not stored itself.
+    /// SAML: the IdP's HTTP-Redirect `SingleLogoutService` URL; enables
+    /// Single Logout.
+    pub saml_slo_url: Option<String>,
+    /// SAML: where LogoutResponses go, when not `saml_slo_url`.
+    pub saml_slo_response_url: Option<String>,
+    /// SAML: IdP metadata XML. On save it fills in the fields above and is
+    /// not stored itself.
     #[serde(skip_serializing)]
     pub saml_metadata: Option<String>,
     /// SAML has no `email_verified`: set this when the IdP only asserts
@@ -297,6 +302,13 @@ pub fn prepare_config(kind: &str, cfg: &mut IdpConfig) -> Result<(), ApiError> {
             cfg.saml_entity_id = Some(md.entity_id);
             cfg.saml_sso_url = Some(md.sso_url);
             cfg.saml_certificates = md.certificates;
+            cfg.saml_slo_url = md.slo_url;
+            cfg.saml_slo_response_url = md.slo_response_url;
+        }
+        for u in [&cfg.saml_slo_url, &cfg.saml_slo_response_url].into_iter().flatten() {
+            if !is_https(u) {
+                return Err(ApiError::bad_request("saml_slo_url and saml_slo_response_url must be https URLs"));
+            }
         }
         let entity = cfg.saml_entity_id.as_deref().unwrap_or_default().trim();
         if entity.is_empty() || entity.len() > 1024 {
@@ -819,7 +831,7 @@ pub fn saml_sp(t: &Tenancy, idp: IdpId) -> (String, String) {
     (format!("{}/login/saml/{idp}", t.issuer), format!("{}/login/saml/acs", t.issuer))
 }
 
-fn saml_err(e: saml::SamlError) -> ApiError {
+pub(super) fn saml_err(e: saml::SamlError) -> ApiError {
     match e {
         saml::SamlError::Config(m) => ApiError::new(StatusCode::BAD_GATEWAY, "idp_error", m),
         other => ApiError::new(StatusCode::UNAUTHORIZED, "invalid_saml_response", other.to_string()),
@@ -844,8 +856,9 @@ async fn saml_start(s: &AppState, t: &Tenancy, ctx: &FlowCtx, idp: &Idp) -> Resu
     .bind(STATE_TTL_SECS as f64)
     .execute(&s.db)
     .await?;
+    let key = super::saml_sp::sp_key(s, t, idp.id).await?;
     let xml = saml::authn_request(&request_id, &sp_entity, &acs, sso, now());
-    saml::redirect_url(sso, &xml, &relay).map_err(saml_err)
+    saml::redirect_url(sso, "SAMLRequest", &xml, Some(&relay), Some(&key)).map_err(saml_err)
 }
 
 /// SP metadata for one SAML IdP, to load into the IdP.
@@ -857,7 +870,8 @@ pub async fn saml_metadata(State(s): State<AppState>, t: Tenancy, Path(idp_id): 
             return Err(ApiError::not_found("identity provider not found"));
         }
         let (entity, acs) = saml_sp(&t, idp.id);
-        Ok::<_, ApiError>(saml::sp_metadata(&entity, &acs))
+        let key = super::saml_sp::sp_key(&s, &t, idp.id).await?;
+        Ok::<_, ApiError>(saml::sp_metadata(&entity, &acs, Some(&key.certificate_b64()), Some(&super::saml_sp::slo_url(&t, idp.id))))
     }
     .await;
     match r {
@@ -948,12 +962,14 @@ pub async fn saml_acs(State(s): State<AppState>, t: Tenancy, Form(f): Form<AcsFo
         let xml = saml::decode_post(f.saml_response.as_deref().unwrap_or_default()).map_err(saml_err)?;
         let keys = idp.config.saml_certificates.iter().map(|c| saml::key_from_certificate(c)).collect::<Result<Vec<_>, _>>().map_err(saml_err)?;
         let (sp_entity, _) = saml_sp(&t, idp.id);
+        let sp_key = super::saml_sp::sp_key(&s, &t, idp.id).await?;
         let expect = saml::Expect {
             idp_entity_id: idp.config.saml_entity_id.as_deref().unwrap_or_default(),
             sp_entity_id: &sp_entity,
             acs_url: &acs,
             request_id: &request_id,
             keys: &keys,
+            sp_key: Some(&sp_key),
             now: now(),
         };
         let assertion = saml::validate_response(&xml, &expect).map_err(saml_err)?;
@@ -1014,6 +1030,7 @@ pub async fn saml_continue(State(s): State<AppState>, t: Tenancy, Meta(meta): Me
         }
         let ext: External = serde_json::from_value(result).map_err(|e| ApiError::internal(e.to_string()))?;
         finish(&s, &t, &meta, &ctx, &idp, &ext).await?;
+        super::saml_sp::remember_idp_session(&s, &t, &ctx, &idp, &ext.raw).await?;
         Ok::<_, ApiError>(())
     }
     .await;

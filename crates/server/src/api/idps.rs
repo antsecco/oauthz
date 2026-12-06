@@ -32,7 +32,7 @@ async fn require(s: &AppState, auth: &Auth, org: Option<OrgId>) -> Result<(), Ap
 fn render(s: &AppState, t: &Tenancy, i: &Idp) -> Value {
     let saml = (i.kind == "saml").then(|| {
         let (entity, acs) = federation::saml_sp(t, i.id);
-        json!({"sp_entity_id": entity, "acs_url": acs, "metadata_url": format!("{entity}/metadata")})
+        json!({"sp_entity_id": entity, "acs_url": acs, "metadata_url": format!("{entity}/metadata"), "slo_url": format!("{entity}/slo")})
     });
     json!({
         "id": i.id,

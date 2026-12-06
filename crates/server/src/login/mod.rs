@@ -23,6 +23,7 @@ pub mod federation;
 mod invite;
 mod page;
 mod register;
+pub mod saml_sp;
 
 use axum::Router;
 use axum::extract::{Path, Query, State};
@@ -73,6 +74,7 @@ pub fn router() -> Router<AppState> {
         .route("/login/saml/acs", post(federation::saml_acs))
         .route("/login/saml/continue", get(federation::saml_continue))
         .route("/login/saml/{idp}/metadata", get(federation::saml_metadata))
+        .route("/login/saml/{idp}/slo", get(saml_sp::slo))
         .route("/login/invitations/accept", post(invite::accept))
 }
 
@@ -668,6 +670,7 @@ async fn complete(s: &AppState, t: &Tenancy, ctx: FlowCtx, meta: &RequestMeta, r
                 )
             }
         };
+        saml_sp::attach_to_session(tx.conn(), &ctx.flow.id.to_string(), session.id).await?;
         oauthz_store::users::record_success(tx.conn(), user.id).await?;
         let client_id = match &ctx.target {
             Target::Authorize(r) => Some(r.client_id.clone()),
@@ -814,8 +817,13 @@ async fn logout(State(s): State<AppState>, t: Tenancy, Meta(meta): Meta, headers
     }
     let mut cookies = vec![set_cookie(&s, SESSION_COOKIE, "", "/", 0)];
     let mut frames = Vec::new();
+    let home = format!("{}/ui/", t.issuer.trim_end_matches('/'));
+    let mut saml_next = None;
     if let Some(sess) = crate::oauth::authorize::current_session(&s, &t, &headers).await {
         frames = crate::oauth::userinfo::frontchannel_frames(&s, &t, &sess).await;
+        if page {
+            saml_next = saml_sp::logout_start(&s, &t, sess.id, Some(&home)).await;
+        }
         // Signing out of an impersonation ends it and gives the impersonator
         // their own session back.
         let imp = match sess.impersonation_id {
@@ -832,9 +840,9 @@ async fn logout(State(s): State<AppState>, t: Tenancy, Meta(meta): Meta, headers
     let mut resp = if !page {
         StatusCode::NO_CONTENT.into_response()
     } else if frames.is_empty() {
-        Redirect::to("/ui/").into_response()
+        Redirect::to(saml_next.as_deref().unwrap_or("/ui/")).into_response()
     } else {
-        let next = url::Url::parse(&format!("{}/ui/", t.issuer.trim_end_matches('/'))).ok();
+        let next = url::Url::parse(saml_next.as_deref().unwrap_or(&home)).ok();
         let mut r = crate::oauth::userinfo::frontchannel_page(&t.issuer, &frames, next.as_ref(), String::new());
         r.headers_mut().remove(header::SET_COOKIE);
         r

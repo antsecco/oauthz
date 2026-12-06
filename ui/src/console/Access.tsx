@@ -221,6 +221,7 @@ function IdpForm({ idp, orgId, onDone }: { idp?: any; orgId?: string; onDone: ()
     saml_metadata: "",
     saml_entity_id: c.saml_entity_id ?? "",
     saml_sso_url: c.saml_sso_url ?? "",
+    saml_slo_url: c.saml_slo_url ?? "",
     saml_certificates: (c.saml_certificates ?? []).join("\n\n"),
     trust_email: c.trust_email ?? false,
     jit_users: c.jit_users ?? true,
@@ -249,7 +250,7 @@ function IdpForm({ idp, orgId, onDone }: { idp?: any; orgId?: string; onDone: ()
         ...(saml
           ? f.saml_metadata.trim()
             ? { saml_metadata: f.saml_metadata }
-            : { saml_entity_id: nul(f.saml_entity_id), saml_sso_url: nul(f.saml_sso_url), saml_certificates: certs(f.saml_certificates) }
+            : { saml_entity_id: nul(f.saml_entity_id), saml_sso_url: nul(f.saml_sso_url), saml_slo_url: nul(f.saml_slo_url), saml_certificates: certs(f.saml_certificates) }
           : {}),
         trust_email: f.trust_email,
         jit_users: f.jit_users,
@@ -273,9 +274,10 @@ function IdpForm({ idp, orgId, onDone }: { idp?: any; orgId?: string; onDone: ()
             <div className="kv small">
               <div>SP entity ID</div><div className="row"><code>{idp.saml.sp_entity_id}</code><Copy text={idp.saml.sp_entity_id} /></div>
               <div>ACS URL</div><div className="row"><code>{idp.saml.acs_url}</code><Copy text={idp.saml.acs_url} /></div>
+              <div>Single Logout URL</div><div className="row"><code>{idp.saml.slo_url}</code><Copy text={idp.saml.slo_url} /></div>
               <div>SP metadata</div><div className="row"><a href={idp.saml.metadata_url} target="_blank" rel="noreferrer">{idp.saml.metadata_url}</a></div>
             </div>
-          ) : <p className="small muted">After creating the provider, give the IdP the SP metadata URL shown here (or its entity ID and ACS URL).</p>}
+          ) : <p className="small muted">After creating the provider, give the IdP the SP metadata URL shown here: it carries the entity ID, ACS and Single Logout URLs and the SP certificate, which signs requests and receives encrypted assertions.</p>}
           <Field label="IdP metadata XML" hint="Paste the IdP's metadata to fill in the fields below, or set them by hand."><textarea rows={3} value={f.saml_metadata} onChange={set("saml_metadata")} /></Field>
           {!f.saml_metadata.trim() ? (
             <>
@@ -283,6 +285,7 @@ function IdpForm({ idp, orgId, onDone }: { idp?: any; orgId?: string; onDone: ()
                 <Field label="IdP entity ID"><input value={f.saml_entity_id} onChange={set("saml_entity_id")} /></Field>
                 <Field label="SSO URL (HTTP-Redirect)"><input type="url" value={f.saml_sso_url} onChange={set("saml_sso_url")} /></Field>
               </div>
+              <Field label="Single Logout URL (HTTP-Redirect)" hint="Optional: enables Single Logout with the IdP."><input type="url" value={f.saml_slo_url} onChange={set("saml_slo_url")} /></Field>
               <Field label="Signing certificates" hint="PEM. Add the new one next to the old one during a rotation."><textarea rows={4} value={f.saml_certificates} onChange={set("saml_certificates")} /></Field>
             </>
           ) : null}

@@ -495,17 +495,22 @@ All verified by `http::advanced_oauth_protocols` unless stated otherwise.
 ### 25.10 SAML 2.0 identity providers (SAML)
 
 Core checks are verified by `saml::tests` in `oauthz-authn`, against fixtures signed
-independently with libxml2's exclusive C14N (`scripts/saml-fixtures.py`); the flow by
-`http::saml_sign_in`.
+independently with libxml2's exclusive C14N and Python `cryptography`
+(`scripts/saml-fixtures.py`); the flows by `http::saml_sign_in` and
+`http::saml_encryption_and_single_logout`.
 
 | Id | Requirement | Verification |
 |---|---|---|
 | REQ-SAML-001 | **Where** a SAML 2.0 IdP is configured, the login flow shall offer it like any other IdP and send the browser to its HTTP-Redirect SSO endpoint with an AuthnRequest whose ID and a random RelayState are stored (hashed, single use, 10 minutes) and bound to the login flow. | T |
 | REQ-SAML-002 | An IdP shall be configured with its entityID, an https SSO URL and 1–5 signing certificates (RSA ≥ 2048 or EC P-256), entered directly or read from IdP metadata, which is not stored. The SP metadata (entityID `{issuer}/login/saml/{idp}`, ACS `{issuer}/login/saml/acs`) shall be published per IdP. | T |
-| REQ-SAML-003 | The ACS shall parse responses without DTDs (no entity expansion or external entities), up to 256 KiB, and accept only a `samlp:Response` holding exactly one `saml:Assertion` as a direct child, with no encrypted elements and no duplicate IDs. | T |
+| REQ-SAML-003 | The ACS shall parse responses without DTDs (no entity expansion or external entities), up to 256 KiB, and accept only a `samlp:Response` holding exactly one `saml:Assertion` or `saml:EncryptedAssertion` as a direct child, with no duplicate IDs; encrypted NameIDs and attributes shall be refused. | T |
 | REQ-SAML-004 | Every signature on the Response or the Assertion shall verify, and at least one shall exist: an enveloped signature directly inside the element it signs, exclusive C14N, exactly one Reference to that element's ID, transforms limited to enveloped-signature then exclusive C14N, SHA-256/512 digests, RSA-SHA256/512 or ECDSA-SHA256 (SHA-1 refused), with a configured certificate's key and never one from `KeyInfo`. Values shall be read only from the verified elements, as whole text (comments do not truncate them). | T |
 | REQ-SAML-005 | The response shall have status Success; Destination (when present) the ACS URL; Issuer the IdP entityID; InResponseTo the stored request ID; the assertion an audience restriction naming the SP entityID, valid Conditions and a bearer SubjectConfirmation for the ACS URL and request, each within 60 seconds of clock skew; a transient NameID shall not be used as the subject. | T |
-| REQ-SAML-006 | Each assertion ID shall be accepted once per IdP until it expires. The ACS (a cross-site POST without cookies) shall store the verified identity behind a second single-use token and redirect to `/login/saml/continue`, which completes the flow only in the browser holding the flow cookie, with the same account resolution, linking, JIT, email-domain and org-confinement rules as other IdPs. Email addresses count as verified only where the IdP is configured to be trusted for them. IdP-initiated sign-in (no RelayState) shall be refused. | T |
+| REQ-SAML-006 | Each assertion ID shall be accepted once per IdP until it expires. The ACS (a cross-site POST without cookies) shall store the verified identity behind a second single-use token and redirect to `/login/saml/continue`, which completes the flow only in the browser holding the flow cookie, with the same account resolution, linking, JIT, email-domain and org-confinement rules as other IdPs. Email addresses count as verified only where the IdP is configured to be trusted for them. IdP-initiated sign-in (no RelayState) shall be refused: an unsolicited response cannot be bound to a sign-in the browser started (login CSRF), so users start from the IdP's link to the application, which starts an SP-initiated sign-in. | T |
+| REQ-SAML-007 | Each SAML IdP shall have its own SP key pair (RSA-2048 and a self-signed certificate), generated on first use and stored sealed, published in the SP metadata for signing and encryption (`AuthnRequestsSigned="true"`). Every AuthnRequest, LogoutRequest and LogoutResponse sent with the HTTP-Redirect binding shall be signed with RSA-SHA256 over `SAMLRequest`/`SAMLResponse`, `RelayState` and `SigAlg` as sent. | T |
+| REQ-SAML-008 | **When** the response holds an `EncryptedAssertion`, the ACS shall verify the response signature (if any) over the encrypted form, decrypt the assertion with the SP key and validate it as REQ-SAML-003 … 006 require, the decrypted content standing exactly where the encrypted element stood (one element, nothing around it). Key transport shall be RSA-OAEP (`rsa-oaep-mgf1p`, or XML-Enc 1.1 `rsa-oaep` with SHA-1/256/512 and matching MGF1); RSA PKCS#1 v1.5 shall be refused. Content encryption shall be AES-GCM (128/256) or AES-CBC (128/192/256). Every decryption failure shall give the same error. | T |
+| REQ-SAML-009 | **Where** the IdP has an HTTP-Redirect Single Logout URL (from its metadata or configured), signing out of a session that signed in through it (hosted UI sign-out or RP-initiated logout) shall end the local session first, then send the browser to the IdP with a signed LogoutRequest naming the NameID and SessionIndex of that sign-in, under a random single-use RelayState (10 minutes); the IdP's LogoutResponse at `/login/saml/{idp}/slo` (signature verified when present; InResponseTo the request ID) shall continue to where the sign-out was going. | T |
+| REQ-SAML-010 | A LogoutRequest from the IdP at `/login/saml/{idp}/slo` shall carry a valid query signature with a configured IdP certificate, name the IdP as Issuer and this URL as Destination (when present), be within its validity, and be accepted once. It shall end every live session of that NameID from that IdP (only those with a listed SessionIndex, when any is listed), with back-channel and front-channel logout of their apps and the browser's cookie cleared when its session is among them, and answer with a signed LogoutResponse (Success, or PartialLogout when a session could not be ended) to the IdP's Single Logout URL, echoing the RelayState. | T |
 
 ---
 
@@ -553,7 +558,7 @@ Flows: OAUTH-AUTHZ (§16), LOGIN (§17), POL (§12), ORG (§4).
 |---|---|---|
 | REQ-CMB-04-1 | **When** an authorization request has an org context, the system shall issue a code only if the user is a member of the org (directly or through inherited admin/owner relations) **and** the org's effective policy has no unmet requirement. | T: `http::oauth_authorization_code_flow_end_to_end` (non-member denied) |
 | REQ-CMB-04-2 | **If** the only unmet requirement is a non-SSO re-authentication (the session is too old for `max_auth_age_secs`), **then** the system shall start a new login flow instead of denying. | R: `oauth::authorize::finish` |
-| REQ-CMB-04-3 | **If** an unmet requirement is not recoverable (email domain, IP allow-list) or its step-up is not yet available, **then** the system shall redirect with `access_denied` and the unmet requirements in the description. Once REQ-STEP-001 is implemented, recoverable requirements shall trigger the step-up. | R: `oauth::authorize::finish` |
+| REQ-CMB-04-3 | **If** an unmet requirement is not recoverable (email domain, IP allow-list), **then** the system shall redirect with `access_denied` and the unmet requirements in the description; recoverable requirements trigger the step-up (REQ-STEP-001). | R: `oauth::authorize::finish` |
 | REQ-CMB-04-4 | Policy shall be re-evaluated on every authorization, including SSO, against the session's authentication events. A policy tightened after sign-in shall therefore apply at the next authorization. | R: `oauth::authorize::finish` |
 | REQ-CMB-04-5 | **When** a login flow completes, the system shall have audited the session creation before any code is issued. A code never exists for an unaudited sign-in. | R: `oauth::login::password` |
 
@@ -719,15 +724,19 @@ under proof.
 | `routes::tests::openapi_documents_every_route_and_nothing_else` | OPS-008 |
 | `telemetry::traces_are_exported_and_propagated` | OPS-009 |
 | `http::saml_sign_in`, `saml::tests` (authn) | SAML-001 … SAML-006 |
+| `http::saml_encryption_and_single_logout`, `saml::tests`, `saml::sp::tests` (authn) | SAML-003, SAML-007 … SAML-010 |
 | `ui/e2e/console.spec.ts` (Playwright, `scripts/e2e.sh`) | UI-003 (password, refusal, reset), ACCT-001, ACCT-002, OPS-001, DEV-001, DEV-002 (hosted device page), FCL-002 |
 | `ui/e2e/stages.spec.ts` | UI-003 (TOTP enrollment and step-up, recovery code, email code, passkey with a virtual authenticator, consent) |
 | `ui/e2e/admin.spec.ts` | UI-002, UI-005, IMP-007, UI-003 (external OIDC IdP) |
 
 ## 28. Known gaps
 
-Protocol features not yet implemented:
+None. Two behaviours that may look like gaps are deliberate:
 
-- SAML: encrypted assertions, signed AuthnRequests, Single Logout and IdP-initiated sign-in
-  are not supported (REQ-SAML-003, REQ-SAML-006).
-- Front-channel logout runs only for RP-initiated logout at `/oauth/logout`; sessions ended
-  by administrators, idle timeout or the API notify clients by back-channel logout only.
+- Front-channel logout needs the user's browser, so it runs when the browser signs out
+  (RP-initiated logout, hosted UI sign-out, SAML Single Logout). Sessions ended without a
+  browser (by an administrator, the API, idle timeout or expiry) notify apps by back-channel
+  logout (REQ-BCL-*).
+- IdP-initiated SAML sign-in is refused (REQ-SAML-006): an unsolicited assertion cannot be
+  bound to a sign-in the browser started, which is what stops login CSRF. IdP portals link
+  to the application, which starts an SP-initiated sign-in.

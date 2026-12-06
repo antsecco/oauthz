@@ -5612,6 +5612,9 @@
       "metadata_url": {
        "type": "string"
       },
+      "slo_url": {
+       "type": "string"
+      },
       "sp_entity_id": {
        "type": "string"
       }
@@ -5619,6 +5622,7 @@
      "required": [
       "acs_url",
       "metadata_url",
+      "slo_url",
       "sp_entity_id"
      ]
     }

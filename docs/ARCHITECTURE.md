@@ -195,8 +195,7 @@ Implemented in `crates/authz`. Zanzibar-style:
   password, passkey, choose IdP, MFA, consent, org picker, …) plus allowed
   actions. The UI only renders steps, so any UI (ours, a customized one, a
   native mobile app) can drive login safely.
-- **Building blocks** (`crates/authn`, implemented and tested; not yet wired
-  into a login flow):
+- **Building blocks** (`crates/authn`, used by the login flow):
   - TOTP (RFC 6238, verified against the RFC test vectors), with replay
     protection: the last accepted time step is stored per credential.
   - Email/SMS one-time codes. Codes are stored as an HMAC under a server-held
@@ -211,7 +210,10 @@ Implemented in `crates/authz`. Zanzibar-style:
 - **Social / SSO**: generic OIDC and OAuth2 connectors, presets for common
   providers, a SAML 2.0 SP (`oauthz_authn::saml`: a narrow XML-DSig
   verifier with its own exclusive C14N over `roxmltree`, so no libxml2/xmlsec
-  dependency). IdPs can be tenant- or
+  dependency; XML Encryption for encrypted assertions, RSA-OAEP and AES-GCM/CBC
+  on aws-lc-rs; HTTP-Redirect signing; Single Logout in both directions). Each
+  SAML IdP gets its own SP key pair (sealed) and certificate, published in the
+  SP metadata. IdPs can be tenant- or
   org-scoped. Account linking happens on verified email or an explicit link.
 - **Sessions**: server-side, stored in Postgres, cached in Redis when it is
   configured. Each session records an auth event log (method, IdP, time) used
@@ -365,7 +367,7 @@ Implemented in `crates/authz`. Zanzibar-style:
 - Storage: plain sqlx + Postgres (see §12).
 - Core model: CRUD plus a transactional audit log, not event sourcing.
 - UI: Vite + React Router.
-- SCIM 2.0 inbound provisioning is required (planned, §17).
+- SCIM 2.0 inbound provisioning is required (§17).
 - JOSE: implemented directly on aws-lc-rs (no JWT crate), for control over
   algorithm confusion and key formats.
 - Verification: security decisions live in `oauthz-logic`, which has no

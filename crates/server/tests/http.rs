@@ -3584,6 +3584,232 @@ async fn saml_sign_in() {
     assert_eq!(r.status, StatusCode::BAD_REQUEST);
 }
 
+/// Wraps the assertion of a SAML response in an `EncryptedAssertion` for
+/// the SP key in `sp_cert_b64` (AES-256-GCM, RSA-OAEP key transport).
+fn saml_encrypt(response: &str, sp_cert_b64: &str) -> String {
+    use aws_lc_rs::aead::{AES_256_GCM, Aad, LessSafeKey, Nonce, UnboundKey};
+    use aws_lc_rs::rand::{SecureRandom, SystemRandom};
+    use aws_lc_rs::rsa::{OAEP_SHA1_MGF1SHA1, OaepPublicEncryptingKey, PublicEncryptingKey};
+    use base64::Engine as _;
+    let b64 = |b: &[u8]| base64::engine::general_purpose::STANDARD.encode(b);
+    let oauthz_authn::saml::Key::Rsa(pkcs1) = oauthz_authn::saml::key_from_certificate(sp_cert_b64).unwrap() else { panic!("SP key is RSA") };
+    // SubjectPublicKeyInfo around the PKCS#1 key.
+    let tlv = |tag: u8, body: &[u8]| {
+        let mut out = vec![tag];
+        let n = body.len();
+        if n < 0x80 {
+            out.push(n as u8);
+        } else {
+            let len: Vec<u8> = n.to_be_bytes().into_iter().skip_while(|b| *b == 0).collect();
+            out.push(0x80 | len.len() as u8);
+            out.extend(len);
+        }
+        out.extend_from_slice(body);
+        out
+    };
+    let alg = tlv(0x30, &[tlv(0x06, &[0x2a, 0x86, 0x48, 0x86, 0xf7, 0x0d, 0x01, 0x01, 0x01]), tlv(0x05, &[])].concat());
+    let spki = tlv(0x30, &[alg, tlv(0x03, &[&[0u8][..], &pkcs1].concat())].concat());
+    let pk = OaepPublicEncryptingKey::new(PublicEncryptingKey::from_der(&spki).unwrap()).unwrap();
+    let rng = SystemRandom::new();
+    let (mut cek, mut iv) = ([0u8; 32], [0u8; 12]);
+    rng.fill(&mut cek).unwrap();
+    rng.fill(&mut iv).unwrap();
+    let mut wrapped = vec![0u8; pk.ciphertext_size()];
+    let wrapped = pk.encrypt(&OAEP_SHA1_MGF1SHA1, &cek, &mut wrapped, None).unwrap().to_vec();
+    let (start, end) = (response.find("<saml:Assertion").unwrap(), response.find("</saml:Assertion>").unwrap() + "</saml:Assertion>".len());
+    let mut body = response.as_bytes()[start..end].to_vec();
+    LessSafeKey::new(UnboundKey::new(&AES_256_GCM, &cek).unwrap()).seal_in_place_append_tag(Nonce::assume_unique_for_key(iv), Aad::empty(), &mut body).unwrap();
+    let ct = [&iv[..], &body].concat();
+    let enc = format!(
+        r#"<saml:EncryptedAssertion xmlns:saml="urn:oasis:names:tc:SAML:2.0:assertion"><xenc:EncryptedData xmlns:xenc="http://www.w3.org/2001/04/xmlenc#" Type="http://www.w3.org/2001/04/xmlenc#Element"><xenc:EncryptionMethod Algorithm="http://www.w3.org/2009/xmlenc11#aes256-gcm"/><ds:KeyInfo xmlns:ds="http://www.w3.org/2000/09/xmldsig#"><xenc:EncryptedKey><xenc:EncryptionMethod Algorithm="http://www.w3.org/2001/04/xmlenc#rsa-oaep-mgf1p"/><xenc:CipherData><xenc:CipherValue>{}</xenc:CipherValue></xenc:CipherData></xenc:EncryptedKey></ds:KeyInfo><xenc:CipherData><xenc:CipherValue>{}</xenc:CipherValue></xenc:CipherData></xenc:EncryptedData></saml:EncryptedAssertion>"#,
+        b64(&wrapped),
+        b64(&ct)
+    );
+    format!("{}{enc}{}", &response[..start], &response[end..])
+}
+
+/// An HTTP-Redirect query from the IdP, signed with its (ES256) key.
+fn saml_idp_redirect(key: &oauthz_oidc::SigningKey, param: &str, xml: &str, relay: &str) -> String {
+    use base64::Engine as _;
+    use std::io::Write as _;
+    let e = |v: &str| url::form_urlencoded::byte_serialize(v.as_bytes()).collect::<String>();
+    let mut z = flate2::write::DeflateEncoder::new(Vec::new(), flate2::Compression::default());
+    z.write_all(xml.as_bytes()).unwrap();
+    let b = base64::engine::general_purpose::STANDARD.encode(z.finish().unwrap());
+    let mut q = format!("{param}={}&RelayState={}&SigAlg={}", e(&b), e(relay), e("http://www.w3.org/2001/04/xmldsig-more#ecdsa-sha256"));
+    let sig = key.sign(q.as_bytes()).unwrap();
+    q.push_str(&format!("&Signature={}", e(&base64::engine::general_purpose::STANDARD.encode(sig))));
+    q
+}
+
+#[tokio::test]
+async fn saml_encryption_and_single_logout() {
+    use oauthz_authn::saml::{self, slo};
+    let Ctx { app, super_token, _guard: _g, .. } = skip_without_db!();
+    let su = Some(super_token.as_str());
+    let (_, o) = call(&app, Method::POST, BASE, "/api/v1/orgs", su, Some(json!({"slug": "slo", "name": "SLO Co"}))).await;
+    let org = o["id"].as_str().unwrap().to_owned();
+    call(&app, Method::PATCH, BASE, &format!("/api/v1/orgs/{org}"), su, Some(json!({"policy": {"jit_provisioning": true}}))).await;
+    let cert_b64: String = saml_testdata("test-idp.pem").lines().filter(|l| !l.starts_with("-----")).collect();
+    let metadata = format!(
+        r#"<md:EntityDescriptor xmlns:md="urn:oasis:names:tc:SAML:2.0:metadata" xmlns:ds="http://www.w3.org/2000/09/xmldsig#" entityID="{SAML_IDP}"><md:IDPSSODescriptor protocolSupportEnumeration="urn:oasis:names:tc:SAML:2.0:protocol"><md:KeyDescriptor use="signing"><ds:KeyInfo><ds:X509Data><ds:X509Certificate>{cert_b64}</ds:X509Certificate></ds:X509Data></ds:KeyInfo></md:KeyDescriptor><md:SingleLogoutService Binding="urn:oasis:names:tc:SAML:2.0:bindings:HTTP-Redirect" Location="https://idp.saml.test/slo"/><md:SingleSignOnService Binding="urn:oasis:names:tc:SAML:2.0:bindings:HTTP-Redirect" Location="https://idp.saml.test/sso"/></md:IDPSSODescriptor></md:EntityDescriptor>"#
+    );
+    let (s, b) = call(
+        &app,
+        Method::POST,
+        BASE,
+        "/api/v1/idps",
+        su,
+        Some(json!({"org_id": org, "kind": "saml", "name": "SLO SAML", "config": {"saml_metadata": metadata, "jit_users": true}})),
+    )
+    .await;
+    assert_eq!(s, StatusCode::CREATED, "{b}");
+    assert_eq!(b["config"]["saml_slo_url"], "https://idp.saml.test/slo");
+    let idp_id = b["id"].as_str().unwrap().to_owned();
+    let (sp, acs) = (b["saml"]["sp_entity_id"].as_str().unwrap().to_owned(), b["saml"]["acs_url"].as_str().unwrap().to_owned());
+    let slo_url = format!("https://{BASE}/login/saml/{idp_id}/slo");
+
+    // The SP metadata publishes the SP certificate and the SLO endpoint.
+    let r = raw(&app, Method::GET, &format!("/login/saml/{idp_id}/metadata"), &[], None).await;
+    let md = String::from_utf8(r.body).unwrap();
+    let doc = roxmltree::Document::parse(&md).unwrap();
+    let sp_cert = doc.descendants().find(|n| n.tag_name().name() == "X509Certificate").and_then(|n| n.text()).unwrap().to_owned();
+    assert!(md.contains(r#"AuthnRequestsSigned="true""#) && md.contains(r#"use="encryption""#), "{md}");
+    assert!(md.contains(&format!(r#"Location="{slo_url}""#)), "{md}");
+    // The key is stable across requests.
+    let r = raw(&app, Method::GET, &format!("/login/saml/{idp_id}/metadata"), &[], None).await;
+    assert!(String::from_utf8(r.body).unwrap().contains(&sp_cert));
+    let sp_keys = vec![saml::key_from_certificate(&sp_cert).unwrap()];
+
+    let (_, p) = call(&app, Method::POST, BASE, "/api/v1/projects", su, Some(json!({"org_id": org, "slug": "sloapp", "name": "SLO App"}))).await;
+    let (_, a) = call(
+        &app,
+        Method::POST,
+        BASE,
+        &format!("/api/v1/projects/{}/apps", p["id"].as_str().unwrap()),
+        su,
+        Some(json!({"name": "Portal", "app_type": "web", "redirect_uris": ["https://app.example/cb"]})),
+    )
+    .await;
+    let client = a["client_id"].as_str().unwrap().to_owned();
+    let key = saml_test_key();
+
+    // Signs in with an encrypted assertion; returns the session cookie.
+    let sign_in_as = |user: &'static str, aid: &'static str| {
+        let (app, client, org, idp_id, sp, acs, key, sp_cert, sp_keys) =
+            (app.clone(), client.clone(), org.clone(), idp_id.clone(), sp.clone(), acs.clone(), saml_test_key(), sp_cert.clone(), sp_keys.clone());
+        async move {
+            let (flow, fc) = authorize_flow(&app, &client, &org).await;
+            let r = raw(&app, Method::GET, &format!("/login/flows/{flow}/idp/{idp_id}"), &[("cookie", fc.clone())], None).await;
+            // The AuthnRequest is signed with the SP key.
+            let to = r.location();
+            let m = saml::read_redirect(to.query().unwrap(), &sp_keys, true).unwrap();
+            assert!(m.signed && m.xml.contains("AuthnRequest"));
+            let req_id = roxmltree::Document::parse(&m.xml).unwrap().root_element().attribute("ID").unwrap().to_owned();
+            let resp = saml_encrypt(&saml_response(&key, &sp, &acs, &req_id, aid, user), &sp_cert);
+            assert!(!resp.contains("<saml:Assertion"));
+            let r = saml_post(&app, m.relay_state.as_deref().unwrap(), &resp).await;
+            assert_eq!(r.status, StatusCode::SEE_OTHER, "{}", String::from_utf8_lossy(&r.body));
+            let cont = r.location();
+            let r = raw(&app, Method::GET, &format!("{}?{}", cont.path(), cont.query().unwrap()), &[("cookie", fc)], None).await;
+            assert_eq!(login_error(&r), None, "{}", String::from_utf8_lossy(&r.body));
+            assert!(r.location().as_str().starts_with("https://app.example/cb?code="), "{}", r.location());
+            r.cookies().into_iter().find(|c| c.starts_with("__Host-oauthz_session=")).expect("session cookie")
+        }
+    };
+
+    // SP-initiated: hosted sign-out goes on to the IdP with a signed
+    // LogoutRequest, and the IdP's answer comes back to the hosted UI.
+    let session = sign_in_as("slo1", "_e1").await;
+    assert_eq!(ui_call(&app, BASE, Method::GET, "/api/v1/me", &session, None).await.status, StatusCode::OK);
+    let r = raw(
+        &app,
+        Method::POST,
+        "/login/logout",
+        &[("cookie", session.clone()), ("content-type", FORM.to_owned()), ("sec-fetch-site", "same-origin".into()), ("origin", format!("https://{BASE}"))],
+        Some(String::new()),
+    )
+    .await;
+    let to = r.location();
+    assert!(to.as_str().starts_with("https://idp.saml.test/slo?SAMLRequest="), "{to}");
+    assert_eq!(ui_call(&app, BASE, Method::GET, "/api/v1/me", &session, None).await.status, StatusCode::UNAUTHORIZED, "the local session ended first");
+    let m = saml::read_redirect(to.query().unwrap(), &sp_keys, true).unwrap();
+    let lr = roxmltree::Document::parse(&m.xml).unwrap();
+    let root = lr.root_element();
+    assert_eq!(root.tag_name().name(), "LogoutRequest");
+    assert_eq!(root.attribute("Destination"), Some("https://idp.saml.test/slo"));
+    let text_of = |name: &str| lr.descendants().find(|n| n.tag_name().name() == name).and_then(|n| n.text()).map(str::to_owned);
+    assert_eq!(text_of("NameID").as_deref(), Some("slo1"));
+    assert_eq!(text_of("SessionIndex").as_deref(), Some("s1"));
+    assert_eq!(text_of("Issuer"), Some(sp.clone()));
+    let lr_id = root.attribute("ID").unwrap().to_owned();
+    let relay = m.relay_state.unwrap();
+    let now = time::OffsetDateTime::now_utc();
+    let answer = slo::logout_response("_idp-resp1", SAML_IDP, &slo_url, &lr_id, "urn:oasis:names:tc:SAML:2.0:status:Success", now);
+    // An answer to another request is refused.
+    let wrong = slo::logout_response("_idp-resp0", SAML_IDP, &slo_url, "_other", "urn:oasis:names:tc:SAML:2.0:status:Success", now);
+    let r = raw(&app, Method::GET, &format!("/login/saml/{idp_id}/slo?{}", saml_idp_redirect(&key, "SAMLResponse", &wrong, &relay)), &[], None).await;
+    assert_eq!(r.status, StatusCode::BAD_REQUEST);
+    // (the RelayState was spent by that attempt; a fresh sign-out is needed)
+    let session = sign_in_as("slo1", "_e2").await;
+    let r = raw(
+        &app,
+        Method::POST,
+        "/login/logout",
+        &[("cookie", session.clone()), ("content-type", FORM.to_owned()), ("sec-fetch-site", "same-origin".into()), ("origin", format!("https://{BASE}"))],
+        Some(String::new()),
+    )
+    .await;
+    let m = saml::read_redirect(r.location().query().unwrap(), &sp_keys, true).unwrap();
+    let lr_id = roxmltree::Document::parse(&m.xml).unwrap().root_element().attribute("ID").unwrap().to_owned();
+    let answer2 = slo::logout_response("_idp-resp2", SAML_IDP, &slo_url, &lr_id, "urn:oasis:names:tc:SAML:2.0:status:Success", now);
+    let q = saml_idp_redirect(&key, "SAMLResponse", &answer2, m.relay_state.as_deref().unwrap());
+    let r = raw(&app, Method::GET, &format!("/login/saml/{idp_id}/slo?{q}"), &[], None).await;
+    assert_eq!(r.status, StatusCode::SEE_OTHER, "{}", String::from_utf8_lossy(&r.body));
+    assert_eq!(r.location().as_str(), format!("https://{BASE}/ui/"));
+    let r = raw(&app, Method::GET, &format!("/login/saml/{idp_id}/slo?{q}"), &[], None).await;
+    assert_eq!(r.status, StatusCode::BAD_REQUEST, "the pending sign-out is single use");
+    drop(answer);
+
+    // IdP-initiated: a signed LogoutRequest ends the user's sessions and is
+    // answered with a signed LogoutResponse.
+    let s1 = sign_in_as("slo2", "_e3").await;
+    let s2 = sign_in_as("slo2", "_e4").await;
+    let other = sign_in_as("slo3", "_e5").await;
+    let request = |id: &str, name: &str| {
+        let t0 = time::OffsetDateTime::now_utc().replace_nanosecond(0).unwrap().format(&time::format_description::well_known::Rfc3339).unwrap();
+        format!(
+            r#"<samlp:LogoutRequest xmlns:samlp="urn:oasis:names:tc:SAML:2.0:protocol" xmlns:saml="urn:oasis:names:tc:SAML:2.0:assertion" ID="{id}" Version="2.0" IssueInstant="{t0}" Destination="{slo_url}"><saml:Issuer>{SAML_IDP}</saml:Issuer><saml:NameID>{name}</saml:NameID></samlp:LogoutRequest>"#
+        )
+    };
+    // Unsigned, or signed by someone else: refused, nothing ends.
+    let unsigned: String =
+        saml_idp_redirect(&key, "SAMLRequest", &request("_lr0", "slo2"), "r").split('&').filter(|p| !p.starts_with("Sig")).collect::<Vec<_>>().join("&");
+    assert_eq!(raw(&app, Method::GET, &format!("/login/saml/{idp_id}/slo?{unsigned}"), &[], None).await.status, StatusCode::BAD_REQUEST);
+    let foreign = oauthz_oidc::SigningKey::generate(oauthz_oidc::Alg::ES256).unwrap();
+    let q = saml_idp_redirect(&foreign, "SAMLRequest", &request("_lr0", "slo2"), "r");
+    assert_eq!(raw(&app, Method::GET, &format!("/login/saml/{idp_id}/slo?{q}"), &[], None).await.status, StatusCode::BAD_REQUEST);
+    assert_eq!(ui_call(&app, BASE, Method::GET, "/api/v1/me", &s1, None).await.status, StatusCode::OK);
+
+    let q = saml_idp_redirect(&key, "SAMLRequest", &request("_lr1", "slo2"), "idp-relay");
+    let r = raw(&app, Method::GET, &format!("/login/saml/{idp_id}/slo?{q}"), &[("cookie", s1.clone())], None).await;
+    assert_eq!(r.status, StatusCode::SEE_OTHER, "{}", String::from_utf8_lossy(&r.body));
+    let to = r.location();
+    assert!(to.as_str().starts_with("https://idp.saml.test/slo?SAMLResponse="), "{to}");
+    assert!(r.cookies().iter().any(|c| c == "__Host-oauthz_session="), "this browser's session cookie is cleared");
+    let m = saml::read_redirect(to.query().unwrap(), &sp_keys, true).unwrap();
+    assert_eq!(m.relay_state.as_deref(), Some("idp-relay"));
+    let resp = roxmltree::Document::parse(&m.xml).unwrap();
+    assert_eq!(resp.root_element().attribute("InResponseTo"), Some("_lr1"));
+    assert!(m.xml.contains("urn:oasis:names:tc:SAML:2.0:status:Success"), "{}", m.xml);
+    for s in [&s1, &s2] {
+        assert_eq!(ui_call(&app, BASE, Method::GET, "/api/v1/me", s, None).await.status, StatusCode::UNAUTHORIZED, "every session of the user ended");
+    }
+    assert_eq!(ui_call(&app, BASE, Method::GET, "/api/v1/me", &other, None).await.status, StatusCode::OK, "other users stay signed in");
+    // A replayed request is refused.
+    assert_eq!(raw(&app, Method::GET, &format!("/login/saml/{idp_id}/slo?{q}"), &[], None).await.status, StatusCode::BAD_REQUEST);
+}
+
 #[tokio::test]
 async fn dpop_server_nonces() {
     let Some(Ctx { app, super_token, _guard: _g, .. }) = setup_with(|c| c.dpop_nonce = true).await else { return };
@@ -3712,7 +3938,7 @@ async fn housekeeping_purges_and_applies_retention() {
     let mut c = state.db.acquire().await.unwrap();
     sqlx::query("SET session_replication_role = replica").execute(&mut *c).await.unwrap();
     // (table, insert with $1 = tenant, $2 = key, $3 = expires_at)
-    let tables: [(&str, &str); 12] = [
+    let tables: [(&str, &str); 14] = [
         (
             "authorization_codes",
             "INSERT INTO authorization_codes (code_hash, tenant_id, app_id, user_id, session_id, redirect_uri, scopes, code_challenge, auth_time, expires_at) VALUES (convert_to($2, 'UTF8'), $1, 'a', 'u', 's', 'https://x', '{}', 'c', now(), $3)",
@@ -3743,6 +3969,9 @@ async fn housekeeping_purges_and_applies_retention() {
         ),
         ("invitations", "INSERT INTO invitations (id, tenant_id, user_id, token_hash, expires_at) VALUES ($2, $1, 'u', convert_to($2, 'UTF8'), $3)"),
         ("credentials", "INSERT INTO credentials (id, tenant_id, user_id, kind, data, confirmed, created_at) VALUES ($2, $1, 'u', 'totp', '{}', false, $3)"),
+        ("saml_logouts", "INSERT INTO saml_logouts (state_hash, tenant_id, idp_id, request_id, expires_at) VALUES (convert_to($2, 'UTF8'), $1, 'i', 'r', $3)"),
+        // An IdP session whose login flow never completed.
+        ("saml_sessions", "INSERT INTO saml_sessions (tenant_id, idp_id, name_id, created_at) VALUES ($1, 'i', $2, $3)"),
     ];
     let now = time::OffsetDateTime::now_utc();
     // Grace periods: none for revocation lists and used JWT ids, 30 days
@@ -3790,7 +4019,8 @@ async fn housekeeping_purges_and_applies_retention() {
         let key_col = match *table {
             "authorization_codes" => "convert_from(code_hash, 'UTF8')",
             "refresh_tokens" => "convert_from(token_hash, 'UTF8')",
-            "federation_states" => "convert_from(state_hash, 'UTF8')",
+            "federation_states" | "saml_logouts" => "convert_from(state_hash, 'UTF8')",
+            "saml_sessions" => "name_id",
             "par_requests" => "convert_from(request_uri_hash, 'UTF8')",
             "used_jtis" => "substr(convert_from(jti_hash, 'UTF8'), length($1) + 1)",
             "revoked_tokens" => "jti",

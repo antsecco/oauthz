@@ -6,8 +6,9 @@
 //! - the message is parsed without DTDs (no entity expansion, no XXE) and
 //!   with a size limit;
 //! - the root is a `samlp:Response` holding exactly one `saml:Assertion`
-//!   as a direct child; `EncryptedAssertion` is refused, and no two
-//!   elements may share an ID;
+//!   or `saml:EncryptedAssertion` as a direct child, and no two elements
+//!   may share an ID; an encrypted assertion is decrypted with the SP key
+//!   (see `xmlenc`) after the response signature, if any, is verified;
 //! - every signature on the Response or the Assertion must verify with a
 //!   configured certificate, and at least one must exist (see `dsig`);
 //!   values are only ever read from the element that was verified;
@@ -17,8 +18,11 @@
 
 pub mod c14n;
 pub mod dsig;
+pub mod slo;
+pub mod sp;
+pub mod xmlenc;
 
-use std::io::Write as _;
+use std::io::{Read as _, Write as _};
 
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD;
@@ -27,10 +31,11 @@ use time::OffsetDateTime;
 use time::format_description::well_known::Rfc3339;
 
 pub use dsig::{Key, key_from_certificate};
+pub use sp::SpKey;
 
 pub const PROTOCOL_NS: &str = "urn:oasis:names:tc:SAML:2.0:protocol";
 pub const ASSERTION_NS: &str = "urn:oasis:names:tc:SAML:2.0:assertion";
-const SUCCESS: &str = "urn:oasis:names:tc:SAML:2.0:status:Success";
+pub(crate) const SUCCESS: &str = "urn:oasis:names:tc:SAML:2.0:status:Success";
 const BEARER: &str = "urn:oasis:names:tc:SAML:2.0:cm:bearer";
 pub const HTTP_POST: &str = "urn:oasis:names:tc:SAML:2.0:bindings:HTTP-POST";
 pub const HTTP_REDIRECT: &str = "urn:oasis:names:tc:SAML:2.0:bindings:HTTP-Redirect";
@@ -80,6 +85,8 @@ pub struct Expect<'a> {
     /// The ID of the AuthnRequest this answers (`InResponseTo`).
     pub request_id: &'a str,
     pub keys: &'a [Key],
+    /// This SP's key, to decrypt encrypted assertions.
+    pub sp_key: Option<&'a SpKey>,
     pub now: OffsetDateTime,
 }
 
@@ -134,24 +141,66 @@ pub fn decode_post(value: &str) -> Result<String, SamlError> {
     String::from_utf8(raw).map_err(|_| SamlError::malformed("SAMLResponse is not UTF-8"))
 }
 
-/// Validates a decoded `samlp:Response` and returns its assertion.
+fn parse(xml: &str) -> Result<Document<'_>, SamlError> {
+    Document::parse_with_options(xml, ParsingOptions { allow_dtd: false, ..ParsingOptions::default() })
+        .map_err(|err| SamlError::malformed(format!("not well-formed XML: {err}")))
+}
+
+/// Validates a decoded `samlp:Response` and returns its assertion. An
+/// `EncryptedAssertion` is decrypted with `Expect::sp_key`: a signature on
+/// the response is verified over the encrypted form first, then the
+/// decrypted assertion takes the encrypted one's place and is validated
+/// like a plain one.
 pub fn validate_response(xml: &str, e: &Expect<'_>) -> Result<Assertion, SamlError> {
     if xml.len() > MAX_RESPONSE_BYTES {
         return Err(SamlError::malformed("response too large"));
     }
-    let doc = Document::parse_with_options(xml, ParsingOptions { allow_dtd: false, ..ParsingOptions::default() })
-        .map_err(|err| SamlError::malformed(format!("not well-formed XML: {err}")))?;
+    let doc = parse(xml)?;
     let resp = doc.root_element();
     if !is(&resp, PROTOCOL_NS, "Response") {
         return Err(SamlError::malformed("the root element is not samlp:Response"));
     }
+    let encrypted: Vec<_> = doc.descendants().filter(xmlenc::is_encrypted_assertion).collect();
+    if encrypted.is_empty() {
+        return validate_doc(&doc, e, false);
+    }
+    unique_ids(&doc)?;
+    if encrypted.len() != 1 || doc.descendants().any(|n| is(&n, ASSERTION_NS, "Assertion")) {
+        return Err(SamlError::malformed("the response must hold exactly one assertion"));
+    }
+    let enc = encrypted[0];
+    if enc.parent() != Some(resp) {
+        return Err(SamlError::malformed("the encrypted assertion is not a direct child of the response"));
+    }
+    let key = e.sp_key.ok_or_else(|| SamlError::config("the IdP encrypted the assertion but this service has no decryption key"))?;
+    let mut outer_verified = false;
+    if let Some(sig) = dsig::signature_of(resp)? {
+        if e.keys.is_empty() {
+            return Err(SamlError::config("no IdP certificate is configured"));
+        }
+        dsig::verify(resp, sig, e.keys)?;
+        outer_verified = true;
+    }
+    let plain = xmlenc::decrypt_assertion(enc, key)?;
+    let plain = plain.trim();
+    let range = enc.range();
+    let spliced = format!("{}{}{}", &xml[..range.start], plain, &xml[range.end..]);
+    if spliced.len() > 2 * MAX_RESPONSE_BYTES {
+        return Err(SamlError::malformed("response too large"));
+    }
+    let doc2 = parse(&spliced)?;
+    // The plaintext must be exactly one element, standing where the
+    // encrypted one stood: nothing may leak into the response around it.
+    let fits = doc2.root_element().children().any(|c| is(&c, ASSERTION_NS, "Assertion") && c.range() == (range.start..range.start + plain.len()));
+    if !fits {
+        return Err(SamlError::malformed("the decrypted content is not a single assertion"));
+    }
+    validate_doc(&doc2, e, outer_verified)
+}
 
-    // Structure: one assertion, a direct child; nothing encrypted; unique IDs.
+fn unique_ids(doc: &Document<'_>) -> Result<(), SamlError> {
     let mut ids = std::collections::HashSet::new();
     for n in doc.descendants().filter(Node::is_element) {
-        if is(&n, ASSERTION_NS, "EncryptedAssertion") || is(&n, ASSERTION_NS, "EncryptedID") || is(&n, ASSERTION_NS, "EncryptedAttribute") {
-            return Err(SamlError::malformed("encrypted assertions are not supported; turn off assertion encryption at the IdP"));
-        }
         for a in ["ID", "Id", "id"] {
             if let Some(v) = n.attribute(a)
                 && !ids.insert(v)
@@ -160,15 +209,30 @@ pub fn validate_response(xml: &str, e: &Expect<'_>) -> Result<Assertion, SamlErr
             }
         }
     }
+    Ok(())
+}
+
+/// Validates a response holding a plain assertion. `outer_verified`: the
+/// response signature was already verified over its encrypted form.
+fn validate_doc(doc: &Document<'_>, e: &Expect<'_>, outer_verified: bool) -> Result<Assertion, SamlError> {
+    let resp = doc.root_element();
+    // Structure: one assertion, a direct child; nothing (else) encrypted;
+    // unique IDs.
+    for n in doc.descendants().filter(Node::is_element) {
+        if is(&n, ASSERTION_NS, "EncryptedAssertion") || is(&n, ASSERTION_NS, "EncryptedID") || is(&n, ASSERTION_NS, "EncryptedAttribute") {
+            return Err(SamlError::malformed("encrypted NameIDs and attributes are not supported; encrypt the whole assertion instead"));
+        }
+    }
+    unique_ids(doc)?;
     if doc.descendants().filter(|n| is(n, ASSERTION_NS, "Assertion")).count() != 1 {
         return Err(SamlError::malformed("the response must hold exactly one assertion"));
     }
     let assertion = child(resp, ASSERTION_NS, "Assertion").ok_or_else(|| SamlError::malformed("the assertion is not a direct child of the response"))?;
 
     // Signatures: every one present must verify; at least one must exist.
-    let resp_sig = dsig::signature_of(resp)?;
+    let resp_sig = if outer_verified { None } else { dsig::signature_of(resp)? };
     let asrt_sig = dsig::signature_of(assertion)?;
-    if resp_sig.is_none() && asrt_sig.is_none() {
+    if resp_sig.is_none() && asrt_sig.is_none() && !outer_verified {
         return Err(SamlError::signature("neither the response nor the assertion is signed"));
     }
     if e.keys.is_empty() {
@@ -304,23 +368,122 @@ pub fn authn_request(id: &str, sp_entity_id: &str, acs_url: &str, sso_url: &str,
     )
 }
 
-/// The URL that sends the browser to the IdP with an AuthnRequest
-/// (HTTP-Redirect binding: raw DEFLATE, then base64).
-pub fn redirect_url(sso_url: &str, request_xml: &str, relay_state: &str) -> Result<String, SamlError> {
+fn deflate(xml: &str) -> Result<Vec<u8>, SamlError> {
     let mut enc = flate2::write::DeflateEncoder::new(Vec::new(), flate2::Compression::default());
-    enc.write_all(request_xml.as_bytes()).map_err(|e| SamlError::config(e.to_string()))?;
-    let deflated = enc.finish().map_err(|e| SamlError::config(e.to_string()))?;
-    let mut u = url::Url::parse(sso_url).map_err(|_| SamlError::config("invalid IdP SSO URL"))?;
-    u.query_pairs_mut().append_pair("SAMLRequest", &STANDARD.encode(deflated)).append_pair("RelayState", relay_state);
-    Ok(u.to_string())
+    enc.write_all(xml.as_bytes()).map_err(|e| SamlError::config(e.to_string()))?;
+    enc.finish().map_err(|e| SamlError::config(e.to_string()))
 }
 
-/// SP metadata to give the IdP.
-pub fn sp_metadata(sp_entity_id: &str, acs_url: &str) -> String {
+fn form_encode(v: &str) -> String {
+    url::form_urlencoded::byte_serialize(v.as_bytes()).collect()
+}
+
+/// A URL that sends the browser to `endpoint` with a SAML message (the
+/// HTTP-Redirect binding: raw DEFLATE, base64, then URL-encoded) in the
+/// `param` (`SAMLRequest` or `SAMLResponse`) query parameter. With a key,
+/// the message is signed: RSA-SHA256 over
+/// `param=..&RelayState=..&SigAlg=..` exactly as sent.
+pub fn redirect_url(endpoint: &str, param: &str, xml: &str, relay_state: Option<&str>, key: Option<&SpKey>) -> Result<String, SamlError> {
+    let u = url::Url::parse(endpoint).map_err(|_| SamlError::config("invalid IdP endpoint URL"))?;
+    let mut q = format!("{param}={}", form_encode(&STANDARD.encode(deflate(xml)?)));
+    if let Some(r) = relay_state {
+        q.push_str(&format!("&RelayState={}", form_encode(r)));
+    }
+    if let Some(k) = key {
+        q.push_str(&format!("&SigAlg={}", form_encode(dsig::RSA_SHA256)));
+        let sig = k.sign(q.as_bytes())?;
+        q.push_str(&format!("&Signature={}", form_encode(&STANDARD.encode(sig))));
+    }
+    let mut out = u.to_string();
+    out.push(if u.query().is_some() { '&' } else { '?' });
+    out.push_str(&q);
+    Ok(out)
+}
+
+/// A SAML message received with the HTTP-Redirect binding.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RedirectMessage {
+    /// `SAMLRequest` or `SAMLResponse`.
+    pub param: &'static str,
+    pub xml: String,
+    pub relay_state: Option<String>,
+    /// Whether a query signature was present (and verified).
+    pub signed: bool,
+}
+
+/// Reads an HTTP-Redirect message from a raw query string and verifies its
+/// signature, if present, with `keys`; `require_signature` refuses an
+/// unsigned one. The signed octets are the parameters as received, so the
+/// raw (still encoded) values are used.
+pub fn read_redirect(raw_query: &str, keys: &[Key], require_signature: bool) -> Result<RedirectMessage, SamlError> {
+    let mut msg: Option<(&'static str, &str)> = None;
+    let (mut relay, mut sig_alg, mut sig) = (None, None, None);
+    for pair in raw_query.split('&') {
+        let (k, v) = pair.split_once('=').unwrap_or((pair, ""));
+        let slot = match k {
+            "SAMLRequest" | "SAMLResponse" => {
+                if msg.is_some() {
+                    return Err(SamlError::malformed("more than one SAML message in the query"));
+                }
+                msg = Some((if k == "SAMLRequest" { "SAMLRequest" } else { "SAMLResponse" }, v));
+                continue;
+            }
+            "RelayState" => &mut relay,
+            "SigAlg" => &mut sig_alg,
+            "Signature" => &mut sig,
+            _ => continue,
+        };
+        if slot.replace(v).is_some() {
+            return Err(SamlError::malformed(format!("repeated {k} parameter")));
+        }
+    }
+    let (param, raw_msg) = msg.ok_or_else(|| SamlError::malformed("no SAMLRequest or SAMLResponse in the query"))?;
+    let decode = |v: &str| -> String { url::form_urlencoded::parse(format!("v={v}").as_bytes()).next().map(|(_, v)| v.into_owned()).unwrap_or_default() };
+    let signed = match (sig_alg, sig) {
+        (Some(alg), Some(sig)) => {
+            let mut data = format!("{param}={raw_msg}");
+            if let Some(r) = relay {
+                data.push_str(&format!("&RelayState={r}"));
+            }
+            data.push_str(&format!("&SigAlg={alg}"));
+            let value = STANDARD.decode(decode(sig).as_bytes()).map_err(|_| SamlError::signature("Signature is not base64"))?;
+            if keys.is_empty() {
+                return Err(SamlError::config("no IdP certificate is configured"));
+            }
+            dsig::verify_raw(&decode(alg), data.as_bytes(), &value, keys)?;
+            true
+        }
+        (None, None) if !require_signature => false,
+        (None, None) => return Err(SamlError::signature("the message is not signed")),
+        _ => return Err(SamlError::signature("SigAlg and Signature must come together")),
+    };
+    let raw = STANDARD.decode(decode(raw_msg).as_bytes()).map_err(|_| SamlError::malformed(format!("{param} is not base64")))?;
+    let mut xml = String::new();
+    let mut dec = flate2::read::DeflateDecoder::new(raw.as_slice()).take(MAX_RESPONSE_BYTES as u64 + 1);
+    std::io::Read::read_to_string(&mut dec, &mut xml).map_err(|_| SamlError::malformed(format!("{param} is not DEFLATE-compressed UTF-8")))?;
+    if xml.len() > MAX_RESPONSE_BYTES {
+        return Err(SamlError::malformed("message too large"));
+    }
+    Ok(RedirectMessage { param, xml, relay_state: relay.map(decode), signed })
+}
+
+/// SP metadata to give the IdP. With a certificate, it is published for
+/// signing and encryption, and AuthnRequests are declared signed; with a
+/// Single Logout URL, SLO is offered over HTTP-Redirect.
+pub fn sp_metadata(sp_entity_id: &str, acs_url: &str, certificate_b64: Option<&str>, slo_url: Option<&str>) -> String {
+    let keys = certificate_b64
+        .map(|c| {
+            let ki = format!(r#"<ds:KeyInfo xmlns:ds="{}"><ds:X509Data><ds:X509Certificate>{}</ds:X509Certificate></ds:X509Data></ds:KeyInfo>"#, dsig::DSIG_NS, escape(c));
+            format!(
+                "\n    <md:KeyDescriptor use=\"signing\">{ki}</md:KeyDescriptor>\n    <md:KeyDescriptor use=\"encryption\">{ki}<md:EncryptionMethod Algorithm=\"http://www.w3.org/2009/xmlenc11#aes256-gcm\"/><md:EncryptionMethod Algorithm=\"http://www.w3.org/2009/xmlenc11#aes128-gcm\"/><md:EncryptionMethod Algorithm=\"http://www.w3.org/2001/04/xmlenc#aes256-cbc\"/><md:EncryptionMethod Algorithm=\"http://www.w3.org/2001/04/xmlenc#rsa-oaep-mgf1p\"/></md:KeyDescriptor>"
+            )
+        })
+        .unwrap_or_default();
+    let slo = slo_url.map(|u| format!("\n    <md:SingleLogoutService Binding=\"{HTTP_REDIRECT}\" Location=\"{}\"/>", escape(u))).unwrap_or_default();
     format!(
         r#"<?xml version="1.0" encoding="UTF-8"?>
 <md:EntityDescriptor xmlns:md="urn:oasis:names:tc:SAML:2.0:metadata" entityID="{}">
-  <md:SPSSODescriptor AuthnRequestsSigned="false" WantAssertionsSigned="true" protocolSupportEnumeration="{PROTOCOL_NS}">
+  <md:SPSSODescriptor AuthnRequestsSigned="{}" WantAssertionsSigned="true" protocolSupportEnumeration="{PROTOCOL_NS}">{keys}{slo}
     <md:NameIDFormat>{NAMEID_EMAIL}</md:NameIDFormat>
     <md:NameIDFormat>urn:oasis:names:tc:SAML:2.0:nameid-format:persistent</md:NameIDFormat>
     <md:AssertionConsumerService Binding="{HTTP_POST}" Location="{}" index="0" isDefault="true"/>
@@ -328,6 +491,7 @@ pub fn sp_metadata(sp_entity_id: &str, acs_url: &str) -> String {
 </md:EntityDescriptor>
 "#,
         escape(sp_entity_id),
+        certificate_b64.is_some(),
         escape(acs_url),
     )
 }
@@ -337,6 +501,10 @@ pub fn sp_metadata(sp_entity_id: &str, acs_url: &str) -> String {
 pub struct IdpMetadata {
     pub entity_id: String,
     pub sso_url: String,
+    /// The HTTP-Redirect `SingleLogoutService` `Location`, if offered.
+    pub slo_url: Option<String>,
+    /// Its `ResponseLocation`, where it differs.
+    pub slo_response_url: Option<String>,
     /// Signing certificates (base64 DER).
     pub certificates: Vec<String>,
 }
@@ -362,7 +530,14 @@ pub fn parse_idp_metadata(xml: &str) -> Result<IdpMetadata, SamlError> {
     if certificates.is_empty() {
         return Err(SamlError::config("the metadata has no signing certificate"));
     }
-    Ok(IdpMetadata { entity_id: ed.attribute("entityID").unwrap_or_default().to_owned(), sso_url: sso_url.to_owned(), certificates })
+    let slo = children(idp, MD, "SingleLogoutService").find(|s| s.attribute("Binding") == Some(HTTP_REDIRECT));
+    Ok(IdpMetadata {
+        entity_id: ed.attribute("entityID").unwrap_or_default().to_owned(),
+        sso_url: sso_url.to_owned(),
+        slo_url: slo.and_then(|s| s.attribute("Location")).map(str::to_owned),
+        slo_response_url: slo.and_then(|s| s.attribute("ResponseLocation")).map(str::to_owned),
+        certificates,
+    })
 }
 
 #[cfg(test)]

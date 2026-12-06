@@ -129,15 +129,7 @@ pub async fn logout(State(s): State<AppState>, t: Tenancy, Meta(meta): Meta, hea
         _ => None,
     };
 
-    let mut frames = Vec::new();
-    if let Some(session) = current_session(&s, &t, &headers).await {
-        frames = frontchannel_frames(&s, &t, &session).await;
-        if let Err(e) = super::end_session(&s, &t, &session, &meta).await {
-            return e.into_response();
-        }
-    }
-    let clear = set_cookie(&s, SESSION_COOKIE, "", "/", 0);
-    let next = match redirect {
+    let mut next = match redirect {
         Some(uri) => {
             let mut u = match url::Url::parse(&uri) {
                 Ok(u) => u,
@@ -150,6 +142,18 @@ pub async fn logout(State(s): State<AppState>, t: Tenancy, Meta(meta): Meta, hea
         }
         None => None,
     };
+    let mut frames = Vec::new();
+    if let Some(session) = current_session(&s, &t, &headers).await {
+        frames = frontchannel_frames(&s, &t, &session).await;
+        // SAML Single Logout: on to the IdP, which comes back to `next`.
+        if let Some(u) = crate::login::saml_sp::logout_start(&s, &t, session.id, next.as_ref().map(url::Url::as_str)).await {
+            next = url::Url::parse(&u).ok();
+        }
+        if let Err(e) = super::end_session(&s, &t, &session, &meta).await {
+            return e.into_response();
+        }
+    }
+    let clear = set_cookie(&s, SESSION_COOKIE, "", "/", 0);
     if frames.is_empty() {
         return match next {
             Some(u) => ([(header::SET_COOKIE, clear)], Redirect::to(u.as_str())).into_response(),
@@ -174,7 +178,7 @@ pub(crate) async fn frontchannel_frames(s: &AppState, t: &Tenancy, session: &oau
     frames
 }
 
-fn signed_out(issuer: &str) -> String {
+pub(crate) fn signed_out(issuer: &str) -> String {
     format!("<!doctype html><meta charset=utf-8><title>Signed out</title><p>You have been signed out of {}.</p>", html_escape(issuer))
 }
 
