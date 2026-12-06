@@ -2,6 +2,7 @@ import { type ReactNode, useEffect, useState } from "react";
 import { NavLink, Outlet, useLocation } from "react-router";
 import { signOut } from "../lib/api";
 import { branding } from "../lib/branding";
+import { Logo } from "./Brand";
 import { displayName, useMe } from "../lib/me";
 
 export interface NavItem {
@@ -24,7 +25,7 @@ export function Shell({ sections, footer }: { sections: { title?: string; items:
       </div>
       <nav className={`sidebar ${open ? "open" : ""}`}>
         <div className="logo">
-          {b.logo_url ? <img src={b.logo_url} alt="" /> : <span>🔐</span>}
+          <Logo b={b} size={26} />
           <span>{b.display_name || me.tenant?.name || "oauthz"}</span>
         </div>
         {sections.map((s, i) => (

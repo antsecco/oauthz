@@ -40,10 +40,11 @@ function vars(theme: Theme | null | undefined): string {
     ["font_family", "--font"],
     ["border_radius", "--radius"],
   ];
-  return m
-    .filter(([k]) => typeof theme[k] === "string" && theme[k])
-    .map(([k, v]) => `${v}: ${theme[k] as string};`)
-    .join(" ");
+  const out = m.filter(([k]) => typeof theme[k] === "string" && theme[k]).map(([k, v]) => `${v}: ${theme[k] as string};`);
+  // A tenant's primary colour also drives links and focus rings, with white
+  // text on buttons, as before the default theme had separate accents.
+  if (theme.primary_color) out.push(`--accent: ${theme.primary_color};`, "--on-primary: #fff;");
+  return out.join(" ");
 }
 
 export async function loadBranding(): Promise<Branding> {
