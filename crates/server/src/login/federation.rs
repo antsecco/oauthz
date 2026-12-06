@@ -697,7 +697,8 @@ async fn exchange(s: &AppState, idp: &Idp, ep: &Endpoints, code: &str, verifier:
                 raw: v.clone(),
                 ..Default::default()
             };
-            if let Ok(Value::Array(emails)) = get_with_token(s, &format!("{ui}/emails"), &at).await
+            if let Some(emails_url) = child_url(&ui, "emails")
+                && let Ok(Value::Array(emails)) = get_with_token(s, emails_url.as_str(), &at).await
                 && let Some(e) = emails.iter().find(|e| e.get("primary").and_then(Value::as_bool) == Some(true))
             {
                 ext.email = claim_str(e, "email");
@@ -713,6 +714,13 @@ async fn exchange(s: &AppState, idp: &Idp, ep: &Endpoints, code: &str, verifier:
     }
     ext.email = ext.email.map(|e| e.to_ascii_lowercase());
     Ok(ext)
+}
+
+/// `base` with one more path segment, kept before any query string.
+fn child_url(base: &str, segment: &str) -> Option<url::Url> {
+    let mut u = url::Url::parse(base).ok()?;
+    u.path_segments_mut().ok()?.pop_if_empty().push(segment);
+    Some(u)
 }
 
 async fn get_with_token(s: &AppState, url: &str, token: &str) -> Result<Value, ApiError> {
@@ -1216,6 +1224,14 @@ mod tests {
         let a = assertion("t", None, &[("employeeNumber", " 42 "), ("mail", "ann@example.com"), ("uid", "ann")]);
         let e = map_saml(&a, &cfg).unwrap();
         assert_eq!((e.sub.as_str(), e.username.as_deref(), e.email_verified), ("42", Some("ann"), true));
+    }
+
+    #[test]
+    fn child_urls_keep_the_query() {
+        let u = |b: &str| child_url(b, "emails").map(String::from);
+        assert_eq!(u("https://api.github.com/user").as_deref(), Some("https://api.github.com/user/emails"));
+        assert_eq!(u("https://ghe.example/api/v3/user/?x=1").as_deref(), Some("https://ghe.example/api/v3/user/emails?x=1"));
+        assert_eq!(u("mailto:a@b.c"), None);
     }
 
     #[test]

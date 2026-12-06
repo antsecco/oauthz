@@ -483,8 +483,9 @@ async fn list_users(State(s): State<AppState>, a: ScimAuth, Query(q): Query<List
             let attr = match attr.as_str() {
                 "username" => ScimAttr::UserName,
                 "externalid" => ScimAttr::ExternalId,
-                "emails.value" | "emails" => ScimAttr::Email,
-                p if p.starts_with("emails[") => ScimAttr::Email,
+                // One email is kept, the work address: other selectors
+                // would match it wrongly.
+                "emails.value" | "emails" | "emails[type eq \"work\"].value" => ScimAttr::Email,
                 _ => return Err(ScimError::bad("invalidFilter", format!("cannot filter users by {attr}"))),
             };
             Some((attr, value))

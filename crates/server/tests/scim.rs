@@ -129,7 +129,9 @@ async fn scim_discovery_and_tenant_wide_users() {
         assert_eq!(s, StatusCode::OK, "{f}: {l}");
         assert_eq!(l["totalResults"], 1, "{f}: {l}");
     }
-    for f in ["displayName eq \"Ada\"", "userName", "userName eq", "userName co \"a\"", "userName eq ada"] {
+    for f in
+        ["displayName eq \"Ada\"", "userName", "userName eq", "userName co \"a\"", "userName eq ada", "emails[type eq \"home\"].value eq \"ada@example.com\""]
+    {
         let (s, e) = c.get(&format!("/Users?filter={}", urlencoding(f))).await;
         assert_eq!((s, scim_type(&e)), (StatusCode::BAD_REQUEST, "invalidFilter"), "{f}");
     }
@@ -185,7 +187,8 @@ async fn scim_discovery_and_tenant_wide_users() {
     assert_eq!(u["emails"][0]["value"], "ada2@example.com");
     let (_, u) = c.patch(&p, json!([{"op": "replace", "path": "phoneNumbers.value", "value": "+15550103"}])).await;
     assert_eq!(u["phoneNumbers"][0]["value"], "+15550103");
-    let (_, u) = c.patch(&p, json!([{"op": "remove", "path": "name"}, {"op": "remove", "path": "phoneNumbers"}, {"op": "remove", "path": "emails"}])).await;
+    let (s, u) = c.patch(&p, json!([{"op": "remove", "path": "name"}, {"op": "remove", "path": "phoneNumbers"}, {"op": "remove", "path": "emails"}])).await;
+    assert_eq!(s, StatusCode::OK, "{u}");
     assert!(u.get("name").is_none() && u.get("phoneNumbers").is_none() && u.get("emails").is_none(), "{u}");
     // A userName that is an email becomes the email.
     let (_, u) = c.patch(&p, json!([{"op": "replace", "path": "userName", "value": "ada@lovelace.test"}])).await;

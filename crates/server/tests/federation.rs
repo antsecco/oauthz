@@ -289,6 +289,15 @@ async fn github_and_oauth2_profiles() {
     let u = user_by(&app, su, "octo").await;
     assert_eq!((u["username"].as_str(), u["email"].as_str(), &u["email_verified"]), (Some("octo"), Some("octo@ghe.example"), &json!(true)), "{u}");
     assert_eq!(u["display_name"], "Octo Cat");
+    // An unverified primary address is kept, unverified.
+    let (fc, to) = begin(&app, &gh).await;
+    m.set(|s| {
+        s.userinfo = json!({"id": 4243, "login": "kitten"});
+        s.emails = json!([{"email": "kitten@ghe.example", "primary": true, "verified": false}]);
+    });
+    assert_eq!(login_error(&back(&app, &fc, &to).await), None);
+    let u = user_by(&app, su, "kitten").await;
+    assert_eq!((u["email"].as_str(), &u["email_verified"]), (Some("kitten@ghe.example"), &json!(false)), "{u}");
 
     // Without endpoints, github.com.
     let dotcom = create_idp(&app, su, json!({"kind": "github", "name": "GitHub", "config": {"client_id": "c"}})).await;
