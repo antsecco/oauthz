@@ -100,6 +100,8 @@ pub async fn get(app: &axum::Router, host: &str, path: &str) -> (StatusCode, Val
     call(app, Method::GET, host, path, None, None).await
 }
 
+// Not every test binary needs it (some call `setup_with` themselves).
+#[allow(unused_macros)]
 macro_rules! skip_without_db {
     () => {
         match setup().await {

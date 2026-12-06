@@ -155,7 +155,7 @@ Unless a section header says otherwise, every requirement in it is
 | REQ-AUD-006 | **When** a security-relevant non-mutation occurs (e.g. a failed login), the system shall record it as a standalone event. | T: `http::oauth_authorization_code_flow_end_to_end` |
 | REQ-AUD-007 | The system shall let tenant admins query all of their tenant's events, and org admins only their org's events. | T: `http::management_audit_and_actions` |
 | REQ-AUD-008 | Every event type shall have a stable name and a description in one catalog, exposed at `/api/v1/actions/events`. | T: `audit::tests::catalog_is_consistent` |
-| REQ-AUD-009 | **Where** audit sinks are configured (`OAUTHZ_AUDIT_SINKS`: HTTP, TCP, file or stdout, each with event type, tenant and field filters), the system shall queue every committed audit event for each sink in the transaction that records it, and deliver it to the sink as one JSON line (`"kind": "oauthz.audit"`, the export fields) until the sink accepts it. A failing sink shall keep its backlog without delaying requests or other sinks; delivered events shall not be sent again, and delivery and failures shall be counted in the metrics. An invalid sink configuration shall stop the server at start. | T: `http::audit_events_stream_to_jsonl_sinks`, unit `audit_stream::tests` |
+| REQ-AUD-009 | **Where** audit sinks are configured (`OAUTHZ_AUDIT_SINKS`: HTTP, TCP, file or stdout, each with event type, tenant and field filters), the system shall queue every committed audit event for each sink in the transaction that records it, and deliver it to the sink as one JSON line (`"kind": "oauthz.audit"`, the export fields) until the sink accepts it. A failing sink shall keep its backlog without delaying requests or other sinks; delivered events shall not be sent again, and delivery and failures shall be counted in the metrics. An invalid sink configuration shall stop the server at start. | T: `http::audit_events_stream_to_jsonl_sinks`, `audit_stream::workers_ship_and_retry`, unit `audit_stream::tests` |
 
 ## 9. Actions v2: webhooks and function hooks (ACT)
 
@@ -426,6 +426,7 @@ Unless a section header says otherwise, every requirement in it is
 | REQ-OPS-013 | Mutual TLS shall be required unless `OAUTHZ_MTLS=disabled`: **if** `OAUTHZ_MTLS` is unset or `required` and the TLS listener, a server certificate source or `OAUTHZ_TLS_CA_FILE` is missing, or `OAUTHZ_HTTP_REDIRECT=false`, **then** the server shall refuse to start, naming the missing settings and `OAUTHZ_MTLS=disabled`; any other `OAUTHZ_MTLS` value shall be refused. With `disabled` no client certificate shall be requested. | T: unit `config::tls_tests::mtls_is_required_unless_disabled`, `config::tls_tests::mtls_can_be_disabled_explicitly` |
 | REQ-OPS-014 | **Where** mutual TLS is on, the TLS listener shall complete a handshake only with a client presenting a certificate that chains to `OAUTHZ_TLS_CA_FILE` and allows client authentication; a client without one, or with one from another CA, shall get no HTTP answer. The TLS-ALPN-01 challenge handshake shall be the only exception. | T: `http::mtls_requires_a_client_certificate_from_the_ca` |
 | REQ-OPS-015 | **Where** `OAUTHZ_CLIENT_TLS_CA_FILE` is set, outbound TLS (the shared HTTP client, SMTP, LDAP, audit sinks) shall trust its CAs next to the public roots; **where** `OAUTHZ_CLIENT_TLS_CERT_FILE` and `_KEY_FILE` are set, it shall present that certificate when a server asks. Only one of them, or a certificate and key that do not match, shall stop the server at start-up. | T: `http::mtls_requires_a_client_certificate_from_the_ca`, unit `config::tls_tests::client_tls_needs_cert_and_key_together` |
+| REQ-OPS-016 | The `oauthz` binary shall offer, besides `serve` (the default): `version`; `bootstrap-token`, printing the first-start token file (`OAUTHZ_BOOTSTRAP_PAT_FILE`) or failing when there is none; `healthcheck`, exiting 0 only when the local listener's `/readyz` answers 200 (an unspecified listen address meaning this host); and `rekey`. Any other command shall fail. | T: `cli::version_and_unknown_commands`, `cli::bootstrap_token_is_printed_once_written`, `cli::healthcheck_asks_the_local_listener`, `cli::rekey_reports_what_it_resealed`, `cli::serve_with_builtin_tls` |
 
 ### 25.6 Custom roles (ROLE) and impersonation (IMP)
 
@@ -743,6 +744,8 @@ under proof.
 | `factors::*` (software passkey authenticator) | LOGIN-005, STEP-001, PK-001 |
 | `acme::*` (in-process ACME CA) | OPS-010, OPS-011 |
 | `flows::*` | LOGIN-003, PRIV-010, PRIV-019, STEP-001 |
+| `audit_stream::workers_ship_and_retry` | AUD-009 (workers, TLS and stdout sinks, retries) |
+| `cli::*` (the real binary) | OPS-016, OPS-011 (`serve` with built-in TLS) |
 | `ui/e2e/console.spec.ts` (Playwright, `scripts/e2e.sh`) | UI-003 (password, refusal, reset), ACCT-001, ACCT-002, OPS-001, DEV-001, DEV-002 (hosted device page), FCL-002 |
 | `ui/e2e/stages.spec.ts` | UI-003 (TOTP enrollment and step-up, recovery code, email code, passkey with a virtual authenticator, consent) |
 | `ui/e2e/admin.spec.ts` | UI-002, UI-005, IMP-007, UI-003 (external OIDC IdP) |
