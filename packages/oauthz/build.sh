@@ -8,6 +8,12 @@ export CARGO_HOME="$(pwd)/.cargo-home"
 export npm_config_cache="$(pwd)/.npm-cache"
 export CC=gcc
 export RUSTFLAGS="-C linker=gcc --remap-path-prefix=$(pwd)=/builddir --remap-path-prefix=$CARGO_HOME=/cargo"
+# Minimal's glibc keeps the dynamic loader in /usr/lib, and its images only
+# link /lib64 there. The aarch64 default (/lib/ld-linux-aarch64.so.1) would not
+# exist in the image, so name the real path.
+case $(uname -m) in
+  aarch64) RUSTFLAGS="$RUSTFLAGS -C link-arg=-Wl,--dynamic-linker=/usr/lib/ld-linux-aarch64.so.1" ;;
+esac
 
 (cd ui && npm ci --no-audit --no-fund && npm run build)
 cargo build --release --locked -p oauthz-server
