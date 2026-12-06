@@ -35,7 +35,7 @@ are time-ordered.
 | **Impersonation** | A separate `impersonator` permission at platform (super admins always), tenant and org level (inherited down the org tree; admins don't get it implicitly). Reason + time limit, single-use hand-off ticket, RFC 8693 `act` claim in tokens, `impersonator_id` on every audit event, sensitive actions blocked, and an undismissable banner and watermark naming who is impersonating whom. |
 | **Sign-in** | Passwords (Argon2id, lockout with backoff), passkeys (WebAuthn), email and SMS one-time codes, TOTP, recovery codes, social login and enterprise SSO (Google, Microsoft, GitHub, GitLab, any OIDC or OAuth 2.0 provider, SAML 2.0 IdPs, with home-realm discovery and JIT users), self-registration, forgotten-password reset by email code, email invitations, per-tenant password policy (minimum length, breached-password check), consent, reCAPTCHA v2/v3, hCaptcha and Turnstile. |
 | **Policies** | Tenant MFA mode (off / enrolled / required); per-org membership policies: SSO-only, allowed IdPs and methods, MFA, max auth age, email domains, IP allow-lists. Unmet requirements trigger **step-up** in the login flow. |
-| **OAuth 2.1 / OIDC** | Authorization code + PKCE S256, **pushed authorization requests** (PAR), rotating refresh tokens with reuse detection, client credentials, **device authorization grant** with a hosted approval page, **token exchange** (downscoping / audience), `private_key_jwt` client authentication, **DPoP**-bound access and refresh tokens, userinfo, introspection, revocation, RP-initiated, **back-channel and front-channel logout**, JWKS with RS256/ES256/EdDSA key rotation, `prompt` / `max_age`, org-restricted apps. |
+| **OAuth 2.1 / OIDC** | Authorization code + PKCE S256, **pushed authorization requests** (PAR), rotating refresh tokens with reuse detection, client credentials, **device authorization grant** with a hosted approval page, **token exchange** (downscoping / audience / delegation), **resource indicators** (RFC 8707), `private_key_jwt` client authentication, **DPoP**-bound access and refresh tokens, userinfo, introspection, revocation, RP-initiated, **back-channel and front-channel logout**, JWKS with RS256/ES256/EdDSA key rotation, `prompt` / `max_age`, org-restricted apps. |
 | **Provisioning** | SCIM 2.0 (`/scim/v2` Users and Groups, filters, PATCH), tenant-wide or org-scoped tokens; groups map to teams. |
 | **Auditing** | Every mutation runs in an *audited transaction*: it cannot commit without an audit event. Append-only, queryable, filterable, with per-tenant retention. |
 | **Actions v2** | Webhook / call / async targets with signed requests; executions on events (`event:user.*`), functions (`function:pre_access_token`, `pre_id_token`, `pre_userinfo`) and API requests; transactional outbox with retries. |
@@ -132,7 +132,6 @@ cargo kani -p oauthz-zid     # identifier encoding
 
 ### Roadmap
 
-- Token exchange with `actor_token` (delegation, API-driven impersonation); DPoP server nonces.
 - Reverse index for `list_objects`.
 
 ## Layout

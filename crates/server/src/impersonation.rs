@@ -680,6 +680,20 @@ pub async fn expire(s: &AppState) -> Result<u64, ApiError> {
 
 /// The RFC 8693 `act` claim for tokens issued through an impersonation
 /// session.
+/// The impersonation entry of an `act` claim: the claim itself, or, for a
+/// delegated token (RFC 8693 nested `act`), the first nested entry that
+/// carries an `impersonation_id`.
+pub fn impersonation_act(act: &Value) -> Option<&Value> {
+    let mut cur = act;
+    for _ in 0..8 {
+        if cur.get("impersonation_id").is_some() {
+            return Some(cur);
+        }
+        cur = cur.get("act")?;
+    }
+    None
+}
+
 pub async fn act_claim(s: &AppState, session_id: &str) -> Option<Value> {
     let i = store::active_for_session(&s.db, session_id).await.ok().flatten()?;
     Some(json!({
@@ -689,4 +703,19 @@ pub async fn act_claim(s: &AppState, session_id: &str) -> Option<Value> {
         "email": i.actor_email,
         "tenant_id": i.actor_tenant_id,
     }))
+}
+
+#[cfg(test)]
+mod act_tests {
+    use super::impersonation_act;
+    use serde_json::json;
+
+    #[test]
+    fn finds_nested_impersonation() {
+        let imp = json!({"sub": "admin", "impersonation_id": "i1"});
+        assert_eq!(impersonation_act(&imp), Some(&imp));
+        let delegated = json!({"sub": "svc", "client_id": "svc", "act": imp.clone()});
+        assert_eq!(impersonation_act(&delegated), Some(&imp));
+        assert_eq!(impersonation_act(&json!({"sub": "svc", "client_id": "svc"})), None);
+    }
 }

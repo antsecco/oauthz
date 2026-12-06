@@ -270,13 +270,17 @@ pub async fn issue(s: &AppState, t: &Tenancy, tx: &mut AuditedTx, g: Grant<'_>) 
         body["refresh_token"] = json!(rt.plaintext);
     }
 
-    if let Some(actor) = act.as_ref().and_then(|a| a.get("sub")).and_then(Value::as_str).and_then(|a| a.parse().ok()) {
+    let imp = act.as_ref().and_then(crate::impersonation::impersonation_act);
+    if let Some(actor) = imp.and_then(|a| a.get("sub")).and_then(Value::as_str).and_then(|a| a.parse().ok()) {
         tx.ctx_mut().actor.impersonator = Some(actor);
     }
+    // A delegated token (token exchange with an actor token) names its actor.
+    let delegate = act.as_ref().filter(|a| a.get("impersonation_id").is_none()).and_then(|a| a.get("sub").cloned());
     tx.record(oauthz_store::Event::new(oauthz_store::EventType::TokenIssued).org_opt(g.org_id.as_deref().and_then(|o| o.parse().ok())).data(json!({
         "client_id": client_id, "grant_type": g.grant_type, "subject": sub, "scopes": g.scopes,
         "jti": jti, "refresh_family": g.refresh_family, "session_id": g.session_id,
-        "impersonator_id": act.as_ref().and_then(|a| a.get("sub").cloned()),
+        "impersonator_id": imp.and_then(|a| a.get("sub").cloned()),
+        "actor": delegate, "audience": g.audience,
     })));
     Ok(Issued { body, access_jti: jti })
 }

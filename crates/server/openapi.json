@@ -484,6 +484,9 @@
                   },
                   "require_par": {
                     "type": "boolean"
+                  },
+                  "resource_uri": {
+                    "type": "string"
                   }
                 }
               }
@@ -2897,6 +2900,9 @@
                   },
                   "require_par": {
                     "type": "boolean"
+                  },
+                  "resource_uri": {
+                    "type": "string"
                   },
                   "description": {
                     "type": "string"

@@ -264,8 +264,13 @@ Implemented in `crates/authz`. Zanzibar-style:
   an authorization request (account, org restriction, membership, policy).
 - Token exchange (RFC 8693) lets a confidential client trade a user access
   token issued to or for it for one with fewer scopes or another app of the
-  tenant as audience. The result keeps `sub`, `sid`, `org_id` and `act`,
-  never outlives the original, and has no refresh or ID token.
+  tenant (or a registered RFC 8707 resource indicator) as audience. The
+  result keeps `sub`, `sid`, `org_id` and `act`, never outlives the original,
+  and has no refresh or ID token. With an `actor_token` (for example the
+  client's own client-credentials token) it is delegated: a nested `act`
+  names the actor on top of any earlier actor.
+- Resource indicators (RFC 8707): an app may register a `resource_uri`;
+  `resource` on any token request makes that URI the access token's `aud`.
 - Front-channel logout: `/oauth/logout` renders hidden iframes to the
   session's apps' `frontchannel_logout_uri` (with `iss` and `sid`) before
   redirecting; back-channel logout tokens are sent for every session end.
@@ -365,9 +370,10 @@ Implemented in `crates/authz`. Zanzibar-style:
 - Observability: Prometheus metrics, JSON logs, and OpenTelemetry traces
   configured only by the standard `OTEL_*` variables (OTLP/HTTP, W3C trace
   context in and out). Spans never record query strings.
-- Token exchange is limited to downscoping and audience changes of a token
-  the client already holds; delegation (`actor_token`) and impersonation by
-  exchange are deliberately not offered.
+- Token exchange is limited to downscoping, audience changes and delegation
+  of tokens the client already holds; impersonation by exchange is
+  deliberately not offered (impersonation starts from a reviewed browser
+  session with its banner, watermark and time limit).
 
 ## 15. Auditing
 

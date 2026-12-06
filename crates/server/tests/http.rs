@@ -3058,6 +3058,55 @@ async fn advanced_oauth_protocols() {
     let r = form_post(&app, "/oauth/token", &[], &p).await;
     assert_eq!(r.json()["error"], "invalid_grant", "DPoP-bound tokens are not exchanged");
 
+    // Delegation (RFC 8693 §1.1): the client's own token as actor_token.
+    let r = cc(assertion(&client_key, &pkj_id, &token_url), vec![]).await;
+    let actor_at = r.json()["access_token"].as_str().unwrap().to_owned();
+    const AT_TYPE: &str = "urn:ietf:params:oauth:token-type:access_token";
+    let r = exchange(pkj_auth(), with_assertion(vec![("actor_token", actor_at.clone()), ("actor_token_type", AT_TYPE.into())])).await;
+    assert_eq!(r.status, StatusCode::OK, "{}", String::from_utf8_lossy(&r.body));
+    let delegated = r.json()["access_token"].as_str().unwrap().to_owned();
+    let d = jwt_claims(&delegated);
+    assert_eq!(d["sub"], orig["sub"], "the subject stays the user");
+    assert_eq!(d["act"]["sub"], pkj_id.as_str(), "the actor is named");
+    assert_eq!(d["act"]["client_id"], pkj_id.as_str());
+    assert!(d["exp"].as_i64() <= jwt_claims(&actor_at)["exp"].as_i64(), "never outlives the actor token");
+    // The delegated token cannot itself be an actor, and the actor must
+    // hold a token issued to or for this client.
+    let r = exchange(pkj_auth(), with_assertion(vec![("actor_token", delegated.clone()), ("actor_token_type", AT_TYPE.into())])).await;
+    assert_eq!(r.json()["error"], "invalid_grant", "nested actors are refused");
+    let r = token_req(&app, basic(&other_id, &other_secret), &[("grant_type", "client_credentials")]).await;
+    let other_at = r.json()["access_token"].as_str().unwrap().to_owned();
+    let r = exchange(pkj_auth(), with_assertion(vec![("actor_token", other_at), ("actor_token_type", AT_TYPE.into())])).await;
+    assert_eq!(r.json()["error"], "invalid_grant", "another client's actor token");
+    let r =
+        exchange(pkj_auth(), with_assertion(vec![("actor_token", actor_at.clone()), ("actor_token_type", "urn:ietf:params:oauth:token-type:id_token".into())]))
+            .await;
+    assert_eq!(r.json()["error"], "invalid_request");
+    let r = exchange(pkj_auth(), with_assertion(vec![("actor_token", plain.clone()), ("actor_token_type", AT_TYPE.into())])).await;
+    assert_eq!(r.json()["error"], "invalid_grant", "the actor and the subject must differ");
+
+    // Resource indicators (RFC 8707).
+    let (s, b) =
+        new_app(json!({"name": "API", "app_type": "service", "grant_types": ["client_credentials"], "resource_uri": "https://api.example/v1#x"})).await;
+    assert_eq!(s, StatusCode::BAD_REQUEST, "no fragment: {b}");
+    let (s, api) =
+        new_app(json!({"name": "API", "app_type": "service", "grant_types": ["client_credentials"], "resource_uri": "https://api.example/v1"})).await;
+    assert_eq!(s, StatusCode::CREATED, "{api}");
+    assert_eq!(api["resource_uri"], "https://api.example/v1");
+    let (s, b) =
+        new_app(json!({"name": "API 2", "app_type": "service", "grant_types": ["client_credentials"], "resource_uri": "https://api.example/v1"})).await;
+    assert_eq!(s, StatusCode::CONFLICT, "resource indicators are unique: {b}");
+    let r = token_req(&app, basic(&other_id, &other_secret), &[("grant_type", "client_credentials"), ("resource", "https://api.example/v1")]).await;
+    assert_eq!(r.status, StatusCode::OK, "{}", String::from_utf8_lossy(&r.body));
+    assert_eq!(jwt_claims(r.json()["access_token"].as_str().unwrap())["aud"], "https://api.example/v1");
+    let r = token_req(&app, basic(&other_id, &other_secret), &[("grant_type", "client_credentials"), ("resource", "https://unknown.example/")]).await;
+    assert_eq!(r.json()["error"], "invalid_target");
+    let r = exchange(pkj_auth(), with_assertion(vec![("resource", "https://api.example/v1".into())])).await;
+    assert_eq!(r.status, StatusCode::OK, "{}", String::from_utf8_lossy(&r.body));
+    assert_eq!(jwt_claims(r.json()["access_token"].as_str().unwrap())["aud"], "https://api.example/v1");
+    let r = exchange(pkj_auth(), with_assertion(vec![("resource", "https://api.example/v1".into()), ("audience", tv_id.clone())])).await;
+    assert_eq!(r.json()["error"], "invalid_target", "audience or resource, not both");
+
     // --- PAR ---------------------------------------------------------------
     let par = |pairs: Vec<(&'static str, String)>| {
         let app = app.clone();

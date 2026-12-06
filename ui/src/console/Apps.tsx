@@ -128,7 +128,7 @@ function CreateApp({ projectId, onCreated }: { projectId: string; onCreated: (ap
             <>
               <Field label="Redirect URIs" hint="One per line. Exact match; https required outside development."><textarea rows={3} required value={f.redirect_uris} onChange={(e) => setF({ ...f, redirect_uris: e.target.value })} placeholder="https://app.example.com/callback" /></Field>
               <Field label="Post-logout redirect URIs" hint="One per line (optional)."><textarea rows={2} value={f.post_logout} onChange={(e) => setF({ ...f, post_logout: e.target.value })} /></Field>
-              <Check label="Ask users for consent" checked={f.require_consent} onChange={(v) => setF({ ...f, require_consent: v })} />
+        <Check label="Ask users for consent" checked={f.require_consent} onChange={(v) => setF({ ...f, require_consent: v })} />
             </>
           ) : null}
         </>
@@ -205,6 +205,7 @@ function AppForm({ app, onSaved }: { app: any; onSaved: () => void }) {
     jwks: app.jwks ? JSON.stringify(app.jwks, null, 2) : "",
     require_dpop: !!app.require_dpop,
     require_par: !!app.require_par,
+    resource_uri: app.resource_uri ?? "",
   });
   const [jwksError, setJwksError] = useState<string | null>(null);
   const [addOrg, setAddOrg] = useState("");
@@ -241,6 +242,7 @@ function AppForm({ app, onSaved }: { app: any; onSaved: () => void }) {
           jwks,
           require_dpop: f.require_dpop,
           require_par: f.require_par,
+          resource_uri: f.resource_uri || null,
         }));
         if (ok) { setSaved(true); onSaved(); }
       }}>
@@ -263,6 +265,7 @@ function AppForm({ app, onSaved }: { app: any; onSaved: () => void }) {
         <Field label="Back-channel logout URI" hint="Receives a signed logout token when a user's session ends."><input type="url" value={f.backchannel} onChange={(e) => setF({ ...f, backchannel: e.target.value })} /></Field>
         <Field label="Front-channel logout URI" hint="Loaded in a hidden frame of the sign-out page, with iss and sid."><input type="url" value={f.frontchannel} onChange={(e) => setF({ ...f, frontchannel: e.target.value })} /></Field>
         <Check label="Ask users for consent before the first sign-in" checked={f.require_consent} onChange={(v) => setF({ ...f, require_consent: v })} />
+        <Field label="Resource indicator (RFC 8707)" hint="Tokens requested with resource set to this URI get it as their audience."><input type="url" value={f.resource_uri} onChange={(e) => setF({ ...f, resource_uri: e.target.value })} /></Field>
         <Check label="Require DPoP-bound tokens (RFC 9449)" checked={f.require_dpop} onChange={(v) => setF({ ...f, require_dpop: v })} />
         <Check label="Require pushed authorization requests (RFC 9126)" checked={f.require_par} onChange={(v) => setF({ ...f, require_par: v })} />
         <div className="grid2">

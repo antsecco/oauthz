@@ -390,8 +390,10 @@ impl FromRequestParts<AppState> for Auth {
                     .ok_or_else(|| ApiError::unauthorized("access token has no user subject"))?;
                 let org = claims.get("org_id").and_then(serde_json::Value::as_str).and_then(|o| o.parse().ok());
                 // Tokens issued through an impersonation session carry `act`;
-                // they stop working when the impersonation ends.
-                if let Some(act) = claims.get("act") {
+                // they stop working when the impersonation ends. A delegated
+                // token (RFC 8693) nests the impersonation `act`, if any,
+                // under its actor's.
+                if let Some(act) = claims.get("act").and_then(crate::impersonation::impersonation_act) {
                     let imp_id = act
                         .get("impersonation_id")
                         .and_then(serde_json::Value::as_str)
