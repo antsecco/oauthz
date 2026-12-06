@@ -216,3 +216,55 @@ pub fn session_cookie(r: &Raw) -> String {
 pub fn login_error(r: &Raw) -> Option<String> {
     r.headers.get("location").and_then(|_| query(&r.location(), "error"))
 }
+
+pub async fn hraw(app: &axum::Router, method: Method, host: &str, path: &str, headers: &[(&str, String)], body: Option<Value>) -> Raw {
+    let method_name = method.clone();
+    let mut req = Request::builder().method(method).uri(path).header("host", host).header("x-forwarded-for", "203.0.113.9");
+    for (k, v) in headers {
+        req = req.header(*k, v);
+    }
+    let req = match body {
+        Some(b) => req.header("content-type", "application/json").body(Body::from(b.to_string())).unwrap(),
+        None => req.body(Body::empty()).unwrap(),
+    };
+    let res = app.clone().oneshot(req).await.unwrap();
+    let status = res.status();
+    let headers = res.headers().clone();
+    let body = res.into_body().collect().await.unwrap().to_bytes().to_vec();
+    openapi_check::observe(method_name.as_str(), path, status.as_u16(), &body);
+    Raw { status, headers, body }
+}
+
+pub fn named_cookie(r: &Raw, name: &str) -> Option<String> {
+    r.cookies().into_iter().find(|c| c.starts_with(&format!("{name}=")))
+}
+
+/// Signs `user` in on `host` through a local flow; returns the session cookie.
+pub async fn browser_sign_in(app: &axum::Router, host: &str, user: &str, password: &str) -> String {
+    let r = hraw(app, Method::GET, host, "/login/start?return_to=%2Fui%2F", &[], None).await;
+    assert_eq!(r.status, StatusCode::SEE_OTHER, "{}", String::from_utf8_lossy(&r.body));
+    let flow = query(&r.location(), "flow").unwrap();
+    let flow_cookie = r.cookies().into_iter().find(|c| c.starts_with("__Secure-oauthz_flow_")).unwrap();
+    let res = hraw(
+        app,
+        Method::POST,
+        host,
+        &format!("/login/flows/{flow}/password"),
+        &[("cookie", flow_cookie)],
+        Some(json!({"username": user, "password": password})),
+    )
+    .await;
+    assert!(res.status.is_success() || res.status.is_redirection(), "{}", String::from_utf8_lossy(&res.body));
+    session_cookie(&res)
+}
+
+/// A cookie-authenticated API call (the hosted UI's way).
+pub async fn ui_call(app: &axum::Router, host: &str, method: Method, path: &str, cookie: &str, body: Option<Value>) -> Raw {
+    hraw(app, method, host, path, &[("cookie", cookie.to_owned()), ("x-oauthz-csrf", "1".into())], body).await
+}
+
+pub fn jwt_claims(token: &str) -> Value {
+    use base64::Engine as _;
+    let p = token.split('.').nth(1).unwrap();
+    serde_json::from_slice(&base64::engine::general_purpose::URL_SAFE_NO_PAD.decode(p).unwrap()).unwrap()
+}

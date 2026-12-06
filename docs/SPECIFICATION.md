@@ -477,6 +477,7 @@ Unless a section header says otherwise, every requirement in it is
 | REQ-ACCT-005 | Secret settings (`DATABASE_URL`, `REDIS_URL`, master keys, provider JSON, metrics token) shall also be readable from `<NAME>_FILE`. | R: `Config::from_env` |
 | REQ-ACCT-006 | List endpoints for orgs, projects, apps, members, teams, service accounts and tenants shall return at most `limit` rows (default 100, at most 500) after the `after` cursor in id order, with `next` set only when another page exists; permission-filtered lists shall page over the rows the caller may see. | T: `http::list_endpoints_paginate_with_cursors` |
 | REQ-ACCT-007 | Open redirects through `return_to`, flow steps without the flow's binding cookie, codes redeemed by another client, forged or re-signed tokens and injection through query parameters shall all fail. | T: `http::attacks_are_refused` |
+| REQ-ACCT-008 | Self-service credential changes (password, TOTP, passkeys, recovery codes, removing a credential, unlinking a provider) shall need a recent sign-in (15 minutes): from the session's newest authentication step, or an access token's `auth_time`; personal access tokens shall be refused (403). Changing the password shall need the current one, when there is one, and end the user's other sessions. Recovery codes shall be issued with the first second factor and removed with the last. The last passkey, or the last linked provider, of an account without a password, another passkey, another provider or a verified email shall not be removable. | T: `me::password_and_recent_sign_in`, `me::credentials_and_passkeys`, `me::sessions_consents_and_identities`, `me::access_tokens_carry_their_sign_in_time` |
 
 ### 25.9 Advanced OAuth protocols (PKJ, DPOP, PAR, DEV, TX, FCL)
 
@@ -735,6 +736,10 @@ under proof.
 | `telemetry::traces_are_exported_and_propagated` | OPS-009 |
 | `http::saml_sign_in`, `saml::tests` (authn) | SAML-001 … SAML-006 |
 | `http::saml_encryption_and_single_logout`, `saml::tests`, `saml::sp::tests` (authn) | SAML-003, SAML-007 … SAML-010 |
+| `scim::scim_discovery_and_tenant_wide_users`, `scim::scim_groups_and_org_bound_tokens` | SCIM-001 … SCIM-004 |
+| `federation::*` (mock OpenID provider) | FED-001, FED-003, FED-007, FED-008 |
+| `login_page::fallback_page`, `login_page::hosted_ui_takes_over` | LOGIN-008 |
+| `me::*` (software passkey authenticator) | ACCT-008, contact verification, sessions, consents |
 | `ui/e2e/console.spec.ts` (Playwright, `scripts/e2e.sh`) | UI-003 (password, refusal, reset), ACCT-001, ACCT-002, OPS-001, DEV-001, DEV-002 (hosted device page), FCL-002 |
 | `ui/e2e/stages.spec.ts` | UI-003 (TOTP enrollment and step-up, recovery code, email code, passkey with a virtual authenticator, consent) |
 | `ui/e2e/admin.spec.ts` | UI-002, UI-005, IMP-007, UI-003 (external OIDC IdP) |

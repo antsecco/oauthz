@@ -1850,6 +1850,12 @@
          "string",
          "null"
         ]
+       },
+       "remaining": {
+        "type": [
+         "integer",
+         "null"
+        ]
        }
       },
       "required": [
@@ -4011,6 +4017,9 @@
       "email_otp": {
        "type": "boolean"
       },
+      "magic_link": {
+       "type": "boolean"
+      },
       "mfa": {
        "type": "string"
       },
@@ -4036,6 +4045,7 @@
      "required": [
       "captcha",
       "email_otp",
+      "magic_link",
       "mfa",
       "passkey",
       "password",
@@ -4710,6 +4720,26 @@
      "type": [
       "object",
       "null"
+     ],
+     "properties": {
+      "acs_url": {
+       "type": "string"
+      },
+      "metadata_url": {
+       "type": "string"
+      },
+      "slo_url": {
+       "type": "string"
+      },
+      "sp_entity_id": {
+       "type": "string"
+      }
+     },
+     "required": [
+      "acs_url",
+      "metadata_url",
+      "slo_url",
+      "sp_entity_id"
      ]
     }
    },
@@ -5703,17 +5733,23 @@
   "schema": {
    "type": "object",
    "properties": {
-    "id": {
-     "type": "string"
+    "confirmed": {
+     "type": "boolean"
     },
     "recovery_codes": {
-     "type": "array",
+     "type": [
+      "array",
+      "null"
+     ],
      "items": {
       "type": "string"
-     },
-     "description": "Only with the first strong factor."
+     }
     }
-   }
+   },
+   "required": [
+    "confirmed",
+    "recovery_codes"
+   ]
   }
  },
  "post /api/v1/me/recovery-codes": {
@@ -5841,7 +5877,10 @@
      "type": "boolean"
     },
     "recovery_codes": {
-     "type": "array",
+     "type": [
+      "array",
+      "null"
+     ],
      "items": {
       "type": "string"
      }
@@ -6940,6 +6979,9 @@
       "email_otp": {
        "type": "boolean"
       },
+      "magic_link": {
+       "type": "boolean"
+      },
       "mfa": {
        "type": "string"
       },
@@ -6965,6 +7007,7 @@
      "required": [
       "captcha",
       "email_otp",
+      "magic_link",
       "mfa",
       "passkey",
       "password",

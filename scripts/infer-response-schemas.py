@@ -8,7 +8,7 @@ operation into a JSON Schema and writes crates/server/openapi-responses.json,
 which scripts/gen-openapi.py folds into the document:
 
     OAUTHZ_RECORD_RESPONSES=/tmp/r.jsonl OAUTHZ_TEST_DATABASE_URL=... \\
-        cargo test -p oauthz-server --test http
+        cargo test -p oauthz-server --tests
     python3 scripts/infer-response-schemas.py /tmp/r.jsonl
     python3 scripts/gen-openapi.py
 
@@ -27,17 +27,8 @@ FREE = {"data", "config", "claims", "context", "params", "metadata", "branding",
 MAX_DEPTH = 5
 DATE = re.compile(r"^\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d(\.\d+)?(Z|[+-]\d\d:\d\d)$")
 
-# Responses the test suite cannot produce (a WebAuthn ceremony needs a
-# real authenticator); written by hand.
-MANUAL = {
-    "post /api/v1/me/passkeys/{id}": {
-        "status": 200,
-        "schema": {
-            "type": "object",
-            "properties": {"id": {"type": "string"}, "recovery_codes": {"type": "array", "items": {"type": "string"}, "description": "Only with the first strong factor."}},
-        },
-    },
-}
+# Responses the test suite cannot produce; written by hand.
+MANUAL = {}
 
 
 def rust_schema(ty):
