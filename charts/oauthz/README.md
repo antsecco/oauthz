@@ -4,7 +4,9 @@ Installs [oauthz](../../README.md): a multi-tenant OpenID Connect / OAuth 2
 provider with ReBAC authorization, SCIM, federation and a hosted UI.
 
 ```bash
-helm install oauthz charts/oauthz
+helm install oauthz oci://ghcr.io/antsecco/charts/oauthz --version 0.1.0-alpha.1
+# from a checkout: helm install oauthz charts/oauthz
+# the head of main: --version is the newest 0.1.0-dev.<n> (see docs/RELEASING.md)
 ```
 
 No values are needed. The defaults give one replica, a bundled Postgres

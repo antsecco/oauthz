@@ -1,0 +1,274 @@
+name: Publish
+
+# Publishes a build that CI already pushed to ghcr.io: the Helm chart, the
+# binaries (taken out of the image, never rebuilt), vulnerability scans, and a
+# GitHub release that carries all of them. Called by ci.yml for every merge to
+# main (the rolling `dev` pre-release) and by release.yml for version tags.
+
+on:
+  workflow_call:
+    inputs:
+      version:
+        description: Chart version and appVersion (an image tag), e.g. 0.1.0-alpha.1 or 0.1.0-dev.42
+        type: string
+        required: true
+      image_tag:
+        description: Image tag to package and scan, e.g. sha-<commit>
+        type: string
+        required: true
+      digest:
+        description: Image index digest (sha256:...)
+        type: string
+        required: true
+      release_tag:
+        description: Git tag of the GitHub release to create or update (dev, or v<version>)
+        type: string
+        required: true
+      prerelease:
+        type: boolean
+        required: true
+
+permissions:
+  contents: read
+
+env:
+  IMAGE: ghcr.io/${{ github.repository }}
+  # Pinned and checksum-verified. The trivy-action / setup-trivy actions are not
+  # used: their tags were replaced with malicious code in March 2026
+  # (GHSA-69fq-xp46-6x23). Check the release and its advisories before updating.
+  TRIVY_VERSION: 0.69.3
+  TRIVY_SHA256: 1816b632dfe529869c740c0913e36bd1629cb7688bd5634f4a858c1d57c88b75
+  PLATFORMS: linux/amd64 linux/arm64
+
+jobs:
+  package:
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      packages: write
+    steps:
+      - uses: actions/checkout@v4
+      - uses: azure/setup-helm@v4
+      - uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+      - name: Package and push the chart
+        env:
+          VERSION: ${{ inputs.version }}
+        run: |
+          mkdir -p dist
+          sed -i -E "s/^version: .*/version: $VERSION/; s/^appVersion: .*/appVersion: \"$VERSION\"/" charts/oauthz/Chart.yaml
+          helm lint --strict charts/oauthz
+          helm package charts/oauthz -d dist
+          echo "${{ secrets.GITHUB_TOKEN }}" | helm registry login ghcr.io -u "${{ github.actor }}" --password-stdin
+          helm push "dist/oauthz-$VERSION.tgz" "oci://ghcr.io/${GITHUB_REPOSITORY_OWNER,,}/charts"
+      - name: Binaries from the image
+        env:
+          VERSION: ${{ inputs.version }}
+          REF: ${{ env.IMAGE }}@${{ inputs.digest }}
+        run: |
+          for platform in $PLATFORMS; do
+            arch=${platform#linux/}
+            name="oauthz-$VERSION-linux-$arch"
+            mkdir -p "work/$name"
+            # Creating a container does not run it, so no emulation is needed.
+            id=$(docker create --platform "$platform" "$REF")
+            docker cp "$id:/usr/local/bin/oauthz" "work/$name/oauthz"
+            docker cp "$id:/usr/share/oauthz/ui" "work/$name/ui"
+            docker rm "$id" > /dev/null
+            cp LICENSE README.md "work/$name/"
+            tar -C work -czf "dist/$name.tar.gz" "$name"
+          done
+          (cd dist && sha256sum -- * > SHA256SUMS)
+          cat dist/SHA256SUMS
+      - uses: actions/upload-artifact@v4
+        with:
+          name: packages
+          path: dist/
+          retention-days: 7
+
+  # Read-only: the scanner never gets a token that can write.
+  scan:
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      packages: read
+    env:
+      REF: ghcr.io/${{ github.repository }}@${{ inputs.digest }}
+      TRIVY_USERNAME: ${{ github.actor }}
+      TRIVY_PASSWORD: ${{ secrets.GITHUB_TOKEN }}
+      TRIVY_NO_PROGRESS: "true"
+      TRIVY_DISABLE_VEX_NOTICE: "true"
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install Trivy
+        run: |
+          mkdir -p "$RUNNER_TEMP/trivy"
+          cd "$RUNNER_TEMP/trivy"
+          curl -sSfL -o trivy.tar.gz \
+            "https://github.com/aquasecurity/trivy/releases/download/v${TRIVY_VERSION}/trivy_${TRIVY_VERSION}_Linux-64bit.tar.gz"
+          echo "$TRIVY_SHA256  trivy.tar.gz" | sha256sum -c -
+          tar -xzf trivy.tar.gz trivy
+          echo "$RUNNER_TEMP/trivy" >> "$GITHUB_PATH"
+      - name: Scan
+        run: |
+          trivy --version
+          mkdir -p reports
+          for platform in $PLATFORMS; do
+            arch=${platform#linux/}
+            trivy image --image-src remote --platform "$platform" --scanners vuln \
+              --format json -o "reports/vulns-image-linux-$arch.json" "$REF"
+            trivy image --image-src remote --platform "$platform" --skip-db-update \
+              --format cyclonedx -o "reports/sbom-linux-$arch.cdx.json" "$REF"
+          done
+          trivy fs --scanners vuln --skip-db-update --format json -o reports/vulns-dependencies.json .
+          trivy config --format json -o reports/misconfig-chart.json charts/oauthz
+          for f in reports/vulns-*.json reports/misconfig-*.json; do
+            trivy convert --format table -o "${f%.json}.txt" "$f"
+            trivy convert --format sarif -o "${f%.json}.sarif" "$f"
+          done
+      - name: Summary
+        run: |
+          {
+            echo "### Vulnerabilities"
+            echo
+            echo "| Target | Critical | High | Medium | Low | Unknown |"
+            echo "|---|---:|---:|---:|---:|---:|"
+            for f in reports/vulns-*.json; do
+              jq -r --arg t "$(basename "$f" .json)" '
+                [.Results[]?.Vulnerabilities[]?] | unique_by([.VulnerabilityID, .PkgName, .InstalledVersion])
+                | "| `\($t)` | \(map(select(.Severity=="CRITICAL"))|length) | \(map(select(.Severity=="HIGH"))|length) | \(map(select(.Severity=="MEDIUM"))|length) | \(map(select(.Severity=="LOW"))|length) | \(map(select(.Severity=="UNKNOWN"))|length) |"' "$f"
+            done
+            echo
+            crit=$(jq -s '[.[].Results[]?.Vulnerabilities[]? | select(.Severity=="CRITICAL" or .Severity=="HIGH")] | length' reports/vulns-*.json)
+            if [ "$crit" -gt 0 ]; then
+              echo "<details open><summary>Critical and high findings</summary>"
+              echo
+              echo "| Severity | ID | Package | Installed | Fixed in | Found in |"
+              echo "|---|---|---|---|---|---|"
+              for f in reports/vulns-*.json; do
+                jq -r --arg t "$(basename "$f" .json)" '
+                  .Results[]? as $r | $r.Vulnerabilities[]? | select(.Severity=="CRITICAL" or .Severity=="HIGH")
+                  | "| \(.Severity) | [\(.VulnerabilityID)](\(.PrimaryURL // "https://avd.aquasec.com/nvd/\(.VulnerabilityID|ascii_downcase)")) | \(.PkgName) | \(.InstalledVersion) | \(.FixedVersion // "–") | `\($t)` \($r.Target) |"' "$f"
+              done | sort -u | head -n 100
+              echo
+              echo "</details>"
+            else
+              echo "No critical or high vulnerabilities."
+            fi
+            echo
+            echo "### Chart misconfigurations"
+            echo
+            jq -r '[.Results[]?.Misconfigurations[]? | select(.Status=="FAIL")] as $m
+              | if ($m|length) == 0 then "None found."
+                else "| Severity | ID | Check |\n|---|---|---|\n" + ($m | unique_by(.ID) | map("| \(.Severity) | \(.ID) | \(.Title | gsub("[|]"; "/")) |") | join("\n")) end' \
+              reports/misconfig-chart.json
+            echo
+            echo "Scanned with Trivy $TRIVY_VERSION on $(date -u +%Y-%m-%d). Full reports (\`.txt\`, \`.json\`, \`.sarif\`) and CycloneDX SBOMs are attached below."
+          } > reports/summary.md
+          cat reports/summary.md >> "$GITHUB_STEP_SUMMARY"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: reports
+          path: reports/
+          retention-days: 30
+
+  release:
+    runs-on: ubuntu-latest
+    needs: [package, scan]
+    permissions:
+      contents: write
+      security-events: write
+      actions: read
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          path: out
+      # One code scanning category per target, so each keeps its own alerts.
+      - name: Code scanning (image linux/amd64)
+        uses: github/codeql-action/upload-sarif@v3
+        continue-on-error: true # needs code scanning enabled on the repository
+        with:
+          sarif_file: out/reports/vulns-image-linux-amd64.sarif
+          category: trivy-image-linux-amd64
+      - name: Code scanning (image linux/arm64)
+        uses: github/codeql-action/upload-sarif@v3
+        continue-on-error: true
+        with:
+          sarif_file: out/reports/vulns-image-linux-arm64.sarif
+          category: trivy-image-linux-arm64
+      - name: Code scanning (dependencies)
+        uses: github/codeql-action/upload-sarif@v3
+        continue-on-error: true
+        with:
+          sarif_file: out/reports/vulns-dependencies.sarif
+          category: trivy-dependencies
+      - name: Code scanning (chart)
+        uses: github/codeql-action/upload-sarif@v3
+        continue-on-error: true
+        with:
+          sarif_file: out/reports/misconfig-chart.sarif
+          category: trivy-chart
+      - name: Release notes
+        env:
+          VERSION: ${{ inputs.version }}
+          TAG: ${{ inputs.release_tag }}
+          IMAGE_TAG: ${{ inputs.image_tag }}
+          DIGEST: ${{ inputs.digest }}
+        run: |
+          owner=${GITHUB_REPOSITORY_OWNER,,}
+          {
+            if [ "$TAG" = dev ]; then
+              echo "The newest build of \`main\`: **$VERSION**, commit $GITHUB_SHA. Replaced by every merge; for production use a versioned release."
+            else
+              echo "oauthz **$VERSION**."
+            fi
+            echo
+            echo "| | |"
+            echo "|---|---|"
+            if [ "$TAG" = dev ]; then
+              echo "| Image | \`$IMAGE:$VERSION\` (also \`:dev\`, \`:$IMAGE_TAG\`) |"
+            else
+              echo "| Image | \`$IMAGE:$VERSION\` (same image as \`:$IMAGE_TAG\`) |"
+            fi
+            echo "| Digest | \`$DIGEST\` |"
+            echo "| Platforms | linux/amd64, linux/arm64 |"
+            echo "| Helm chart | \`helm install oauthz oci://ghcr.io/$owner/charts/oauthz --version $VERSION\` |"
+            echo
+            if [ "$TAG" != dev ]; then
+              notes=$(awk -v v="## $VERSION" '$0==v {on=1; next} on && /^## / {exit} on' docs/CHANGELOG.md)
+              if [ -n "$notes" ]; then
+                echo "## Changes"
+                echo "$notes" | sed -E 's/^### /#### /'
+                echo
+              fi
+            fi
+            echo "## Security scan"
+            echo
+            cat out/reports/summary.md
+          } > notes.md
+          cat notes.md
+      - name: Create or update the release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          VERSION: ${{ inputs.version }}
+          TAG: ${{ inputs.release_tag }}
+          PRERELEASE: ${{ inputs.prerelease }}
+        run: |
+          if [ "$TAG" = dev ]; then title="oauthz dev ($VERSION)"; else title="oauthz $VERSION"; fi
+          flags=(--title "$title" --notes-file notes.md)
+          if [ "$PRERELEASE" = true ]; then flags+=(--prerelease --latest=false); else flags+=(--latest); fi
+          if gh release view "$TAG" > /dev/null 2>&1; then
+            gh release edit "$TAG" "${flags[@]}"
+            # Rolling releases carry only the newest build's files.
+            gh release view "$TAG" --json assets -q '.assets[].name' | while read -r a; do
+              gh release delete-asset "$TAG" "$a" -y
+            done
+          else
+            gh release create "$TAG" --verify-tag "${flags[@]}"
+          fi
+          rm -f out/reports/summary.md
+          gh release upload "$TAG" --clobber out/packages/* out/reports/*

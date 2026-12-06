@@ -3,7 +3,7 @@
 #   cp ../env/production.env oauthz.env   # then edit every CHANGE_ME
 #   echo "POSTGRES_PASSWORD=$(openssl rand -hex 24)" > .env
 #   docker compose up -d
-#   docker compose exec oauthz-1 cat /var/lib/oauthz/bootstrap-admin.pat
+#   docker compose exec oauthz-1 oauthz bootstrap-token
 #
 # Set DATABASE_URL in oauthz.env to
 #   postgres://oauthz:<POSTGRES_PASSWORD>@postgres:5432/oauthz
@@ -12,7 +12,7 @@
 name: oauthz
 
 x-oauthz: &oauthz
-  image: ghcr.io/antsecco/oauthz:latest
+  image: ${OAUTHZ_IMAGE:-ghcr.io/antsecco/oauthz:0.1.0-alpha.1}
   build: { context: ../.., dockerfile: Dockerfile }
   env_file: oauthz.env
   environment:

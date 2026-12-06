@@ -11,4 +11,4 @@ resources:
 # secret.example.yaml is intentionally not listed: create the secret yourself.
 images:
   - name: ghcr.io/antsecco/oauthz
-    newTag: 0.1.0
+    newTag: 0.1.0-alpha.1

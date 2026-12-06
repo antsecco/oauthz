@@ -1,0 +1,21 @@
+# Documentation
+
+| | |
+|---|---|
+| **Using oauthz** | |
+| [FEATURES.md](FEATURES.md) | what oauthz does, area by area |
+| [SELF_HOSTING.md](SELF_HOSTING.md) | install with Helm, Docker Compose, Kustomize or a binary; your first admin |
+| [OPERATIONS.md](OPERATIONS.md) | configuration reference and operations: TLS, routes, backups, key rotation, upgrades, monitoring, audit streaming |
+| [API.md](API.md) | endpoints, management API, authentication, errors, pagination |
+| [SECURITY.md](SECURITY.md) | reporting vulnerabilities, supported versions, scan reports |
+| [CHANGELOG.md](CHANGELOG.md) | changes by release |
+| **Working on oauthz** | |
+| [BUILDING.md](BUILDING.md) | build, run and test from source |
+| [CONTRIBUTING.md](CONTRIBUTING.md) | workflow, CI, what a change needs |
+| [RELEASING.md](RELEASING.md) | dev builds, releases, image tags, vulnerability scans |
+| [ARCHITECTURE.md](ARCHITECTURE.md) | design |
+| [SPECIFICATION.md](SPECIFICATION.md) | requirements (EARS), each traced to tests and Kani proofs |
+| [../AGENTS.md](../AGENTS.md) | conventions for coding agents and humans |
+
+Examples: [`examples/`](../examples/) (env files, Compose, Kustomize, reverse
+proxies, webhook receiver) and the [Helm chart](../charts/oauthz/README.md).

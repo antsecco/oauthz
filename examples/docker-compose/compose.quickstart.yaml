@@ -1,0 +1,38 @@
+# Try oauthz from the published image: everything on http://localhost:8080,
+# emails and one-time codes in the logs. Not for production (see
+# docs/SELF_HOSTING.md).
+#
+#   export OAUTHZ_MASTER_KEY=$(openssl rand -base64 32)
+#   docker compose -f compose.quickstart.yaml up -d
+#   docker compose -f compose.quickstart.yaml exec oauthz oauthz bootstrap-token
+
+name: oauthz-quickstart
+
+services:
+  postgres:
+    image: postgres:16-alpine
+    environment: { POSTGRES_USER: oauthz, POSTGRES_PASSWORD: oauthz, POSTGRES_DB: oauthz }
+    volumes: [pgdata:/var/lib/postgresql/data]
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U oauthz -d oauthz"]
+      interval: 3s
+      retries: 30
+
+  oauthz:
+    image: ${OAUTHZ_IMAGE:-ghcr.io/antsecco/oauthz:0.1.0-alpha.1}
+    ports: ["8080:8080"]
+    environment:
+      OAUTHZ_REGION: dev1
+      OAUTHZ_PUBLIC_URL: http://localhost:8080
+      DATABASE_URL: postgres://oauthz:oauthz@postgres:5432/oauthz
+      OAUTHZ_MASTER_KEY: ${OAUTHZ_MASTER_KEY:?export OAUTHZ_MASTER_KEY=$(openssl rand -base64 32)}
+      OAUTHZ_EMAIL_PROVIDER: '{"provider":"log"}'
+      OAUTHZ_SMS_PROVIDER: '{"provider":"log"}'
+      OAUTHZ_LOG_FORMAT: text
+    volumes: [state:/var/lib/oauthz]
+    depends_on:
+      postgres: { condition: service_healthy }
+
+volumes:
+  pgdata: {}
+  state: {}

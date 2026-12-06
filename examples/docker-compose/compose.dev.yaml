@@ -1,7 +1,7 @@
 # Quick local trial: everything on http://localhost:8080, codes in the logs.
 #
 #   docker compose -f compose.dev.yaml up --build
-#   docker compose -f compose.dev.yaml exec oauthz cat /var/lib/oauthz/bootstrap-admin.pat
+#   docker compose -f compose.dev.yaml exec oauthz oauthz bootstrap-token
 
 name: oauthz-dev
 

@@ -12,6 +12,8 @@ plus Postgres; Redis is optional (shared rate limits, cache invalidation).
 
 Start with `docs/ARCHITECTURE.md` (design), `docs/SPECIFICATION.md` (EARS
 requirements, each traced to a test) and `docs/OPERATIONS.md` (configuration).
+`docs/README.md` indexes the rest; the root README stays short (description,
+quick start, links), so details belong in `docs/`.
 
 ## Layout
 
@@ -112,3 +114,8 @@ browser tests, `cargo audit`, Kani and the Helm checks.
 * Branch from `main`; open a pull request; CI must be green before merging
   (squash).
 * Commit messages: imperative subject, a body that says why.
+* User-visible changes get a line under `Unreleased` in `docs/CHANGELOG.md`.
+* Every merge to `main` publishes the `dev` image, chart and pre-release;
+  releases re-tag that image when a `v<version>` tag is pushed
+  (`docs/RELEASING.md`, `scripts/set-version.sh`). Don't add a rebuild to the
+  release path.

@@ -1,0 +1,69 @@
+# Changelog
+
+All notable changes are listed here, newest first. Versions follow
+[Semantic Versioning](https://semver.org/); while in alpha, any release may
+change the configuration, API or database schema (migrations are applied
+automatically on start).
+
+## Unreleased
+
+## 0.1.0-alpha.1
+
+The first public pre-release.
+
+### Identity and access
+
+- Multi-tenant OpenID Connect provider: tenants at `<tenant>.<base>`, root
+  orgs at `<org>.<tenant>.<base>`, verified custom domains, each its own
+  issuer with rotating RS256/ES256/EdDSA keys.
+- Nested organizations, teams, projects and apps; service accounts and
+  personal access tokens.
+- Zanzibar-style ReBAC with a platform schema, check and tuple APIs, and
+  custom roles at tenant and org level.
+- Audited impersonation at platform, tenant and org level, with the RFC 8693
+  `act` claim, time limits, blocked sensitive actions and a visible banner.
+
+### Sign-in
+
+- Passwords (Argon2id, lockout, breached-password check, policy), passkeys,
+  email and SMS codes, magic links, TOTP, recovery codes, self-registration,
+  invitations and password reset.
+- Social and enterprise SSO: Google, Microsoft, GitHub, GitLab, Apple, any
+  OIDC or OAuth 2.0 provider, SAML 2.0 (signed requests, encrypted
+  assertions, Single Logout) and LDAP / Active Directory, with home-realm
+  discovery and just-in-time users.
+- Tenant MFA modes and per-org policies (SSO-only, allowed methods, MFA, max
+  auth age, email domains, IP allow-lists) enforced by step-up; consent;
+  reCAPTCHA, hCaptcha and Turnstile.
+
+### Protocols
+
+- OAuth 2.1 / OIDC: authorization code with PKCE, PAR, refresh token rotation
+  with reuse detection, client credentials, device authorization, token
+  exchange with delegation, resource indicators, `private_key_jwt`, DPoP with
+  server nonces, userinfo, introspection, revocation, RP-initiated,
+  back-channel and front-channel logout.
+- SCIM 2.0 users and groups; Actions v2 (signed webhooks, event and token
+  hooks) with a transactional outbox.
+
+### Management and UI
+
+- Management API with an OpenAPI 3.1 document checked against every test
+  response; cursor pagination; RFC 9457 errors.
+- Hosted React UI: every login stage, account self-service and a full admin
+  console, themed per tenant and org.
+
+### Operations
+
+- Every write in an audited transaction; append-only, hash-chained audit log
+  with export, retention, and streaming as JSON Lines to HTTP, TCP, file and
+  stdout sinks (filtered, at-least-once).
+- Built-in HTTPS with on-demand ACME certificates for every tenant, org and
+  custom domain; configurable public paths for every endpoint.
+- Distroless non-root image (amd64, arm64), Helm chart that installs with no
+  values, Compose and Kustomize examples.
+- Prometheus metrics, JSON logs, OpenTelemetry traces, Redis-shared rate
+  limits, SSRF guard, security headers, graceful shutdown, master key rotation
+  (`oauthz rekey`).
+- Release pipeline: `dev` builds from every merge, releases that re-tag the
+  tested image, and vulnerability reports and SBOMs attached to each release.
