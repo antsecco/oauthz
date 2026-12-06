@@ -36,15 +36,39 @@ RUN --mount=type=cache,target=/usr/local/cargo/registry \
  && install -D -m 0755 target/release/oauthz /out/oauthz
 RUN install -d -o 65532 -g 65532 /out/var/lib/oauthz
 
+# --- Application files ----------------------------------------------------------
+# Everything oauthz adds to the base image, laid out as in the final image.
+# The nightly patch release replaces this stage with a released image
+# (--build-context app=docker-image://ghcr.io/...:<version>) to put the same,
+# already tested files on a refreshed base without compiling anything.
+FROM scratch AS app
+COPY --from=server /out/oauthz /usr/local/bin/oauthz
+COPY --from=server --chown=65532:65532 /out/var/lib/oauthz /var/lib/oauthz
+COPY --from=ui /ui/dist /usr/share/oauthz/ui
+
+# --- libgcc --------------------------------------------------------------------
+# The server links only libc, libm and libgcc_s (TLS is rustls), so the runtime
+# is distroless base-nossl, which has no OpenSSL to patch, plus libgcc_s taken
+# from distroless cc with its package record, so scanners still see it.
+FROM gcr.io/distroless/cc-debian12:nonroot AS cc
+FROM scratch AS libgcc-amd64
+COPY --from=cc /lib/x86_64-linux-gnu/libgcc_s.so.1 /lib/x86_64-linux-gnu/
+FROM scratch AS libgcc-arm64
+COPY --from=cc /lib/aarch64-linux-gnu/libgcc_s.so.1 /lib/aarch64-linux-gnu/
+FROM libgcc-${TARGETARCH} AS libgcc
+COPY --from=cc /var/lib/dpkg/status.d/libgcc-s1 /var/lib/dpkg/status.d/libgcc-s1.md5sums \
+     /var/lib/dpkg/status.d/gcc-12-base /var/lib/dpkg/status.d/gcc-12-base.md5sums /var/lib/dpkg/status.d/
+
 # --- Runtime ------------------------------------------------------------------
-FROM gcr.io/distroless/cc-debian12:nonroot
+FROM gcr.io/distroless/base-nossl-debian12:nonroot
 LABEL org.opencontainers.image.title="oauthz" \
       org.opencontainers.image.description="OIDC provider, ReBAC authorization and identity management" \
       org.opencontainers.image.source="https://github.com/antsecco/oauthz" \
       org.opencontainers.image.licenses="Elastic-2.0"
-COPY --from=server /out/oauthz /usr/local/bin/oauthz
-COPY --from=server --chown=65532:65532 /out/var/lib/oauthz /var/lib/oauthz
-COPY --from=ui /ui/dist /usr/share/oauthz/ui
+COPY --from=libgcc / /
+COPY --from=app /usr/local/bin/oauthz /usr/local/bin/oauthz
+COPY --from=app --chown=65532:65532 /var/lib/oauthz /var/lib/oauthz
+COPY --from=app /usr/share/oauthz/ui /usr/share/oauthz/ui
 ENV OAUTHZ_LISTEN=0.0.0.0:8080 \
     OAUTHZ_UI_DIR=/usr/share/oauthz/ui \
     OAUTHZ_BOOTSTRAP_PAT_FILE=/var/lib/oauthz/bootstrap-admin.pat \

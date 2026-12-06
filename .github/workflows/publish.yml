@@ -1,9 +1,13 @@
 name: Publish
 
-# Publishes a build that CI already pushed to ghcr.io: the Helm chart, the
-# binaries (taken out of the image, never rebuilt), vulnerability scans, and a
-# GitHub release that carries all of them. Called by ci.yml for every merge to
-# main (the rolling `dev` pre-release) and by release.yml for version tags.
+# Publishes a build that is already in ghcr.io: the Helm chart, the binaries
+# (taken out of the images, never rebuilt), SBOMs, vulnerability scans,
+# provenance, and a GitHub release that carries all of them. Called by ci.yml
+# for every merge to main (the rolling `dev` pre-release), by release.yml for
+# versions, and by nightly-patch.yml for base image refreshes.
+#
+# Every release file is named oauthz-<version>-<what>; docs/RELEASING.md
+# lists them.
 
 on:
   workflow_call:
@@ -13,17 +17,21 @@ on:
         type: string
         required: true
       ref:
-        description: Commit the image was built from (default the calling workflow's)
+        description: Commit the images were built from (default the calling workflow's)
         type: string
         default: ""
       image_tag:
-        description: Image tag to package and scan, e.g. sha-<commit>
+        description: Another tag of the same image to mention in the notes, e.g. sha-<commit>
         type: string
-        required: true
+        default: ""
       digest:
-        description: Image index digest (sha256:...)
+        description: Index digest (sha256:...) of ghcr.io/<owner>/<repo>
         type: string
         required: true
+      minimal_digest:
+        description: Index digest of the Minimal image ghcr.io/<owner>/<repo>-minimal, if there is one
+        type: string
+        default: ""
       release_tag:
         description: Git tag of the GitHub release to create or update (dev, or v<version>)
         type: string
@@ -31,12 +39,21 @@ on:
       prerelease:
         type: boolean
         required: true
+      notes:
+        description: Markdown put at the top of the release notes
+        type: string
+        default: ""
 
 permissions:
   contents: read
 
 env:
   IMAGE: ghcr.io/${{ github.repository }}
+  MINIMAL_IMAGE: ghcr.io/${{ github.repository }}-minimal
+  VERSION: ${{ inputs.version }}
+  DIGEST: ${{ inputs.digest }}
+  MINIMAL_DIGEST: ${{ inputs.minimal_digest }}
+  COMMIT: ${{ inputs.ref || github.sha }}
   # Pinned and checksum-verified. The trivy-action / setup-trivy actions are not
   # used: their tags were replaced with malicious code in March 2026
   # (GHSA-69fq-xp46-6x23). Check the release and its advisories before updating.
@@ -50,45 +67,95 @@ jobs:
     permissions:
       contents: read
       packages: write
+      id-token: write # provenance attestation of the release files
+      attestations: write
     steps:
       - uses: actions/checkout@v4
         with:
-          ref: ${{ inputs.ref || github.sha }}
+          ref: ${{ env.COMMIT }}
       - uses: azure/setup-helm@v4
+      - uses: docker/setup-buildx-action@v3
       - uses: docker/login-action@v3
         with:
           registry: ghcr.io
           username: ${{ github.actor }}
           password: ${{ secrets.GITHUB_TOKEN }}
       - name: Package and push the chart
-        env:
-          VERSION: ${{ inputs.version }}
         run: |
-          mkdir -p dist
+          mkdir -p dist work
           sed -i -E "s/^version: .*/version: $VERSION/; s/^appVersion: .*/appVersion: \"$VERSION\"/" charts/oauthz/Chart.yaml
           helm lint --strict charts/oauthz
-          helm package charts/oauthz -d dist
+          helm package charts/oauthz -d work
           echo "${{ secrets.GITHUB_TOKEN }}" | helm registry login ghcr.io -u "${{ github.actor }}" --password-stdin
-          helm push "dist/oauthz-$VERSION.tgz" "oci://ghcr.io/${GITHUB_REPOSITORY_OWNER,,}/charts"
-      - name: Binaries from the image
-        env:
-          VERSION: ${{ inputs.version }}
-          REF: ${{ env.IMAGE }}@${{ inputs.digest }}
+          helm push "work/oauthz-$VERSION.tgz" "oci://ghcr.io/${GITHUB_REPOSITORY_OWNER,,}/charts"
+          cp "work/oauthz-$VERSION.tgz" "dist/oauthz-$VERSION-helm-chart.tgz"
+      - name: Binaries from the images
         run: |
-          for platform in $PLATFORMS; do
-            arch=${platform#linux/}
-            name="oauthz-$VERSION-linux-$arch"
-            mkdir -p "work/$name"
-            # Creating a container does not run it, so no emulation is needed.
-            id=$(docker create --platform "$platform" "$REF")
-            docker cp "$id:/usr/local/bin/oauthz" "work/$name/oauthz"
-            docker cp "$id:/usr/share/oauthz/ui" "work/$name/ui"
-            docker rm "$id" > /dev/null
-            cp LICENSE README.md "work/$name/"
-            tar -C work -czf "dist/$name.tar.gz" "$name"
-          done
-          (cd dist && sha256sum -- * > SHA256SUMS)
-          cat dist/SHA256SUMS
+          # extract <image@digest> <binary path in the image> <name>
+          extract() {
+            for platform in $PLATFORMS; do
+              name="oauthz-$VERSION-$3linux-${platform#linux/}"
+              mkdir -p "work/$name"
+              # Creating a container does not run it, so no emulation is needed.
+              id=$(docker create --platform "$platform" "$1")
+              docker cp "$id:$2" "work/$name/oauthz"
+              docker cp "$id:/usr/share/oauthz/ui" "work/$name/ui"
+              docker rm "$id" > /dev/null
+              cp LICENSE README.md "work/$name/"
+              [ -z "$3" ] || cat > "work/$name/MINIMAL.txt" <<EOF
+          This oauthz binary was built with Minimal (https://minimal.dev) and links
+          Minimal's glibc, which it expects in /usr/lib. Run it from the Minimal
+          image ($MINIMAL_IMAGE:$VERSION) unless your system provides that.
+          EOF
+              tar -C work -czf "dist/$name.tar.gz" "$name"
+            done
+          }
+          extract "$IMAGE@$DIGEST" /usr/local/bin/oauthz ""
+          if [ -n "$MINIMAL_DIGEST" ]; then
+            extract "$MINIMAL_IMAGE@$MINIMAL_DIGEST" /usr/bin/oauthz minimal-
+          fi
+      - name: Provenance of the images
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          # BuildKit's SLSA provenance and SPDX SBOM, stored with the image.
+          docker buildx imagetools inspect "$IMAGE@$DIGEST" --format '{{ json .Provenance }}' > "dist/oauthz-$VERSION-image-provenance.slsa.json"
+          docker buildx imagetools inspect "$IMAGE@$DIGEST" --format '{{ json .SBOM }}' > "dist/oauthz-$VERSION-image-sbom.spdx.json"
+          # GitHub's signed build attestations (gh attestation verify).
+          # download <image@digest> <file>
+          download() {
+            dir=$(mktemp -d)
+            if (cd "$dir" && gh attestation download "oci://$1" --repo "$GITHUB_REPOSITORY" > /dev/null); then
+              cat "$dir"/*.jsonl > "$2"
+            else
+              echo "::warning::no build attestation for $1"
+            fi
+          }
+          download "$IMAGE@$DIGEST" "dist/oauthz-$VERSION-image.sigstore.jsonl"
+          if [ -n "$MINIMAL_DIGEST" ]; then
+            download "$MINIMAL_IMAGE@$MINIMAL_DIGEST" "dist/oauthz-$VERSION-minimal-image.sigstore.jsonl"
+            # What the Minimal image was built with (minimal.yml records it in
+            # the index annotations), and the project's Minimal manifest.
+            docker buildx imagetools inspect "$MINIMAL_IMAGE@$MINIMAL_DIGEST" --raw \
+              | jq --arg digest "$MINIMAL_DIGEST" --arg image "$MINIMAL_IMAGE" --rawfile manifest minimal.toml '{
+                  image: $image, digest: $digest,
+                  platforms: [.manifests[] | select(.platform.os != "unknown") | {platform: "\(.platform.os)/\(.platform.architecture)", digest}],
+                  annotations: .annotations, minimal_toml: $manifest }' \
+              > "dist/oauthz-$VERSION-minimal-buildinfo.json"
+          fi
+      - id: attest
+        name: Attest the release files
+        uses: actions/attest-build-provenance@v2
+        with:
+          subject-path: |
+            dist/*.tar.gz
+            dist/*-helm-chart.tgz
+      - name: Attestation bundle
+        env:
+          BUNDLE: ${{ steps.attest.outputs.bundle-path }}
+        run: |
+          cp "$BUNDLE" "dist/oauthz-$VERSION-files.sigstore.json"
+          ls -l dist
       - uses: actions/upload-artifact@v4
         with:
           name: packages
@@ -102,7 +169,6 @@ jobs:
       contents: read
       packages: read
     env:
-      REF: ghcr.io/${{ github.repository }}@${{ inputs.digest }}
       TRIVY_USERNAME: ${{ github.actor }}
       TRIVY_PASSWORD: ${{ secrets.GITHUB_TOKEN }}
       TRIVY_NO_PROGRESS: "true"
@@ -110,7 +176,7 @@ jobs:
     steps:
       - uses: actions/checkout@v4
         with:
-          ref: ${{ inputs.ref || github.sha }}
+          ref: ${{ env.COMMIT }}
       - name: Install Trivy
         run: |
           mkdir -p "$RUNNER_TEMP/trivy"
@@ -123,17 +189,24 @@ jobs:
       - name: Scan
         run: |
           trivy --version
+          p="reports/oauthz-$VERSION"
           mkdir -p reports
-          for platform in $PLATFORMS; do
-            arch=${platform#linux/}
-            trivy image --image-src remote --platform "$platform" --scanners vuln \
-              --format json -o "reports/vulns-image-linux-$arch.json" "$REF"
-            trivy image --image-src remote --platform "$platform" --skip-db-update \
-              --format cyclonedx -o "reports/sbom-linux-$arch.cdx.json" "$REF"
-          done
-          trivy fs --scanners vuln --skip-db-update --format json -o reports/vulns-dependencies.json .
-          trivy config --format json -o reports/misconfig-chart.json charts/oauthz
-          for f in reports/vulns-*.json reports/misconfig-*.json; do
+          # image <ref> <name>
+          image() {
+            for platform in $PLATFORMS; do
+              arch=${platform#linux/}
+              trivy image --image-src remote --platform "$platform" --scanners vuln \
+                --format json -o "$p-scan-$2-linux-$arch.json" "$1"
+              trivy image --image-src remote --platform "$platform" --skip-db-update \
+                --format cyclonedx -o "$p-sbom-$2-linux-$arch.cdx.json" "$1"
+            done
+          }
+          image "$IMAGE@$DIGEST" image
+          [ -z "$MINIMAL_DIGEST" ] || image "$MINIMAL_IMAGE@$MINIMAL_DIGEST" minimal-image
+          trivy fs --scanners vuln --skip-db-update --format json -o "$p-scan-dependencies.json" .
+          trivy fs --skip-db-update --format cyclonedx -o "$p-sbom-source.cdx.json" .
+          trivy config --format json -o "$p-scan-chart.json" charts/oauthz
+          for f in "$p"-scan-*.json; do
             trivy convert --format table -o "${f%.json}.txt" "$f"
             # The table is empty when nothing was found, and GitHub refuses
             # empty release assets.
@@ -142,27 +215,32 @@ jobs:
           done
       - name: Summary
         run: |
+          p="reports/oauthz-$VERSION"
           {
             echo "### Vulnerabilities"
             echo
-            echo "| Target | Critical | High | Medium | Low | Unknown |"
-            echo "|---|---:|---:|---:|---:|---:|"
-            for f in reports/vulns-*.json; do
-              jq -r --arg t "$(basename "$f" .json)" '
+            echo "| Target | Critical | High | Medium | Low | Unknown | Fixable |"
+            echo "|---|---:|---:|---:|---:|---:|---:|"
+            for f in "$p"-scan-*.json; do
+              t=$(basename "$f" .json); t=${t#"oauthz-$VERSION-scan-"}
+              [ "$t" = chart ] && continue
+              jq -r --arg t "$t" '
                 [.Results[]?.Vulnerabilities[]?] | unique_by([.VulnerabilityID, .PkgName, .InstalledVersion])
-                | "| `\($t)` | \(map(select(.Severity=="CRITICAL"))|length) | \(map(select(.Severity=="HIGH"))|length) | \(map(select(.Severity=="MEDIUM"))|length) | \(map(select(.Severity=="LOW"))|length) | \(map(select(.Severity=="UNKNOWN"))|length) |"' "$f"
+                | def n(s): map(select(.Severity==s))|length;
+                  "| `\($t)` | \(n("CRITICAL")) | \(n("HIGH")) | \(n("MEDIUM")) | \(n("LOW")) | \(n("UNKNOWN")) | \(map(select((.FixedVersion // "") != ""))|length) |"' "$f"
             done
             echo
-            crit=$(jq -s '[.[].Results[]?.Vulnerabilities[]? | select(.Severity=="CRITICAL" or .Severity=="HIGH")] | length' reports/vulns-*.json)
+            crit=$(jq -s '[.[].Results[]?.Vulnerabilities[]? | select(.Severity=="CRITICAL" or .Severity=="HIGH")] | length' "$p"-scan-*.json)
             if [ "$crit" -gt 0 ]; then
               echo "<details open><summary>Critical and high findings</summary>"
               echo
               echo "| Severity | ID | Package | Installed | Fixed in | Found in |"
               echo "|---|---|---|---|---|---|"
-              for f in reports/vulns-*.json; do
-                jq -r --arg t "$(basename "$f" .json)" '
+              for f in "$p"-scan-*.json; do
+                t=$(basename "$f" .json); t=${t#"oauthz-$VERSION-scan-"}
+                jq -r --arg t "$t" '
                   .Results[]? as $r | $r.Vulnerabilities[]? | select(.Severity=="CRITICAL" or .Severity=="HIGH")
-                  | "| \(.Severity) | [\(.VulnerabilityID)](\(.PrimaryURL // "https://avd.aquasec.com/nvd/\(.VulnerabilityID|ascii_downcase)")) | \(.PkgName) | \(.InstalledVersion) | \(.FixedVersion // "–") | `\($t)` \($r.Target) |"' "$f"
+                  | "| \(.Severity) | [\(.VulnerabilityID)](\(.PrimaryURL // "https://avd.aquasec.com/nvd/\(.VulnerabilityID|ascii_downcase)")) | \(.PkgName) | \(.InstalledVersion) | \(.FixedVersion // "–") | `\($t)` |"' "$f"
               done | sort -u | head -n 100
               echo
               echo "</details>"
@@ -175,11 +253,11 @@ jobs:
             jq -r '[.Results[]?.Misconfigurations[]? | select(.Status=="FAIL")] as $m
               | if ($m|length) == 0 then "None found."
                 else "| Severity | ID | Check |\n|---|---|---|\n" + ($m | unique_by(.ID) | map("| \(.Severity) | \(.ID) | \(.Title | gsub("[|]"; "/")) |") | join("\n")) end' \
-              reports/misconfig-chart.json
+              "$p-scan-chart.json"
             echo
-            echo "Scanned with Trivy $TRIVY_VERSION on $(date -u +%Y-%m-%d). Full reports (\`.txt\`, \`.json\`, \`.sarif\`) and CycloneDX SBOMs are attached below."
-          } > reports/summary.md
-          cat reports/summary.md >> "$GITHUB_STEP_SUMMARY"
+            echo "Scanned with Trivy $TRIVY_VERSION on $(date -u +%Y-%m-%d). Reports: \`oauthz-$VERSION-scan-*.txt\` (readable), \`.json\` (Trivy), SARIF in \`oauthz-$VERSION-scan-sarif.tar.gz\`."
+          } > "$p-security-summary.md"
+          cat "$p-security-summary.md" >> "$GITHUB_STEP_SUMMARY"
       - uses: actions/upload-artifact@v4
         with:
           name: reports
@@ -193,71 +271,109 @@ jobs:
       contents: write
       security-events: write
       actions: read
+    env:
+      P: oauthz-${{ inputs.version }}
     steps:
       - uses: actions/checkout@v4
         with:
-          ref: ${{ inputs.ref || github.sha }}
+          ref: ${{ env.COMMIT }}
       # By name: the run also holds docker/build-push-action's build records,
       # which download-artifact cannot extract.
       - uses: actions/download-artifact@v4
         with:
           name: packages
-          path: out/packages
+          path: out
       - uses: actions/download-artifact@v4
         with:
           name: reports
-          path: out/reports
+          path: out
       # One code scanning category per target, so each keeps its own alerts.
       - name: Code scanning (image linux/amd64)
         uses: github/codeql-action/upload-sarif@v3
         continue-on-error: true # needs code scanning enabled on the repository
         with:
-          sarif_file: out/reports/vulns-image-linux-amd64.sarif
+          sarif_file: out/${{ env.P }}-scan-image-linux-amd64.sarif
           category: trivy-image-linux-amd64
       - name: Code scanning (image linux/arm64)
         uses: github/codeql-action/upload-sarif@v3
         continue-on-error: true
         with:
-          sarif_file: out/reports/vulns-image-linux-arm64.sarif
+          sarif_file: out/${{ env.P }}-scan-image-linux-arm64.sarif
           category: trivy-image-linux-arm64
+      - name: Code scanning (Minimal image linux/amd64)
+        if: inputs.minimal_digest != ''
+        uses: github/codeql-action/upload-sarif@v3
+        continue-on-error: true
+        with:
+          sarif_file: out/${{ env.P }}-scan-minimal-image-linux-amd64.sarif
+          category: trivy-minimal-image-linux-amd64
+      - name: Code scanning (Minimal image linux/arm64)
+        if: inputs.minimal_digest != ''
+        uses: github/codeql-action/upload-sarif@v3
+        continue-on-error: true
+        with:
+          sarif_file: out/${{ env.P }}-scan-minimal-image-linux-arm64.sarif
+          category: trivy-minimal-image-linux-arm64
       - name: Code scanning (dependencies)
         uses: github/codeql-action/upload-sarif@v3
         continue-on-error: true
         with:
-          sarif_file: out/reports/vulns-dependencies.sarif
+          sarif_file: out/${{ env.P }}-scan-dependencies.sarif
           category: trivy-dependencies
       - name: Code scanning (chart)
         uses: github/codeql-action/upload-sarif@v3
         continue-on-error: true
         with:
-          sarif_file: out/reports/misconfig-chart.sarif
+          sarif_file: out/${{ env.P }}-scan-chart.sarif
           category: trivy-chart
+      - name: Release files
+        run: |
+          cd out
+          tar -czf "$P-scan-sarif.tar.gz" ./*.sarif && rm ./*.sarif
+          # GitHub refuses empty assets (HTTP 400 Bad Content-Length).
+          find . -type f -size 0 -print -delete
+          sha256sum -- oauthz-* | grep -v -- "-SHA256SUMS$" > "$P-SHA256SUMS"
+          ls -l
       - name: Release notes
         env:
-          VERSION: ${{ inputs.version }}
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           TAG: ${{ inputs.release_tag }}
           IMAGE_TAG: ${{ inputs.image_tag }}
-          DIGEST: ${{ inputs.digest }}
-          COMMIT: ${{ inputs.ref || github.sha }}
+          NOTES: ${{ inputs.notes }}
         run: |
           owner=${GITHUB_REPOSITORY_OWNER,,}
+          repo=${GITHUB_REPOSITORY#*/}
+          server=$GITHUB_SERVER_URL
+          case $(gh api "repos/$GITHUB_REPOSITORY" --jq .owner.type) in Organization) kind=orgs ;; *) kind=users ;; esac
+          pkg() { echo "$server/$kind/$GITHUB_REPOSITORY_OWNER/packages/container/package/$1"; }
+          has() { [ -e "out/$P-$1" ]; }
           {
             if [ "$TAG" = dev ]; then
-              echo "The newest build of \`main\`: **$VERSION**, commit $COMMIT. Replaced by every merge; for production use a versioned release."
+              echo "The newest build of \`main\`: **$VERSION**, commit [\`${COMMIT:0:12}\`]($server/$GITHUB_REPOSITORY/commit/$COMMIT). Replaced by every merge; for production use a versioned release."
             else
-              echo "oauthz **$VERSION**."
+              echo "oauthz **$VERSION**, built from commit [\`${COMMIT:0:12}\`]($server/$GITHUB_REPOSITORY/commit/$COMMIT)."
             fi
             echo
-            echo "| | |"
-            echo "|---|---|"
-            if [ "$TAG" = dev ]; then
-              echo "| Image | \`$IMAGE:$VERSION\` (also \`:dev\`, \`:$IMAGE_TAG\`) |"
-            else
-              echo "| Image | \`$IMAGE:$VERSION\` (same image as \`:$IMAGE_TAG\`) |"
+            if [ -n "$NOTES" ]; then echo "$NOTES"; echo; fi
+            echo "## Packages"
+            echo
+            echo "| | Pull | Digest |"
+            echo "|---|---|---|"
+            also=""
+            [ "$TAG" = dev ] && also=" (also \`:dev\`)"
+            [ -n "$IMAGE_TAG" ] && also="$also, same image as \`:$IMAGE_TAG\`"
+            echo "| [Container image]($(pkg "$repo")) | \`$IMAGE:$VERSION\`$also | \`$DIGEST\` |"
+            if [ -n "$MINIMAL_DIGEST" ]; then
+              echo "| [Container image, built with Minimal]($(pkg "$repo-minimal")) | \`$MINIMAL_IMAGE:$VERSION\` | \`$MINIMAL_DIGEST\` |"
             fi
-            echo "| Digest | \`$DIGEST\` |"
-            echo "| Platforms | linux/amd64, linux/arm64 |"
-            echo "| Helm chart | \`helm install oauthz oci://ghcr.io/$owner/charts/oauthz --version $VERSION\` |"
+            echo "| [Helm chart]($(pkg "charts%2F$repo")) | \`oci://ghcr.io/$owner/charts/$repo\` version \`$VERSION\` | |"
+            echo
+            echo "Both images are for linux/amd64 and linux/arm64."
+            echo
+            echo '```bash'
+            echo "docker pull $IMAGE@$DIGEST"
+            echo "helm install oauthz oci://ghcr.io/$owner/charts/$repo --version $VERSION"
+            echo '```'
             echo
             if [ "$TAG" != dev ]; then
               notes=$(awk -v v="## $VERSION" '$0==v {on=1; next} on && /^## / {exit} on' docs/CHANGELOG.md)
@@ -269,13 +385,39 @@ jobs:
             fi
             echo "## Security scan"
             echo
-            cat out/reports/summary.md
+            cat "out/$P-security-summary.md"
+            echo
+            echo "## Files"
+            echo
+            echo "| File | |"
+            echo "|---|---|"
+            echo "| \`$P-linux-<arch>.tar.gz\` | server binary and UI, from the container image |"
+            has minimal-linux-amd64.tar.gz && echo "| \`$P-minimal-linux-<arch>.tar.gz\` | server binary and UI, from the Minimal image |"
+            echo "| \`$P-helm-chart.tgz\` | the Helm chart |"
+            echo "| \`$P-sbom-image-linux-<arch>.cdx.json\`, \`$P-image-sbom.spdx.json\` | SBOMs of the container image (CycloneDX by Trivy, SPDX by BuildKit) |"
+            has sbom-minimal-image-linux-amd64.cdx.json && echo "| \`$P-sbom-minimal-image-linux-<arch>.cdx.json\` | SBOMs of the Minimal image |"
+            echo "| \`$P-sbom-source.cdx.json\` | SBOM of the source: Rust crates and npm packages |"
+            echo "| \`$P-scan-<target>.txt\`, \`.json\`, \`$P-scan-sarif.tar.gz\` | vulnerability and misconfiguration reports |"
+            echo "| \`$P-security-summary.md\` | the scan summary above |"
+            echo "| \`$P-image-provenance.slsa.json\` | SLSA provenance of the container image (BuildKit) |"
+            has image.sigstore.jsonl && echo "| \`$P-image.sigstore.jsonl\` | signed build attestation of the container image |"
+            has minimal-image.sigstore.jsonl && echo "| \`$P-minimal-image.sigstore.jsonl\` | signed build attestation of the Minimal image |"
+            has minimal-buildinfo.json && echo "| \`$P-minimal-buildinfo.json\` | what the Minimal image was built with: mip version, package registry commit, \`minimal.toml\` |"
+            echo "| \`$P-files.sigstore.json\` | signed build attestation of the binaries and the chart |"
+            echo "| \`$P-SHA256SUMS\` | checksums of all files |"
+            echo
+            echo "## Verify"
+            echo
+            echo '```bash'
+            echo "sha256sum -c $P-SHA256SUMS --ignore-missing"
+            echo "gh attestation verify $P-linux-amd64.tar.gz --repo $GITHUB_REPOSITORY"
+            echo "gh attestation verify oci://$IMAGE@$DIGEST --repo $GITHUB_REPOSITORY"
+            echo '```'
           } > notes.md
           cat notes.md
       - name: Create or update the release
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-          VERSION: ${{ inputs.version }}
           TAG: ${{ inputs.release_tag }}
           PRERELEASE: ${{ inputs.prerelease }}
         run: |
@@ -284,14 +426,11 @@ jobs:
           if [ "$PRERELEASE" = true ]; then flags+=(--prerelease --latest=false); else flags+=(--latest); fi
           if gh release view "$TAG" > /dev/null 2>&1; then
             gh release edit "$TAG" "${flags[@]}"
-            # Rolling releases carry only the newest build's files.
+            # A re-published release carries only the newest files.
             gh release view "$TAG" --json assets -q '.assets[].name' | while read -r a; do
               gh release delete-asset "$TAG" "$a" -y
             done
           else
             gh release create "$TAG" --verify-tag "${flags[@]}"
           fi
-          rm -f out/reports/summary.md
-          # GitHub refuses empty assets (HTTP 400 Bad Content-Length).
-          mapfile -t files < <(find out/packages out/reports -type f -size +0 | sort)
-          gh release upload "$TAG" --clobber "${files[@]}"
+          gh release upload "$TAG" --clobber out/oauthz-*

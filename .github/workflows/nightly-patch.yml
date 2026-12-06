@@ -1,0 +1,267 @@
+name: Nightly patch release
+
+# Every night: if the newest release's container image has vulnerabilities
+# that a refreshed base image fixes, release the next patch version with it.
+# Nothing is compiled: the release's own oauthz binary and UI (already built,
+# tested and scanned) are put on the current base image by building the
+# Dockerfile with the `app` stage taken from the released image. The Minimal
+# image is carried over as it is. See docs/RELEASING.md.
+#
+# Versions: 0.1.0 -> 0.1.1; pre-releases count up their last number,
+# 0.1.0-alpha.1 -> 0.1.0-alpha.2.
+
+on:
+  schedule:
+    - cron: "17 3 * * *"
+  workflow_dispatch:
+    inputs:
+      force:
+        description: Release even if the refresh fixes nothing
+        type: boolean
+        default: false
+
+permissions:
+  contents: read
+
+concurrency:
+  group: release
+  cancel-in-progress: false
+
+env:
+  IMAGE: ghcr.io/${{ github.repository }}
+  MINIMAL_IMAGE: ghcr.io/${{ github.repository }}-minimal
+  TRIVY_VERSION: 0.69.3
+  TRIVY_SHA256: 1816b632dfe529869c740c0913e36bd1629cb7688bd5634f4a858c1d57c88b75
+
+jobs:
+  candidate:
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    permissions:
+      contents: read
+      packages: write
+    outputs:
+      release: ${{ steps.decide.outputs.release }}
+      old: ${{ steps.latest.outputs.old }}
+      new: ${{ steps.latest.outputs.new }}
+      commit: ${{ steps.latest.outputs.commit }}
+      prerelease: ${{ steps.latest.outputs.prerelease }}
+      digest: ${{ steps.build.outputs.digest }}
+      notes: ${{ steps.decide.outputs.notes }}
+    services:
+      postgres:
+        image: postgres:16
+        env:
+          POSTGRES_PASSWORD: postgres
+        ports: ["5432:5432"]
+        options: >-
+          --health-cmd pg_isready --health-interval 5s --health-timeout 5s --health-retries 10
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - id: latest
+        name: Newest release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          tag=$(gh api "repos/$GITHUB_REPOSITORY/releases?per_page=50" \
+            --jq '[.[] | select(.draft | not) | select(.tag_name | test("^v[0-9]"))][0].tag_name // empty')
+          if [ -z "$tag" ]; then echo "::notice::no release yet"; echo "old=" >> "$GITHUB_OUTPUT"; exit 0; fi
+          old=${tag#v}
+          # Count up the last number: the patch, or a pre-release's counter.
+          last=${old##*.}
+          if [[ $last =~ ^[0-9]+$ ]]; then new="${old%.*}.$((last + 1))"; else new="$old.1"; fi
+          if [[ $old == *-* ]]; then prerelease=true; else prerelease=false; fi
+          [[ $new =~ ^[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?$ ]] || { echo "::error::cannot count up $old"; exit 1; }
+          if git rev-parse -q --verify "refs/tags/v$new" > /dev/null; then
+            echo "::error::v$new already exists: release the next version from main, then this continues from it"
+            exit 1
+          fi
+          commit=$(git rev-parse "$tag^{commit}")
+          {
+            echo "old=$old"
+            echo "new=$new"
+            echo "commit=$commit"
+            echo "prerelease=$prerelease"
+          } >> "$GITHUB_OUTPUT"
+          echo "$old ($commit) -> candidate $new"
+      - name: Install Trivy
+        if: steps.latest.outputs.old != ''
+        run: |
+          mkdir -p "$RUNNER_TEMP/trivy"
+          cd "$RUNNER_TEMP/trivy"
+          curl -sSfL -o trivy.tar.gz \
+            "https://github.com/aquasecurity/trivy/releases/download/v${TRIVY_VERSION}/trivy_${TRIVY_VERSION}_Linux-64bit.tar.gz"
+          echo "$TRIVY_SHA256  trivy.tar.gz" | sha256sum -c -
+          tar -xzf trivy.tar.gz trivy
+          echo "$RUNNER_TEMP/trivy" >> "$GITHUB_PATH"
+      - uses: docker/setup-buildx-action@v3
+        if: steps.latest.outputs.old != ''
+      - uses: docker/login-action@v3
+        if: steps.latest.outputs.old != ''
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+      - id: build
+        name: Released files on the current base image
+        if: steps.latest.outputs.old != ''
+        env:
+          OLD: ${{ steps.latest.outputs.old }}
+          NEW: ${{ steps.latest.outputs.new }}
+        run: |
+          # The runtime stages only copy files (no RUN), so arm64 needs no
+          # emulation. The Dockerfile is main's, so fixes to the runtime image
+          # reach patch releases too.
+          docker buildx build --platform linux/amd64,linux/arm64 --pull \
+            --build-context "app=docker-image://$IMAGE:$OLD" \
+            --label "org.opencontainers.image.version=$NEW" \
+            --provenance mode=max --sbom true \
+            --tag "$IMAGE:nightly-candidate" --push \
+            --metadata-file "$RUNNER_TEMP/build.json" .
+          echo "digest=$(jq -r '."containerimage.digest"' "$RUNNER_TEMP/build.json")" >> "$GITHUB_OUTPUT"
+      - name: Smoke test
+        if: steps.latest.outputs.old != ''
+        env:
+          REF: ${{ env.IMAGE }}@${{ steps.build.outputs.digest }}
+        run: |
+          docker run -d --name oauthz --network host --read-only \
+            -e OAUTHZ_REGION=ci1 -e OAUTHZ_PUBLIC_URL=http://localhost:8080 \
+            -e DATABASE_URL=postgres://postgres:postgres@localhost:5432/postgres \
+            -e OAUTHZ_MASTER_KEY="$(openssl rand -base64 32)" \
+            --tmpfs /var/lib/oauthz:uid=65532,gid=65532 "$REF"
+          for _ in $(seq 1 60); do
+            curl -fsS http://localhost:8080/readyz > /dev/null 2>&1 && break
+            sleep 2
+          done
+          curl -fsS http://localhost:8080/readyz
+          curl -fsS http://localhost:8080/.well-known/openid-configuration | jq -e .issuer
+          curl -fsS http://localhost:8080/ui/ | grep -qi '<div id="root"'
+          docker logs oauthz 2>&1 | tail -n 20
+      - id: decide
+        name: Compare the scans
+        if: steps.latest.outputs.old != ''
+        env:
+          OLD: ${{ steps.latest.outputs.old }}
+          NEW: ${{ steps.latest.outputs.new }}
+          FORCE: ${{ inputs.force || false }}
+          TRIVY_USERNAME: ${{ github.actor }}
+          TRIVY_PASSWORD: ${{ secrets.GITHUB_TOKEN }}
+          TRIVY_NO_PROGRESS: "true"
+          TRIVY_DISABLE_VEX_NOTICE: "true"
+          CANDIDATE: ${{ env.IMAGE }}@${{ steps.build.outputs.digest }}
+        run: |
+          # Fixable vulnerabilities as "ID package severity" lines, both platforms.
+          fixable() {
+            for platform in linux/amd64 linux/arm64; do
+              trivy image --quiet --image-src remote --platform "$platform" --scanners vuln \
+                --ignore-unfixed --format json "$1" \
+                | jq -r '.Results[]?.Vulnerabilities[]? | "\(.VulnerabilityID) \(.PkgName) \(.Severity)"'
+            done | sort -u
+          }
+          fixable "$IMAGE:$OLD" > old.txt
+          fixable "$CANDIDATE" > new.txt
+          comm -23 old.txt new.txt > fixed.txt
+          echo "fixable in $OLD: $(wc -l < old.txt); in the candidate: $(wc -l < new.txt); fixed: $(wc -l < fixed.txt)"
+          if [ -s fixed.txt ] || [ "$FORCE" = true ]; then release=true; else release=false; fi
+          echo "release=$release" >> "$GITHUB_OUTPUT"
+          {
+            echo "notes<<NOTES_EOF"
+            echo "Patch release of [$OLD]($GITHUB_SERVER_URL/$GITHUB_REPOSITORY/releases/tag/v$OLD): the same oauthz binary and UI (\`oauthz version\` still says $OLD) on a refreshed base image. The Minimal image is the one released with $OLD."
+            echo
+            if [ -s fixed.txt ]; then
+              echo "Fixed by the refresh:"
+              echo
+              echo "| ID | Package | Severity |"
+              echo "|---|---|---|"
+              awk '{ printf "| %s | %s | %s |\n", $1, $2, $3 }' fixed.txt
+            else
+              echo "Released by hand; the refresh fixed no known vulnerability."
+            fi
+            echo "NOTES_EOF"
+          } >> "$GITHUB_OUTPUT"
+          {
+            echo "### $OLD -> $NEW: release=$release"
+            echo
+            echo '```'
+            cat fixed.txt
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
+
+  tag:
+    needs: [candidate]
+    if: needs.candidate.outputs.release == 'true'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+      packages: write
+      id-token: write
+      attestations: write
+    outputs:
+      digest: ${{ steps.image.outputs.digest }}
+      minimal_digest: ${{ steps.minimal.outputs.digest }}
+    env:
+      OLD: ${{ needs.candidate.outputs.old }}
+      NEW: ${{ needs.candidate.outputs.new }}
+      COMMIT: ${{ needs.candidate.outputs.commit }}
+      DIGEST: ${{ needs.candidate.outputs.digest }}
+      PRERELEASE: ${{ needs.candidate.outputs.prerelease }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - uses: docker/setup-buildx-action@v3
+      - uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+      - uses: actions/attest-build-provenance@v2
+        with:
+          subject-name: ghcr.io/${{ github.repository }}
+          subject-digest: ${{ env.DIGEST }}
+          push-to-registry: true
+      - name: Create the version tag
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git tag -a "v$NEW" "$COMMIT" -m "oauthz $NEW: $OLD on a refreshed base image"
+          git push origin "refs/tags/v$NEW"
+      - id: image
+        name: Tag the image
+        run: |
+          tags=(-t "$IMAGE:$NEW")
+          [ "$PRERELEASE" = false ] && tags+=(-t "$IMAGE:latest")
+          docker buildx imagetools create "${tags[@]}" "$IMAGE@$DIGEST"
+          echo "digest=$DIGEST" >> "$GITHUB_OUTPUT"
+      - id: minimal
+        name: Carry the Minimal image over
+        run: |
+          if ! docker buildx imagetools inspect "$MINIMAL_IMAGE:$OLD" > /dev/null 2>&1; then
+            echo "$OLD has no Minimal image"
+            exit 0
+          fi
+          tags=(-t "$MINIMAL_IMAGE:$NEW")
+          [ "$PRERELEASE" = false ] && tags+=(-t "$MINIMAL_IMAGE:latest")
+          docker buildx imagetools create "${tags[@]}" "$MINIMAL_IMAGE:$OLD"
+          echo "digest=$(docker buildx imagetools inspect "$MINIMAL_IMAGE:$NEW" --format '{{json .Manifest}}' | jq -r .digest)" >> "$GITHUB_OUTPUT"
+
+  publish:
+    needs: [candidate, tag]
+    permissions:
+      contents: write
+      packages: write
+      security-events: write
+      actions: read
+      id-token: write
+      attestations: write
+    uses: ./.github/workflows/publish.yml
+    with:
+      version: ${{ needs.candidate.outputs.new }}
+      ref: ${{ needs.candidate.outputs.commit }}
+      digest: ${{ needs.tag.outputs.digest }}
+      minimal_digest: ${{ needs.tag.outputs.minimal_digest }}
+      release_tag: v${{ needs.candidate.outputs.new }}
+      prerelease: ${{ needs.candidate.outputs.prerelease == 'true' }}
+      notes: ${{ needs.candidate.outputs.notes }}

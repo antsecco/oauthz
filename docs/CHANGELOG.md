@@ -7,6 +7,18 @@ automatically on start).
 
 ## Unreleased
 
+- The container image is based on distroless `base-nossl` plus libgcc instead
+  of `cc`: the server never used OpenSSL, and dropping it removes
+  CVE-2026-84782 (`libssl3`) and every future OpenSSL finding from the image.
+- The Minimal build is published as `ghcr.io/antsecco/oauthz-minimal`, tagged
+  by releases next to the Dockerfile image.
+- Releases link their images and chart, name every file
+  `oauthz-<version>-…`, and carry SBOMs of both images and the source, SLSA
+  provenance, signed build attestations (`gh attestation verify`), the Minimal
+  build inputs and checksums of all files.
+- Nightly patch releases: when a refreshed base image fixes vulnerabilities in
+  the newest release, the next patch version is released with it.
+
 ## 0.1.0-alpha.1
 
 The first public pre-release.

@@ -2,7 +2,9 @@ name: Minimal build
 
 # Builds the server, UI and image with Minimal (minimal.toml,
 # packages/oauthz) on amd64 and arm64, and runs the image against Postgres.
-# The published images still come from the Dockerfile (ci.yml).
+# On main it publishes the image as ghcr.io/<owner>/<repo>-minimal:sha-<commit>
+# (and :dev), with a signed build attestation; releases add their version tag
+# to it, next to the Dockerfile image (ci.yml, release.yml).
 
 on:
   push:
@@ -36,6 +38,9 @@ jobs:
             runner: ubuntu-24.04-arm
     runs-on: ${{ matrix.runner }}
     timeout-minutes: 90
+    permissions:
+      contents: read
+      packages: write
     services:
       postgres:
         image: postgres:16
@@ -93,6 +98,14 @@ jobs:
           curl -fsS http://localhost:8080/.well-known/openid-configuration | jq -e .issuer
           curl -fsS http://localhost:8080/ui/ | grep -qi '<div id="root"'
           test -n "$(docker exec oauthz /usr/bin/oauthz bootstrap-token)"
+      - name: Publish this architecture
+        if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+        env:
+          ARCH: ${{ matrix.arch }}
+          TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          skopeo copy --dest-creds "$GITHUB_ACTOR:$TOKEN" "oci:$RUNNER_TEMP/oci" \
+            "docker://ghcr.io/${GITHUB_REPOSITORY,,}-minimal:sha-$GITHUB_SHA-$ARCH"
       - name: Server log
         if: always()
         run: docker logs oauthz 2>&1 | tail -n 100 || true
@@ -102,3 +115,52 @@ jobs:
           name: minimal-${{ matrix.arch }}
           path: dist/minimal/
           retention-days: 7
+
+  # One multi-arch image from the two builds, annotated with what built it.
+  publish:
+    if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+    needs: [build]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      packages: write
+      id-token: write
+      attestations: write
+    steps:
+      - uses: actions/checkout@v4
+      - uses: docker/setup-buildx-action@v3
+      - uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+      - id: index
+        name: Image index
+        run: |
+          img="ghcr.io/${GITHUB_REPOSITORY,,}-minimal"
+          registry=$(sed -nE 's/^locked_commit *= *"([0-9a-f]+)".*/\1/p' minimal.toml)
+          a=(
+            "org.opencontainers.image.source=$GITHUB_SERVER_URL/$GITHUB_REPOSITORY"
+            "org.opencontainers.image.revision=$GITHUB_SHA"
+            "org.opencontainers.image.created=$(date -u +%Y-%m-%dT%H:%M:%SZ)"
+            "org.opencontainers.image.title=oauthz (built with Minimal)"
+            "org.opencontainers.image.description=oauthz built with Minimal (https://minimal.dev)"
+            "org.opencontainers.image.licenses=Elastic-2.0"
+            "dev.minimal.mip.version=$MIP_VERSION"
+            "dev.minimal.mip.sha256.amd64=$MIP_SHA256_AMD64"
+            "dev.minimal.mip.sha256.arm64=$MIP_SHA256_ARM64"
+            "dev.minimal.registry.commit=$registry"
+            "dev.minimal.workflow.run=$GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID"
+          )
+          args=()
+          for x in "${a[@]}"; do args+=(--annotation "index:$x"); done
+          docker buildx imagetools create "${args[@]}" -t "$img:sha-$GITHUB_SHA" -t "$img:dev" \
+            "$img:sha-$GITHUB_SHA-amd64" "$img:sha-$GITHUB_SHA-arm64"
+          digest=$(docker buildx imagetools inspect "$img:sha-$GITHUB_SHA" --format '{{json .Manifest}}' | jq -r .digest)
+          echo "digest=$digest" >> "$GITHUB_OUTPUT"
+          echo "$img:sha-$GITHUB_SHA -> $digest"
+      - uses: actions/attest-build-provenance@v2
+        with:
+          subject-name: ghcr.io/${{ github.repository }}-minimal
+          subject-digest: ${{ steps.index.outputs.digest }}
+          push-to-registry: true
