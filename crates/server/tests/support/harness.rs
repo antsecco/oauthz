@@ -9,7 +9,7 @@ use axum::body::Body;
 use axum::http::{Method, Request, StatusCode};
 use http_body_util::BodyExt;
 use oauthz_server::dns::StaticResolver;
-use serde_json::Value;
+use serde_json::{Value, json};
 use sqlx::{Connection, PgConnection};
 use tower::ServiceExt;
 
@@ -135,4 +135,84 @@ pub async fn receiver(reply: Value) -> (String, Arc<Mutex<Vec<(axum::http::Heade
     let addr = listener.local_addr().unwrap();
     tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
     (format!("http://{addr}/hook"), seen)
+}
+
+pub struct Raw {
+    pub status: StatusCode,
+    pub headers: axum::http::HeaderMap,
+    pub body: Vec<u8>,
+}
+
+impl Raw {
+    pub fn json(&self) -> Value {
+        serde_json::from_slice(&self.body).unwrap_or(Value::Null)
+    }
+    pub fn location(&self) -> url::Url {
+        let l = self.headers.get("location").expect("location header").to_str().unwrap();
+        url::Url::parse(l).unwrap_or_else(|_| url::Url::parse(&format!("https://{BASE}{l}")).unwrap())
+    }
+    /// `name=value` pairs from Set-Cookie headers.
+    pub fn cookies(&self) -> Vec<String> {
+        self.headers.get_all("set-cookie").iter().map(|v| v.to_str().unwrap().split(';').next().unwrap().to_owned()).collect()
+    }
+}
+
+pub async fn raw(app: &axum::Router, method: Method, path: &str, headers: &[(&str, String)], body: Option<String>) -> Raw {
+    let method_name = method.clone();
+    let mut req = Request::builder().method(method).uri(path).header("host", BASE);
+    if !headers.iter().any(|(k, _)| k.eq_ignore_ascii_case("x-forwarded-for")) {
+        req = req.header("x-forwarded-for", "203.0.113.7");
+    }
+    for (k, v) in headers {
+        req = req.header(*k, v);
+    }
+    let res = app.clone().oneshot(req.body(body.map(Body::from).unwrap_or_else(Body::empty)).unwrap()).await.unwrap();
+    let status = res.status();
+    let headers = res.headers().clone();
+    let body = res.into_body().collect().await.unwrap().to_bytes().to_vec();
+    openapi_check::observe(method_name.as_str(), path, status.as_u16(), &body);
+    Raw { status, headers, body }
+}
+
+pub fn query(u: &url::Url, k: &str) -> Option<String> {
+    u.query_pairs().find(|(a, _)| a == k).map(|(_, v)| v.into_owned())
+}
+
+pub fn basic(id: &str, secret: &str) -> (&'static str, String) {
+    use base64::Engine as _;
+    ("authorization", format!("Basic {}", base64::engine::general_purpose::STANDARD.encode(format!("{id}:{secret}"))))
+}
+
+pub const FORM: &str = "application/x-www-form-urlencoded";
+
+pub fn enc(pairs: &[(&str, &str)]) -> String {
+    url::form_urlencoded::Serializer::new(String::new()).extend_pairs(pairs).finish()
+}
+
+/// Starts a local (non-OAuth) sign-in: returns (flow id, flow cookie).
+pub async fn local_flow(app: &axum::Router, extra: &[(&str, String)]) -> (String, String) {
+    let r = raw(app, Method::GET, "/login/start?return_to=%2Fui%2Faccount", extra, None).await;
+    assert_eq!(r.status, StatusCode::SEE_OTHER, "{}", String::from_utf8_lossy(&r.body));
+    let flow = query(&r.location(), "flow").expect("flow id");
+    let cookie = r.cookies().into_iter().find(|c| c.starts_with("__Secure-oauthz_flow_")).expect("flow cookie");
+    (flow, cookie)
+}
+
+pub async fn step(app: &axum::Router, flow: &str, cookie: &str, path: &str, body: Value) -> Raw {
+    raw(
+        app,
+        Method::POST,
+        &format!("/login/flows/{flow}/{path}"),
+        &[("content-type", "application/json".into()), ("cookie", cookie.to_owned())],
+        Some(body.to_string()),
+    )
+    .await
+}
+
+pub fn session_cookie(r: &Raw) -> String {
+    r.cookies().into_iter().find(|c| c.starts_with("__Host-oauthz_session=") && c.len() > "__Host-oauthz_session=".len()).expect("session cookie")
+}
+
+pub fn login_error(r: &Raw) -> Option<String> {
+    r.headers.get("location").and_then(|_| query(&r.location(), "error"))
 }

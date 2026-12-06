@@ -299,58 +299,6 @@ async fn mutations_without_audit_events_are_refused() {
 // OAuth 2.1 / OIDC end to end
 // ---------------------------------------------------------------------------
 
-struct Raw {
-    status: StatusCode,
-    headers: axum::http::HeaderMap,
-    body: Vec<u8>,
-}
-
-impl Raw {
-    fn json(&self) -> Value {
-        serde_json::from_slice(&self.body).unwrap_or(Value::Null)
-    }
-    fn location(&self) -> url::Url {
-        let l = self.headers.get("location").expect("location header").to_str().unwrap();
-        url::Url::parse(l).unwrap_or_else(|_| url::Url::parse(&format!("https://{BASE}{l}")).unwrap())
-    }
-    /// `name=value` pairs from Set-Cookie headers.
-    fn cookies(&self) -> Vec<String> {
-        self.headers.get_all("set-cookie").iter().map(|v| v.to_str().unwrap().split(';').next().unwrap().to_owned()).collect()
-    }
-}
-
-async fn raw(app: &axum::Router, method: Method, path: &str, headers: &[(&str, String)], body: Option<String>) -> Raw {
-    let method_name = method.clone();
-    let mut req = Request::builder().method(method).uri(path).header("host", BASE);
-    if !headers.iter().any(|(k, _)| k.eq_ignore_ascii_case("x-forwarded-for")) {
-        req = req.header("x-forwarded-for", "203.0.113.7");
-    }
-    for (k, v) in headers {
-        req = req.header(*k, v);
-    }
-    let res = app.clone().oneshot(req.body(body.map(Body::from).unwrap_or_else(Body::empty)).unwrap()).await.unwrap();
-    let status = res.status();
-    let headers = res.headers().clone();
-    let body = res.into_body().collect().await.unwrap().to_bytes().to_vec();
-    openapi_check::observe(method_name.as_str(), path, status.as_u16(), &body);
-    Raw { status, headers, body }
-}
-
-fn query(u: &url::Url, k: &str) -> Option<String> {
-    u.query_pairs().find(|(a, _)| a == k).map(|(_, v)| v.into_owned())
-}
-
-fn basic(id: &str, secret: &str) -> (&'static str, String) {
-    use base64::Engine as _;
-    ("authorization", format!("Basic {}", base64::engine::general_purpose::STANDARD.encode(format!("{id}:{secret}"))))
-}
-
-const FORM: &str = "application/x-www-form-urlencoded";
-
-fn enc(pairs: &[(&str, &str)]) -> String {
-    url::form_urlencoded::Serializer::new(String::new()).extend_pairs(pairs).finish()
-}
-
 async fn token_req(app: &axum::Router, auth: (&'static str, String), pairs: &[(&str, &str)]) -> Raw {
     raw(app, Method::POST, "/oauth/token", &[("content-type", FORM.into()), auth], Some(enc(pairs))).await
 }
@@ -691,30 +639,6 @@ async fn oauth_authorization_code_flow_end_to_end() {
 // ---------------------------------------------------------------------------
 // Multi-step login, self-service and management CRUD
 // ---------------------------------------------------------------------------
-
-/// Starts a local (non-OAuth) sign-in: returns (flow id, flow cookie).
-async fn local_flow(app: &axum::Router, extra: &[(&str, String)]) -> (String, String) {
-    let r = raw(app, Method::GET, "/login/start?return_to=%2Fui%2Faccount", extra, None).await;
-    assert_eq!(r.status, StatusCode::SEE_OTHER, "{}", String::from_utf8_lossy(&r.body));
-    let flow = query(&r.location(), "flow").expect("flow id");
-    let cookie = r.cookies().into_iter().find(|c| c.starts_with("__Secure-oauthz_flow_")).expect("flow cookie");
-    (flow, cookie)
-}
-
-async fn step(app: &axum::Router, flow: &str, cookie: &str, path: &str, body: Value) -> Raw {
-    raw(
-        app,
-        Method::POST,
-        &format!("/login/flows/{flow}/{path}"),
-        &[("content-type", "application/json".into()), ("cookie", cookie.to_owned())],
-        Some(body.to_string()),
-    )
-    .await
-}
-
-fn session_cookie(r: &Raw) -> String {
-    r.cookies().into_iter().find(|c| c.starts_with("__Host-oauthz_session=") && c.len() > "__Host-oauthz_session=".len()).expect("session cookie")
-}
 
 /// The newest 6-digit code sent to `to` through the log provider.
 fn last_code(state: &oauthz_server::AppState, to: &str) -> String {
@@ -1976,10 +1900,6 @@ async fn authorize_flow(app: &axum::Router, client_id: &str, org: &str) -> (Stri
     (flow, cookie)
 }
 
-fn login_error(r: &Raw) -> Option<String> {
-    r.headers.get("location").and_then(|_| query(&r.location(), "error"))
-}
-
 #[tokio::test]
 async fn org_admins_cannot_take_over_accounts_outside_their_org() {
     let Ctx { app, state, super_token, _guard: _g, .. } = skip_without_db!();
@@ -2675,6 +2595,20 @@ async fn federation_jit_membership() {
     let (flow, fc) = authorize_flow(&app, &client, &org).await;
     idp.sign_in(&app, &flow, &fc, &idp_id, "jit-2", "second@jit.example").await;
     assert_eq!(members().await.len(), 1);
+    // A tenant-wide IdP adds members only when the org's policy lists it.
+    let (_, b) = call(
+        &app,
+        Method::POST,
+        BASE,
+        "/api/v1/idps",
+        su,
+        Some(json!({"kind": "oidc", "name": "Tenant SSO", "config": {"client_id": "mock-client", "issuer": idp.issuer, "jit_users": true}})),
+    )
+    .await;
+    let (flow, fc) = authorize_flow(&app, &client, &org).await;
+    let r = idp.sign_in(&app, &flow, &fc, b["id"].as_str().unwrap(), "jit-3", "third@jit.example").await;
+    assert_eq!(login_error(&r).as_deref(), Some("access_denied"), "not a member of the org");
+    assert_eq!(members().await.len(), 1, "not listed in sso_idps");
 }
 
 /// With Redis, replicas share one rate-limit budget per client.
@@ -3469,6 +3403,11 @@ async fn saml_sign_in() {
     // Bad configurations are refused.
     for (config, want) in [
         (json!({"saml_sso_url": "https://idp.saml.test/sso", "saml_certificates": [cert]}), "saml_entity_id"),
+        (
+            json!({"saml_entity_id": SAML_IDP, "saml_sso_url": "https://idp.saml.test/sso", "saml_slo_url": "http://idp.saml.test/slo", "saml_certificates": [cert]}),
+            "saml_slo_url",
+        ),
+        (json!({"saml_entity_id": SAML_IDP, "saml_sso_url": "https://idp.saml.test/sso", "saml_certificates": []}), "1-5"),
         (json!({"saml_entity_id": SAML_IDP, "saml_sso_url": "http://idp.saml.test/sso", "saml_certificates": [cert]}), "https"),
         (json!({"saml_entity_id": SAML_IDP, "saml_sso_url": "https://idp.saml.test/sso", "saml_certificates": ["bm9wZQ=="]}), "X.509"),
         (json!({"saml_metadata": "<!DOCTYPE x [<!ENTITY a 'b'>]><x>&a;</x>"}), "metadata"),
@@ -3583,6 +3522,23 @@ async fn saml_sign_in() {
     // IdP-initiated sign-in (no RelayState) is refused.
     let r = saml_post(&app, "", &resp).await;
     assert_eq!(r.status, StatusCode::BAD_REQUEST);
+    assert_eq!(raw(&app, Method::GET, "/login/saml/continue", &[], None).await.status, StatusCode::BAD_REQUEST);
+
+    // A provider disabled before the ACS, or before the continue step.
+    let idp_path = format!("/api/v1/idps/{idp_id}");
+    let enable = |on: bool| call(&app, Method::PATCH, BASE, &idp_path, su, Some(json!({"enabled": on})));
+    let (flow, fc) = authorize_flow(&app, &client, &org).await;
+    let (relay, req_id) = saml_redirect(&app, &flow, &fc, &idp_id).await;
+    enable(false).await;
+    let r = saml_post(&app, &relay, &saml_response(&key, &sp, &acs, &req_id, "_a7", "u7")).await;
+    assert_eq!(login_error(&r).as_deref(), Some("identity provider is disabled"));
+    enable(true).await;
+    let (flow, fc) = authorize_flow(&app, &client, &org).await;
+    let (relay, req_id) = saml_redirect(&app, &flow, &fc, &idp_id).await;
+    let cont = saml_post(&app, &relay, &saml_response(&key, &sp, &acs, &req_id, "_a8", "u8")).await.location();
+    enable(false).await;
+    let r = raw(&app, Method::GET, &format!("{}?{}", cont.path(), cont.query().unwrap()), &[("cookie", fc)], None).await;
+    assert_eq!(login_error(&r).as_deref(), Some("identity provider is disabled"));
 }
 
 /// Wraps the assertion of a SAML response in an `EncryptedAssertion` for

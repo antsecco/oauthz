@@ -7,6 +7,10 @@ automatically on start).
 
 ## Unreleased
 
+- GitHub providers accept their endpoints, for GitHub Enterprise Server, and
+  Microsoft providers accept `issuer`, for national clouds.
+- SCIM filters on a bracketed path (`emails[type eq "work"].value eq "…"`)
+  are accepted; they were rejected as malformed.
 - **Mutual TLS is required by default.** `oauthz serve` refuses to start
   without `OAUTHZ_TLS_LISTEN`, a server certificate (`OAUTHZ_TLS_CERT_FILE`,
   `OAUTHZ_TLS_KEY_FILE`, or ACME) and the CA client certificates must chain to

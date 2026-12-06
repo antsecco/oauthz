@@ -40,8 +40,12 @@ const STATE_TTL_SECS: i64 = 600;
 #[serde(default)]
 pub struct IdpConfig {
     pub client_id: String,
-    /// OIDC issuer (discovery). Presets fill it in.
+    /// OIDC issuer (discovery). Presets fill it in. For `microsoft`, the
+    /// login host of a national cloud (default `https://login.microsoftonline.com`).
     pub issuer: Option<String>,
+    /// Endpoints override discovery; for `github` they point at GitHub
+    /// Enterprise Server (`https://HOST/login/oauth/authorize`,
+    /// `…/login/oauth/access_token`, `https://HOST/api/v3/user`).
     pub authorization_endpoint: Option<String>,
     pub token_endpoint: Option<String>,
     pub userinfo_endpoint: Option<String>,
@@ -258,13 +262,16 @@ fn preset(kind: &str, cfg: &IdpConfig) -> Result<(Option<String>, Vec<String>), 
         "google" => (Some("https://accounts.google.com".into()), std()),
         "gitlab" => (Some(cfg.issuer.clone().unwrap_or_else(|| "https://gitlab.com".into())), std()),
         "microsoft" => {
+            // `issuer` points at a national cloud (login.microsoftonline.us, …).
             let tenant = cfg.microsoft_tenant.clone().unwrap_or_else(|| "common".into());
-            (Some(format!("https://login.microsoftonline.com/{tenant}/v2.0")), std())
+            let base = cfg.issuer.clone().unwrap_or_else(|| "https://login.microsoftonline.com".into());
+            (Some(format!("{}/{tenant}/v2.0", base.trim_end_matches('/'))), std())
         }
         "oidc" => (Some(cfg.issuer.clone().ok_or_else(|| ApiError::bad_request("oidc providers need an issuer"))?), std()),
         "apple" => (Some(cfg.issuer.clone().unwrap_or_else(|| APPLE_ISSUER.into())), vec!["openid".into(), "email".into(), "name".into()]),
-        "github" | "oauth2" => (None, vec![]),
-        other => return Err(ApiError::bad_request(format!("unknown identity provider kind {other:?}"))),
+        // github and oauth2 have no discovery; prepare_config has already
+        // refused unknown kinds.
+        _ => (None, vec![]),
     })
 }
 
@@ -301,11 +308,13 @@ async fn endpoints(s: &AppState, idp: &Idp) -> Result<Endpoints, ApiError> {
         cfg.scopes.clone()
     };
     if idp.kind == "github" {
+        // The endpoints point at GitHub Enterprise Server when set.
+        let or = |o: &Option<String>, d: &str| o.clone().unwrap_or_else(|| d.into());
         return Ok(Endpoints {
             issuer: None,
-            authorization: "https://github.com/login/oauth/authorize".into(),
-            token: "https://github.com/login/oauth/access_token".into(),
-            userinfo: Some("https://api.github.com/user".into()),
+            authorization: or(&cfg.authorization_endpoint, "https://github.com/login/oauth/authorize"),
+            token: or(&cfg.token_endpoint, "https://github.com/login/oauth/access_token"),
+            userinfo: Some(or(&cfg.userinfo_endpoint, "https://api.github.com/user")),
             jwks: None,
             scopes,
             oidc: false,
@@ -497,10 +506,9 @@ pub struct CallbackQuery {
 pub async fn callback_form_post(State(s): State<AppState>, Form(f): Form<CallbackQuery>) -> Response {
     let mut f = f;
     f.user = f.user.filter(|u| u.len() <= 2048);
-    match serde_urlencoded::to_string(&f) {
-        Ok(q) => Redirect::to(&s.config.routes.public(&format!("/login/callback?{q}"))).into_response(),
-        Err(_) => ApiError::bad_request("malformed callback").into_response(),
-    }
+    // A struct of optional strings always serializes.
+    let q = serde_urlencoded::to_string(&f).unwrap_or_default();
+    Redirect::to(&s.config.routes.public(&format!("/login/callback?{q}"))).into_response()
 }
 
 /// Apple sends the user's name only once, outside the ID token, in the
@@ -590,13 +598,7 @@ fn map_claims(v: &Value, m: &ClaimMapping) -> External {
 }
 
 async fn exchange(s: &AppState, idp: &Idp, ep: &Endpoints, code: &str, verifier: &str, redirect_uri: &str, nonce: &str) -> Result<External, ApiError> {
-    let secret = match &idp.client_secret_sealed {
-        Some(sealed) => Some(
-            String::from_utf8(s.sealer.open(&secret_context(idp.id), sealed).map_err(|e| ApiError::internal(e.to_string()))?)
-                .map_err(|e| ApiError::internal(e.to_string()))?,
-        ),
-        None => None,
-    };
+    let secret = client_secret(s, idp)?;
     let mut form = vec![
         ("grant_type", "authorization_code".to_owned()),
         ("code", code.to_owned()),
@@ -695,7 +697,7 @@ async fn exchange(s: &AppState, idp: &Idp, ep: &Endpoints, code: &str, verifier:
                 raw: v.clone(),
                 ..Default::default()
             };
-            if let Ok(Value::Array(emails)) = get_with_token(s, "https://api.github.com/user/emails", &at).await
+            if let Ok(Value::Array(emails)) = get_with_token(s, &format!("{ui}/emails"), &at).await
                 && let Some(e) = emails.iter().find(|e| e.get("primary").and_then(Value::as_bool) == Some(true))
             {
                 ext.email = claim_str(e, "email");
@@ -907,7 +909,7 @@ pub async fn callback(State(s): State<AppState>, t: Tenancy, Meta(meta): Meta, h
         return ApiError::bad_request("missing state").into_response();
     };
     // Single use: consume the state row atomically.
-    let row: Option<(String, String, String, String, String)> = match sqlx::query_as(
+    let row: Result<(String, String, String, String, String), ApiError> = sqlx::query_as(
         "UPDATE federation_states SET consumed_at = now()
           WHERE state_hash = $1 AND tenant_id = $2 AND consumed_at IS NULL AND expires_at > now()
           RETURNING flow_id, idp_id, nonce, pkce_verifier, redirect_uri",
@@ -916,12 +918,11 @@ pub async fn callback(State(s): State<AppState>, t: Tenancy, Meta(meta): Meta, h
     .bind(t.tenant_id.to_string())
     .fetch_optional(&s.db)
     .await
-    {
+    .map_err(ApiError::from)
+    .and_then(|r| r.ok_or_else(|| ApiError::bad_request("unknown or expired state; start the sign-in again")));
+    let (flow_id, idp_id, nonce, verifier, redirect_uri) = match row {
         Ok(r) => r,
-        Err(e) => return ApiError::from(e).into_response(),
-    };
-    let Some((flow_id, idp_id, nonce, verifier, redirect_uri)) = row else {
-        return ApiError::bad_request("unknown or expired state; start the sign-in again").into_response();
+        Err(e) => return e.into_response(),
     };
     let reply = Reply::Form;
     let r = async {
@@ -1077,7 +1078,7 @@ pub async fn saml_acs(State(s): State<AppState>, t: Tenancy, Form(f): Form<AcsFo
     let Some(relay) = f.relay_state.as_deref().filter(|r| !r.is_empty()) else {
         return ApiError::bad_request("missing RelayState; IdP-initiated sign-in is not supported, start from the sign-in page").into_response();
     };
-    let row: Option<(String, String, String, String)> = match sqlx::query_as(
+    let row: Result<(String, String, String, String), ApiError> = sqlx::query_as(
         "UPDATE federation_states SET consumed_at = now()
           WHERE state_hash = $1 AND tenant_id = $2 AND consumed_at IS NULL AND expires_at > now()
           RETURNING flow_id, idp_id, nonce, redirect_uri",
@@ -1086,12 +1087,11 @@ pub async fn saml_acs(State(s): State<AppState>, t: Tenancy, Form(f): Form<AcsFo
     .bind(t.tenant_id.to_string())
     .fetch_optional(&s.db)
     .await
-    {
+    .map_err(ApiError::from)
+    .and_then(|r| r.ok_or_else(|| ApiError::bad_request("unknown or expired RelayState; start the sign-in again")));
+    let (flow_id, idp_id, request_id, acs) = match row {
         Ok(r) => r,
-        Err(e) => return ApiError::from(e).into_response(),
-    };
-    let Some((flow_id, idp_id, request_id, acs)) = row else {
-        return ApiError::bad_request("unknown or expired RelayState; start the sign-in again").into_response();
+        Err(e) => return e.into_response(),
     };
     let r = async {
         let idp = get_idp(&s, t.tenant_id, idp_id.parse().map_err(|_| ApiError::internal("bad idp id"))?).await?;
@@ -1147,7 +1147,7 @@ pub async fn saml_continue(State(s): State<AppState>, t: Tenancy, Meta(meta): Me
     let Some(c) = q.c.as_deref() else {
         return ApiError::bad_request("missing c").into_response();
     };
-    let row: Option<(String, String, Option<Value>)> = match sqlx::query_as(
+    let row: Result<(String, String, Value), ApiError> = sqlx::query_as::<_, (String, String, Option<Value>)>(
         "UPDATE federation_states SET continue_hash = NULL
           WHERE continue_hash = $1 AND tenant_id = $2 AND expires_at > now()
           RETURNING flow_id, idp_id, saml_result",
@@ -1156,12 +1156,14 @@ pub async fn saml_continue(State(s): State<AppState>, t: Tenancy, Meta(meta): Me
     .bind(t.tenant_id.to_string())
     .fetch_optional(&s.db)
     .await
-    {
+    .map_err(ApiError::from)
+    .and_then(|r| match r {
+        Some((flow, idp, Some(result))) => Ok((flow, idp, result)),
+        _ => Err(ApiError::bad_request("unknown or expired sign-in; start again")),
+    });
+    let (flow_id, idp_id, result) = match row {
         Ok(r) => r,
-        Err(e) => return ApiError::from(e).into_response(),
-    };
-    let Some((flow_id, idp_id, Some(result))) = row else {
-        return ApiError::bad_request("unknown or expired sign-in; start again").into_response();
+        Err(e) => return e.into_response(),
     };
     let reply = Reply::Form;
     let r = async {
@@ -1179,5 +1181,46 @@ pub async fn saml_continue(State(s): State<AppState>, t: Tenancy, Meta(meta): Me
     match r {
         Ok(()) => advance(&s, &t, &flow_id, &headers, &meta, reply, None).await,
         Err(e) => reply.error(&s, &flow_id, e),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn assertion(name_id: &str, format: Option<&str>, attributes: &[(&str, &str)]) -> saml::Assertion {
+        saml::Assertion {
+            id: "_a".into(),
+            name_id: name_id.into(),
+            name_id_format: format.map(str::to_owned),
+            session_index: None,
+            attributes: attributes.iter().map(|(n, v)| (n.to_string(), vec![v.to_string()])).collect(),
+            expires_at: now(),
+        }
+    }
+
+    #[test]
+    fn saml_subjects() {
+        let cfg = IdpConfig::default();
+        let transient = assertion("t", Some("urn:oasis:names:tc:SAML:2.0:nameid-format:transient"), &[]);
+        assert!(map_saml(&transient, &cfg).unwrap_err().detail.contains("transient"));
+        assert!(map_saml(&assertion(&"x".repeat(513), None, &[]), &cfg).unwrap_err().detail.contains("too long"));
+        // An email NameID is the address when no attribute carries one.
+        let e = map_saml(&assertion("Ann@Example.com", Some(saml::NAMEID_EMAIL), &[]), &cfg).unwrap();
+        assert_eq!((e.sub.as_str(), e.email.as_deref(), e.email_verified), ("Ann@Example.com", Some("Ann@Example.com"), false));
+
+        // A mapped attribute replaces the (transient) NameID.
+        let mut cfg = IdpConfig { trust_email: true, ..Default::default() };
+        cfg.claim_mapping.sub = "employeeNumber".into();
+        assert!(map_saml(&transient, &cfg).unwrap_err().detail.contains("no employeeNumber"));
+        let a = assertion("t", None, &[("employeeNumber", " 42 "), ("mail", "ann@example.com"), ("uid", "ann")]);
+        let e = map_saml(&a, &cfg).unwrap();
+        assert_eq!((e.sub.as_str(), e.username.as_deref(), e.email_verified), ("42", Some("ann"), true));
+    }
+
+    #[test]
+    fn saml_errors() {
+        assert_eq!(saml_err(saml::SamlError::Config("no key".into())).status, StatusCode::BAD_GATEWAY);
+        assert_eq!(saml_err(saml::SamlError::Invalid("expired".into())).status, StatusCode::UNAUTHORIZED);
     }
 }
