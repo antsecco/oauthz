@@ -144,7 +144,7 @@ jobs:
           refused --set mtls.server.ca.secretName=ca --set mtls.server.cert.secretName=crt --set mtls.server.key.secretName=key --set tls.httpRedirect=false
           refused --set mtls.enabled=false --set clients.cert.secretName=crt
           refused --set mtls.enabled=false --set postgresql.enabled=false
-          refused --set mtls.enabled=false --set tls.enabled=true
+          refused --set mtls.enabled=false --set tls.enabled=true --set config.publicUrl=http://auth.example.com
       - uses: docker/setup-buildx-action@v3
       - name: Build the image
         uses: docker/build-push-action@v6
