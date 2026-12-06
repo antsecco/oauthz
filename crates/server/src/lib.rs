@@ -6,6 +6,7 @@ pub mod audit_stream;
 pub mod auth;
 pub mod bootstrap;
 pub mod cache;
+pub mod client_tls;
 pub mod config;
 pub mod confine;
 pub mod credentials;
@@ -77,7 +78,9 @@ pub async fn init(config: Config, dns: Option<Arc<dyn dns::TxtResolver>>) -> any
         Some(d) => d,
         None => Arc::new(dns::HickoryResolver::from_system()?),
     };
+    let client_tls = Arc::new(client_tls::ClientTls::load(&config.client_tls)?);
     let mut http = reqwest::Client::builder()
+        .use_preconfigured_tls(client_tls.config(None)?)
         .redirect(reqwest::redirect::Policy::none())
         .user_agent(concat!("oauthz/", env!("CARGO_PKG_VERSION")))
         .connect_timeout(std::time::Duration::from_secs(5));
@@ -91,6 +94,7 @@ pub async fn init(config: Config, dns: Option<Arc<dyn dns::TxtResolver>>) -> any
         db,
         sealer,
         http,
+        client_tls,
         schema: Arc::new(oauthz_authz::platform_schema()),
         dns,
         outbox: Default::default(),

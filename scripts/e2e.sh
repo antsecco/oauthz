@@ -28,6 +28,7 @@ env -i PATH="$PATH" HOME="$HOME" \
   DATABASE_URL="$db_url" \
   OAUTHZ_MASTER_KEY="$(head -c 32 /dev/urandom | base64)" \
   OAUTHZ_PUBLIC_URL="http://localhost:$port" \
+  OAUTHZ_MTLS=disabled \
   OAUTHZ_LISTEN="127.0.0.1:$port" \
   OAUTHZ_UI_DIR=ui/dist \
   OAUTHZ_BOOTSTRAP_PAT_FILE="$work/bootstrap.pat" \

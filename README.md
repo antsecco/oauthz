@@ -18,7 +18,7 @@ Postgres.
 - **Built to operate**: every write audited (hash-chained, streamed as JSON
   Lines to your SIEM), signed webhooks and token hooks, built-in HTTPS with
   ACME, Prometheus metrics, OpenTelemetry, a hosted React UI themed per
-  tenant and org, and a Helm chart that installs with no values.
+  tenant and org, and a Helm chart. Mutual TLS is required unless explicitly disabled.
 
 > **Alpha.** Configuration, API and schema may still change between releases.
 
@@ -37,9 +37,13 @@ docker compose -f compose.quickstart.yaml exec oauthz oauthz bootstrap-token
 Or on Kubernetes:
 
 ```bash
-helm install oauthz oci://ghcr.io/antsecco/charts/oauthz --version 0.1.0-alpha.1
+helm install oauthz oci://ghcr.io/antsecco/charts/oauthz --version 0.1.0-alpha.1 --set mtls.enabled=false
 kubectl exec deploy/oauthz -- oauthz bootstrap-token
 ```
+
+Outside these trials mutual TLS is required: the server refuses to start
+without its CA, certificate and key unless `OAUTHZ_MTLS=disabled`
+([Mutual TLS](docs/OPERATIONS.md#mutual-tls)).
 
 The printed token is a super-admin token for the management API: use it to
 create your first admin user

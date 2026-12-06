@@ -4554,9 +4554,17 @@ fn san_dns(der: &[u8]) -> Vec<String> {
 }
 
 async fn start_tls(state: &oauthz_server::AppState, source: oauthz_server::tls::CertSource) -> (std::net::SocketAddr, Arc<oauthz_server::tls::Tls>) {
+    start_tls_with(state, source, None).await
+}
+
+async fn start_tls_with(
+    state: &oauthz_server::AppState,
+    source: oauthz_server::tls::CertSource,
+    client_ca: Option<std::path::PathBuf>,
+) -> (std::net::SocketAddr, Arc<oauthz_server::tls::Tls>) {
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
-    let tls = oauthz_server::tls::Tls::new(state.clone(), oauthz_server::tls::TlsSettings { listen: addr, source }).unwrap();
+    let tls = oauthz_server::tls::Tls::new(state.clone(), oauthz_server::tls::TlsSettings { listen: addr, source, client_ca }).unwrap();
     let (stop, stopped) = tokio::sync::watch::channel(false);
     std::mem::forget(stop);
     tokio::spawn(tls.clone().serve(listener, oauthz_server::app(state.clone()), stopped));
@@ -4616,6 +4624,70 @@ async fn builtin_tls_serving_and_refusals() {
     assert_eq!(r.status, StatusCode::PERMANENT_REDIRECT);
     assert_eq!(r.headers["location"], format!("https://{BASE}:8443/login/start?x=1").as_str());
     assert_eq!(hraw(&plain, Method::GET, BASE, "/healthz", &[], None).await.status, StatusCode::OK);
+}
+
+/// One HTTP/1.1 GET with a caller-built client configuration; `Err` when
+/// the handshake fails or the server closes without an HTTP answer.
+async fn tls_get_with(addr: std::net::SocketAddr, cfg: rustls::ClientConfig, host: &str, path: &str) -> Result<u16, String> {
+    use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+    let tcp = tokio::net::TcpStream::connect(addr).await.map_err(|e| e.to_string())?;
+    let name = rustls::pki_types::ServerName::try_from(host.to_owned()).map_err(|e| e.to_string())?;
+    let mut s = tokio_rustls::TlsConnector::from(Arc::new(cfg)).connect(name, tcp).await.map_err(|e| e.to_string())?;
+    s.write_all(format!("GET {path} HTTP/1.1\r\nHost: {host}\r\nConnection: close\r\n\r\n").as_bytes()).await.map_err(|e| e.to_string())?;
+    let mut buf = Vec::new();
+    s.read_to_end(&mut buf).await.map_err(|e| e.to_string())?;
+    let text = String::from_utf8_lossy(&buf);
+    text.get(9..12).and_then(|c| c.parse().ok()).ok_or_else(|| format!("no HTTP response: {text:?}"))
+}
+
+/// Mutual TLS: with a client CA configured, the TLS listener serves only
+/// clients presenting a certificate from that CA, and the outbound client
+/// configuration (`OAUTHZ_CLIENT_TLS_*`) presents its certificate.
+#[tokio::test]
+async fn mtls_requires_a_client_certificate_from_the_ca() {
+    use oauthz_server::tls::CertSource;
+    let Ctx { state, _guard, .. } = skip_without_db!();
+    let dir = &_guard.dir;
+    let ca = |cn: &str| {
+        let mut p = rcgen::CertificateParams::new(Vec::<String>::new()).unwrap();
+        p.is_ca = rcgen::IsCa::Ca(rcgen::BasicConstraints::Unconstrained);
+        p.distinguished_name.push(rcgen::DnType::CommonName, cn);
+        p.key_usages = vec![rcgen::KeyUsagePurpose::KeyCertSign, rcgen::KeyUsagePurpose::DigitalSignature];
+        rcgen::CertifiedIssuer::self_signed(p, rcgen::KeyPair::generate().unwrap()).unwrap()
+    };
+    let leaf = |issuer: &rcgen::CertifiedIssuer<'_, rcgen::KeyPair>, names: Vec<String>, usage: rcgen::ExtendedKeyUsagePurpose, file: &str| {
+        let key = rcgen::KeyPair::generate().unwrap();
+        let mut p = rcgen::CertificateParams::new(names).unwrap();
+        p.extended_key_usages = vec![usage];
+        let cert = p.signed_by(&key, issuer).unwrap();
+        let (c, k) = (dir.join(format!("{file}.crt")), dir.join(format!("{file}.key")));
+        std::fs::write(&c, cert.pem()).unwrap();
+        std::fs::write(&k, key.serialize_pem()).unwrap();
+        (c, k)
+    };
+    let (trusted, rogue) = (ca("oauthz test CA"), ca("someone else"));
+    let ca_file = dir.join("ca.crt");
+    std::fs::write(&ca_file, trusted.pem()).unwrap();
+    let (server_crt, server_key) = leaf(&trusted, vec![BASE.to_owned()], rcgen::ExtendedKeyUsagePurpose::ServerAuth, "server");
+    let (client_crt, client_key) = leaf(&trusted, vec!["client.example".to_owned()], rcgen::ExtendedKeyUsagePurpose::ClientAuth, "client");
+    let (rogue_crt, rogue_key) = leaf(&rogue, vec!["client.example".to_owned()], rcgen::ExtendedKeyUsagePurpose::ClientAuth, "rogue");
+    let (addr, _) = start_tls_with(&state, CertSource::Files { cert: server_crt, key: server_key }, Some(ca_file.clone())).await;
+
+    let client = |cert: Option<(&std::path::PathBuf, &std::path::PathBuf)>| {
+        let files =
+            oauthz_server::config::ClientTlsFiles { ca_file: Some(ca_file.clone()), cert_file: cert.map(|c| c.0.clone()), key_file: cert.map(|c| c.1.clone()) };
+        oauthz_server::client_tls::ClientTls::load(&files).unwrap().config(None).unwrap()
+    };
+    // The outbound configuration trusts the extra CA and presents its certificate.
+    assert_eq!(tls_get_with(addr, client(Some((&client_crt, &client_key))), BASE, "/readyz").await, Ok(200));
+    // No client certificate, or one from another CA: no HTTP answer.
+    let e = tls_get_with(addr, client(None), BASE, "/readyz").await.unwrap_err();
+    assert!(e.to_lowercase().contains("certificate"), "{e}");
+    let e = tls_get_with(addr, client(Some((&rogue_crt, &rogue_key))), BASE, "/readyz").await.unwrap_err();
+    assert!(e.to_lowercase().contains("certificate") || e.contains("UnknownCA") || e.contains("BadCertificate"), "{e}");
+    // A mismatched certificate and key are refused at start-up.
+    let mismatched = oauthz_server::config::ClientTlsFiles { ca_file: None, cert_file: Some(client_crt), key_file: Some(rogue_key) };
+    assert!(oauthz_server::client_tls::ClientTls::load(&mismatched).is_err());
 }
 
 /// A DNS server answering every A query with 127.0.0.1 (for Pebble).
@@ -4707,7 +4779,7 @@ async fn builtin_tls_acme_issuance_with_pebble() {
         contact: Some("ops@example.com".into()),
         ca_file: Some(dir.join("pebble.pem")),
     };
-    let tls = oauthz_server::tls::Tls::new(state.clone(), oauthz_server::tls::TlsSettings { listen: addr, source }).unwrap();
+    let tls = oauthz_server::tls::Tls::new(state.clone(), oauthz_server::tls::TlsSettings { listen: addr, source, client_ca: None }).unwrap();
     let (stop, stopped) = tokio::sync::watch::channel(false);
     tokio::spawn(tls.clone().serve(listener, oauthz_server::app(state.clone()), stopped));
 
@@ -4895,7 +4967,7 @@ async fn audit_events_stream_to_jsonl_sinks() {
     let stored_full = stored.clone();
     let stored: Vec<String> = stored["events"].as_array().unwrap().iter().map(|e| e["id"].as_str().unwrap().to_owned()).collect();
 
-    let mut ds: Vec<_> = state.config.audit_sinks.iter().cloned().map(|k| oauthz_server::audit_stream::Deliverer::new(k).unwrap()).collect();
+    let mut ds: Vec<_> = state.config.audit_sinks.iter().cloned().map(|k| oauthz_server::audit_stream::Deliverer::new(k, &state.client_tls).unwrap()).collect();
     for d in ds.iter_mut().filter(|d| d.sink.name != "down") {
         assert!(d.drain(&state).await.unwrap() >= 2, "{}", d.sink.name);
     }

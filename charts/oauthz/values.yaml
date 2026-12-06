@@ -1,6 +1,7 @@
-# Default values for oauthz. Every value is optional: `helm install oauthz
-# charts/oauthz` starts a working single-replica deployment with a bundled
-# Postgres, a generated master key and generated passwords.
+# Default values for oauthz. Mutual TLS is required by default, so an install
+# names the Secrets holding the server's CA, certificate and key (mtls.server)
+# or turns it off explicitly (--set mtls.enabled=false). Everything else is
+# optional: a bundled Postgres, a generated master key and generated passwords.
 
 image:
   repository: ghcr.io/antsecco/oauthz
@@ -205,6 +206,7 @@ ingress:
 # Built-in HTTPS instead of an ingress (the server terminates TLS itself and
 # orders certificates over ACME TLS-ALPN-01 for every tenant and custom
 # domain). Use with service.type LoadBalancer and an https publicUrl.
+# mtls.enabled turns the HTTPS listener on as well.
 tls:
   enabled: false
   containerPort: 8443
@@ -215,7 +217,50 @@ tls:
   # Serve this certificate (a kubernetes.io/tls Secret) instead of ACME.
   existingSecret: ""
   # Redirect plain HTTP (port 80) to HTTPS, except probes and metrics.
+  # Must stay on with mTLS.
   httpRedirect: true
+
+# Mutual TLS (on by default). The server terminates TLS on tls.containerPort
+# and accepts only clients presenting a certificate issued by mtls.server.ca.
+# Each file comes from its own Secret and key, and is mounted at
+# /etc/oauthz/tls/server/{ca.crt,tls.crt,tls.key}. The certificate must name
+# the public host (and *.<host> for tenants); publicUrl must be https (it
+# defaults to https://<release>.<namespace>.svc.cluster.local).
+# The plain port keeps answering probes and metrics and redirects the rest.
+# An ingress in front must pass TLS through (e.g. ingress-nginx
+# nginx.ingress.kubernetes.io/ssl-passthrough: "true").
+# Set enabled: false to run without it (OAUTHZ_MTLS=disabled).
+mtls:
+  enabled: true
+  server:
+    # CA bundle client certificates must chain to (required).
+    ca:
+      secretName: ""
+      key: ca.crt
+    # Server certificate chain and key. Leave empty to use tls.existingSecret,
+    # or ACME with tls.enabled.
+    cert:
+      secretName: ""
+      key: tls.crt
+    key:
+      secretName: ""
+      key: tls.key
+
+# Outbound TLS (identity providers, webhooks, SMTP, LDAP, audit sinks, SMS and
+# CAPTCHA APIs): extra CAs trusted next to the public roots, and the client
+# certificate presented to servers that ask for one. Each file comes from its
+# own Secret and key, mounted at /etc/oauthz/tls/client/{ca.crt,tls.crt,tls.key}.
+# All optional; cert and key go together.
+clients:
+  ca:
+    secretName: ""
+    key: ca.crt
+  cert:
+    secretName: ""
+    key: tls.crt
+  key:
+    secretName: ""
+    key: tls.key
 
 networkPolicy:
   enabled: false

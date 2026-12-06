@@ -18,6 +18,7 @@
 //!  {"name": "stdout", "type": "stdout"}]
 //! ```
 
+use crate::client_tls::ClientTls;
 use std::collections::BTreeMap;
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -239,34 +240,18 @@ enum Transport {
     Stdout,
 }
 
-fn roots(ca_file: Option<&PathBuf>) -> anyhow::Result<rustls::RootCertStore> {
-    use rustls::pki_types::{CertificateDer, pem::PemObject};
-    let mut roots = rustls::RootCertStore::empty();
-    roots.extend(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
-    if let Some(path) = ca_file {
-        for c in CertificateDer::pem_file_iter(path).with_context(|| format!("ca_file {}", path.display()))? {
-            roots.add(c.with_context(|| format!("ca_file {}", path.display()))?)?;
-        }
-    }
-    Ok(roots)
-}
-
 impl Transport {
-    fn new(t: &Target) -> anyhow::Result<Self> {
+    fn new(t: &Target, client_tls: &ClientTls) -> anyhow::Result<Self> {
         Ok(match t {
             Target::Http { url, headers, gzip, timeout_secs, ca_file } => {
                 // Operator-configured endpoints may be internal: no SSRF guard.
-                let mut b = reqwest::Client::builder()
+                // The sink's own `ca_file` adds to OAUTHZ_CLIENT_TLS_*.
+                let b = reqwest::Client::builder()
+                    .use_preconfigured_tls(client_tls.config(ca_file.as_deref())?)
                     .redirect(reqwest::redirect::Policy::none())
                     .user_agent(concat!("oauthz/", env!("CARGO_PKG_VERSION")))
                     .connect_timeout(Duration::from_secs(5))
                     .timeout(Duration::from_secs(*timeout_secs));
-                if let Some(path) = ca_file {
-                    let pem = std::fs::read(path).with_context(|| format!("ca_file {}", path.display()))?;
-                    for c in reqwest::Certificate::from_pem_bundle(&pem).with_context(|| format!("ca_file {}", path.display()))? {
-                        b = b.add_root_certificate(c);
-                    }
-                }
                 let mut h = reqwest::header::HeaderMap::new();
                 for (k, v) in headers {
                     h.insert(reqwest::header::HeaderName::from_bytes(k.as_bytes())?, reqwest::header::HeaderValue::from_str(v)?);
@@ -275,10 +260,7 @@ impl Transport {
             }
             Target::Tcp { address, tls, server_name, ca_file } => {
                 let tls = if *tls {
-                    let config = rustls::ClientConfig::builder_with_provider(Arc::new(rustls::crypto::aws_lc_rs::default_provider()))
-                        .with_safe_default_protocol_versions()?
-                        .with_root_certificates(roots(ca_file.as_ref())?)
-                        .with_no_client_auth();
+                    let config = client_tls.config(ca_file.as_deref())?;
                     let host =
                         server_name.clone().unwrap_or_else(|| address.rsplit_once(':').map_or(address.clone(), |(h, _)| h.trim_matches(['[', ']']).to_owned()));
                     let name = rustls::pki_types::ServerName::try_from(host).context("tls server name")?;
@@ -392,8 +374,8 @@ pub struct Deliverer {
 }
 
 impl Deliverer {
-    pub fn new(sink: Sink) -> anyhow::Result<Self> {
-        let transport = Transport::new(&sink.target).with_context(|| format!("audit sink {}", sink.name))?;
+    pub fn new(sink: Sink, client_tls: &ClientTls) -> anyhow::Result<Self> {
+        let transport = Transport::new(&sink.target, client_tls).with_context(|| format!("audit sink {}", sink.name))?;
         Ok(Self { sink, transport })
     }
 
@@ -460,7 +442,7 @@ pub fn spawn_workers(s: AppState, shutdown: tokio::sync::watch::Receiver<bool>) 
 }
 
 async fn run(s: AppState, sink: Sink, mut shutdown: tokio::sync::watch::Receiver<bool>) {
-    let mut d = match Deliverer::new(sink) {
+    let mut d = match Deliverer::new(sink, &s.client_tls) {
         Ok(d) => d,
         Err(e) => return tracing::error!(error = %format!("{e:#}"), "audit sink disabled"),
     };

@@ -26,12 +26,27 @@ data:
   {{- range $name, $path := .Values.routes }}
   OAUTHZ_ROUTE_{{ upper $name }}: {{ $path | quote }}
   {{- end }}
-  {{- if .Values.tls.enabled }}
+  {{- if .Values.mtls.enabled }}
+  OAUTHZ_MTLS: required
+  OAUTHZ_TLS_CA_FILE: /etc/oauthz/tls/server/ca.crt
+  {{- else }}
+  OAUTHZ_MTLS: disabled
+  {{- end }}
+  {{- with .Values.clients }}
+  {{- if .ca.secretName }}
+  OAUTHZ_CLIENT_TLS_CA_FILE: /etc/oauthz/tls/client/ca.crt
+  {{- end }}
+  {{- if .cert.secretName }}
+  OAUTHZ_CLIENT_TLS_CERT_FILE: /etc/oauthz/tls/client/tls.crt
+  OAUTHZ_CLIENT_TLS_KEY_FILE: /etc/oauthz/tls/client/tls.key
+  {{- end }}
+  {{- end }}
+  {{- if include "oauthz.tlsEnabled" . }}
   OAUTHZ_TLS_LISTEN: {{ printf "0.0.0.0:%d" (int .Values.tls.containerPort) | quote }}
   OAUTHZ_HTTP_REDIRECT: {{ .Values.tls.httpRedirect | quote }}
-  {{- if .Values.tls.existingSecret }}
-  OAUTHZ_TLS_CERT_FILE: /etc/oauthz/tls/tls.crt
-  OAUTHZ_TLS_KEY_FILE: /etc/oauthz/tls/tls.key
+  {{- if include "oauthz.serverCertFiles" . }}
+  OAUTHZ_TLS_CERT_FILE: /etc/oauthz/tls/server/tls.crt
+  OAUTHZ_TLS_KEY_FILE: /etc/oauthz/tls/server/tls.key
   {{- else }}
   {{- with .Values.tls.acme.email }}
   OAUTHZ_ACME_EMAIL: {{ . | quote }}

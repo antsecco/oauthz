@@ -117,7 +117,11 @@ pub async fn authenticate(s: &AppState, idp: &Idp, service_password: Option<&str
     }
     let url = check_target(s, cfg).await?;
     let unavailable = |e: ldap3::LdapError| ApiError::new(axum::http::StatusCode::BAD_GATEWAY, "idp_unavailable", format!("LDAP: {e}"));
-    let settings = LdapConnSettings::new().set_conn_timeout(TIMEOUT).set_starttls(cfg.ldap_start_tls && url.starts_with("ldap://"));
+    let mut settings = LdapConnSettings::new().set_conn_timeout(TIMEOUT).set_starttls(cfg.ldap_start_tls && url.starts_with("ldap://"));
+    // Without OAUTHZ_CLIENT_TLS_* ldap3 keeps the system trust store.
+    if s.client_tls.is_configured() {
+        settings = settings.set_config(std::sync::Arc::new(s.client_tls.config(None).map_err(|e| ApiError::internal(format!("{e:#}")))?));
+    }
     let (conn, mut ldap) = LdapConnAsync::with_settings(settings, &url).await.map_err(unavailable)?;
     ldap3::drive!(conn);
     let id_attr = cfg.ldap_id_attribute.clone().unwrap_or_else(|| DEFAULT_ID_ATTRIBUTE.into());

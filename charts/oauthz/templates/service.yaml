@@ -18,7 +18,7 @@ spec:
   {{- end }}
   ports:
     - { name: http, port: {{ .Values.service.port }}, targetPort: http, protocol: TCP }
-    {{- if .Values.tls.enabled }}
+    {{- if include "oauthz.tlsEnabled" . }}
     - { name: https, port: {{ .Values.service.httpsPort }}, targetPort: https, protocol: TCP }
     {{- end }}
   selector:

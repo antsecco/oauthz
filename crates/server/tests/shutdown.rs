@@ -47,6 +47,7 @@ async fn sigterm_drains_in_flight_requests_and_exits() {
         .env("OAUTHZ_MASTER_KEY", oauthz_domain::crypto::Sealer::generate_key())
         .env("OAUTHZ_LISTEN", format!("127.0.0.1:{port}"))
         .env("OAUTHZ_PUBLIC_URL", "http://localhost:8080")
+        .env("OAUTHZ_MTLS", "disabled")
         .env("OAUTHZ_BOOTSTRAP_PAT_FILE", dir.join("bootstrap.pat"))
         .env("OAUTHZ_UI_DIR", dir.join("no-ui"))
         .env("RUST_LOG", "info")

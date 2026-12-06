@@ -1,6 +1,7 @@
 //! Process configuration, read from environment variables.
 
 use std::net::SocketAddr;
+use std::path::PathBuf;
 
 use anyhow::{Context, bail};
 use url::Url;
@@ -86,8 +87,12 @@ pub struct Config {
     pub metrics: bool,
     /// `OAUTHZ_METRICS_TOKEN` (optional): require `Authorization: Bearer <token>` on `/metrics`.
     pub metrics_token: Option<String>,
-    /// Built-in HTTPS (`OAUTHZ_TLS_LISTEN`), with ACME or fixed certificates.
+    /// Built-in HTTPS (`OAUTHZ_TLS_LISTEN`), with ACME or fixed certificates,
+    /// and (unless `OAUTHZ_MTLS=disabled`) required client certificates.
     pub tls: Option<crate::tls::TlsSettings>,
+    /// Extra trusted CAs and the client certificate for outbound TLS
+    /// (`OAUTHZ_CLIENT_TLS_*`).
+    pub client_tls: ClientTlsFiles,
     /// With built-in HTTPS: the plain listener redirects to it (except
     /// health and metrics). `OAUTHZ_HTTP_REDIRECT`, default on.
     pub http_redirect: bool,
@@ -97,6 +102,71 @@ pub struct Config {
     /// `OAUTHZ_AUDIT_SINKS` (JSON array, or `_FILE`): where audit events are
     /// streamed as JSON Lines besides being stored; see `audit_stream`.
     pub audit_sinks: Vec<crate::audit_stream::Sink>,
+}
+
+/// Files for outbound TLS: extra trusted CAs (added to the public roots)
+/// and a client certificate presented to servers that ask for one.
+#[derive(Debug, Clone, Default)]
+pub struct ClientTlsFiles {
+    pub ca_file: Option<PathBuf>,
+    pub cert_file: Option<PathBuf>,
+    pub key_file: Option<PathBuf>,
+}
+
+impl ClientTlsFiles {
+    fn from_env(var: &impl Fn(&str) -> Option<String>) -> anyhow::Result<Self> {
+        let files = Self {
+            ca_file: var("OAUTHZ_CLIENT_TLS_CA_FILE").map(Into::into),
+            cert_file: var("OAUTHZ_CLIENT_TLS_CERT_FILE").map(Into::into),
+            key_file: var("OAUTHZ_CLIENT_TLS_KEY_FILE").map(Into::into),
+        };
+        if files.cert_file.is_some() != files.key_file.is_some() {
+            bail!("set both OAUTHZ_CLIENT_TLS_CERT_FILE and OAUTHZ_CLIENT_TLS_KEY_FILE, or neither");
+        }
+        Ok(files)
+    }
+}
+
+/// Built-in TLS from the environment. Mutual TLS is the default: the server
+/// refuses to start without a TLS listener, a certificate and the CA that
+/// client certificates must chain to, unless `OAUTHZ_MTLS=disabled`.
+fn tls_settings(var: &impl Fn(&str) -> Option<String>, public_url: &Url, http_redirect: bool) -> anyhow::Result<Option<crate::tls::TlsSettings>> {
+    const HOW: &str = "set OAUTHZ_TLS_LISTEN, OAUTHZ_TLS_CERT_FILE, OAUTHZ_TLS_KEY_FILE and OAUTHZ_TLS_CA_FILE, or set OAUTHZ_MTLS=disabled";
+    let mtls = match var("OAUTHZ_MTLS").as_deref() {
+        None | Some("required") => true,
+        Some("disabled") => false,
+        Some(v) => bail!("OAUTHZ_MTLS must be required or disabled, not {v:?}"),
+    };
+    let client_ca: Option<PathBuf> = var("OAUTHZ_TLS_CA_FILE").map(Into::into);
+    let Some(listen) = var("OAUTHZ_TLS_LISTEN") else {
+        if mtls {
+            bail!("mutual TLS is required: {HOW}");
+        }
+        return Ok(None);
+    };
+    if public_url.scheme() != "https" {
+        bail!("OAUTHZ_TLS_LISTEN needs an https OAUTHZ_PUBLIC_URL");
+    }
+    let source = match (var("OAUTHZ_TLS_CERT_FILE"), var("OAUTHZ_TLS_KEY_FILE")) {
+        (Some(cert), Some(key)) => crate::tls::CertSource::Files { cert: cert.into(), key: key.into() },
+        (None, None) => crate::tls::CertSource::Acme {
+            directory: var("OAUTHZ_ACME_DIRECTORY").unwrap_or_else(|| crate::tls::LETS_ENCRYPT.into()),
+            contact: var("OAUTHZ_ACME_EMAIL"),
+            ca_file: var("OAUTHZ_ACME_CA_FILE").map(Into::into),
+        },
+        _ => bail!("set both OAUTHZ_TLS_CERT_FILE and OAUTHZ_TLS_KEY_FILE, or neither (ACME)"),
+    };
+    if mtls {
+        if client_ca.is_none() {
+            bail!("mutual TLS is required: {HOW}");
+        }
+        // Without the redirect the plain listener would serve the whole
+        // application with no client certificate.
+        if !http_redirect {
+            bail!("OAUTHZ_HTTP_REDIRECT=false would serve the application over plain HTTP; it needs OAUTHZ_MTLS=disabled");
+        }
+    }
+    Ok(Some(crate::tls::TlsSettings { listen: listen.parse().context("OAUTHZ_TLS_LISTEN")?, source, client_ca: client_ca.filter(|_| mtls) }))
 }
 
 pub const DEFAULT_BREACH_RANGE_URL: &str = "https://api.pwnedpasswords.com/range/";
@@ -122,24 +192,9 @@ impl Config {
         };
         let public_url: Url = var("OAUTHZ_PUBLIC_URL").unwrap_or_else(|| "http://localhost:8080".into()).parse().context("OAUTHZ_PUBLIC_URL")?;
         Self::validate_public_url(&public_url)?;
-        let tls = match var("OAUTHZ_TLS_LISTEN") {
-            None => None,
-            Some(l) => {
-                if public_url.scheme() != "https" {
-                    bail!("OAUTHZ_TLS_LISTEN needs an https OAUTHZ_PUBLIC_URL");
-                }
-                let source = match (var("OAUTHZ_TLS_CERT_FILE"), var("OAUTHZ_TLS_KEY_FILE")) {
-                    (Some(cert), Some(key)) => crate::tls::CertSource::Files { cert: cert.into(), key: key.into() },
-                    (None, None) => crate::tls::CertSource::Acme {
-                        directory: var("OAUTHZ_ACME_DIRECTORY").unwrap_or_else(|| crate::tls::LETS_ENCRYPT.into()),
-                        contact: var("OAUTHZ_ACME_EMAIL"),
-                        ca_file: var("OAUTHZ_ACME_CA_FILE").map(Into::into),
-                    },
-                    _ => bail!("set both OAUTHZ_TLS_CERT_FILE and OAUTHZ_TLS_KEY_FILE, or neither (ACME)"),
-                };
-                Some(crate::tls::TlsSettings { listen: l.parse().context("OAUTHZ_TLS_LISTEN")?, source })
-            }
-        };
+        let http_redirect = var("OAUTHZ_HTTP_REDIRECT").is_none_or(|v| v == "true" || v == "1");
+        let tls = tls_settings(&var, &public_url, http_redirect)?;
+        let client_tls = ClientTlsFiles::from_env(&var)?;
         Ok(Self {
             region: var("OAUTHZ_REGION").context("OAUTHZ_REGION is required (e.g. eu1)")?,
             database_url: secret("DATABASE_URL")?.context("DATABASE_URL is required")?,
@@ -180,7 +235,8 @@ impl Config {
             metrics: var("OAUTHZ_METRICS").is_none_or(|v| v == "true" || v == "1"),
             metrics_token: secret("OAUTHZ_METRICS_TOKEN")?,
             tls,
-            http_redirect: var("OAUTHZ_HTTP_REDIRECT").is_none_or(|v| v == "true" || v == "1"),
+            http_redirect,
+            client_tls,
             routes: crate::paths::Routes::from_env(var)?,
             audit_sinks: match secret("OAUTHZ_AUDIT_SINKS")? {
                 Some(j) => crate::audit_stream::parse(&j)?,
@@ -222,6 +278,7 @@ impl Config {
             metrics_token: None,
             tls: None,
             http_redirect: true,
+            client_tls: ClientTlsFiles::default(),
             routes: crate::paths::Routes::default(),
             audit_sinks: Vec::new(),
         }
@@ -247,5 +304,55 @@ fn num<T: std::str::FromStr>(v: Option<String>, default: T, name: &str) -> anyho
     match v {
         None => Ok(default),
         Some(v) => v.parse().map_err(|_| anyhow::anyhow!("{name} must be a number")),
+    }
+}
+
+#[cfg(test)]
+mod tls_tests {
+    use super::*;
+
+    fn settings(vars: &[(&str, &str)], public_url: &str, redirect: bool) -> anyhow::Result<Option<crate::tls::TlsSettings>> {
+        let map: std::collections::HashMap<String, String> = vars.iter().map(|(k, v)| ((*k).to_owned(), (*v).to_owned())).collect();
+        tls_settings(&|k: &str| map.get(k).cloned(), &public_url.parse().unwrap(), redirect)
+    }
+
+    const FULL: &[(&str, &str)] = &[
+        ("OAUTHZ_TLS_LISTEN", "0.0.0.0:8443"),
+        ("OAUTHZ_TLS_CERT_FILE", "/tls/tls.crt"),
+        ("OAUTHZ_TLS_KEY_FILE", "/tls/tls.key"),
+        ("OAUTHZ_TLS_CA_FILE", "/tls/ca.crt"),
+    ];
+
+    #[test]
+    fn mtls_is_required_unless_disabled() {
+        let e = settings(&[], "http://localhost:8080", true).unwrap_err().to_string();
+        assert!(e.contains("mutual TLS is required") && e.contains("OAUTHZ_MTLS=disabled"), "{e}");
+        // A listener and certificate without the client CA is not enough.
+        let e = settings(&FULL[..3], "https://auth.example.com", true).unwrap_err().to_string();
+        assert!(e.contains("OAUTHZ_TLS_CA_FILE"), "{e}");
+        // Nor is turning off the redirect, which would serve plain HTTP.
+        let e = settings(FULL, "https://auth.example.com", false).unwrap_err().to_string();
+        assert!(e.contains("OAUTHZ_HTTP_REDIRECT"), "{e}");
+        assert!(settings(&[("OAUTHZ_MTLS", "off")], "http://localhost:8080", true).is_err());
+
+        let t = settings(FULL, "https://auth.example.com", true).unwrap().unwrap();
+        assert_eq!(t.client_ca.as_deref(), Some(std::path::Path::new("/tls/ca.crt")));
+        let t = settings(&[FULL, &[("OAUTHZ_MTLS", "required")]].concat(), "https://auth.example.com", true).unwrap().unwrap();
+        assert!(t.client_ca.is_some());
+    }
+
+    #[test]
+    fn mtls_can_be_disabled_explicitly() {
+        assert!(settings(&[("OAUTHZ_MTLS", "disabled")], "http://localhost:8080", true).unwrap().is_none());
+        let t = settings(&[FULL, &[("OAUTHZ_MTLS", "disabled")]].concat(), "https://auth.example.com", false).unwrap().unwrap();
+        assert!(t.client_ca.is_none(), "no client certificates are asked for when disabled");
+    }
+
+    #[test]
+    fn client_tls_needs_cert_and_key_together() {
+        let only_cert = |k: &str| (k == "OAUTHZ_CLIENT_TLS_CERT_FILE").then(|| "/c.crt".to_owned());
+        assert!(ClientTlsFiles::from_env(&only_cert).is_err());
+        let both = |k: &str| matches!(k, "OAUTHZ_CLIENT_TLS_CERT_FILE" | "OAUTHZ_CLIENT_TLS_KEY_FILE").then(|| "/f".to_owned());
+        assert!(ClientTlsFiles::from_env(&both).unwrap().cert_file.is_some());
     }
 }

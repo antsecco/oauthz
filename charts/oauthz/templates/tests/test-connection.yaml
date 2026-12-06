@@ -16,6 +16,22 @@ spec:
     runAsUser: 65532
     seccompProfile: { type: RuntimeDefault }
   containers:
+    {{- $host := include "oauthz.publicUrl" . | trimPrefix "http://" | trimPrefix "https://" }}
+    {{- $svc := include "oauthz.fullname" . }}
+    {{- if .Values.mtls.enabled }}
+    - name: mtls
+      image: docker.io/curlimages/curl:8.11.1
+      # Probes answer on the plain port; the HTTPS port refuses a client
+      # without a certificate, and the plain port redirects to it.
+      command:
+        - sh
+        - -c
+        - >-
+          curl -fsS http://{{ $svc }}:{{ .Values.service.port }}/readyz &&
+          test "$(curl -s -o /dev/null -w '%{http_code}' -H 'Host: {{ $host }}' http://{{ $svc }}:{{ .Values.service.port }}/.well-known/openid-configuration)" = 308 &&
+          if curl -sk -o /dev/null --connect-to '{{ $host }}:{{ .Values.service.httpsPort }}:{{ $svc }}:{{ .Values.service.httpsPort }}' https://{{ $host }}:{{ .Values.service.httpsPort }}/.well-known/openid-configuration;
+          then echo 'served without a client certificate'; exit 1; fi
+    {{- else }}
     - name: discovery
       image: docker.io/library/busybox:1.37
       # The default tenant answers discovery on the public host.
@@ -23,9 +39,10 @@ spec:
         - sh
         - -c
         - >-
-          wget -q -O - --header 'Host: {{ include "oauthz.publicUrl" . | trimPrefix "http://" | trimPrefix "https://" }}'
-          http://{{ include "oauthz.fullname" . }}:{{ .Values.service.port }}/.well-known/openid-configuration
+          wget -q -O - --header 'Host: {{ $host }}'
+          http://{{ $svc }}:{{ .Values.service.port }}/.well-known/openid-configuration
           | grep -q '"issuer"'
+    {{- end }}
       securityContext:
         allowPrivilegeEscalation: false
         readOnlyRootFilesystem: true

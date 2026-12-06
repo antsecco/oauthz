@@ -18,6 +18,10 @@ x-oauthz: &oauthz
   environment:
     OAUTHZ_TRUST_PROXY_HEADERS: "true"
     OAUTHZ_TRUSTED_PROXY_HOPS: "1"
+    # Caddy terminates TLS in this layout, so oauthz cannot require client
+    # certificates. For mutual TLS let oauthz terminate TLS itself
+    # (docs/OPERATIONS.md "Mutual TLS") and drop this line.
+    OAUTHZ_MTLS: disabled
   depends_on:
     postgres: { condition: service_healthy }
     redis: { condition: service_healthy }

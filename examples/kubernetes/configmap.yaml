@@ -8,6 +8,11 @@ data:
   OAUTHZ_PUBLIC_URL: https://auth.example.com
   OAUTHZ_TRUST_PROXY_HEADERS: "true"
   OAUTHZ_TRUSTED_PROXY_HOPS: "1" # an ingress controller behind a cloud LB would be 2
+  # The ingress terminates TLS in this layout, so oauthz cannot require client
+  # certificates. For mutual TLS mount the CA, certificate and key, set
+  # OAUTHZ_TLS_LISTEN / _CERT_FILE / _KEY_FILE / _CA_FILE and drop this line
+  # (docs/OPERATIONS.md "Mutual TLS"), or use the Helm chart's mtls values.
+  OAUTHZ_MTLS: disabled
   REDIS_URL: redis://redis.oauthz.svc:6379/0
   OAUTHZ_RATE_LIMIT_PER_MINUTE: "300"
   OAUTHZ_DPOP_NONCE: "false"

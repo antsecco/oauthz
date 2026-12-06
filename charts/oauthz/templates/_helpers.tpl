@@ -91,6 +91,26 @@ given value, else a generated one. Args: (dict "ctx" . "name" secretName "key" k
 {{- end -}}
 {{- end }}
 
+{{/* Whether the server terminates TLS itself (built-in HTTPS or mTLS). */}}
+{{- define "oauthz.tlsEnabled" -}}
+{{- if or .Values.tls.enabled .Values.mtls.enabled }}true{{ end -}}
+{{- end }}
+
+{{/* Whether the server certificate comes from files (not ACME). */}}
+{{- define "oauthz.serverCertFiles" -}}
+{{- if or (and .Values.mtls.enabled .Values.mtls.server.cert.secretName) .Values.tls.existingSecret }}true{{ end -}}
+{{- end }}
+
+{{/* Whether the server-side TLS volume has anything to mount. */}}
+{{- define "oauthz.tlsServerVolume" -}}
+{{- if and (include "oauthz.tlsEnabled" .) (or .Values.mtls.enabled (include "oauthz.serverCertFiles" .)) }}true{{ end -}}
+{{- end }}
+
+{{/* Whether the outbound (clients) TLS volume has anything to mount. */}}
+{{- define "oauthz.tlsClientVolume" -}}
+{{- if or .Values.clients.ca.secretName .Values.clients.cert.secretName }}true{{ end -}}
+{{- end }}
+
 {{/* The canonical public origin. */}}
 {{- define "oauthz.publicUrl" -}}
 {{- if .Values.config.publicUrl -}}
@@ -100,6 +120,8 @@ given value, else a generated one. Args: (dict "ctx" . "name" secretName "key" k
 {{- $tls := false -}}
 {{- range .Values.ingress.tls }}{{ if has $host .hosts }}{{ $tls = true }}{{ end }}{{ end -}}
 {{- if $tls }}https://{{ $host }}{{ else }}http://{{ $host }}{{ end -}}
+{{- else if include "oauthz.tlsEnabled" . -}}
+https://{{ include "oauthz.fullname" . }}.{{ .Release.Namespace }}.svc.cluster.local
 {{- else -}}
 http://{{ include "oauthz.fullname" . }}.{{ .Release.Namespace }}.svc.cluster.local
 {{- end -}}
@@ -121,8 +143,32 @@ http://{{ include "oauthz.fullname" . }}.{{ .Release.Namespace }}.svc.cluster.lo
 {{- if and (not .Values.postgresql.enabled) (not .Values.externalDatabase.url) (not .Values.externalDatabase.existingSecret) -}}
 {{- fail "postgresql.enabled is false: set externalDatabase.url or externalDatabase.existingSecret" -}}
 {{- end -}}
-{{- if and .Values.tls.enabled (not (hasPrefix "https://" (include "oauthz.publicUrl" .))) -}}
-{{- fail "tls.enabled needs an https config.publicUrl" -}}
+{{- if and (include "oauthz.tlsEnabled" .) (not (hasPrefix "https://" (include "oauthz.publicUrl" .))) -}}
+{{- fail "tls.enabled and mtls.enabled need an https config.publicUrl" -}}
+{{- end -}}
+{{- if .Values.mtls.enabled -}}
+{{- $s := .Values.mtls.server -}}
+{{- if not $s.ca.secretName -}}
+{{- fail "mutual TLS is required: set mtls.server.ca.secretName (and mtls.server.cert/key, the server certificate), or set mtls.enabled=false" -}}
+{{- end -}}
+{{- if ne (not $s.cert.secretName) (not $s.key.secretName) -}}
+{{- fail "set both mtls.server.cert.secretName and mtls.server.key.secretName, or neither" -}}
+{{- end -}}
+{{- if not (or $s.cert.secretName .Values.tls.existingSecret .Values.tls.enabled) -}}
+{{- fail "mutual TLS is required: set mtls.server.cert.secretName and mtls.server.key.secretName (or tls.existingSecret, or tls.enabled for ACME), or set mtls.enabled=false" -}}
+{{- end -}}
+{{- if not .Values.tls.httpRedirect -}}
+{{- fail "tls.httpRedirect=false would serve the application over plain HTTP; it needs mtls.enabled=false" -}}
+{{- end -}}
+{{- range $f := list "ca" "cert" "key" -}}
+{{- if not (index $s $f).key -}}{{- fail (printf "mtls.server.%s.key: the file name in the Secret is empty" $f) -}}{{- end -}}
+{{- end -}}
+{{- end -}}
+{{- if ne (not .Values.clients.cert.secretName) (not .Values.clients.key.secretName) -}}
+{{- fail "set both clients.cert.secretName and clients.key.secretName, or neither" -}}
+{{- end -}}
+{{- range $f := list "ca" "cert" "key" -}}
+{{- if and (index $.Values.clients $f).secretName (not (index $.Values.clients $f).key) -}}{{- fail (printf "clients.%s.key: the file name in the Secret is empty" $f) -}}{{- end -}}
 {{- end -}}
 {{- range $name, $path := .Values.routes -}}
 {{- if not (regexMatch "^[a-z_]+$" $name) -}}

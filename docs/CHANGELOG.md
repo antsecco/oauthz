@@ -7,6 +7,21 @@ automatically on start).
 
 ## Unreleased
 
+- **Mutual TLS is required by default.** `oauthz serve` refuses to start
+  without `OAUTHZ_TLS_LISTEN`, a server certificate (`OAUTHZ_TLS_CERT_FILE`,
+  `OAUTHZ_TLS_KEY_FILE`, or ACME) and the CA client certificates must chain to
+  (`OAUTHZ_TLS_CA_FILE`), unless `OAUTHZ_MTLS=disabled`. Every TLS connection
+  must present a client certificate from that CA. Deployments behind a
+  TLS-terminating proxy set `OAUTHZ_MTLS=disabled`; the development env file
+  and compose files already do.
+- Outbound TLS settings: `OAUTHZ_CLIENT_TLS_CA_FILE` adds trusted CAs and
+  `OAUTHZ_CLIENT_TLS_CERT_FILE` / `_KEY_FILE` a client certificate for
+  identity providers, webhooks, SMTP, LDAP, audit sinks, SMS and CAPTCHA APIs.
+- Helm: `mtls.enabled` (default `true`) with `mtls.server.{ca,cert,key}`, and
+  `clients.{ca,cert,key}` for outbound TLS, each a Secret name and file name,
+  mounted under `/etc/oauthz/tls/server/` and `/etc/oauthz/tls/client/`. An
+  install without them fails unless `mtls.enabled=false`; the ingress points
+  at the HTTPS port when the server terminates TLS.
 - The container image is based on distroless `base-nossl` plus libgcc instead
   of `cc`: the server never used OpenSSL, and dropping it removes
   CVE-2026-84782 (`libssl3`) and every future OpenSSL finding from the image.

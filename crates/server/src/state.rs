@@ -15,6 +15,9 @@ pub struct AppState {
     pub db: PgPool,
     pub sealer: Sealer,
     pub http: reqwest::Client,
+    /// Outbound TLS material (`OAUTHZ_CLIENT_TLS_*`) for connections that
+    /// do not go through `http`: SMTP, LDAP, audit sinks.
+    pub client_tls: Arc<crate::client_tls::ClientTls>,
     pub schema: Arc<Schema>,
     pub dns: Arc<dyn TxtResolver>,
     /// Messages "sent" through the `log` email/SMS provider (development
