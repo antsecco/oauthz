@@ -1,4 +1,9 @@
-# oauthz
+<h1>
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="assets/logo-dark.svg">
+    <img src="assets/logo.svg" alt="oauthz" height="64">
+  </picture>
+</h1>
 
 [![CI](https://github.com/antsecco/oauthz/actions/workflows/ci.yml/badge.svg?branch=main)](https://github.com/antsecco/oauthz/actions/workflows/ci.yml?query=branch%3Amain) [![Coverage](https://img.shields.io/endpoint?url=https%3A%2F%2Fraw.githubusercontent.com%2Fantsecco%2Foauthz%2Fquality%2Fbadges%2Fcoverage.json)](https://github.com/antsecco/oauthz/blob/quality/QUALITY.md) [![CodeQL alerts](https://img.shields.io/endpoint?url=https%3A%2F%2Fraw.githubusercontent.com%2Fantsecco%2Foauthz%2Fquality%2Fbadges%2Fcodeql.json)](https://github.com/antsecco/oauthz/blob/quality/QUALITY.md)
 
