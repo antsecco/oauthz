@@ -159,6 +159,11 @@ have a fix, and the critical and high findings by name; every report is a
 release file (above). The SARIF reports are also uploaded to the repository's
 code scanning alerts, one category per target.
 
+The Minimal image has no package database Trivy can read, so its OS packages
+(glibc, libgcc, CA certificates, time zones) are not scanned: the summary says
+so instead of showing zeros. oauthz's own dependencies are scanned from the
+lockfiles either way.
+
 The container image is distroless `base-nossl` plus libgcc: the server links
 only libc, libm and libgcc_s (TLS is rustls), so there is no OpenSSL in the
 image to patch.
