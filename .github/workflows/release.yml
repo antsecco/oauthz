@@ -41,8 +41,10 @@ jobs:
       sha: ${{ steps.v.outputs.sha }}
       tag: ${{ steps.v.outputs.tag }}
       digest: ${{ steps.tag.outputs.digest }}
+      minimal_digest: ${{ steps.minimal.outputs.digest }}
     env:
       IMAGE: ghcr.io/${{ github.repository }}
+      MINIMAL_IMAGE: ghcr.io/${{ github.repository }}-minimal
     steps:
       - uses: actions/checkout@v4
         with:
@@ -123,6 +125,30 @@ jobs:
           [ "$digest" = "$(docker buildx imagetools inspect "$IMAGE:sha-$SHA" --format '{{json .Manifest}}' | jq -r .digest)" ]
           echo "digest=$digest" >> "$GITHUB_OUTPUT"
           echo "$IMAGE:$VERSION -> $digest"
+      - id: minimal
+        name: Add the release tags to the Minimal image
+        env:
+          SHA: ${{ steps.v.outputs.sha }}
+          VERSION: ${{ steps.v.outputs.version }}
+          PRERELEASE: ${{ steps.v.outputs.prerelease }}
+        run: |
+          # minimal.yml publishes it; it is usually done before the Docker image.
+          src="$MINIMAL_IMAGE:sha-$SHA"
+          for i in $(seq 1 60); do
+            docker buildx imagetools inspect "$src" > /dev/null 2>&1 && break
+            if [ "$i" = 60 ]; then
+              echo "::warning::$src was not published; releasing without the Minimal build"
+              exit 0
+            fi
+            echo "waiting for $src"
+            sleep 60
+          done
+          tags=(-t "$MINIMAL_IMAGE:$VERSION")
+          [ "$PRERELEASE" = false ] && tags+=(-t "$MINIMAL_IMAGE:latest")
+          docker buildx imagetools create "${tags[@]}" "$src"
+          digest=$(docker buildx imagetools inspect "$MINIMAL_IMAGE:$VERSION" --format '{{json .Manifest}}' | jq -r .digest)
+          echo "digest=$digest" >> "$GITHUB_OUTPUT"
+          echo "$MINIMAL_IMAGE:$VERSION -> $digest"
 
   publish:
     needs: [tag-image]
@@ -131,11 +157,14 @@ jobs:
       packages: write
       security-events: write
       actions: read
+      id-token: write
+      attestations: write
     uses: ./.github/workflows/publish.yml
     with:
       version: ${{ needs.tag-image.outputs.version }}
       ref: ${{ needs.tag-image.outputs.sha }}
       image_tag: sha-${{ needs.tag-image.outputs.sha }}
       digest: ${{ needs.tag-image.outputs.digest }}
+      minimal_digest: ${{ needs.tag-image.outputs.minimal_digest }}
       release_tag: ${{ needs.tag-image.outputs.tag }}
       prerelease: ${{ needs.tag-image.outputs.prerelease == 'true' }}

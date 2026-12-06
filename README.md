@@ -47,9 +47,10 @@ create your first admin user
 sign in at `/ui/`.
 
 Images: `ghcr.io/antsecco/oauthz:0.1.0-alpha.1` (a release) or `:dev` (the head
-of `main`), for linux/amd64 and linux/arm64. Each
+of `main`), for linux/amd64 and linux/arm64; `ghcr.io/antsecco/oauthz-minimal`
+is the same built with [Minimal](https://minimal.dev). Each
 [release](https://github.com/antsecco/oauthz/releases) carries the chart,
-binaries, SBOMs and its vulnerability reports.
+binaries, SBOMs, provenance and its vulnerability reports.
 
 ## Documentation
 

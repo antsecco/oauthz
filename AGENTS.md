@@ -120,4 +120,7 @@ browser tests, `cargo audit`, Kani and the Helm checks.
 * Every merge to `main` publishes the `dev` image, chart and pre-release;
   releases re-tag that image: the `Release` workflow, run from the Actions tab
   or by pushing a `v<version>` tag (`docs/RELEASING.md`,
-  `scripts/set-version.sh`). Don't add a rebuild to the release path.
+  `scripts/set-version.sh`). Don't add a rebuild to the release path. Nightly
+  patch releases (`nightly-patch.yml`) put the newest release's files on a
+  refreshed base image, so keep the image's layout in the Dockerfile's `app`
+  stage.

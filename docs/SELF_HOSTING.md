@@ -19,9 +19,10 @@ rotation, upgrades, monitoring, audit streaming).
 | Artifact | Where |
 |---|---|
 | Container image (linux/amd64, linux/arm64) | `ghcr.io/antsecco/oauthz` |
+| The same, built with [Minimal](BUILDING.md#building-with-minimal) | `ghcr.io/antsecco/oauthz-minimal` |
 | Helm chart (OCI) | `oci://ghcr.io/antsecco/charts/oauthz`, and a `.tgz` on each GitHub release |
 | Binaries (linux-gnu amd64 / arm64, with the UI) | assets of each GitHub release |
-| Vulnerability reports and SBOMs | assets of each GitHub release, and the repository's code scanning alerts |
+| Vulnerability reports, SBOMs, provenance | files of each GitHub release, and the repository's code scanning alerts |
 
 Image tags:
 
@@ -35,9 +36,12 @@ Image tags:
 
 A release does not rebuild anything: its tags point at the very image that was
 built, tested and scanned when its commit landed on `main`. Each GitHub release
-(and the rolling `dev` pre-release) lists the vulnerabilities found in its image,
-its dependencies and its chart, and carries the full reports (`.txt`, `.json`,
-`.sarif`) and a CycloneDX SBOM per platform. See [RELEASING.md](RELEASING.md).
+(and the rolling `dev` pre-release) links its images and chart, lists the
+vulnerabilities found in them and in its dependencies, and carries the full
+reports, SBOMs, provenance and checksums
+([RELEASING.md](RELEASING.md#what-a-release-contains)). Nightly patch releases
+put the newest release on a refreshed base image when that fixes
+vulnerabilities.
 
 Pin an image by digest in production: `ghcr.io/antsecco/oauthz@sha256:…`
 (the digest is in each release's notes).

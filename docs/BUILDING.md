@@ -42,7 +42,8 @@ hot reload, proxying the API to `:8080`.
 The image build needs no local toolchain: `docker build -t oauthz .` (behind a
 Docker Hub rate limit add `--build-arg BASE_REGISTRY=mirror.gcr.io/library`).
 It compiles the UI and the server in build stages and copies them into a
-distroless runtime image.
+distroless runtime image (`base-nossl` plus libgcc: the server needs no
+OpenSSL).
 
 The binary takes a subcommand: `serve` (default), `healthcheck`, `rekey`,
 `bootstrap-token` and `version`.
@@ -83,8 +84,9 @@ docker run --user 65532:65532 --read-only --tmpfs /var/lib/oauthz:uid=65532,gid=
 The project's tasks run in Minimal's sandbox too: `mip run build` (release
 build), `mip run ui`, `mip run lint`, `mip run test`. The `Minimal build`
 workflow (`.github/workflows/minimal.yml`) builds on amd64 and arm64 on every
-push and runs the image against Postgres. Published images still come from the
-Dockerfile.
+push and runs the image against Postgres; on `main` it publishes the image as
+`ghcr.io/antsecco/oauthz-minimal`, which releases tag next to the Dockerfile's
+image ([RELEASING.md](RELEASING.md)).
 
 ## Test
 
