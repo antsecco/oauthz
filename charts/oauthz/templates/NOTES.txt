@@ -12,7 +12,9 @@ Database: bundled single-instance Postgres ({{ include "oauthz.postgresql.fullna
 
    kubectl -n {{ .Release.Namespace }} rollout status deploy/{{ include "oauthz.fullname" . }}
 
-2. Get the super-admin token written on first start:
+2. Get the super-admin token written on first start, and store it safely now:
+   it is written once, to the pod's ephemeral storage, and is gone once that
+   pod is replaced (create your own admin user with it, see the README).
 
    kubectl -n {{ .Release.Namespace }} exec deploy/{{ include "oauthz.fullname" . }} -- oauthz bootstrap-token
 {{- if gt (int .Values.replicaCount) 1 }}

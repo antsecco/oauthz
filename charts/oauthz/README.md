@@ -86,6 +86,7 @@ Names: `authorize`, `token`, `par`, `device_authorization`, `device`,
 | `config.region` | `r1` | identifier region, fixed after the first start |
 | `config.*` | see `values.yaml` | other `OAUTHZ_*` settings |
 | `routes` | `{}` | route name → public path (`OAUTHZ_ROUTE_*`) |
+| `auditSinks` / `auditSinksExistingSecret` | `[]` | stream audit events as JSON Lines (HTTP, TCP, file, stdout) |
 | `extraEnv`, `extraEnvFrom` | `[]` | anything else, e.g. `OTEL_EXPORTER_OTLP_ENDPOINT` |
 | `masterKey.existingSecret` / `value` | generated | kept on upgrade and uninstall |
 | `metrics.enabled` / `token` / `serviceMonitor.enabled` | `true` / generated / `false` | `/metrics` with a bearer token |
@@ -103,6 +104,23 @@ Names: `authorize`, `token`, `par`, `device_authorization`, `device`,
 | `extraVolumes`, `extraVolumeMounts` | `[]` | |
 
 `helm test oauthz` checks that discovery answers.
+
+## Audit streaming
+
+Audit events are always stored in Postgres. To also ship them to your log
+pipeline as JSON Lines:
+
+```yaml
+auditSinks:
+  - { name: stdout, type: stdout }                       # picked up by the cluster's log collector
+  - name: siem
+    type: http
+    url: https://siem.example.com/ingest
+    headers: { Authorization: "Bearer …" }
+    event_types: ["session.*", "user.*", "impersonation.*"]
+```
+
+See [docs/OPERATIONS.md](../../docs/OPERATIONS.md#audit-streaming) for every option.
 
 ## Uninstalling
 

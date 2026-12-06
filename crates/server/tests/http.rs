@@ -4827,3 +4827,111 @@ async fn remapped_routes_are_served_and_advertised() {
     assert_eq!(r.status, StatusCode::OK, "assets are served on the public UI path");
     let _ = std::fs::remove_dir_all(dir);
 }
+
+#[tokio::test]
+async fn audit_events_stream_to_jsonl_sinks() {
+    use tokio::io::AsyncBufReadExt;
+    // HTTP receiver: records each body (gunzipped) with its headers.
+    let bodies: Arc<Mutex<Vec<(axum::http::HeaderMap, String)>>> = Arc::default();
+    let b2 = bodies.clone();
+    let app_rx = axum::Router::new().route(
+        "/ingest",
+        axum::routing::post(move |headers: axum::http::HeaderMap, body: axum::body::Bytes| {
+            let b2 = b2.clone();
+            async move {
+                let text = if headers.get("content-encoding").is_some_and(|v| v == "gzip") {
+                    use std::io::Read;
+                    let mut s = String::new();
+                    flate2::read::GzDecoder::new(&body[..]).read_to_string(&mut s).unwrap();
+                    s
+                } else {
+                    String::from_utf8(body.to_vec()).unwrap()
+                };
+                b2.lock().unwrap().push((headers, text));
+                StatusCode::ACCEPTED
+            }
+        }),
+    );
+    let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let http_addr = l.local_addr().unwrap();
+    tokio::spawn(async move { axum::serve(l, app_rx).await.unwrap() });
+    // TCP receiver: collects lines.
+    let tcp_lines: Arc<Mutex<Vec<String>>> = Arc::default();
+    let t2 = tcp_lines.clone();
+    let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let tcp_addr = l.local_addr().unwrap();
+    tokio::spawn(async move {
+        loop {
+            let (sock, _) = l.accept().await.unwrap();
+            let t2 = t2.clone();
+            tokio::spawn(async move {
+                let mut lines = tokio::io::BufReader::new(sock).lines();
+                while let Ok(Some(line)) = lines.next_line().await {
+                    t2.lock().unwrap().push(line);
+                }
+            });
+        }
+    });
+    // A port nothing listens on.
+    let dead = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap().local_addr().unwrap();
+    let file = std::env::temp_dir().join(format!("oauthz-audit-{}.jsonl", uuid::Uuid::new_v4()));
+    let sinks = format!(
+        r#"[{{"name":"siem","type":"http","url":"http://{http_addr}/ingest","headers":{{"Authorization":"Bearer sink-token"}},"gzip":true}},
+            {{"name":"vector","type":"tcp","address":"{tcp_addr}","event_types":["org.*"],"batch_size":1}},
+            {{"name":"disk","type":"file","path":"{}","exclude_event_types":["org.*"],"omit_fields":["ip","user_agent"]}},
+            {{"name":"down","type":"http","url":"http://{dead}/x"}}]"#,
+        file.display()
+    );
+    let parsed = oauthz_server::audit_stream::parse(&sinks).unwrap();
+    let Some(Ctx { app, state, super_token, _guard: _g, .. }) = setup_with(move |c| c.audit_sinks = parsed).await else {
+        return;
+    };
+    let su = Some(super_token.as_str());
+    let (s, org) = call(&app, Method::POST, BASE, "/api/v1/orgs", su, Some(json!({"slug": "streamed", "name": "Streamed"}))).await;
+    assert_eq!(s, StatusCode::CREATED);
+    let (s, _) = call(&app, Method::POST, BASE, "/api/v1/users", su, Some(json!({"username": "streamed-user", "password": "a long enough password"}))).await;
+    assert_eq!(s, StatusCode::CREATED);
+    let (_, stored) = call(&app, Method::GET, BASE, "/api/v1/audit?limit=500", su, None).await;
+    let stored_full = stored.clone();
+    let stored: Vec<String> = stored["events"].as_array().unwrap().iter().map(|e| e["id"].as_str().unwrap().to_owned()).collect();
+
+    let mut ds: Vec<_> = state.config.audit_sinks.iter().cloned().map(|k| oauthz_server::audit_stream::Deliverer::new(k).unwrap()).collect();
+    for d in ds.iter_mut().filter(|d| d.sink.name != "down") {
+        assert!(d.drain(&state).await.unwrap() >= 2, "{}", d.sink.name);
+    }
+    // A sink that is down keeps its events queued, and does not hold up the others.
+    let down = ds.iter_mut().find(|d| d.sink.name == "down").unwrap();
+    assert!(down.deliver_once(&state).await.is_err());
+    assert!(oauthz_store::audit::stream::backlog(&state.db, "down").await.unwrap() >= 2);
+    assert_eq!(oauthz_store::audit::stream::backlog(&state.db, "siem").await.unwrap(), 0);
+
+    // HTTP: every stored event, as gzipped JSON Lines with the configured header.
+    let got = bodies.lock().unwrap().clone();
+    assert!(!got.is_empty());
+    assert_eq!(got[0].0["authorization"], "Bearer sink-token");
+    assert_eq!(got[0].0["content-type"], "application/x-ndjson");
+    let http_events: Vec<Value> = got.iter().flat_map(|(_, b)| b.lines().map(|l| serde_json::from_str::<Value>(l).unwrap()).collect::<Vec<_>>()).collect();
+    for id in &stored {
+        assert!(http_events.iter().any(|e| e["id"] == id.as_str()), "{id} was not streamed: {stored_full}");
+    }
+    let created = http_events.iter().find(|e| e["event_type"] == "org.created").unwrap();
+    assert_eq!(created["kind"], "oauthz.audit");
+    assert_eq!(created["resource_id"], org["id"]);
+    assert!(created["hash"].is_string() && created["seq"].is_number() && created["created_at"].is_string());
+    // TCP: only org events, one line each.
+    tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+    let tcp: Vec<Value> = tcp_lines.lock().unwrap().iter().map(|l| serde_json::from_str(l).unwrap()).collect();
+    assert!(!tcp.is_empty() && tcp.iter().all(|e| e["event_type"].as_str().unwrap().starts_with("org.")), "{tcp:?}");
+    // File: everything but org events, without the omitted fields.
+    let lines: Vec<Value> = std::fs::read_to_string(&file).unwrap().lines().map(|l| serde_json::from_str(l).unwrap()).collect();
+    assert!(lines.iter().any(|e| e["event_type"] == "user.created"));
+    assert!(lines.iter().all(|e| !e["event_type"].as_str().unwrap().starts_with("org.") && e.get("ip").is_none() && e.get("user_agent").is_none()));
+    // Nothing is sent twice once delivered.
+    assert_eq!(ds[0].drain(&state).await.unwrap(), 0);
+    // Delivery is visible in the metrics.
+    let m = raw(&app, Method::GET, "/metrics", &[], None).await;
+    let text = String::from_utf8_lossy(&m.body).into_owned();
+    assert!(text.contains(r#"oauthz_audit_sink_events_total{sink="siem",outcome="delivered"}"#), "{text}");
+    assert!(text.contains(r#"oauthz_audit_sink_failures_total{sink="down"} 1"#), "{text}");
+    let _ = std::fs::remove_file(file);
+}

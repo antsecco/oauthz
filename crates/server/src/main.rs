@@ -48,6 +48,7 @@ async fn main() -> anyhow::Result<()> {
     let mut workers = Vec::new();
     if state.config.run_workers {
         workers.push(oauthz_server::actions_runtime::spawn_worker(state.clone(), workers_stopped.clone()));
+        workers.extend(oauthz_server::audit_stream::spawn_workers(state.clone(), workers_stopped.clone()));
         workers.push(oauthz_server::housekeeping::spawn(state.clone(), workers_stopped));
     }
     let listener = tokio::net::TcpListener::bind(listen).await?;

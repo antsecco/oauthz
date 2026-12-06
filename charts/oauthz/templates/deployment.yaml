@@ -24,6 +24,7 @@ spec:
         {{- end }}
       annotations:
         checksum/config: {{ include (print $.Template.BasePath "/configmap.yaml") . | sha256sum }}
+        checksum/audit-sinks: {{ toJson .Values.auditSinks | sha256sum }}
         {{- with .Values.podAnnotations }}
         {{- toYaml . | nindent 8 }}
         {{- end }}
@@ -94,6 +95,11 @@ spec:
             - name: DATABASE_URL
               valueFrom:
                 secretKeyRef: { name: {{ .Values.externalDatabase.existingSecret | quote }}, key: {{ .Values.externalDatabase.existingSecretKey | quote }} }
+            {{- end }}
+            {{- if .Values.auditSinksExistingSecret }}
+            - name: OAUTHZ_AUDIT_SINKS
+              valueFrom:
+                secretKeyRef: { name: {{ .Values.auditSinksExistingSecret | quote }}, key: {{ .Values.auditSinksExistingSecretKey | quote }} }
             {{- end }}
             {{- if .Values.redis.enabled }}
             - name: REDIS_URL

@@ -500,22 +500,82 @@ pub async fn verify_chain(pool: &PgPool, tenant_id: TenantId) -> Result<ChainRep
     Ok(ChainReport { chained, unchained, ok: broken.is_empty(), broken })
 }
 
+/// An audit event (alias `e`) as the JSON object used by export and
+/// streaming.
+const AUDIT_JSON: &str = "jsonb_build_object(
+    'seq', e.seq, 'id', e.id, 'tenant_id', e.tenant_id, 'org_id', e.org_id, 'event_type', e.event_type,
+    'actor_type', e.actor_type, 'actor_id', e.actor_id, 'actor_cred_id', e.actor_cred_id,
+    'resource_type', e.resource_type, 'resource_id', e.resource_id, 'request_id', e.request_id,
+    'ip', e.ip::text, 'user_agent', e.user_agent, 'data', e.data, 'impersonator_id', e.impersonator_id,
+    'created_at', e.created_at, 'prev_hash', encode(e.prev_hash, 'hex'), 'hash', encode(e.hash, 'hex'))";
+
 /// Oldest-first events after `after_seq`, with their chain hashes (hex),
 /// for export.
 pub async fn export_page(pool: &PgPool, tenant_id: TenantId, after_seq: i64, limit: i64) -> Result<Vec<serde_json::Value>> {
-    let rows: Vec<(serde_json::Value,)> = sqlx::query_as(
-        "SELECT jsonb_build_object(
-                'seq', seq, 'id', id, 'tenant_id', tenant_id, 'org_id', org_id, 'event_type', event_type,
-                'actor_type', actor_type, 'actor_id', actor_id, 'actor_cred_id', actor_cred_id,
-                'resource_type', resource_type, 'resource_id', resource_id, 'request_id', request_id,
-                'ip', ip::text, 'user_agent', user_agent, 'data', data, 'impersonator_id', impersonator_id,
-                'created_at', created_at, 'prev_hash', encode(prev_hash, 'hex'), 'hash', encode(hash, 'hex'))
-           FROM audit_events WHERE tenant_id = $1 AND seq > $2 ORDER BY seq LIMIT $3",
-    )
+    let rows: Vec<(serde_json::Value,)> = sqlx::query_as(sqlx::AssertSqlSafe(format!(
+        // AUDIT_JSON is a constant SQL expression.
+        "SELECT {AUDIT_JSON} FROM audit_events e WHERE tenant_id = $1 AND seq > $2 ORDER BY seq LIMIT $3"
+    )))
     .bind(tenant_id.to_string())
     .bind(after_seq)
     .bind(limit)
     .fetch_all(pool)
     .await?;
     Ok(rows.into_iter().map(|(v,)| v).collect())
+}
+
+/// The queue that streams audit events to external sinks (see migration
+/// 0013). Queue maintenance is not itself audited.
+pub mod stream {
+    use super::AUDIT_JSON;
+    use crate::error::Result;
+    use sqlx::{PgPool, Postgres, Transaction};
+
+    /// Registers (or refreshes) sinks: events committed from now on are
+    /// queued for them.
+    pub async fn register(pool: &PgPool, names: &[String]) -> Result<()> {
+        if names.is_empty() {
+            return Ok(());
+        }
+        sqlx::query(
+            "INSERT INTO audit_sinks (name) SELECT unnest($1::text[])
+             ON CONFLICT (name) DO UPDATE SET last_seen_at = now()",
+        )
+        .bind(names)
+        .execute(pool)
+        .await?;
+        Ok(())
+    }
+
+    /// Drops sinks no instance has refreshed for `days`, with their backlog.
+    pub async fn expire(pool: &PgPool, days: i32) -> Result<u64> {
+        let r = sqlx::query("DELETE FROM audit_sinks WHERE last_seen_at < now() - make_interval(days => $1)").bind(days).execute(pool).await?;
+        Ok(r.rows_affected())
+    }
+
+    /// Locks up to `limit` of the oldest queued events of `sink` that no
+    /// other instance holds, returning `(seq, event)`.
+    pub async fn claim(tx: &mut Transaction<'static, Postgres>, sink: &str, limit: i64) -> Result<Vec<(i64, serde_json::Value)>> {
+        let rows: Vec<(i64, serde_json::Value)> = sqlx::query_as(sqlx::AssertSqlSafe(format!(
+            // AUDIT_JSON is a constant SQL expression.
+            "SELECT q.seq, {AUDIT_JSON} FROM audit_sink_queue q JOIN audit_events e ON e.seq = q.seq
+              WHERE q.sink = $1 ORDER BY q.seq LIMIT $2 FOR UPDATE OF q SKIP LOCKED"
+        )))
+        .bind(sink)
+        .bind(limit)
+        .fetch_all(&mut **tx)
+        .await?;
+        Ok(rows)
+    }
+
+    /// Removes delivered (or filtered-out) events from the sink's queue.
+    pub async fn ack(tx: &mut Transaction<'static, Postgres>, sink: &str, seqs: &[i64]) -> Result<()> {
+        sqlx::query("DELETE FROM audit_sink_queue WHERE sink = $1 AND seq = ANY($2)").bind(sink).bind(seqs).execute(&mut **tx).await?;
+        Ok(())
+    }
+
+    /// Events waiting for `sink`.
+    pub async fn backlog(pool: &PgPool, sink: &str) -> Result<i64> {
+        Ok(sqlx::query_scalar("SELECT count(*) FROM audit_sink_queue WHERE sink = $1").bind(sink).fetch_one(pool).await?)
+    }
 }

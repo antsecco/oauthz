@@ -2506,6 +2506,7 @@ dependencies = [
  "tracing-subscriber",
  "url",
  "uuid",
+ "webpki-roots",
  "x509-parser",
 ]
 
