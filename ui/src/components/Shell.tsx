@@ -43,7 +43,7 @@ export function Shell({ sections, footer }: { sections: { title?: string; items:
         <div className="small" style={{ padding: "0 10px 6px", wordBreak: "break-all" }}>
           {displayName(me.user) || (typeof me.principal === "string" ? me.principal : me.principal?.id) || "service account"}
         </div>
-        <button className="btn small" style={{ margin: "0 10px" }} onClick={() => void signOut()}>
+        <button className="btn small" style={{ margin: "0 10px" }} onClick={() => signOut()}>
           Sign out
         </button>
       </nav>

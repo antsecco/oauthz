@@ -130,6 +130,13 @@
   `digest mismatch`, `not an audience`, `does not answer this sign-in request`);
   compare the SP entity ID, ACS URL and clocks with the IdP's settings.
 
+## DPoP nonces
+
+Set `OAUTHZ_DPOP_NONCE=true` to require server-provided nonces in DPoP proofs
+(RFC 9449 §8, §9). Clients then receive `use_dpop_nonce` with a `DPoP-Nonce` header on
+their first request and retry with that nonce; standard DPoP client libraries do this
+automatically. Nonces rotate every 5 minutes and need no shared state between replicas.
+
 ## Upgrades
 
 Images are tagged by version. Read the release notes, back up, then roll out:

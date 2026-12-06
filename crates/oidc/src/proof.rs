@@ -68,6 +68,8 @@ pub struct Dpop {
     pub jkt: String,
     pub jti: String,
     pub iat: i64,
+    /// The server-provided `nonce` claim, if any (RFC 9449 §8).
+    pub nonce: Option<String>,
 }
 
 /// `htu` comparison ignores query and fragment (RFC 9449 §4.3).
@@ -119,7 +121,8 @@ pub fn verify_dpop(proof: &str, method: &str, url: &str, access_token: Option<&s
     {
         return Err(ProofError::Claim("ath"));
     }
-    Ok(Dpop { jkt: thumbprint(jwk), jti: jti.to_owned(), iat })
+    let nonce = claims.get("nonce").and_then(Value::as_str).filter(|n| n.len() <= 256).map(str::to_owned);
+    Ok(Dpop { jkt: thumbprint(jwk), jti: jti.to_owned(), iat, nonce })
 }
 
 /// Signs a JWT with an explicit header (for clients and tests: assertions
@@ -132,6 +135,11 @@ pub fn sign_with_header(key: &SigningKey, header: &Value, claims: &Value) -> Res
 
 /// A DPoP proof (for clients and tests).
 pub fn dpop_proof(key: &SigningKey, method: &str, url: &str, access_token: Option<&str>, iat: i64) -> Result<String, KeyError> {
+    dpop_proof_with_nonce(key, method, url, access_token, iat, None)
+}
+
+/// A DPoP proof carrying a server-provided nonce (for clients and tests).
+pub fn dpop_proof_with_nonce(key: &SigningKey, method: &str, url: &str, access_token: Option<&str>, iat: i64, nonce: Option<&str>) -> Result<String, KeyError> {
     let mut jwk = key.public_jwk().clone();
     if let Some(m) = jwk.as_object_mut() {
         m.retain(|k, _| !["kid", "use", "alg"].contains(&k.as_str()));
@@ -140,6 +148,9 @@ pub fn dpop_proof(key: &SigningKey, method: &str, url: &str, access_token: Optio
     let mut claims = serde_json::json!({"jti": uuid_like(), "htm": method, "htu": url, "iat": iat});
     if let Some(at) = access_token {
         claims["ath"] = Value::String(ath(at));
+    }
+    if let Some(n) = nonce {
+        claims["nonce"] = Value::String(n.to_owned());
     }
     sign_with_header(key, &header, &claims)
 }

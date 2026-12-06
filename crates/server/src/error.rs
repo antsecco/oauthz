@@ -89,6 +89,10 @@ impl IntoResponse for ApiError {
             status: self.status.as_u16(),
             detail,
         };
-        (self.status, [(header::CONTENT_TYPE, "application/problem+json")], Json(body)).into_response()
+        let mut r = (self.status, [(header::CONTENT_TYPE, "application/problem+json")], Json(body)).into_response();
+        if self.code == crate::dpop::USE_NONCE {
+            r.headers_mut().insert(header::WWW_AUTHENTICATE, header::HeaderValue::from_static("DPoP error=\"use_dpop_nonce\""));
+        }
+        r
     }
 }

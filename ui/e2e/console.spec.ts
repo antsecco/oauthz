@@ -28,6 +28,8 @@ test("an administrator signs in, creates an organization and signs out", async (
   await expect(page.getByRole("heading", { name: "Browser Org" })).toBeVisible();
 
   await page.getByRole("button", { name: "Sign out" }).click();
+  // The sign-out form POST ends the session, then lands on the hosted UI.
+  await page.waitForURL((u) => u.pathname === "/ui/" || u.pathname.startsWith("/login"));
   await page.goto("/ui/console");
   await expect(page).toHaveURL(/\/login/);
 });

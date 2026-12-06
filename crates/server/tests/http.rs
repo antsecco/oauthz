@@ -3277,6 +3277,47 @@ async fn advanced_oauth_protocols() {
     assert!(csp.contains("frame-src https://app.example"), "{csp}");
     // The session is gone.
     assert_eq!(userinfo("DPoP", Some(dpop(&dkey, "GET", "/oauth/userinfo", Some(&at)))).await.status, StatusCode::UNAUTHORIZED);
+
+    // Hosted UI sign-out (a same-origin form POST) runs front-channel logout too.
+    let (res, session) = sign_in(&app, &pkj_id, &org_id, "alice", "correct horse battery").await;
+    let session = session.expect("session");
+    let code = code_from(&res);
+    let r = form_post(
+        &app,
+        "/oauth/token",
+        &[],
+        &[
+            ("grant_type", "authorization_code"),
+            ("code", &code),
+            ("redirect_uri", "https://app.example/cb"),
+            ("code_verifier", VERIFIER),
+            ("client_assertion_type", ASSERTION_TYPE),
+            ("client_assertion", &assertion(&client_key, &pkj_id, &token_url)),
+        ],
+    )
+    .await;
+    assert_eq!(r.status, StatusCode::OK, "{}", String::from_utf8_lossy(&r.body));
+    let sid = jwt_claims(r.json()["access_token"].as_str().unwrap())["sid"].as_str().unwrap().to_owned();
+    let logout = |h: Vec<(&'static str, String)>| {
+        let (app, session) = (app.clone(), session.clone());
+        async move {
+            let mut all = vec![("cookie", session), ("content-type", FORM.to_owned())];
+            all.extend(h);
+            raw(&app, Method::POST, "/login/logout", &all, Some(String::new())).await
+        }
+    };
+    let r = logout(vec![("sec-fetch-site", "cross-site".into()), ("origin", "https://evil.example".into())]).await;
+    assert_eq!(r.status, StatusCode::FORBIDDEN, "cross-site sign-out is refused");
+    let r = logout(vec![("origin", "https://evil.example".into())]).await;
+    assert_eq!(r.status, StatusCode::FORBIDDEN, "a foreign Origin is refused");
+    let r = logout(vec![("sec-fetch-site", "same-origin".into()), ("origin", format!("https://{BASE}"))]).await;
+    assert_eq!(r.status, StatusCode::OK, "{}", String::from_utf8_lossy(&r.body));
+    let html = String::from_utf8_lossy(&r.body).to_string();
+    assert!(html.contains("<iframe src=\"https://app.example/fc?iss=") && html.contains(&urlencoding(&sid)), "{html}");
+    assert!(html.contains(&format!("url=https://{BASE}/ui/")), "continues to the hosted UI: {html}");
+    assert!(r.cookies().iter().any(|c| c == "__Host-oauthz_session="), "the session cookie is cleared");
+    let r = ui_call(&app, BASE, Method::GET, "/api/v1/me", &session, None).await;
+    assert_eq!(r.status, StatusCode::UNAUTHORIZED, "the session ended");
 }
 
 // ---------------------------------------------------------------------------
@@ -3483,4 +3524,82 @@ async fn saml_sign_in() {
     // IdP-initiated sign-in (no RelayState) is refused.
     let r = saml_post(&app, "", &resp).await;
     assert_eq!(r.status, StatusCode::BAD_REQUEST);
+}
+
+#[tokio::test]
+async fn dpop_server_nonces() {
+    let Some(Ctx { app, super_token, _guard: _g, .. }) = setup_with(|c| c.dpop_nonce = true).await else { return };
+    let su = Some(super_token.as_str());
+    let (_, org) = call(&app, Method::POST, BASE, "/api/v1/orgs", su, Some(json!({"slug": "nonce", "name": "Nonce"}))).await;
+    let org_id = org["id"].as_str().unwrap().to_owned();
+    let (_, proj) = call(&app, Method::POST, BASE, "/api/v1/projects", su, Some(json!({"org_id": org_id, "slug": "n", "name": "N"}))).await;
+    let (s, web) = call(
+        &app,
+        Method::POST,
+        BASE,
+        &format!("/api/v1/projects/{}/apps", proj["id"].as_str().unwrap()),
+        su,
+        Some(json!({"name": "Web", "app_type": "web", "redirect_uris": ["https://app.example/cb"], "allowed_scopes": ["openid", "profile", "email", "offline_access", "oauthz:api"]})),
+    )
+    .await;
+    assert_eq!(s, StatusCode::CREATED, "{web}");
+    let (client, secret) = (web["client_id"].as_str().unwrap().to_owned(), web["client_secret"].as_str().unwrap().to_owned());
+    let (_, u) =
+        call(&app, Method::POST, BASE, "/api/v1/users", su, Some(json!({"username": "nina", "email": "nina@nonce.test", "password": "correct horse battery"})))
+            .await;
+    call(&app, Method::POST, BASE, &format!("/api/v1/orgs/{org_id}/members"), su, Some(json!({"principal_id": u["id"]}))).await;
+    let (res, _) = sign_in(&app, &client, &org_id, "nina", "correct horse battery").await;
+    let code = code_from(&res);
+
+    let key = oauthz_oidc::SigningKey::generate(oauthz_oidc::Alg::ES256).unwrap();
+    let proof = |method: &str, path: &str, at: Option<&str>, nonce: Option<&str>| {
+        oauthz_oidc::proof::dpop_proof_with_nonce(&key, method, &format!("https://{BASE}{path}"), at, unix_now(), nonce).unwrap()
+    };
+    let token = |p: String| {
+        let (app, code, auth) = (app.clone(), code.clone(), basic(&client, &secret));
+        async move {
+            form_post(
+                &app,
+                "/oauth/token",
+                &[auth, ("dpop", p)],
+                &[("grant_type", "authorization_code"), ("code", &code), ("redirect_uri", "https://app.example/cb"), ("code_verifier", VERIFIER)],
+            )
+            .await
+        }
+    };
+    // Without a nonce: use_dpop_nonce, with the nonce to use.
+    let r = token(proof("POST", "/oauth/token", None, None)).await;
+    assert_eq!(r.status, StatusCode::BAD_REQUEST);
+    assert_eq!(r.json()["error"], "use_dpop_nonce");
+    let nonce = r.headers["dpop-nonce"].to_str().unwrap().to_owned();
+    // A made-up nonce is refused the same way; the code is not spent.
+    assert_eq!(token(proof("POST", "/oauth/token", None, Some("bogus"))).await.json()["error"], "use_dpop_nonce");
+    let r = token(proof("POST", "/oauth/token", None, Some(&nonce))).await;
+    assert_eq!(r.status, StatusCode::OK, "{}", String::from_utf8_lossy(&r.body));
+    assert_eq!(r.json()["token_type"], "DPoP");
+    assert!(r.headers.contains_key("dpop-nonce"));
+    let at = r.json()["access_token"].as_str().unwrap().to_owned();
+
+    // Resource requests: 401 with a DPoP challenge, then success.
+    let userinfo = |p: String| {
+        let (app, at) = (app.clone(), at.clone());
+        async move { raw(&app, Method::GET, "/oauth/userinfo", &[("authorization", format!("DPoP {at}")), ("dpop", p)], None).await }
+    };
+    let r = userinfo(proof("GET", "/oauth/userinfo", Some(&at), None)).await;
+    assert_eq!(r.status, StatusCode::UNAUTHORIZED);
+    assert!(r.headers["www-authenticate"].to_str().unwrap().contains("use_dpop_nonce"));
+    assert_eq!(r.headers["dpop-nonce"].to_str().unwrap(), nonce);
+    let r = userinfo(proof("GET", "/oauth/userinfo", Some(&at), Some(&nonce))).await;
+    assert_eq!(r.status, StatusCode::OK, "{}", String::from_utf8_lossy(&r.body));
+    assert_eq!(r.json()["email"], "nina@nonce.test");
+
+    let api = |p: String| {
+        let (app, at) = (app.clone(), at.clone());
+        async move { raw(&app, Method::GET, "/api/v1/me", &[("authorization", format!("DPoP {at}")), ("dpop", p)], None).await }
+    };
+    let r = api(proof("GET", "/api/v1/me", Some(&at), None)).await;
+    assert_eq!(r.status, StatusCode::UNAUTHORIZED);
+    assert!(r.headers["www-authenticate"].to_str().unwrap().contains("use_dpop_nonce"));
+    let r = api(proof("GET", "/api/v1/me", Some(&at), Some(&nonce))).await;
+    assert_ne!(r.status, StatusCode::UNAUTHORIZED, "{}", String::from_utf8_lossy(&r.body));
 }

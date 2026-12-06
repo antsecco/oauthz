@@ -368,7 +368,17 @@ impl FromRequestParts<AppState> for Auth {
                     &claims,
                 )
                 .await
-                .map_err(ApiError::unauthorized)?;
+                .map_err(|e| {
+                    if e == crate::dpop::USE_NONCE {
+                        ApiError::new(
+                            axum::http::StatusCode::UNAUTHORIZED,
+                            crate::dpop::USE_NONCE,
+                            "a DPoP nonce is required; retry with the one in the DPoP-Nonce header",
+                        )
+                    } else {
+                        ApiError::unauthorized(e)
+                    }
+                })?;
                 let scopes = claims.get("scope").and_then(serde_json::Value::as_str).unwrap_or_default();
                 if !scopes.split(' ').any(|x| x == API_SCOPE) {
                     return Err(ApiError::forbidden(format!("access token lacks the {API_SCOPE} scope")));

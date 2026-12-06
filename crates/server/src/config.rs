@@ -72,6 +72,9 @@ pub struct Config {
     pub request_timeout_secs: u64,
     /// `OAUTHZ_MAX_BODY_BYTES` (default 1 MiB).
     pub max_body_bytes: usize,
+    /// `OAUTHZ_DPOP_NONCE` (default false): require server-provided nonces in
+    /// DPoP proofs (RFC 9449 §8, §9).
+    pub dpop_nonce: bool,
     /// `OAUTHZ_RATE_LIMIT_PER_MINUTE` (default 300): API and token requests
     /// per client IP per minute; sign-in steps get half (0 disables). Shared
     /// across replicas when `REDIS_URL` is set.
@@ -142,6 +145,7 @@ impl Config {
             db_max_connections: num(var("OAUTHZ_DB_MAX_CONNECTIONS"), 20, "OAUTHZ_DB_MAX_CONNECTIONS")?,
             request_timeout_secs: num(var("OAUTHZ_REQUEST_TIMEOUT_SECS"), 30, "OAUTHZ_REQUEST_TIMEOUT_SECS")?,
             max_body_bytes: num(var("OAUTHZ_MAX_BODY_BYTES"), 1 << 20, "OAUTHZ_MAX_BODY_BYTES")?,
+            dpop_nonce: var("OAUTHZ_DPOP_NONCE").is_some_and(|v| v == "true" || v == "1"),
             rate_limit_per_minute: num(var("OAUTHZ_RATE_LIMIT_PER_MINUTE"), 300, "OAUTHZ_RATE_LIMIT_PER_MINUTE")?,
             allow_private_outbound: var("OAUTHZ_ALLOW_PRIVATE_OUTBOUND").is_some_and(|v| v == "true" || v == "1"),
             metrics: var("OAUTHZ_METRICS").is_none_or(|v| v == "true" || v == "1"),
@@ -175,6 +179,7 @@ impl Config {
             db_max_connections: 5,
             request_timeout_secs: 30,
             max_body_bytes: 1 << 20,
+            dpop_nonce: false,
             rate_limit_per_minute: 0,
             allow_private_outbound: true,
             metrics: true,

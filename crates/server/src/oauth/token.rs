@@ -191,9 +191,9 @@ async fn token_inner(s: &AppState, t: &Tenancy, meta: RequestMeta, headers: &Hea
         return Err(OAuthError::new(OAuthErrorCode::UnauthorizedClient, format!("client may not use {grant_type}")));
     }
     // RFC 9449: a proof binds the issued tokens to its key.
-    let dpop = crate::dpop::proof(s, headers, &axum::http::Method::POST, &crate::dpop::request_url(t, "/oauth/token"), None)
+    let dpop = crate::dpop::proof(s, t, headers, &axum::http::Method::POST, &crate::dpop::request_url(t, "/oauth/token"), None)
         .await
-        .map_err(|e| OAuthError::new(OAuthErrorCode::InvalidDpopProof, e))?;
+        .map_err(crate::dpop::oauth_error)?;
     if app.app.require_dpop && dpop.is_none() {
         return Err(OAuthError::new(OAuthErrorCode::InvalidDpopProof, "this client must send a DPoP proof"));
     }

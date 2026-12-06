@@ -16,7 +16,7 @@ mod exchange;
 mod issue;
 mod par;
 mod token;
-mod userinfo;
+pub(crate) mod userinfo;
 
 use axum::Router;
 use axum::http::HeaderMap;

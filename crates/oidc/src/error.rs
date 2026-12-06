@@ -21,6 +21,8 @@ pub enum OAuthErrorCode {
     UnsupportedTokenType,
     /// RFC 9449.
     InvalidDpopProof,
+    /// RFC 9449 §8: retry with the nonce from the `DPoP-Nonce` header.
+    UseDpopNonce,
     /// RFC 8628 (device authorization grant).
     AuthorizationPending,
     SlowDown,
