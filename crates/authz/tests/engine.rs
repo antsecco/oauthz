@@ -176,3 +176,88 @@ async fn custom_roles_import_impersonation_and_admin() {
     assert!(p.check(&o("system:platform"), "can_impersonate", &s("user:ops")).await.unwrap());
     assert!(!p.check(&o("system:platform"), "super_admin", &s("user:ops")).await.unwrap());
 }
+
+/// `list_objects` (reverse expansion) agrees with checking every object,
+/// on random tuple sets over the platform schema and a schema with
+/// wildcards, intersections and exclusions.
+#[tokio::test]
+async fn list_objects_matches_brute_force() {
+    let extra = Schema::parse(
+        r#"
+        type user
+        type folder
+          relation parent: [folder]
+          relation owner: [user]
+          relation viewer: [user, user:*] or owner or viewer from parent
+        type doc
+          relation folder: [folder]
+          relation owner: [user]
+          relation approved: [user]
+          relation banned: [user]
+          relation viewer: (owner or viewer from folder) but not banned
+          relation publisher: owner and approved
+        "#,
+    )
+    .unwrap();
+    let mut seed: u64 = 0x2545_f491_4f6c_dd1d;
+    let mut next = move |n: usize| {
+        seed ^= seed << 13;
+        seed ^= seed >> 7;
+        seed ^= seed << 17;
+        (seed % n as u64) as usize
+    };
+    let mut found = 0;
+    for schema in [platform_schema(), extra] {
+        for _round in 0..12 {
+            let e = Engine::new(Arc::new(schema.clone()), MemoryStore::new());
+            let ids = ["a", "b", "c"];
+            let mut direct: Vec<(String, String)> = Vec::new();
+            for (ty, td) in &schema.types {
+                for (rel, rw) in &td.relations {
+                    if !rw.direct_allowed().is_empty() {
+                        direct.push((ty.clone(), rel.clone()));
+                    }
+                }
+            }
+            for _ in 0..40 {
+                let (ty, rel) = &direct[next(direct.len())];
+                let allowed = schema.relation(ty, rel).unwrap().direct_allowed();
+                let a = allowed[next(allowed.len())];
+                let subj_id = if a.wildcard { "*" } else { ids[next(3)] };
+                let subj = match &a.relation {
+                    Some(r) => format!("{}:{subj_id}#{r}", a.subject_type),
+                    None => format!("{}:{subj_id}", a.subject_type),
+                };
+                let tuple: Tuple = format!("{ty}:{}#{rel}@{subj}", ids[next(3)]).parse().unwrap();
+                let _ = e.write(&[tuple], &[]).await;
+            }
+            let mut subjects: Vec<SubjectRef> = Vec::new();
+            for (ty, td) in &schema.types {
+                for id in ids {
+                    subjects.push(s(&format!("{ty}:{id}")));
+                    for rel in td.relations.keys() {
+                        subjects.push(s(&format!("{ty}:{id}#{rel}")));
+                    }
+                }
+            }
+            for (ty, td) in &schema.types {
+                for rel in td.relations.keys() {
+                    for sub in &subjects {
+                        let mut got = e.list_objects(ty, rel, sub).await.unwrap();
+                        got.sort();
+                        let mut want = Vec::new();
+                        for id in ids {
+                            let obj = o(&format!("{ty}:{id}"));
+                            if e.check(&obj, rel, sub).await.unwrap() {
+                                want.push(obj);
+                            }
+                        }
+                        found += got.len();
+                        assert_eq!(got, want, "{ty}#{rel} for {sub}");
+                    }
+                }
+            }
+        }
+    }
+    assert!(found > 500, "the random tuples grant something: {found}");
+}

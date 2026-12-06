@@ -3,7 +3,7 @@
 //! * [`Schema`] — object types and relation rewrite rules, parsed from a DSL.
 //! * [`Tuple`] — a stored relationship `object#relation@subject`.
 //! * [`TupleStore`] — storage abstraction ([`MemoryStore`] included).
-//! * [`Engine`] — `check`, `list_objects`, validated writes.
+//! * [`Engine`] — `check`, `list_objects` (reverse expansion), validated writes.
 
 pub mod engine;
 pub mod model;

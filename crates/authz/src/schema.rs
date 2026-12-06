@@ -81,6 +81,17 @@ impl Rewrite {
         out
     }
 
+    /// Visits this rewrite and its children, skipping subtracted branches
+    /// (`but not`): the nodes through which a subject can gain the relation.
+    pub fn visit_positive<'a>(&'a self, f: &mut impl FnMut(&'a Rewrite)) {
+        f(self);
+        match self {
+            Rewrite::Union { children } | Rewrite::Intersection { children } => children.iter().for_each(|c| c.visit_positive(f)),
+            Rewrite::Exclusion { base, .. } => base.visit_positive(f),
+            _ => {}
+        }
+    }
+
     fn visit<'a>(&'a self, f: &mut impl FnMut(&'a Rewrite)) {
         f(self);
         match self {

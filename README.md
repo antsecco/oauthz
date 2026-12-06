@@ -130,10 +130,6 @@ cargo kani -p oauthz-logic   # security decision procedures
 cargo kani -p oauthz-zid     # identifier encoding
 ```
 
-### Roadmap
-
-- Reverse index for `list_objects`.
-
 ## Layout
 
 ```

@@ -143,6 +143,7 @@ Unless a section header says otherwise, every requirement in it is
 | REQ-AUTHZ-004 | **When** a tuple is deleted, the system shall immediately stop granting every permission derived from it. | T: `engine::delete_revokes` |
 | REQ-AUTHZ-005 | The system shall scope all tuples to a tenant. A check in one tenant shall never read another tenant's tuples. | R: `store::tuples` |
 | REQ-AUTHZ-006 | **When** tuples are written through the API, the system shall record `authz.tuples_written` in the same transaction. | T: `http::management_audit_and_actions` |
+| REQ-AUTHZ-007 | `list_objects(type, relation, subject)` shall return exactly the objects of that type on which `check` grants the relation to the subject, found by reverse expansion from the subject (and its type's wildcard) over the tenant's subject index; **if** the expansion exceeds 100,000 relations, **then** it shall fail rather than return a partial list. | T: `engine::list_objects_matches_brute_force`, `http::pg_list_objects` |
 
 ## 8. Audit (AUD)
 

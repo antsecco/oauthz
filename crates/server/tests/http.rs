@@ -3652,3 +3652,36 @@ async fn dpop_server_nonces() {
     let r = api(proof("GET", "/api/v1/me", Some(&at), Some(&nonce))).await;
     assert_ne!(r.status, StatusCode::UNAUTHORIZED, "{}", String::from_utf8_lossy(&r.body));
 }
+
+/// `list_objects` over the Postgres tuple store (its subject index).
+#[tokio::test]
+async fn pg_list_objects() {
+    let Ctx { state, _guard: _g, .. } = skip_without_db!();
+    let tenant = TenantId::generate();
+    sqlx::query("INSERT INTO tenants (id, slug, name) VALUES ($1, 'lo', 'List objects')").bind(tenant.to_string()).execute(&state.db).await.unwrap();
+    let e = state.authz(tenant);
+    let tuples: Vec<oauthz_authz::Tuple> = [
+        "org:root#owner@user:alice",
+        "org:child#parent@org:root",
+        "org:other#member@team:ops#member",
+        "team:ops#member@user:bob",
+        "org:lone#member@user:carol",
+    ]
+    .iter()
+    .map(|t| t.parse().unwrap())
+    .collect();
+    e.write(&tuples, &[]).await.unwrap();
+    let list = |rel: &'static str, sub: &'static str| {
+        let e = &e;
+        async move {
+            let mut v: Vec<String> = e.list_objects("org", rel, &sub.parse().unwrap()).await.unwrap().into_iter().map(|o| o.id).collect();
+            v.sort();
+            v
+        }
+    };
+    assert_eq!(list("can_manage", "user:alice").await, ["child", "root"]);
+    assert_eq!(list("can_view", "user:bob").await, ["other"]);
+    assert_eq!(list("can_view", "team:ops#member").await, ["other"]);
+    assert_eq!(list("can_view", "user:carol").await, ["lone"]);
+    assert!(list("can_manage", "user:carol").await.is_empty());
+}

@@ -149,8 +149,12 @@ Implemented in `crates/authz`. Zanzibar-style:
   `org:acme#admin@user:alice`, `org:acme-emea#parent@org:acme`,
   `project:web#viewer@team:frontend#member`.
 - APIs: `check(object, relation, subject)`, `list_objects(type, relation,
-  subject)`, `list_subjects(object, relation)`, `expand`, write/delete
-  tuples with consistency tokens (zookies).
+  subject)` and schema-validated, atomic tuple writes and deletes. Tuples
+  live in Postgres, so a check reads committed state (no consistency tokens
+  are needed). `list_objects` expands backwards from the subject through
+  the subject index (usersets, computed relations, tuple-to-userset links)
+  and confirms each candidate with `check`, so its cost follows what the
+  subject can reach, not the number of objects.
 - A built-in schema models platform permissions (who can manage which org),
   and tenants can extend it with their own types for their own products.
 - Roles are sugar: a role is a named set of relations granted at a scope.

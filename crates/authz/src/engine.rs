@@ -1,5 +1,6 @@
 //! The check engine: evaluates schema rewrites against stored tuples.
 
+use std::collections::{BTreeSet, VecDeque};
 use std::future::Future;
 use std::pin::Pin;
 use std::sync::Arc;
@@ -13,6 +14,9 @@ type BoxFut<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
 /// Default maximum recursion depth for a single check.
 pub const DEFAULT_MAX_DEPTH: u32 = 32;
 
+/// The most `object#relation` pairs `list_objects` explores for a subject.
+pub const MAX_LIST_REACH: usize = 100_000;
+
 #[derive(Debug, thiserror::Error)]
 pub enum AuthzError {
     #[error("unknown relation {object_type}#{relation}")]
@@ -21,6 +25,8 @@ pub enum AuthzError {
     InvalidTuple { tuple: String, reason: String },
     #[error("maximum check depth ({0}) exceeded")]
     DepthExceeded(u32),
+    #[error("the subject reaches more than {0} relations; list_objects refused")]
+    TooBroad(usize),
     #[error(transparent)]
     Store(#[from] StoreError),
 }
@@ -106,19 +112,101 @@ impl<S: TupleStore> Engine<S> {
 
     /// All objects of `object_type` on which `subject` has `relation`.
     ///
-    /// Current implementation: candidate enumeration + check. Correct but
-    /// O(objects); a reverse-index implementation will replace it.
+    /// Reverse expansion: starting from the subject (and its type's
+    /// wildcard), follow the subject index of the tuple store backwards
+    /// through usersets, computed relations and tuple-to-userset links,
+    /// collecting every `object#relation` the subject may be in. Only the
+    /// candidates of the requested type and relation are then confirmed
+    /// with [`check`](Self::check), which settles intersections and
+    /// exclusions. The cost is proportional to what the subject can reach,
+    /// not to the number of objects.
     pub async fn list_objects(&self, object_type: &str, relation: &str, subject: &SubjectRef) -> Result<Vec<ObjectRef>, AuthzError> {
         if self.schema.relation(object_type, relation).is_none() {
             return Err(AuthzError::UnknownRelation { object_type: object_type.to_owned(), relation: relation.to_owned() });
         }
+        let mut reach: BTreeSet<(ObjectRef, String)> = BTreeSet::new();
+        let mut queue: VecDeque<(ObjectRef, String)> = VecDeque::new();
+        fn add(o: ObjectRef, r: String, reach: &mut BTreeSet<(ObjectRef, String)>, queue: &mut VecDeque<(ObjectRef, String)>) {
+            if reach.insert((o.clone(), r.clone())) {
+                queue.push_back((o, r));
+            }
+        }
+        if let Some(r) = &subject.relation {
+            add(subject.object.clone(), r.clone(), &mut reach, &mut queue);
+        }
+        let mut seeds = vec![subject.clone()];
+        if subject.relation.is_none() && !subject.object.is_wildcard() {
+            seeds.push(SubjectRef { object: ObjectRef::new(subject.object.object_type.clone(), "*"), relation: None });
+        }
+        for seed in &seeds {
+            for (o, r) in self.store.read_reverse(seed).await? {
+                add(o, r, &mut reach, &mut queue);
+            }
+        }
+        while let Some((o, r)) = queue.pop_front() {
+            if reach.len() > MAX_LIST_REACH {
+                return Err(AuthzError::TooBroad(MAX_LIST_REACH));
+            }
+            // Usersets: tuples whose subject is o#r.
+            for (o2, r2) in self.store.read_reverse(&o.userset(r.clone())).await? {
+                add(o2, r2, &mut reach, &mut queue);
+            }
+            // Computed relations on the same object that include r.
+            for parent in self.computed_parents(&o.object_type, &r) {
+                add(o.clone(), parent, &mut reach, &mut queue);
+            }
+            // Tuple-to-userset: objects linked to o whose relation follows r on o.
+            let ttus = self.ttu_parents(&r);
+            if !ttus.is_empty() {
+                for (o2, r2) in self.store.read_reverse(&o.subject()).await? {
+                    for (t, p, ts) in &ttus {
+                        if o2.object_type == *t && r2 == *ts {
+                            add(o2.clone(), p.clone(), &mut reach, &mut queue);
+                        }
+                    }
+                }
+            }
+        }
         let mut out = Vec::new();
-        for o in self.store.objects_of_type(object_type).await? {
-            if self.check(&o, relation, subject).await? {
+        for (o, r) in reach {
+            if o.object_type == object_type && r == relation && !o.is_wildcard() && self.check(&o, relation, subject).await? {
                 out.push(o);
             }
         }
         Ok(out)
+    }
+
+    /// Relations of `object_type` whose rewrite includes `relation` as a
+    /// computed userset outside any subtracted branch.
+    fn computed_parents(&self, object_type: &str, relation: &str) -> Vec<String> {
+        let Some(td) = self.schema.types.get(object_type) else { return Vec::new() };
+        let mut out = Vec::new();
+        for (name, rw) in &td.relations {
+            let mut hit = false;
+            rw.visit_positive(&mut |n| hit |= matches!(n, Rewrite::Computed { relation: r } if r == relation));
+            if hit {
+                out.push(name.clone());
+            }
+        }
+        out
+    }
+
+    /// `(type, relation, tupleset)` for every `computed from tupleset` rule
+    /// (outside subtracted branches) whose computed relation is `relation`.
+    fn ttu_parents(&self, relation: &str) -> Vec<(String, String, String)> {
+        let mut out = Vec::new();
+        for (t, td) in &self.schema.types {
+            for (name, rw) in &td.relations {
+                rw.visit_positive(&mut |n| {
+                    if let Rewrite::TupleToUserset { tupleset, computed } = n
+                        && computed == relation
+                    {
+                        out.push((t.clone(), name.clone(), tupleset.clone()));
+                    }
+                });
+            }
+        }
+        out
     }
 
     fn check_inner<'a>(
