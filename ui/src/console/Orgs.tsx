@@ -37,7 +37,7 @@ function tree(orgs: Org[]): { org: Org; depth: number }[] {
   }
   const out: { org: Org; depth: number }[] = [];
   const walk = (p: string | null, depth: number) => {
-    for (const o of (byParent.get(p) ?? []).sort((a, b) => a.name.localeCompare(b.name))) {
+    for (const o of (byParent.get(p) ?? []).toSorted((a, b) => a.name.localeCompare(b.name))) {
       out.push({ org: o, depth });
       walk(o.id, depth + 1);
     }

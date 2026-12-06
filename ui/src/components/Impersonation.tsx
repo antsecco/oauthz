@@ -127,7 +127,7 @@ export function ImpersonationBannerLoader() {
 const DURATIONS = [15, 30, 60, 120, 240];
 
 /** The reason/duration dialog shared by the tenant and platform flows. */
-function StartDialog({ title, who, onClose, start, extra }: {
+function StartDialog({ title, who: target, onClose, start, extra }: {
   title: string;
   who: ReactNode;
   onClose: () => void;
@@ -148,7 +148,7 @@ function StartDialog({ title, who, onClose, start, extra }: {
         }}
       >
         <Alert kind="warning">
-          You will act as {who}. A banner and watermark stay on screen, the user can see the session, and every action is recorded in the
+          You will act as {target}. A banner and watermark stay on screen, the user can see the session, and every action is recorded in the
           audit log under your name. Passwords, MFA, tokens and consent cannot be changed while impersonating.
         </Alert>
         {extra}
@@ -215,8 +215,8 @@ export function PlatformImpersonateButton({ tenantId, tenantName }: { tenantId: 
           }
           start={(reason, minutes) => {
             const v = email.trim();
-            const who = v.startsWith("zid:") ? { user_id: v } : { email: v };
-            return api.post(`/api/v1/system/tenants/${encodeURIComponent(tenantId)}/impersonate`, { ...who, reason, minutes, return_to: window.location.pathname });
+            const subject = v.startsWith("zid:") ? { user_id: v } : { email: v };
+            return api.post(`/api/v1/system/tenants/${encodeURIComponent(tenantId)}/impersonate`, { ...subject, reason, minutes, return_to: window.location.pathname });
           }}
         />
       ) : null}

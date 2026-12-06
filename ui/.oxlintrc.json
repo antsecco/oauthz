@@ -1,0 +1,31 @@
+{
+  "$schema": "./node_modules/oxlint/configuration_schema.json",
+  "plugins": ["typescript", "react", "jsx-a11y", "import", "unicorn", "oxc"],
+  "categories": {
+    "correctness": "error",
+    "suspicious": "error"
+  },
+  "rules": {
+    "react/rules-of-hooks": "error",
+    "react/exhaustive-deps": "error",
+    // The automatic JSX runtime needs no React in scope.
+    "react/react-in-jsx-scope": "off",
+    // Flags the render callbacks passed to <Table>: functions called during
+    // render, not components.
+    "react/no-unstable-nested-components": "off",
+    // Focusing the first field of a sign-in step or dialog is deliberate.
+    "jsx-a11y/no-autofocus": "off",
+    // React Compiler rules that flag the reset-on-change effects this UI uses
+    // on purpose; react/exhaustive-deps stays on.
+    "react/set-state-in-effect": "off",
+    "react/exhaustive-effect-dependencies": "off",
+    // Rejects valid WHATWG tokens such as given-name and "username webauthn".
+    "jsx-a11y/autocomplete-valid": "off",
+    // The stylesheet import has no binding by design.
+    "import/no-unassigned-import": "off",
+    // Style preferences, not defects.
+    "unicorn/consistent-function-scoping": "off",
+    "unicorn/prefer-add-event-listener": "off"
+  },
+  "ignorePatterns": ["dist", "node_modules", "test-results", "e2e-report"]
+}

@@ -30,8 +30,8 @@ export interface Branding {
 
 let current: Branding = {};
 
-function vars(t: Theme | null | undefined): string {
-  if (!t) return "";
+function vars(theme: Theme | null | undefined): string {
+  if (!theme) return "";
   const m: [keyof Theme, string][] = [
     ["primary_color", "--primary"],
     ["background_color", "--bg"],
@@ -41,8 +41,8 @@ function vars(t: Theme | null | undefined): string {
     ["border_radius", "--radius"],
   ];
   return m
-    .filter(([k]) => typeof t[k] === "string" && t[k])
-    .map(([k, v]) => `${v}: ${t[k] as string};`)
+    .filter(([k]) => typeof theme[k] === "string" && theme[k])
+    .map(([k, v]) => `${v}: ${theme[k] as string};`)
     .join(" ");
 }
 

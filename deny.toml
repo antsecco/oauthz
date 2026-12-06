@@ -1,0 +1,52 @@
+# cargo deny check: licences, advisories, bans and sources of every crate in
+# the dependency tree (CI's `analysis` job).
+
+[graph]
+all-features = true
+
+[advisories]
+# Unmaintained crates are reported, not failed (as with cargo audit).
+unmaintained = "workspace"
+yanked = "deny"
+
+[licenses]
+# Permissive licences only; anything else needs a deliberate exception here.
+allow = [
+  "Apache-2.0",
+  "Apache-2.0 WITH LLVM-exception",
+  "0BSD",
+  "BSD-2-Clause",
+  "BSD-3-Clause",
+  "BSL-1.0",
+  "CC0-1.0",
+  "CDLA-Permissive-2.0",
+  "ISC",
+  "MIT",
+  "MIT-0",
+  "Unicode-3.0",
+  "Unlicense",
+  "Zlib",
+]
+confidence-threshold = 0.9
+# MPL-2.0 is file-level copyleft: using these crates unmodified puts no
+# obligation on oauthz's own code. Limited to the crates that need it.
+exceptions = [
+  { allow = ["MPL-2.0"], crate = "webauthn-rs" },
+  { allow = ["MPL-2.0"], crate = "webauthn-rs-core" },
+  { allow = ["MPL-2.0"], crate = "webauthn-rs-proto" },
+  { allow = ["MPL-2.0"], crate = "webauthn-attestation-ca" },
+  { allow = ["MPL-2.0"], crate = "crypto-glue" },
+]
+
+# The workspace's own crates (Elastic-2.0, publish = false) are not checked.
+[licenses.private]
+ignore = true
+
+[bans]
+multiple-versions = "allow"
+wildcards = "deny"
+allow-wildcard-paths = true
+
+[sources]
+unknown-registry = "deny"
+unknown-git = "deny"

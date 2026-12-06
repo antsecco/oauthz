@@ -4,6 +4,7 @@ description = "Authentication building blocks: TOTP, one-time codes, CAPTCHA, pa
 version.workspace = true
 edition.workspace = true
 license.workspace = true
+publish.workspace = true
 
 [dependencies]
 oauthz-logic = { workspace = true }
