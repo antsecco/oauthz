@@ -4,6 +4,7 @@ description = "Postgres persistence for oauthz, with audited transactions"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
+publish.workspace = true
 
 [dependencies]
 base64 = "0.22"

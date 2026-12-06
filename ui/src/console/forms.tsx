@@ -34,7 +34,7 @@ function ThemeFields({ theme, onChange }: { theme: any; onChange: (t: any) => vo
 
 /** Edits a `Branding` value (tenant or org). Unset fields inherit. */
 export function BrandingEditor({ value, onSave }: { value: any; onSave: (b: any) => Promise<unknown> }) {
-  const [b, setB] = useState<any>(() => ({ theme: {}, texts: {}, templates: {}, ...(value ?? {}) }));
+  const [b, setB] = useState<any>(() => ({ theme: {}, texts: {}, templates: {}, ...value }));
   const a = useAction();
   const [saved, setSaved] = useState(false);
   const set = (k: string) => (e: React.ChangeEvent<HTMLInputElement | HTMLTextAreaElement>) => {
@@ -80,7 +80,7 @@ const METHODS = ["password", "passkey", "totp", "email_otp", "sms_otp", "recover
 
 /** Edits an org's `MembershipPolicy`. */
 export function PolicyEditor({ value, idps, onSave }: { value: any; idps: { id: string; name: string }[]; onSave: (p: any) => Promise<unknown> }) {
-  const [p, setP] = useState<any>(() => ({ ...(value ?? {}) }));
+  const [p, setP] = useState<any>(() => ({ ...value }));
   const [domains, setDomains] = useState<string>((value?.email_domains ?? []).join("\n"));
   const [ips, setIps] = useState<string>((value?.ip_allowlist ?? []).join("\n"));
   const a = useAction();

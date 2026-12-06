@@ -112,7 +112,10 @@ export function Modal({ title, onClose, children, wide }: { title: ReactNode; on
     return () => window.removeEventListener("keydown", h);
   }, [onClose]);
   return (
-    <div className="modal-back" onMouseDown={(e) => e.target === e.currentTarget && onClose()}>
+    // The backdrop only closes on a click; Escape (above) and the Close button are the keyboard paths.
+    <div className="modal-back" role="presentation" onMouseDown={(e) => e.target === e.currentTarget && onClose()}>
+      {/* A native <dialog> needs showModal(); this one is rendered open, so it keeps the ARIA role. */}
+      {/* oxlint-disable-next-line jsx-a11y/prefer-tag-over-role */}
       <div className={`modal ${wide ? "wide" : ""}`} role="dialog" aria-modal="true">
         <div className="row between" style={{ marginBottom: 12 }}>
           <h2 style={{ margin: 0 }}>{title}</h2>
@@ -165,9 +168,9 @@ export function Id({ id }: { id?: string | null }) {
   if (!id) return <span className="muted">—</span>;
   const short = id.length > 28 ? `${id.slice(0, 12)}…${id.slice(-8)}` : id;
   return (
-    <code title={id} style={{ cursor: "copy" }} onClick={() => navigator.clipboard?.writeText(id)}>
-      {short}
-    </code>
+    <button type="button" className="id-copy" title={id} aria-label={`Copy ${id}`} onClick={() => navigator.clipboard?.writeText(id)}>
+      <code>{short}</code>
+    </button>
   );
 }
 
@@ -189,7 +192,8 @@ export function useLoad<T>(fn: () => Promise<T>, deps: unknown[] = []) {
       })
       .catch((e) => my === seq.current && setError(e))
       .finally(() => my === seq.current && setLoading(false));
-    // eslint-disable-next-line react-hooks/exhaustive-deps
+    // The caller names what `fn` depends on: `deps` is this hook's own dependency list.
+    // oxlint-disable-next-line react-hooks/exhaustive-deps, react/use-memo
   }, deps);
   useEffect(reload, [reload]);
   return { data, error, loading, reload, setData };

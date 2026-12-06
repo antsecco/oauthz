@@ -42,7 +42,8 @@ make build           # debug build of the server
 make ui              # npm ci + build of the hosted UI (ui/dist)
 make run             # run the server with examples/env/development.env
 make test            # cargo test --workspace (needs OAUTHZ_TEST_DATABASE_URL)
-make lint            # fmt check, clippy -D warnings, OpenAPI check, tsc
+make lint            # fmt check, clippy -D warnings, OpenAPI check, oxlint, tsc
+make coverage        # cargo llvm-cov over unit + integration tests (fails below .coverage-min)
 make e2e             # Playwright browser tests (builds the UI first)
 make image           # docker build -t oauthz:dev .
 make helm-lint       # helm lint + template the chart with and without values
@@ -55,13 +56,23 @@ Before every commit run, and make pass:
 cargo fmt --all
 cargo clippy --workspace --all-targets --locked -- -D warnings
 python3 scripts/gen-openapi.py --check
-(cd ui && npx tsc --noEmit -p .)
+(cd ui && npm run lint && npx tsc --noEmit -p .)
 OAUTHZ_TEST_DATABASE_URL=postgres://oauthz:oauthz@localhost:5432/postgres cargo test --workspace --locked
 ```
 
 `make check` runs all of them. CI (`.github/workflows/ci.yml`) also runs the HTTP
 tests with `OAUTHZ_TEST_CACHE_TTL_SECS=10`, the UI build with `npm audit`, the
-browser tests, `cargo audit`, Kani and the Helm checks.
+browser tests, `cargo audit`, `cargo deny`, Kani and the Helm checks, and
+GitHub code scanning runs CodeQL.
+
+**Coverage only goes up.** The tests run under `cargo llvm-cov`, and CI fails
+when line coverage drops below `.coverage-min` (target: 100%). New code comes
+with tests that cover it; when coverage rises, raise `.coverage-min` to CI's
+figure rounded down to one decimal (CI's toolchain is the reference; a local
+run can count lines slightly differently, and timing-dependent paths vary a
+little between runs). `make coverage` shows it per crate and writes an
+HTML report to `coverage-html/`. On `main`, CI publishes the results to the
+`quality` branch, which the README's badges and Quality section read.
 
 ## Tests
 

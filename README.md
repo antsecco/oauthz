@@ -1,5 +1,7 @@
 # oauthz
 
+[![CI](https://github.com/antsecco/oauthz/actions/workflows/ci.yml/badge.svg?branch=main)](https://github.com/antsecco/oauthz/actions/workflows/ci.yml?query=branch%3Amain) [![Coverage](https://img.shields.io/endpoint?url=https%3A%2F%2Fraw.githubusercontent.com%2Fantsecco%2Foauthz%2Fquality%2Fbadges%2Fcoverage.json)](https://github.com/antsecco/oauthz/blob/quality/QUALITY.md) [![CodeQL alerts](https://img.shields.io/endpoint?url=https%3A%2F%2Fraw.githubusercontent.com%2Fantsecco%2Foauthz%2Fquality%2Fbadges%2Fcodeql.json)](https://github.com/antsecco/oauthz/blob/quality/QUALITY.md)
+
 A self-hostable, multi-tenant OpenID Connect and OAuth 2.1 provider with
 relationship-based authorization, written in Rust. One container plus
 Postgres.
@@ -55,6 +57,33 @@ of `main`), for linux/amd64 and linux/arm64; `ghcr.io/antsecco/oauthz-minimal`
 is the same built with [Minimal](https://minimal.dev). Each
 [release](https://github.com/antsecco/oauthz/releases) carries the chart,
 binaries, SBOMs, provenance and its vulnerability reports.
+
+## Quality
+
+Every push runs the checks below in CI; a pull request merges only when all
+pass. The badges show the latest results on `main`, and
+[QUALITY.md](https://github.com/antsecco/oauthz/blob/quality/QUALITY.md) has
+the full report (coverage per crate, open alerts), rebuilt on every merge.
+
+**Static analysis**
+
+| | Tool | Result |
+|---|---|---|
+| Rust lints | `cargo clippy -D warnings`, `rustfmt` | [![Rust tests](https://img.shields.io/endpoint?url=https%3A%2F%2Fraw.githubusercontent.com%2Fantsecco%2Foauthz%2Fquality%2Fbadges%2Frust-tests.json)](https://github.com/antsecco/oauthz/blob/quality/QUALITY.md) |
+| Security analysis | CodeQL (GitHub code scanning) on every push and weekly | [![CodeQL alerts](https://img.shields.io/endpoint?url=https%3A%2F%2Fraw.githubusercontent.com%2Fantsecco%2Foauthz%2Fquality%2Fbadges%2Fcodeql.json)](https://github.com/antsecco/oauthz/blob/quality/QUALITY.md) |
+| UI lints | oxlint (correctness, suspicious, React hooks, jsx-a11y), `tsc` | [![UI lint](https://img.shields.io/endpoint?url=https%3A%2F%2Fraw.githubusercontent.com%2Fantsecco%2Foauthz%2Fquality%2Fbadges%2Fui-lint.json)](https://github.com/antsecco/oauthz/blob/quality/QUALITY.md) |
+| Formal proofs | Kani model checking of the security decisions (`oauthz-logic`, `zid`) | [![Kani](https://img.shields.io/endpoint?url=https%3A%2F%2Fraw.githubusercontent.com%2Fantsecco%2Foauthz%2Fquality%2Fbadges%2Fkani.json)](https://github.com/antsecco/oauthz/blob/quality/QUALITY.md) |
+| Dependencies | `cargo audit`, `cargo deny` (advisories, licences, sources), `npm audit` | [![Dependencies](https://img.shields.io/endpoint?url=https%3A%2F%2Fraw.githubusercontent.com%2Fantsecco%2Foauthz%2Fquality%2Fbadges%2Fdependencies.json)](https://github.com/antsecco/oauthz/blob/quality/QUALITY.md) |
+| Images and chart | Trivy (vulnerabilities, misconfiguration) on every release | [![Trivy alerts](https://img.shields.io/endpoint?url=https%3A%2F%2Fraw.githubusercontent.com%2Fantsecco%2Foauthz%2Fquality%2Fbadges%2Ftrivy.json)](https://github.com/antsecco/oauthz/blob/quality/QUALITY.md) |
+
+**Dynamic analysis**
+
+| | How | Result |
+|---|---|---|
+| Unit and integration tests | Rust unit tests; HTTP tests against a throwaway Postgres per test (and Redis), every `/api/v1` response checked against `openapi.json`, run with caches off and on | [![Rust tests](https://img.shields.io/endpoint?url=https%3A%2F%2Fraw.githubusercontent.com%2Fantsecco%2Foauthz%2Fquality%2Fbadges%2Frust-tests.json)](https://github.com/antsecco/oauthz/blob/quality/QUALITY.md) |
+| Code coverage | `cargo llvm-cov` over unit and integration tests; CI fails below [`.coverage-min`](.coverage-min); target 100% | [![Coverage](https://img.shields.io/endpoint?url=https%3A%2F%2Fraw.githubusercontent.com%2Fantsecco%2Foauthz%2Fquality%2Fbadges%2Fcoverage.json)](https://github.com/antsecco/oauthz/blob/quality/QUALITY.md) |
+| Browser tests | Playwright against the built UI and a real server | [![Browser tests](https://img.shields.io/endpoint?url=https%3A%2F%2Fraw.githubusercontent.com%2Fantsecco%2Foauthz%2Fquality%2Fbadges%2Fe2e.json)](https://github.com/antsecco/oauthz/blob/quality/QUALITY.md) |
+| Deployment | Helm install and upgrade in kind, including mutual TLS with client certificates | [![Helm](https://img.shields.io/endpoint?url=https%3A%2F%2Fraw.githubusercontent.com%2Fantsecco%2Foauthz%2Fquality%2Fbadges%2Fhelm.json)](https://github.com/antsecco/oauthz/blob/quality/QUALITY.md) |
 
 ## Documentation
 

@@ -4,6 +4,7 @@ description = "Relationship-based (Zanzibar-style) authorization engine"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
+publish.workspace = true
 
 [dependencies]
 oauthz-zid = { workspace = true }

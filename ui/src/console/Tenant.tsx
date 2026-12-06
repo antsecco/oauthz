@@ -364,6 +364,8 @@ export function Actions() {
               <Field label="Condition" hint={<>e.g. <code>event:user.*</code>, <code>event:org.created</code>, <code>function:pre_access_token</code>, <code>request:*</code></>}>
                 <input required list="conditions" value={ex.condition} onChange={(e) => setEx({ ...ex, condition: e.target.value })} />
                 <datalist id="conditions">
+                  {/* Options are suggestions for the labelled input above. */}
+                  {/* oxlint-disable-next-line jsx-a11y/control-has-associated-label */}
                   {["event:*", ...(catalog.data?.events ?? []).map((e: any) => `event:${e.type}`), ...(catalog.data?.functions ?? []).map((f: any) => `function:${typeof f === "string" ? f : f.name}`)].map((c: string) => <option key={c} value={c} />)}
                 </datalist>
               </Field>

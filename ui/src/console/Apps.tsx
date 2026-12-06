@@ -117,6 +117,8 @@ function CreateApp({ projectId, onCreated }: { projectId: string; onCreated: (ap
           <Field label="Type">
             <div className="stack" style={{ gap: 6 }}>
               {APP_TYPES.map(([v, l, d]) => (
+                // The label's text is in the nested <strong> and <span>.
+                // oxlint-disable-next-line jsx-a11y/label-has-associated-control
                 <label key={v} className="check" style={{ alignItems: "flex-start" }}>
                   <input type="radio" name="app_type" checked={f.app_type === v} onChange={() => setF({ ...f, app_type: v })} />
                   <span><strong>{l}</strong> <span className="muted small">{d}</span></span>

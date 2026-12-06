@@ -4,6 +4,7 @@ description = "Core entities and storage-agnostic domain logic for oauthz"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
+publish.workspace = true
 
 [dependencies]
 oauthz-logic = { workspace = true }

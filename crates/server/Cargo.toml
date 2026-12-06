@@ -4,6 +4,7 @@ description = "oauthz HTTP server: OIDC provider, management API, hosted UI"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
+publish.workspace = true
 
 [[bin]]
 name = "oauthz"

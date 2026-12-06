@@ -6,6 +6,8 @@ members = ["crates/*"]
 version = "0.1.0-alpha.1"
 edition = "2024"
 license = "Elastic-2.0"
+# Not published to crates.io; the server ships as images and binaries.
+publish = false
 rust-version = "1.85"
 
 [workspace.dependencies]

@@ -39,8 +39,14 @@ async fn sigterm_drains_in_flight_requests_and_exits() {
     let log_path = dir.join("server.log");
     let log = std::fs::File::create(&log_path).unwrap();
 
-    let mut child = Command::new(env!("CARGO_BIN_EXE_oauthz"))
-        .env_clear()
+    let mut cmd = Command::new(env!("CARGO_BIN_EXE_oauthz"));
+    cmd.env_clear();
+    // Under `cargo llvm-cov` the binary is instrumented: keep its profile
+    // with the others, so the run counts towards coverage.
+    if let Ok(profile) = std::env::var("LLVM_PROFILE_FILE") {
+        cmd.env("LLVM_PROFILE_FILE", profile);
+    }
+    let mut child = cmd
         .env("PATH", std::env::var("PATH").unwrap_or_default())
         .env("OAUTHZ_REGION", "test1")
         .env("DATABASE_URL", db_url.as_str())

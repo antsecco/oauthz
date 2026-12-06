@@ -4,6 +4,7 @@ description = "OAuth 2.1 / OpenID Connect protocol logic: keys, JWKs, PKCE, redi
 version.workspace = true
 edition.workspace = true
 license.workspace = true
+publish.workspace = true
 
 [dependencies]
 oauthz-logic = { workspace = true }

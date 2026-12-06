@@ -55,11 +55,11 @@ fmt: ## Format Rust code
 	$(CARGO) fmt --all
 
 .PHONY: lint
-lint: ## fmt check, clippy, OpenAPI freshness, UI type check
+lint: ## fmt check, clippy, OpenAPI freshness, UI lint (oxlint) and type check
 	$(CARGO) fmt --all -- --check
 	$(CARGO) clippy --workspace --all-targets --locked -- -D warnings
 	python3 scripts/gen-openapi.py --check
-	cd ui && npx tsc --noEmit -p .
+	cd ui && npm run lint && npx tsc --noEmit -p .
 
 .PHONY: openapi
 openapi: ## Regenerate the OpenAPI document from the router
@@ -73,13 +73,23 @@ test: ## Workspace tests (OAUTHZ_TEST_DATABASE_URL, optional OAUTHZ_TEST_REDIS_U
 test-cached: ## HTTP tests with in-process caches on
 	OAUTHZ_TEST_CACHE_TTL_SECS=10 $(CARGO) test -p oauthz-server --test http --locked
 
+.PHONY: coverage
+coverage: ## Rust coverage of unit and integration tests (cargo llvm-cov; fails below .coverage-min)
+	$(CARGO) llvm-cov clean --workspace
+	$(CARGO) llvm-cov --no-report --workspace --locked
+	OAUTHZ_TEST_CACHE_TTL_SECS=10 $(CARGO) llvm-cov --no-report -p oauthz-server --test http --locked
+	$(CARGO) llvm-cov report --json --summary-only --output-path coverage.json
+	$(CARGO) llvm-cov report --html --output-dir coverage-html
+	python3 scripts/coverage.py coverage.json --min "$$(cat .coverage-min)"
+
 .PHONY: e2e
 e2e: ui ## Browser tests (Playwright) against a fresh server
 	scripts/e2e.sh
 
 .PHONY: audit
-audit: ## Dependency advisories (cargo audit, npm audit)
+audit: ## Dependency advisories and licences (cargo audit, cargo deny, npm audit)
 	$(CARGO) audit
+	$(CARGO) deny check
 	cd ui && $(NPM) audit --omit=dev --audit-level=high
 
 .PHONY: kani
