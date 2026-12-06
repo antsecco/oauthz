@@ -62,12 +62,15 @@ Then create your first admin (below) and sign in at `http://localhost:8080/ui/`.
 
 ## Kubernetes with Helm
 
-The chart installs with no values: one replica, a bundled Postgres with a
-persistent volume, and a generated master key and database password that are
-kept across upgrades and on uninstall.
+Mutual TLS is required by default: give the chart the Secrets with the
+server's CA, certificate and key (`mtls.server.*`, see the
+[chart's README](../charts/oauthz/README.md#mutual-tls)), or turn it off for a
+trial as below. Otherwise no values are needed: one replica, a bundled Postgres
+with a persistent volume, and a generated master key and database password that
+are kept across upgrades and on uninstall.
 
 ```bash
-helm install oauthz oci://ghcr.io/antsecco/charts/oauthz --version 0.1.0-alpha.1
+helm install oauthz oci://ghcr.io/antsecco/charts/oauthz --version 0.1.0-alpha.1 --set mtls.enabled=false
 kubectl rollout status deploy/oauthz
 kubectl exec deploy/oauthz -- oauthz bootstrap-token
 ```
@@ -98,7 +101,7 @@ docker compose exec oauthz-1 oauthz bootstrap-token
 | [`examples/kubernetes/`](../examples/kubernetes/) | Kustomize base: hardened Deployment (restricted pod security), Service, PDB, HPA, Ingress, NetworkPolicy, Redis. Create the Secret yourself (`secret.example.yaml`). |
 | [`examples/reverse-proxy/`](../examples/reverse-proxy/) | Caddy (wildcard TLS for tenants, on-demand TLS for custom domains) and nginx. Or let oauthz terminate TLS itself with ACME ([built-in HTTPS](OPERATIONS.md#built-in-https-no-proxy)). |
 | [`examples/env/production.env`](../examples/env/production.env) | Every environment variable, annotated. |
-| Container | `docker run -p 8080:8080 --env-file production.env ghcr.io/antsecco/oauthz:0.1.0-alpha.1` |
+| Container | `docker run -p 8443:8443 -p 8080:8080 -v ./tls:/etc/oauthz/tls/server:ro --env-file production.env ghcr.io/antsecco/oauthz:0.1.0-alpha.1` (with `ca.crt`, `tls.crt`, `tls.key` in `./tls`; [mutual TLS](OPERATIONS.md#mutual-tls) is required unless `OAUTHZ_MTLS=disabled`) |
 | Binary | Unpack `oauthz-<version>-linux-<arch>.tar.gz` from a release and run `OAUTHZ_UI_DIR=./ui ./oauthz serve` with the environment set. It needs glibc 2.36 or newer (Debian 12, Ubuntu 22.10, RHEL 10). |
 
 The image is distroless (no shell), runs as user 65532 with a read-only root

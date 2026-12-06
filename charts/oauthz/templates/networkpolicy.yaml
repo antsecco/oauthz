@@ -13,7 +13,7 @@ spec:
   ingress:
     - ports:
         - { port: http, protocol: TCP }
-        {{- if .Values.tls.enabled }}
+        {{- if include "oauthz.tlsEnabled" . }}
         - { port: https, protocol: TCP }
         {{- end }}
       {{- with .Values.networkPolicy.ingressFrom }}

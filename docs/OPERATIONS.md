@@ -71,6 +71,65 @@ OAUTHZ_ACME_EMAIL=ops@example.com   # optional account contact
 * With your own certificate instead: `OAUTHZ_TLS_CERT_FILE` and
   `OAUTHZ_TLS_KEY_FILE` (PEM; served for every host, typically a wildcard).
 
+### Mutual TLS
+
+Mutual TLS is **required by default**: `oauthz serve` refuses to start unless it
+terminates TLS itself and has the CA that client certificates must chain to.
+
+```
+OAUTHZ_PUBLIC_URL=https://auth.example.com
+OAUTHZ_TLS_LISTEN=0.0.0.0:8443
+OAUTHZ_LISTEN=0.0.0.0:8080                       # health, readiness, metrics; redirects the rest
+OAUTHZ_TLS_CA_FILE=/etc/oauthz/tls/server/ca.crt # CAs that issue client certificates
+OAUTHZ_TLS_CERT_FILE=/etc/oauthz/tls/server/tls.crt
+OAUTHZ_TLS_KEY_FILE=/etc/oauthz/tls/server/tls.key   # or neither, for ACME
+```
+
+| Variable | |
+|---|---|
+| `OAUTHZ_MTLS` | `required` (default) or `disabled`. Anything else is an error. |
+| `OAUTHZ_TLS_CA_FILE` | PEM bundle of the CAs client certificates must chain to. Required with mTLS. |
+| `OAUTHZ_TLS_CERT_FILE`, `OAUTHZ_TLS_KEY_FILE` | The server certificate chain and key (or ACME without them). |
+
+* Every TLS handshake must present a client certificate that chains to
+  `OAUTHZ_TLS_CA_FILE` and allows client authentication; any other connection
+  ends in the handshake, before a request is read.
+* The plain listener (`OAUTHZ_LISTEN`) only answers `healthz`, `readyz` and
+  `metrics` (keep `OAUTHZ_METRICS_TOKEN` set) and redirects everything else to
+  HTTPS. `OAUTHZ_HTTP_REDIRECT=false` is refused while mTLS is on, as it would
+  serve the application without a client certificate.
+* The ACME TLS-ALPN-01 challenge handshake is the one exception: the CA's
+  validator presents no certificate, and the connection closes after it.
+* Clients include browsers: every user who signs in through the hosted UI
+  needs a client certificate from the CA installed in their browser or device.
+* A TLS-terminating proxy in front cannot forward the client certificate:
+  pass TLS through (TCP load balancer, ingress-nginx `ssl-passthrough`), or
+  run without it: `OAUTHZ_MTLS=disabled`. Local development sets that in
+  `examples/env/development.env` and the compose files.
+* The Helm chart takes each file from its own Secret and key (`mtls.server.ca`,
+  `.cert`, `.key`) and mounts them at `/etc/oauthz/tls/server/{ca.crt,tls.crt,tls.key}`
+  ([chart README](../charts/oauthz/README.md#mutual-tls)).
+
+### Outbound TLS
+
+Connections oauthz opens trust the public (Mozilla) roots. To reach servers
+with certificates from a private CA, or ones that ask for a client
+certificate:
+
+| Variable | |
+|---|---|
+| `OAUTHZ_CLIENT_TLS_CA_FILE` | PEM bundle of extra CAs, trusted next to the public roots. |
+| `OAUTHZ_CLIENT_TLS_CERT_FILE`, `OAUTHZ_CLIENT_TLS_KEY_FILE` | Client certificate chain and key presented when a server asks. Set both or neither. |
+
+They apply to identity providers (OIDC, SAML metadata), Actions webhooks,
+CAPTCHA, SMS and email APIs, SMTP, LDAP and the audit sinks (a sink's own
+`ca_file` adds to them). With them set, LDAP uses the public roots plus the CA
+instead of the system store. Postgres takes its own in `DATABASE_URL`
+(`sslmode=verify-full&sslrootcert=…&sslcert=…&sslkey=…`); the ACME directory
+has `OAUTHZ_ACME_CA_FILE`. A certificate and key that do not match stop the
+server at start-up. The chart mounts them from `clients.ca`, `.cert` and
+`.key` at `/etc/oauthz/tls/client/{ca.crt,tls.crt,tls.key}`.
+
 ## Routes
 
 Every public endpoint has a well-known name, and each can be served under a

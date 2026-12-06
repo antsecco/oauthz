@@ -28,7 +28,7 @@ Database: bundled single-instance Postgres ({{ include "oauthz.postgresql.fullna
 {{- range .Values.ingress.hosts }}
    {{ include "oauthz.publicUrl" $ }}  (ingress host {{ .host }})
 {{- end }}
-{{- else if .Values.tls.enabled }}
+{{- else if include "oauthz.tlsEnabled" . }}
    Point DNS for {{ include "oauthz.publicUrl" . | trimPrefix "https://" }} (and *.{{ include "oauthz.publicUrl" . | trimPrefix "https://" }} for tenants)
    at the service's external address:
    kubectl -n {{ .Release.Namespace }} get svc {{ include "oauthz.fullname" . }}

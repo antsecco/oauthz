@@ -92,7 +92,7 @@ pub async fn send_email(s: &AppState, tenant_id: TenantId, msg: &EmailMessage) -
     if let EmailProvider::Http { endpoint, .. } = &p {
         check_url(&s.config, endpoint).await?;
     }
-    p.send(&s.http, msg).await.map_err(|e| ApiError::new(axum::http::StatusCode::BAD_GATEWAY, "delivery_failed", e.to_string()))
+    p.send(&s.http, &s.client_tls.smtp, msg).await.map_err(|e| ApiError::new(axum::http::StatusCode::BAD_GATEWAY, "delivery_failed", e.to_string()))
 }
 
 pub async fn send_sms(s: &AppState, tenant_id: TenantId, msg: &SmsMessage) -> Result<(), ApiError> {

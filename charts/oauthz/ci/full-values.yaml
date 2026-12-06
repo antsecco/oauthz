@@ -27,9 +27,17 @@ externalDatabase:
   existingSecret: oauthz-db
 redis:
   enabled: true
+# Mutual TLS with every file from its own Secret, behind a TLS-passthrough ingress.
+mtls:
+  server:
+    ca: { secretName: oauthz-mtls-ca }
+    cert: { secretName: oauthz-mtls-server, key: server.crt }
+    key: { secretName: oauthz-mtls-server-key, key: server.key }
 ingress:
   enabled: true
   className: nginx
+  annotations:
+    nginx.ingress.kubernetes.io/ssl-passthrough: "true"
   hosts:
     - host: auth.example.com
       paths: [{ path: /, pathType: Prefix }]

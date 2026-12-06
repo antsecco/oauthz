@@ -86,7 +86,7 @@ jobs:
           # As in the chart: non-root, read-only root, state on a writable mount.
           docker run -d --name oauthz --network host --read-only --user 65532:65532 \
             --tmpfs /var/lib/oauthz:uid=65532,gid=65532 \
-            -e OAUTHZ_REGION=ci1 -e OAUTHZ_PUBLIC_URL=http://localhost:8080 \
+            -e OAUTHZ_REGION=ci1 -e OAUTHZ_PUBLIC_URL=http://localhost:8080 -e OAUTHZ_MTLS=disabled \
             -e DATABASE_URL=postgres://postgres:postgres@localhost:5432/postgres \
             -e OAUTHZ_MASTER_KEY="$(openssl rand -base64 32)" \
             "$img"

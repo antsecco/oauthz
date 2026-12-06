@@ -20,6 +20,8 @@ services:
     environment:
       OAUTHZ_REGION: dev1
       OAUTHZ_PUBLIC_URL: http://localhost:8080
+      # Local development only: production requires mutual TLS.
+      OAUTHZ_MTLS: disabled
       DATABASE_URL: postgres://oauthz:oauthz@postgres:5432/oauthz
       OAUTHZ_MASTER_KEY: ZGV2LW9ubHktbWFzdGVyLWtleS0zMi1ieXRlcyEhISE=
       OAUTHZ_EMAIL_PROVIDER: '{"provider":"log"}'

@@ -1,4 +1,5 @@
-# Built-in HTTPS with ACME behind a LoadBalancer.
+# Built-in HTTPS with ACME behind a LoadBalancer, mutual TLS with the client
+# CA from a Secret, and an outbound client certificate.
 config:
   publicUrl: https://auth.example.com
 service:
@@ -8,6 +9,13 @@ tls:
   enabled: true
   acme:
     email: ops@example.com
+mtls:
+  server:
+    ca: { secretName: oauthz-client-ca }
+clients:
+  ca: { secretName: corp-ca, key: bundle.pem }
+  cert: { secretName: oauthz-outbound, key: tls.crt }
+  key: { secretName: oauthz-outbound, key: tls.key }
 postgresql:
   persistence:
     enabled: false

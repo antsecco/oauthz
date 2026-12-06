@@ -63,7 +63,7 @@ spec:
           args: ["serve"]
           ports:
             - { name: http, containerPort: 8080, protocol: TCP }
-            {{- if .Values.tls.enabled }}
+            {{- if include "oauthz.tlsEnabled" . }}
             - { name: https, containerPort: {{ .Values.tls.containerPort }}, protocol: TCP }
             {{- end }}
           envFrom:
@@ -138,8 +138,11 @@ spec:
             # `kubectl exec deploy/<release> -- oauthz bootstrap-token`.
             - { name: state, mountPath: /var/lib/oauthz }
             - { name: tmp, mountPath: /tmp }
-            {{- if and .Values.tls.enabled .Values.tls.existingSecret }}
-            - { name: tls, mountPath: /etc/oauthz/tls, readOnly: true }
+            {{- if include "oauthz.tlsServerVolume" . }}
+            - { name: tls-server, mountPath: /etc/oauthz/tls/server, readOnly: true }
+            {{- end }}
+            {{- if include "oauthz.tlsClientVolume" . }}
+            - { name: tls-client, mountPath: /etc/oauthz/tls/client, readOnly: true }
             {{- end }}
             {{- with .Values.extraVolumeMounts }}
             {{- toYaml . | nindent 12 }}
@@ -149,9 +152,36 @@ spec:
           emptyDir: {}
         - name: tmp
           emptyDir: { medium: Memory, sizeLimit: 16Mi }
-        {{- if and .Values.tls.enabled .Values.tls.existingSecret }}
-        - name: tls
-          secret: { secretName: {{ .Values.tls.existingSecret | quote }} }
+        {{- if include "oauthz.tlsServerVolume" . }}
+        # Each file from its own Secret and key, at a fixed path.
+        - name: tls-server
+          projected:
+            defaultMode: 0440
+            sources:
+              {{- if .Values.mtls.enabled }}
+              - secret: { name: {{ .Values.mtls.server.ca.secretName | quote }}, items: [{ key: {{ .Values.mtls.server.ca.key | quote }}, path: ca.crt }] }
+              {{- end }}
+              {{- if and .Values.mtls.enabled .Values.mtls.server.cert.secretName }}
+              - secret: { name: {{ .Values.mtls.server.cert.secretName | quote }}, items: [{ key: {{ .Values.mtls.server.cert.key | quote }}, path: tls.crt }] }
+              - secret: { name: {{ .Values.mtls.server.key.secretName | quote }}, items: [{ key: {{ .Values.mtls.server.key.key | quote }}, path: tls.key }] }
+              {{- else if .Values.tls.existingSecret }}
+              - secret: { name: {{ .Values.tls.existingSecret | quote }}, items: [{ key: tls.crt, path: tls.crt }, { key: tls.key, path: tls.key }] }
+              {{- end }}
+        {{- end }}
+        {{- if include "oauthz.tlsClientVolume" . }}
+        - name: tls-client
+          projected:
+            defaultMode: 0440
+            sources:
+              {{- with .Values.clients }}
+              {{- if .ca.secretName }}
+              - secret: { name: {{ .ca.secretName | quote }}, items: [{ key: {{ .ca.key | quote }}, path: ca.crt }] }
+              {{- end }}
+              {{- if .cert.secretName }}
+              - secret: { name: {{ .cert.secretName | quote }}, items: [{ key: {{ .cert.key | quote }}, path: tls.crt }] }
+              - secret: { name: {{ .key.secretName | quote }}, items: [{ key: {{ .key.key | quote }}, path: tls.key }] }
+              {{- end }}
+              {{- end }}
         {{- end }}
         {{- with .Values.extraVolumes }}
         {{- toYaml . | nindent 8 }}

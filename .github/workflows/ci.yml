@@ -132,13 +132,19 @@ jobs:
       - name: Lint and render the chart
         run: |
           for v in "" ci/full-values.yaml ci/tls-values.yaml; do
-            args=(); [ -n "$v" ] && args=(-f "charts/oauthz/$v")
+            args=(); [ -n "$v" ] && args=(-f "charts/oauthz/$v") || args=(--set mtls.enabled=false)
             helm lint --strict charts/oauthz "${args[@]}"
             helm template oauthz charts/oauthz "${args[@]}" > /dev/null
           done
-          # Bad combinations are refused.
-          if helm template oauthz charts/oauthz --set postgresql.enabled=false >/dev/null 2>&1; then exit 1; fi
-          if helm template oauthz charts/oauthz --set tls.enabled=true >/dev/null 2>&1; then exit 1; fi
+          # Bad combinations are refused, starting with no mTLS Secrets.
+          refused() { if helm template oauthz charts/oauthz "$@" >/dev/null 2>&1; then echo "accepted: $*"; exit 1; fi; }
+          refused
+          refused --set mtls.server.ca.secretName=ca
+          refused --set mtls.server.ca.secretName=ca --set mtls.server.cert.secretName=crt
+          refused --set mtls.server.ca.secretName=ca --set mtls.server.cert.secretName=crt --set mtls.server.key.secretName=key --set tls.httpRedirect=false
+          refused --set mtls.enabled=false --set clients.cert.secretName=crt
+          refused --set mtls.enabled=false --set postgresql.enabled=false
+          refused --set mtls.enabled=false --set tls.enabled=true
       - uses: docker/setup-buildx-action@v3
       - name: Build the image
         uses: docker/build-push-action@v6
@@ -150,10 +156,10 @@ jobs:
       - uses: helm/kind-action@v1
         with:
           cluster_name: oauthz
-      - name: Install with no values and run the chart test
+      - name: Install with mTLS disabled and run the chart test
         run: |
           kind load docker-image oauthz:ci --name oauthz
-          helm install oauthz charts/oauthz --wait --timeout 10m \
+          helm install oauthz charts/oauthz --wait --timeout 10m --set mtls.enabled=false \
             --set image.repository=oauthz --set image.tag=ci --set image.pullPolicy=Never
           helm test oauthz --logs
           pat=$(kubectl exec deploy/oauthz -- oauthz bootstrap-token)
@@ -162,7 +168,7 @@ jobs:
           pw=$(kubectl get secret oauthz-postgresql -o jsonpath='{.data.password}')
           # Upgrades keep the generated master key and database password.
           helm upgrade oauthz charts/oauthz --wait --timeout 10m \
-            --set image.repository=oauthz --set image.tag=ci --set image.pullPolicy=Never --set redis.enabled=true \
+            --set image.repository=oauthz --set image.tag=ci --set image.pullPolicy=Never --set redis.enabled=true --set mtls.enabled=false \
             --set routes.token=/connect/token \
             --set 'auditSinks[0].name=stdout' --set 'auditSinks[0].type=stdout'
           [ "$key" = "$(kubectl get secret oauthz -o jsonpath='{.data.OAUTHZ_MASTER_KEYS}')" ]
@@ -181,12 +187,68 @@ jobs:
             wget -q -O - --header 'Host: oauthz.default.svc.cluster.local' http://oauthz/.well-known/openid-configuration)
           echo "$disco"
           grep -F '"token_endpoint":"http://oauthz.default.svc.cluster.local/connect/token"' <<<"$disco"
+      - name: Install with mutual TLS and connect with a client certificate
+        run: |
+          set -euo pipefail
+          ns=mtls host=oauthz.mtls.svc.cluster.local
+          d=$(mktemp -d) && cd "$d"
+          # A CA, a server certificate for the service host and a client certificate.
+          openssl req -x509 -newkey ec -pkeyopt ec_paramgen_curve:P-256 -nodes -days 2 -subj /CN=oauthz-ci-ca \
+            -addext basicConstraints=critical,CA:TRUE -addext keyUsage=critical,keyCertSign -keyout ca.key -out ca.crt
+          leaf() {
+            openssl req -newkey ec -pkeyopt ec_paramgen_curve:P-256 -nodes -subj "/CN=$1" -keyout "$1.key" -out "$1.csr"
+            openssl x509 -req -in "$1.csr" -CA ca.crt -CAkey ca.key -CAcreateserial -days 2 -out "$1.crt" -extfile <(printf '%s\n' "$2")
+          }
+          leaf server "subjectAltName=DNS:$host
+          extendedKeyUsage=serverAuth"
+          leaf client "extendedKeyUsage=clientAuth"
+          kubectl create namespace $ns
+          # Every file in its own Secret, under a key that is not the mounted name.
+          kubectl -n $ns create secret generic mtls-ca --from-file=bundle.pem=ca.crt
+          kubectl -n $ns create secret generic mtls-cert --from-file=server.pem=server.crt
+          kubectl -n $ns create secret generic mtls-key --from-file=server-key.pem=server.key
+          kubectl -n $ns create secret generic outbound-ca --from-file=ca.crt=ca.crt
+          kubectl -n $ns create secret generic outbound-cert --from-file=tls.crt=client.crt
+          kubectl -n $ns create secret generic outbound-key --from-file=tls.key=client.key
+          kubectl -n $ns create secret generic test-client --from-file=ca.crt --from-file=client.crt --from-file=client.key
+          helm install oauthz "$GITHUB_WORKSPACE/charts/oauthz" -n $ns --wait --timeout 10m \
+            --set image.repository=oauthz --set image.tag=ci --set image.pullPolicy=Never \
+            --set postgresql.persistence.enabled=false \
+            --set mtls.server.ca.secretName=mtls-ca --set mtls.server.ca.key=bundle.pem \
+            --set mtls.server.cert.secretName=mtls-cert --set mtls.server.cert.key=server.pem \
+            --set mtls.server.key.secretName=mtls-key --set mtls.server.key.key=server-key.pem \
+            --set clients.ca.secretName=outbound-ca \
+            --set clients.cert.secretName=outbound-cert --set clients.key.secretName=outbound-key
+          # The chart test: probes on the plain port, no answer without a client certificate.
+          helm test oauthz -n $ns --logs
+          kubectl -n $ns exec deploy/oauthz -- ls /etc/oauthz/tls/server /etc/oauthz/tls/client
+          # With the client certificate, discovery answers over HTTPS, verified against the CA.
+          cat > pod.yaml <<YAML
+          apiVersion: v1
+          kind: Pod
+          metadata: { name: mtls-client, namespace: $ns }
+          spec:
+            restartPolicy: Never
+            containers:
+              - name: curl
+                image: docker.io/curlimages/curl:8.11.1
+                args: [-fsS, --cacert, /c/ca.crt, --cert, /c/client.crt, --key, /c/client.key, "https://$host/.well-known/openid-configuration"]
+                volumeMounts: [{ name: c, mountPath: /c }]
+            volumes: [{ name: c, secret: { secretName: test-client } }]
+          YAML
+          kubectl apply -f pod.yaml
+          kubectl -n $ns wait --for=jsonpath='{.status.phase}'=Succeeded pod/mtls-client --timeout=120s
+          disco=$(kubectl -n $ns logs mtls-client)
+          echo "$disco"
+          grep -F "\"issuer\":\"https://$host\"" <<<"$disco"
       - name: Diagnostics
         if: failure()
         run: |
-          kubectl get all,pvc,secrets -o wide || true
-          kubectl describe pods || true
+          kubectl get all,pvc,secrets -A -o wide || true
+          kubectl describe pods -A || true
           kubectl logs -l app.kubernetes.io/instance=oauthz --all-containers --tail=200 || true
+          kubectl -n mtls logs -l app.kubernetes.io/instance=oauthz --all-containers --tail=200 || true
+          kubectl -n mtls logs mtls-client || true
 
   image:
     runs-on: ubuntu-latest

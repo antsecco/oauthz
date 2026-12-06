@@ -17,6 +17,11 @@
 //! - Alternatively a fixed certificate (`OAUTHZ_TLS_CERT_FILE`/`_KEY_FILE`)
 //!   is served for every host.
 //!
+//! With `client_ca` set (the default, see `OAUTHZ_MTLS`) every connection
+//! must present a client certificate issued by that CA. The TLS-ALPN-01
+//! challenge handshake is exempt: the CA's validator has no client
+//! certificate, and that connection is closed after the handshake.
+//!
 //! Requests whose `Host` names a different host than the TLS server name
 //! are refused with 421 (no fronting one host's connection to another).
 
@@ -31,7 +36,8 @@ use axum::extract::ConnectInfo;
 use axum::http::{Request, Response, StatusCode};
 use instant_acme::{Account, AuthorizationStatus, ChallengeType, Identifier, NewAccount, NewOrder, OrderStatus, RetryPolicy};
 use rustls::pki_types::pem::PemObject as _;
-use rustls::server::{Acceptor, ClientHello};
+use rustls::server::danger::ClientCertVerifier;
+use rustls::server::{Acceptor, ClientHello, WebPkiClientVerifier};
 use rustls::sign::CertifiedKey;
 use rustls::{ServerConfig, pki_types::CertificateDer, pki_types::PrivateKeyDer};
 use time::OffsetDateTime;
@@ -60,6 +66,10 @@ pub struct TlsSettings {
     /// Address of the HTTPS listener.
     pub listen: SocketAddr,
     pub source: CertSource,
+    /// PEM bundle of the CAs client certificates must chain to. When set,
+    /// every connection must present a valid client certificate (mutual
+    /// TLS); the ACME challenge handshake is the only exception.
+    pub client_ca: Option<PathBuf>,
 }
 
 #[derive(Debug, Clone)]
@@ -89,6 +99,7 @@ pub struct Tls {
     state: AppState,
     settings: TlsSettings,
     fixed: Option<Arc<CertifiedKey>>,
+    client_verifier: Option<Arc<dyn ClientCertVerifier>>,
     certs: RwLock<HashMap<String, Cached>>,
     not_served: RwLock<HashMap<String, Instant>>,
     account: tokio::sync::Mutex<Option<Account>>,
@@ -138,12 +149,15 @@ fn not_after(leaf: &[u8]) -> Result<OffsetDateTime, TlsError> {
     OffsetDateTime::from_unix_timestamp(cert.validity().not_after.timestamp()).map_err(cert_err)
 }
 
-fn server_config(key: Arc<CertifiedKey>, alpn: Vec<Vec<u8>>) -> Arc<ServerConfig> {
-    let mut cfg = ServerConfig::builder_with_provider(Arc::new(rustls::crypto::aws_lc_rs::default_provider()))
+fn server_config(key: Arc<CertifiedKey>, alpn: Vec<Vec<u8>>, client_verifier: Option<Arc<dyn ClientCertVerifier>>) -> Arc<ServerConfig> {
+    let builder = ServerConfig::builder_with_provider(Arc::new(rustls::crypto::aws_lc_rs::default_provider()))
         .with_safe_default_protocol_versions()
-        .expect("aws-lc-rs supports the default protocol versions")
-        .with_no_client_auth()
-        .with_cert_resolver(Arc::new(Fixed(key)));
+        .expect("aws-lc-rs supports the default protocol versions");
+    let builder = match client_verifier {
+        Some(v) => builder.with_client_cert_verifier(v),
+        None => builder.with_no_client_auth(),
+    };
+    let mut cfg = builder.with_cert_resolver(Arc::new(Fixed(key)));
     cfg.alpn_protocols = alpn;
     Arc::new(cfg)
 }
@@ -155,6 +169,22 @@ impl rustls::server::ResolvesServerCert for Fixed {
     fn resolve(&self, _: ClientHello<'_>) -> Option<Arc<CertifiedKey>> {
         Some(self.0.clone())
     }
+}
+
+/// A verifier that requires a client certificate chaining to a CA in the
+/// PEM bundle at `path`.
+fn client_verifier(path: &std::path::Path) -> Result<Arc<dyn ClientCertVerifier>, TlsError> {
+    let pem = std::fs::read(path).map_err(|e| TlsError::Cert(format!("{}: {e}", path.display())))?;
+    let mut roots = rustls::RootCertStore::empty();
+    for c in CertificateDer::pem_slice_iter(&pem) {
+        roots.add(c.map_err(|e| TlsError::Cert(format!("{}: {e}", path.display())))?).map_err(|e| TlsError::Cert(format!("{}: {e}", path.display())))?;
+    }
+    if roots.is_empty() {
+        return Err(TlsError::Cert(format!("{}: no CA certificate", path.display())));
+    }
+    WebPkiClientVerifier::builder_with_provider(Arc::new(roots), Arc::new(rustls::crypto::aws_lc_rs::default_provider()))
+        .build()
+        .map_err(|e| TlsError::Cert(format!("{}: {e}", path.display())))
 }
 
 /// The TLS server name of a ClientHello, normalized; `None` without SNI.
@@ -176,10 +206,15 @@ impl Tls {
             }
             CertSource::Acme { .. } => None,
         };
+        let client_verifier = match &settings.client_ca {
+            Some(path) => Some(client_verifier(path)?),
+            None => None,
+        };
         Ok(Arc::new(Self {
             state,
             settings,
             fixed,
+            client_verifier,
             certs: RwLock::default(),
             not_served: RwLock::default(),
             account: tokio::sync::Mutex::new(None),
@@ -514,12 +549,12 @@ impl Tls {
         if acme {
             // RFC 8737: answer with the challenge certificate, then close.
             let host = sni.ok_or_else(|| TlsError::Refused("tls-alpn-01 without SNI".into()))?;
-            let cfg = server_config(self.challenge(&host).await?, vec![ACME_TLS_ALPN.to_vec()]);
+            let cfg = server_config(self.challenge(&host).await?, vec![ACME_TLS_ALPN.to_vec()], None);
             let _ = tokio::time::timeout(HANDSHAKE_TIMEOUT, start.into_stream(cfg)).await;
             return Ok(());
         }
         let key = self.certificate(sni.as_deref()).await?;
-        let cfg = server_config(key, vec![b"h2".to_vec(), b"http/1.1".to_vec()]);
+        let cfg = server_config(key, vec![b"h2".to_vec(), b"http/1.1".to_vec()], self.client_verifier.clone());
         let stream = tokio::time::timeout(HANDSHAKE_TIMEOUT, start.into_stream(cfg))
             .await
             .map_err(|_| TlsError::Refused("handshake timed out".into()))?

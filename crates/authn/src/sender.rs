@@ -11,6 +11,34 @@ use oauthz_domain::webhook::{SIGNATURE_HEADER, sign};
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 
+/// TLS for SMTP connections beyond the public roots: the deployment's extra
+/// trusted CAs and the client certificate it presents (`OAUTHZ_CLIENT_*`).
+#[derive(Debug, Clone, Default)]
+pub struct SmtpTls {
+    /// PEM bundle of extra root certificates.
+    pub roots_pem: Option<Vec<u8>>,
+    /// PEM certificate chain and private key.
+    pub identity: Option<(Vec<u8>, Vec<u8>)>,
+}
+
+impl SmtpTls {
+    fn parameters(&self, host: &str) -> Result<Option<lettre::transport::smtp::client::TlsParameters>, SendError> {
+        use lettre::transport::smtp::client::{Certificate, Identity, TlsParameters};
+        if self.roots_pem.is_none() && self.identity.is_none() {
+            return Ok(None);
+        }
+        let tls = |e: lettre::transport::smtp::Error| SendError::Provider(format!("SMTP TLS: {e}"));
+        let mut b = TlsParameters::builder(host.to_owned());
+        if let Some(pem) = &self.roots_pem {
+            b = b.add_root_certificate(Certificate::from_pem(pem).map_err(tls)?);
+        }
+        if let Some((cert, key)) = &self.identity {
+            b = b.identify_with(Identity::from_pem(cert, key).map_err(tls)?);
+        }
+        b.build_rustls().map(Some).map_err(tls)
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct EmailMessage {
     pub to: String,
@@ -99,7 +127,7 @@ async fn post_signed(http: &reqwest::Client, endpoint: &str, key: &str, kind: &s
 }
 
 impl EmailProvider {
-    pub async fn send(&self, http: &reqwest::Client, msg: &EmailMessage) -> Result<(), SendError> {
+    pub async fn send(&self, http: &reqwest::Client, smtp_tls: &SmtpTls, msg: &EmailMessage) -> Result<(), SendError> {
         match self {
             Self::Smtp { host, port, security, username, password, from } => {
                 let builder = Message::builder()
@@ -118,6 +146,14 @@ impl EmailProvider {
                 }
                 .map_err(|e| SendError::Provider(e.to_string()))?
                 .port(*port);
+                if let Some(p) = smtp_tls.parameters(host)? {
+                    use lettre::transport::smtp::client::Tls;
+                    match security {
+                        SmtpSecurity::Tls => t = t.tls(Tls::Wrapper(p)),
+                        SmtpSecurity::StartTls => t = t.tls(Tls::Required(p)),
+                        SmtpSecurity::None => {}
+                    }
+                }
                 if let (Some(u), Some(p)) = (username, password) {
                     t = t.credentials(Credentials::new(u.clone(), p.clone()));
                 }
@@ -195,7 +231,7 @@ mod tests {
         assert!(tw.send(&http, &SmsMessage { to: "4155550123".into(), text: "x".into() }).await.is_err());
 
         let em = EmailProvider::Http { endpoint: format!("{base}/email"), signing_key: "k".into() };
-        em.send(&http, &EmailMessage { to: "a@b.c".into(), subject: "Code".into(), text: "123456".into(), html: None }).await.unwrap();
+        em.send(&http, &SmtpTls::default(), &EmailMessage { to: "a@b.c".into(), subject: "Code".into(), text: "123456".into(), html: None }).await.unwrap();
 
         let seen = seen.lock().unwrap();
         let (path, h, body) = &seen[0];
