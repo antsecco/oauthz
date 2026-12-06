@@ -52,6 +52,7 @@ const METHOD_LABELS: [string, string][] = [
   ["password", "Password"],
   ["passkey", "Passkeys"],
   ["email_otp", "Email one-time codes"],
+  ["magic_link", "Sign-in links in code emails (magic links)"],
   ["sms_otp", "SMS one-time codes"],
   ["totp", "Authenticator apps (TOTP)"],
   ["recovery_codes", "Recovery codes"],

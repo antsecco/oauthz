@@ -36,6 +36,41 @@
   `X-Forwarded-For` (default 1: a single load balancer). oauthz takes the client IP
   from that many entries from the right, so addresses a client prepends are ignored.
 
+### Built-in HTTPS (no proxy)
+
+oauthz can terminate TLS itself and get certificates from an ACME CA:
+
+```
+OAUTHZ_PUBLIC_URL=https://auth.example.com
+OAUTHZ_TLS_LISTEN=0.0.0.0:443
+OAUTHZ_LISTEN=0.0.0.0:80            # redirects to HTTPS (health/metrics stay plain)
+OAUTHZ_ACME_EMAIL=ops@example.com   # optional account contact
+# OAUTHZ_ACME_DIRECTORY=https://acme-staging-v02.api.letsencrypt.org/directory
+# OAUTHZ_ACME_CA_FILE=/etc/oauthz/acme-ca.pem   # private ACME CA (e.g. step-ca)
+# OAUTHZ_HTTP_REDIRECT=false                    # keep the plain listener serving
+```
+
+* Certificates are ordered **on demand** on the first TLS connection that names a
+  host oauthz serves (the canonical host, existing tenant and root-org subdomains,
+  verified custom domains; the same rule as `/tls/ask`), so no wildcard or DNS-01
+  is needed. Other names never reach the CA. The first visit to a new host waits a
+  few seconds for its certificate.
+* Validation is TLS-ALPN-01 on the HTTPS port: port 443 must reach oauthz directly
+  (a TCP load balancer is fine; a TLS-terminating one is not).
+* The ACME account, certificates and keys (sealed with the master key, re-sealed
+  by `oauthz rekey`) are stored in Postgres and shared by every replica; one
+  replica orders while the others wait for the result, and a failed order backs
+  off (1 minute doubling to 6 hours) instead of hitting CA rate limits.
+* Certificates are renewed 30 days before expiry by the workers
+  (`OAUTHZ_RUN_WORKERS`); certificates of hosts no longer served (a removed custom
+  domain) are dropped.
+* A request whose `Host` differs from the TLS server name is answered 421.
+* The container runs as a non-root user: listen on high ports
+  (`OAUTHZ_TLS_LISTEN=0.0.0.0:8443`, `OAUTHZ_LISTEN=0.0.0.0:8080`) and publish
+  them as 443 and 80.
+* With your own certificate instead: `OAUTHZ_TLS_CERT_FILE` and
+  `OAUTHZ_TLS_KEY_FILE` (PEM; served for every host, typically a wildcard).
+
 ## Production checklist
 
 - [ ] `OAUTHZ_MASTER_KEY` (or `OAUTHZ_MASTER_KEYS`): 32 random bytes, stored in a
@@ -96,6 +131,10 @@
   `POST /api/v1/keys/rotate {"alg":"ES256"}`. The previous key stays in the JWKS
   until its tokens expire, so relying parties keep verifying.
 * **Client secrets**: rotate per app; the old secret stops working immediately.
+* **SAML IdP certificates**: add the IdP's new signing certificate next to the old one
+  (an IdP takes up to five), switch the IdP over, then remove the old one. Responses
+  verify against any configured certificate; the certificate in a response's `KeyInfo`
+  is never trusted.
 * **Master key**: rotate without downtime.
   1. Generate a key (`openssl rand -base64 32`) and deploy every replica with
      `OAUTHZ_MASTER_KEYS=<new>,<old>` (newest first). New secrets are sealed with the
@@ -108,6 +147,30 @@
      database backups taken before step 2 have expired (they still need it).
   OTP and recovery-code hashes do not depend on the master key: they use a
   derivation secret stored (sealed) in the database, which `rekey` re-seals too.
+
+## SAML identity providers
+
+* Create the provider (*Console → Identity providers → Add provider → SAML 2.0*) by
+  pasting the IdP's metadata, or its entity ID, HTTP-Redirect SSO URL and signing
+  certificate. Then give the IdP the SP metadata URL shown under *Edit*
+  (`https://<issuer>/login/saml/<idp>/metadata`), or its entity ID and the ACS URL
+  `https://<issuer>/login/saml/acs` (HTTP-POST).
+* The IdP must sign the assertion or the response with RSA-SHA256/512 or
+  ECDSA-SHA256, send a persistent or email NameID (or map `sub` to a stable
+  attribute), and not encrypt assertions. Sign-in must start at oauthz (the login
+  page or home-realm discovery); IdP-initiated sign-in is refused.
+* Set *The IdP only asserts verified email addresses* only for IdPs that do, since
+  it makes asserted addresses usable for email-domain rules and account linking.
+* Refused responses come back to the login page with the reason (for example
+  `digest mismatch`, `not an audience`, `does not answer this sign-in request`);
+  compare the SP entity ID, ACS URL and clocks with the IdP's settings.
+
+## DPoP nonces
+
+Set `OAUTHZ_DPOP_NONCE=true` to require server-provided nonces in DPoP proofs
+(RFC 9449 §8, §9). Clients then receive `use_dpop_nonce` with a `DPoP-Nonce` header on
+their first request and retry with that nonce; standard DPoP client libraries do this
+automatically. Nonces rotate every 5 minutes and need no shared state between replicas.
 
 ## Upgrades
 

@@ -1,8 +1,7 @@
 # oauthz — Requirements Specification (EARS)
 
 Status: living document, tracks the code on this branch.
-Scope: the oauthz server (`crates/server`), its libraries, and the
-planned components named in §25.
+Scope: the oauthz server (`crates/server`) and its libraries.
 
 ## 0. How to read this document
 
@@ -29,8 +28,7 @@ component.
 
 - Requirement ids are `REQ-<AREA>-<NNN>`. Combination requirements, where
   flows interact, are `REQ-CMB-<NN>-<n>`.
-- **Status** is either *Implemented* or *Planned*. A planned requirement
-  describes intended behaviour; nothing currently verifies it.
+- Every requirement is implemented; none is planned (§28).
 - **Verification** names what checks the requirement:
   - **K:** a Kani proof harness (`crate::module::proofs::name`). Run with
     `cargo kani -p <crate>`. A harness proves the property for *all*
@@ -143,6 +141,7 @@ Unless a section header says otherwise, every requirement in it is
 | REQ-AUTHZ-004 | **When** a tuple is deleted, the system shall immediately stop granting every permission derived from it. | T: `engine::delete_revokes` |
 | REQ-AUTHZ-005 | The system shall scope all tuples to a tenant. A check in one tenant shall never read another tenant's tuples. | R: `store::tuples` |
 | REQ-AUTHZ-006 | **When** tuples are written through the API, the system shall record `authz.tuples_written` in the same transaction. | T: `http::management_audit_and_actions` |
+| REQ-AUTHZ-007 | `list_objects(type, relation, subject)` shall return exactly the objects of that type on which `check` grants the relation to the subject, found by reverse expansion from the subject (and its type's wildcard) over the tenant's subject index; **if** the expansion exceeds 100,000 relations, **then** it shall fail rather than return a partial list. | T: `engine::list_objects_matches_brute_force`, `http::pg_list_objects` |
 
 ## 8. Audit (AUD)
 
@@ -210,6 +209,7 @@ Unless a section header says otherwise, every requirement in it is
 | REQ-OTP-004 | **If** a consumed challenge receives another submission, **then** the system shall answer `AlreadyUsed` and leave the challenge unchanged. | K: `logic::otp::proofs::single_step_safety` |
 | REQ-OTP-005 | Over any sequence of submissions, the system shall accept at most one, and shall compare at most `max_attempts` codes. This bounds online guessing. | K: `logic::otp::proofs::sequence_bounds` |
 | REQ-OTP-006 | The invariant `attempts ≤ max_attempts` shall hold after every submission, and attempts shall never decrease. | K: `logic::otp::proofs::single_step_safety` |
+| REQ-OTP-007 | **Where** magic links are on (tenant setting `login.magic_link`, default on, with email codes on), a sign-in code email shall also carry a link `/login/flows/{flow}/otp/link?code=…` to the flow's current challenge. Opening it shall complete the email step (`amr` `otp`, method `magic_link`) only in the browser holding the flow cookie, under the same attempt budget and single use as the code; a request without the flow cookie (a forwarded link, a mail scanner) shall be refused without spending an attempt. | T: `http::mfa_otp_recovery_lockout_and_session_api` |
 
 ### 11.4 CAPTCHA (CAP)
 
@@ -379,10 +379,12 @@ Unless a section header says otherwise, every requirement in it is
 
 | Id | Requirement | Verification |
 |---|---|---|
-| REQ-FED-001 | **Where** an identity provider (OIDC, OAuth 2.0, or a Google / Microsoft / GitHub / GitLab preset) is enabled for the tenant or the flow's org, the login flow shall offer it and record `AuthMethod::Federated` with the IdP id. | R |
+| REQ-FED-001 | **Where** an identity provider (OIDC, OAuth 2.0, or a Google / Microsoft / GitHub / GitLab / Apple preset) is enabled for the tenant or the flow's org, the login flow shall offer it and record `AuthMethod::Federated` with the IdP id. | R |
 | REQ-FED-002 | **Where** an org policy has `jit_provisioning`, **when** a federated user without membership signs in, the system shall add the membership with source `jit`. | T: `http::federation_jit_membership` |
 | REQ-FED-003 | **Where** an IdP has `link_by_email`, the system shall link a federated identity to an existing user only when the IdP asserts the email is verified. | R |
 | REQ-FED-004 | The system shall store IdP client secrets sealed with the master key (context `idp_secret:<id>`) and never return them from the API. | T: `http::management_crud_teams_and_scim` |
+| REQ-FED-005 | A Sign in with Apple provider shall be configured with its Services ID (client ID), team ID, key ID and `.p8` private key (stored as the client secret; refused unless it is a P-256 key). Sign-in shall request `openid email name` with `response_mode=form_post`; the cross-site POST to `/login/callback` shall be passed on as a top-level GET so the flow cookie binds it. The token request shall carry a client secret JWT (ES256, `kid` the key ID, `iss` the team ID, `sub` the client ID, `aud` Apple's issuer, valid five minutes). The name Apple sends once in the `user` field shall fill only the profile name. | T: `http::apple_sign_in` |
+| REQ-FED-006 | An LDAP provider (`kind` `ldap`) shall be configured with an `ldap://` or `ldaps://` URL and either a search base DN (with an optional parenthesized filter containing `{login}`, default `(\|(uid={login})(mail={login}))`, and an optional service account whose password is stored sealed as the client secret) or a user DN template containing `{login}`; other settings shall be refused. It shall not be offered as a button. **When** a password step does not match an active local account, the system shall try each enabled LDAP provider of the tenant or the flow's org with the same login name and password; a successful bind as the user's entry shall be a federated sign-in through that provider (same linking, JIT and org rules as other IdPs), with the subject taken from `ldap_id_attribute` (default `entryUUID`, else the DN). The login name shall be escaped for filters (RFC 4515) and DNs (RFC 4514); exactly one entry shall match a search; an empty password shall never be sent; **unless** private outbound targets are allowed, connections shall use LDAPS or StartTLS and public addresses only; every directory operation shall time out after 10 seconds, and an unavailable directory shall be logged and skipped. | T: `http::ldap_sign_in`, unit `login::ldap::tests::escapes` |
 
 ### 25.3 Step-up (STEP)
 
@@ -396,10 +398,10 @@ Unless a section header says otherwise, every requirement in it is
 | Id | Requirement | Verification |
 |---|---|---|
 | REQ-UI-001 | **Where** `OAUTHZ_UI_DIR` is set, the system shall serve the hosted UI at `/ui/`, answer unknown `/ui/*` paths with the SPA shell, serve hashed assets as immutable and redirect `/` to `/ui/`. | T: `http::hosted_ui_is_served_with_spa_fallback` |
-| REQ-UI-002 | The hosted UI shall render the effective branding of the request host (theme, dark-mode theme, logo, favicon, custom CSS, text overrides). | R; browser smoke test (docs/OPERATIONS.md) |
-| REQ-UI-003 | The hosted login shall drive every flow stage through the JSON flow API: identify (password, email code, passkey, IdPs, registration, CAPTCHA), step-up, TOTP enrollment, email verification, consent, denial, and the one-time display of recovery codes. | T (browser): `ui/e2e/console.spec.ts` (password sign-in, refusal, forgotten password); R for the other stages |
+| REQ-UI-002 | The hosted UI shall render the effective branding of the request host (theme, dark-mode theme, logo, favicon, custom CSS, text overrides). | T (browser): `ui/e2e/admin.spec.ts` (branding) |
+| REQ-UI-003 | The hosted login shall drive every flow stage through the JSON flow API: identify (password, email code, passkey, IdPs, registration, CAPTCHA), step-up, TOTP enrollment, email verification, consent, denial, and the one-time display of recovery codes. | T (browser): `ui/e2e/console.spec.ts` (password, refusal, reset), `ui/e2e/stages.spec.ts` (TOTP enrollment and step-up, recovery code, email code, passkey, consent), `ui/e2e/admin.spec.ts` (external OIDC IdP) |
 | REQ-UI-004 | The UI shall send `X-OAuthz-CSRF` on every API request authenticated by the session cookie, and on `reauthentication_required` send the user through `/login/start?prompt=login` and back. | R; T: `http::mfa_otp_recovery_lockout_and_session_api` (server side) |
-| REQ-UI-005 | The console shall show each administrative section only to principals with the matching permission, and the server shall enforce every permission regardless of the UI. | R |
+| REQ-UI-005 | The console shall show each administrative section only to principals with the matching permission, and the server shall enforce every permission regardless of the UI. | T (browser): `ui/e2e/admin.spec.ts` (console permissions); T: server checks throughout `http::*` |
 
 ### 25.5 Operations (OPS)
 
@@ -409,12 +411,14 @@ Unless a section header says otherwise, every requirement in it is
 | REQ-OPS-001 | The system shall set security headers on every response (CSP with `frame-ancestors 'none'` on HTML, HSTS, `nosniff`, `DENY` framing, referrer policy). | T: `http::hardening_headers_cors_rate_limit_and_metrics` |
 | REQ-OPS-002 | The system shall rate-limit the login, token and API route groups per client IP and answer 429 with `Retry-After` when exceeded. | T: `http::hardening_headers_cors_rate_limit_and_metrics` |
 | REQ-OPS-003 | **Where** metrics are enabled, the system shall expose Prometheus metrics at `/metrics`, protected by `OAUTHZ_METRICS_TOKEN` when set. | T: `http::hardening_headers_cors_rate_limit_and_metrics` |
-| REQ-OPS-004 | **When** the process receives SIGTERM or SIGINT, it shall stop accepting connections, finish in-flight requests, stop the background workers after their current round, close the database pool and exit, each step bounded by a timeout. | R; manual (container stop) |
+| REQ-OPS-004 | **When** the process receives SIGTERM or SIGINT, it shall stop accepting connections, finish in-flight requests, stop the background workers after their current round, close the database pool and exit, each step bounded by a timeout. | T: `shutdown::sigterm_drains_in_flight_requests_and_exits` |
 | REQ-OPS-005 | `GET /tls/ask?domain=<host>` shall answer 200 only for the canonical host, existing tenant / root-org subdomains and verified custom domains, and 404 otherwise. | T: `http::hosted_ui_is_served_with_spa_fallback` (404 case) |
 | REQ-OPS-006 | The system shall refuse outbound requests (webhooks, IdPs, back-channel logout) to private, loopback and link-local addresses unless `OAUTHZ_ALLOW_PRIVATE_OUTBOUND` is set. | T: `outbound` unit tests |
-| REQ-OPS-007 | The system shall purge expired flows, codes, OTPs, sessions, tokens, used JWT ids, pushed requests, device codes and invitations, and apply per-tenant audit retention periodically. | R |
-| REQ-OPS-008 | The system shall serve an OpenAPI 3.1 document of the management API at `/api/v1/openapi.json`, generated from the router (`scripts/gen-openapi.py`); every routed operation shall be documented and every documented operation routed. | T: `routes::tests::openapi_documents_every_route_and_nothing_else`; CI `gen-openapi.py --check` |
+| REQ-OPS-007 | The system shall purge expired flows, codes, OTPs, sessions, tokens, used JWT ids, pushed requests, device codes and invitations, and apply per-tenant audit retention periodically. | T: `http::housekeeping_purges_and_applies_retention` |
+| REQ-OPS-008 | The system shall serve an OpenAPI 3.1 document of the management API at `/api/v1/openapi.json`, generated from the router (`scripts/gen-openapi.py`); every routed operation shall be documented, with its response body schema, and every documented operation routed. Every successful response the test suite sees shall match its documented schema. | T: `routes::tests::openapi_documents_every_route_and_nothing_else`, every `http::*` test (response check), `http::api_tour`; CI `gen-openapi.py --check` |
 | REQ-OPS-009 | **Where** `OTEL_EXPORTER_OTLP_ENDPOINT` (or `…_TRACES_ENDPOINT`) is set, the system shall export request spans over OTLP/HTTP, continue an incoming W3C `traceparent`, and send `traceparent` on outgoing Actions calls. Span names and attributes shall carry the method and path only, never the query string. | T: `telemetry::traces_are_exported_and_propagated` |
+| REQ-OPS-010 | **Where** built-in HTTPS is on (`OAUTHZ_TLS_LISTEN`) with ACME, **when** a TLS connection names a host the server serves (the canonical host, an existing tenant or root-org subdomain, a verified custom domain) and no valid certificate is stored, the system shall order one (TLS-ALPN-01 on the HTTPS listener) and serve it on that connection; it shall not contact the CA for a host it does not serve, nor answer a TLS-ALPN-01 connection without a pending order. Certificates, the account key and challenge certificates shall be stored in Postgres, keys sealed (and re-sealed by `oauthz rekey`); one order per host shall run at a time across instances, and a failed order shall back off (1 minute doubling to 6 hours). Certificates shall be renewed 30 days before expiry and dropped once their host is no longer served. | T: `http::builtin_tls_serving_and_refusals`, `http::builtin_tls_acme_issuance_with_pebble` (with `OAUTHZ_TEST_PEBBLE`), `http::master_key_rotation_reseals_secrets`, unit `tls::tests::challenge_certificate_carries_the_acme_identifier` |
+| REQ-OPS-011 | **Where** built-in HTTPS is on, the system shall offer HTTP/2 and HTTP/1.1 by ALPN, answer 421 to a request whose `Host` differs from the TLS server name, and (unless `OAUTHZ_HTTP_REDIRECT=false`) redirect plain-HTTP requests to HTTPS with 308, except `/healthz`, `/readyz` and `/metrics`. **Where** `OAUTHZ_TLS_CERT_FILE` and `OAUTHZ_TLS_KEY_FILE` are set, that certificate shall be served for every host instead of ACME. | T: `http::builtin_tls_serving_and_refusals` |
 
 ### 25.6 Custom roles (ROLE) and impersonation (IMP)
 
@@ -428,7 +432,7 @@ Unless a section header says otherwise, every requirement in it is
 | REQ-IMP-004 | While impersonating, the system shall refuse (403 `impersonation_restricted`) changes to credentials, MFA, passkeys, recovery codes, profile, consents, linked identities, other sessions, and the creation of tokens, secrets and tenants. | T: `http::custom_roles_and_impersonation` |
 | REQ-IMP-005 | Tokens issued in an impersonation session shall carry an RFC 8693 `act` claim naming the impersonator and the impersonation id, and shall stop working when it ends. Every audit event recorded during it shall carry `impersonator_id`, and `impersonation.requested/started/ended` shall be recorded in both the target's and the impersonator's tenant. | T: `http::custom_roles_and_impersonation` |
 | REQ-IMP-006 | **When** the impersonator stops, signs out, the session is revoked, a tenant administrator ends it, or it expires, the system shall end it, revoke its session and tokens, and restore the impersonator's own session where it still exists. | T: `http::custom_roles_and_impersonation` |
-| REQ-IMP-007 | The hosted UI shall show, on every page while impersonating, a banner that cannot be dismissed and a full-screen watermark naming the impersonator and the user, with the reason, the time left and a "Stop impersonating" action. | R; browser smoke test |
+| REQ-IMP-007 | The hosted UI shall show, on every page while impersonating, a banner that cannot be dismissed and a full-screen watermark naming the impersonator and the user, with the reason, the time left and a "Stop impersonating" action. | T (browser): `ui/e2e/admin.spec.ts` (impersonation banner) |
 
 ### 25.7 Privilege boundaries and abuse limits (PRIV)
 
@@ -479,17 +483,37 @@ All verified by `http::advanced_oauth_protocols` unless stated otherwise.
 | REQ-DPOP-002 | **Where** an app requires DPoP, token requests without a proof shall be refused with `invalid_dpop_proof`. | T |
 | REQ-DPOP-003 | Refresh tokens issued to public clients with a proof shall be bound to its key; **if** a refresh request does not prove the same key, **then** the system shall refuse it before rotating, so a stolen token cannot burn the family. Confidential clients' refresh tokens are not bound (they authenticate). | T |
 | REQ-DPOP-004 | UserInfo and the management API shall accept a bound access token only with the `DPoP` scheme and a fresh, single-use proof for that request whose key matches `cnf.jkt` and whose `ath` matches the token; they shall refuse the `Bearer` scheme for bound tokens and the `DPoP` scheme for unbound tokens and PATs. Introspection shall report `token_type` `DPoP` and `cnf`. | T |
+| REQ-DPOP-006 | **Where** `OAUTHZ_DPOP_NONCE` is on, every DPoP proof at the token, PAR, userinfo and management API endpoints shall carry a server nonce. A missing or unknown nonce shall be refused before the proof's `jti` is spent: with `use_dpop_nonce` at the token and PAR endpoints, and with 401 and `WWW-Authenticate: DPoP error="use_dpop_nonce"` at resources. Every response to a request with a proof shall carry the current nonce in `DPoP-Nonce`. Nonces shall be stateless (an HMAC of the tenant and a 5-minute window under a key derived from the deployment secret, so all replicas agree), and those of the current and previous windows shall be accepted. | T: `http::dpop_server_nonces` |
 | REQ-PAR-001 | `/oauth/par` (RFC 9126) shall authenticate the client, refuse unregistered redirect URIs, `request` and `request_uri` parameters and repeated parameters, and return a `request_uri` valid for 60 seconds. The authorization endpoint shall accept it once, only with the client id that pushed it, and apply all its usual checks to the pushed parameters. | T |
+| REQ-PAR-002 | **Where** an app requires pushed authorization requests, the authorization endpoint shall refuse requests that do not come from `/oauth/par` with `invalid_request`. | T |
+| REQ-DPOP-005 | **When** an authorization request carries `dpop_jkt`, or its pushed request carried a valid DPoP proof (whose thumbprint then becomes `dpop_jkt`; a different explicit `dpop_jkt` is refused), the code shall be bound to that key, and redeeming it shall require a proof of the same key (`invalid_dpop_proof` otherwise). A malformed `dpop_jkt` shall be refused. | T |
 | REQ-DEV-001 | `/oauth/device_authorization` (RFC 8628) shall issue a device code and an 8-letter user code (20-letter alphabet without vowels) valid for 10 minutes with a 5-second interval. Polling shall answer `authorization_pending`, `slow_down` (widening the interval by 5 seconds), `access_denied`, `expired_token`, or tokens exactly once. `oauthz:api` shall not be requestable. | T |
 | REQ-DEV-002 | Approving a user code shall require the hosted UI session with the CSRF header and enforce the same rules as an authorization request (active account, the app's org restriction, org membership and the org's policy); it shall be refused while impersonating, recorded as `user.device_authorization_decided`, and user-code lookups shall draw from a tight rate-limit bucket. | T; R: `hardening::bucket` |
-| REQ-TX-001 | Token exchange (RFC 8693) shall be available to confidential clients only, for a live, unbound user access token issued to or for the exchanging client; the result shall have the same or fewer scopes, an optional audience that is an app of the tenant, no ID or refresh token, the original subject, session, org and actor, and an expiry no later than the subject token's. `actor_token`, `resource` and other token types shall be refused. | T |
+| REQ-TX-001 | Token exchange (RFC 8693) shall be available to confidential clients only, for a live, unbound user access token issued to or for the exchanging client; the result shall have the same or fewer scopes, an optional target (`audience`, an app of the tenant, or `resource`, per REQ-RES-001, but not both: `invalid_target`), no ID or refresh token, the original subject, session, org and actor, and an expiry no later than the subject token's. Other token types shall be refused. | T |
+| REQ-TX-002 | **When** a token exchange carries an `actor_token` (with `actor_token_type` access token; one without the other is `invalid_request`), the actor token shall be a live, unbound access token of the tenant issued to or for the exchanging client, without an `act` claim of its own, and with a subject other than the subject token's; the result shall carry a nested `act` claim `{"sub", "client_id", "act": <the subject token's act>}`, expire no later than either token, and the `token.issued` event shall name the actor. An impersonation `act` nested under a delegation shall still end the token with the impersonation (REQ-IMP-006). | T; T: `impersonation::act_tests` |
+| REQ-RES-001 | An app may register one `resource_uri` (an absolute https URI without a fragment, unique in the tenant). **When** a token request (authorization code, refresh, client credentials or token exchange) carries `resource` (RFC 8707), the system shall issue an access token whose `aud` is that URI if it is a registered resource indicator, and refuse it with `invalid_target` otherwise. The authorization endpoint ignores `resource`. | T |
 | REQ-FCL-001 | **When** a browser session that signed in to apps with a front-channel logout URI logs out at `/oauth/logout`, the system shall return a page loading each URI with `iss` and `sid` in a hidden iframe, with a CSP whose `frame-src` lists only those origins and no script, then continue to the post-logout redirect. | T |
+| REQ-FCL-002 | The hosted UI shall sign out with a top-level form POST to `/login/logout`, accepted only from the tenant's own origin (`Sec-Fetch-Site: same-origin`, or a matching `Origin`), and answered with the same front-channel logout page as REQ-FCL-001 continuing to `/ui/`, or a redirect to `/ui/` when no app has a front-channel URI. Fetch calls with the CSRF header still get 204. | T; T (browser): sign-out |
 
-### 25.10 Planned
+### 25.10 SAML 2.0 identity providers (SAML)
 
-| Id | Requirement |
-|---|---|
-| REQ-SAML-001 | **Where** a SAML 2.0 IdP is configured, the login flow shall offer it like any other IdP. |
+Core checks are verified by `saml::tests` in `oauthz-authn`, against fixtures signed
+independently with libxml2's exclusive C14N and Python `cryptography`
+(`scripts/saml-fixtures.py`); the flows by `http::saml_sign_in` and
+`http::saml_encryption_and_single_logout`.
+
+| Id | Requirement | Verification |
+|---|---|---|
+| REQ-SAML-001 | **Where** a SAML 2.0 IdP is configured, the login flow shall offer it like any other IdP and send the browser to its HTTP-Redirect SSO endpoint with an AuthnRequest whose ID and a random RelayState are stored (hashed, single use, 10 minutes) and bound to the login flow. | T |
+| REQ-SAML-002 | An IdP shall be configured with its entityID, an https SSO URL and 1–5 signing certificates (RSA ≥ 2048 or EC P-256), entered directly or read from IdP metadata, which is not stored. The SP metadata (entityID `{issuer}/login/saml/{idp}`, ACS `{issuer}/login/saml/acs`) shall be published per IdP. | T |
+| REQ-SAML-003 | The ACS shall parse responses without DTDs (no entity expansion or external entities), up to 256 KiB, and accept only a `samlp:Response` holding exactly one `saml:Assertion` or `saml:EncryptedAssertion` as a direct child, with no duplicate IDs; encrypted NameIDs and attributes shall be refused. | T |
+| REQ-SAML-004 | Every signature on the Response or the Assertion shall verify, and at least one shall exist: an enveloped signature directly inside the element it signs, exclusive C14N, exactly one Reference to that element's ID, transforms limited to enveloped-signature then exclusive C14N, SHA-256/512 digests, RSA-SHA256/512 or ECDSA-SHA256 (SHA-1 refused), with a configured certificate's key and never one from `KeyInfo`. Values shall be read only from the verified elements, as whole text (comments do not truncate them). | T |
+| REQ-SAML-005 | The response shall have status Success; Destination (when present) the ACS URL; Issuer the IdP entityID; InResponseTo the stored request ID; the assertion an audience restriction naming the SP entityID, valid Conditions and a bearer SubjectConfirmation for the ACS URL and request, each within 60 seconds of clock skew; a transient NameID shall not be used as the subject. | T |
+| REQ-SAML-006 | Each assertion ID shall be accepted once per IdP until it expires. The ACS (a cross-site POST without cookies) shall store the verified identity behind a second single-use token and redirect to `/login/saml/continue`, which completes the flow only in the browser holding the flow cookie, with the same account resolution, linking, JIT, email-domain and org-confinement rules as other IdPs. Email addresses count as verified only where the IdP is configured to be trusted for them. IdP-initiated sign-in (no RelayState) shall be refused: an unsolicited response cannot be bound to a sign-in the browser started (login CSRF), so users start from the IdP's link to the application, which starts an SP-initiated sign-in. | T |
+| REQ-SAML-007 | Each SAML IdP shall have its own SP key pair (RSA-2048 and a self-signed certificate), generated on first use and stored sealed, published in the SP metadata for signing and encryption (`AuthnRequestsSigned="true"`). Every AuthnRequest, LogoutRequest and LogoutResponse sent with the HTTP-Redirect binding shall be signed with RSA-SHA256 over `SAMLRequest`/`SAMLResponse`, `RelayState` and `SigAlg` as sent. | T |
+| REQ-SAML-008 | **When** the response holds an `EncryptedAssertion`, the ACS shall verify the response signature (if any) over the encrypted form, decrypt the assertion with the SP key and validate it as REQ-SAML-003 … 006 require, the decrypted content standing exactly where the encrypted element stood (one element, nothing around it). Key transport shall be RSA-OAEP (`rsa-oaep-mgf1p`, or XML-Enc 1.1 `rsa-oaep` with SHA-1/256/512 and matching MGF1); RSA PKCS#1 v1.5 shall be refused. Content encryption shall be AES-GCM (128/256) or AES-CBC (128/192/256). Every decryption failure shall give the same error. | T |
+| REQ-SAML-009 | **Where** the IdP has an HTTP-Redirect Single Logout URL (from its metadata or configured), signing out of a session that signed in through it (hosted UI sign-out or RP-initiated logout) shall end the local session first, then send the browser to the IdP with a signed LogoutRequest naming the NameID and SessionIndex of that sign-in, under a random single-use RelayState (10 minutes); the IdP's LogoutResponse at `/login/saml/{idp}/slo` (signature verified when present; InResponseTo the request ID) shall continue to where the sign-out was going. | T |
+| REQ-SAML-010 | A LogoutRequest from the IdP at `/login/saml/{idp}/slo` shall carry a valid query signature with a configured IdP certificate, name the IdP as Issuer and this URL as Destination (when present), be within its validity, and be accepted once. It shall end every live session of that NameID from that IdP (only those with a listed SessionIndex, when any is listed), with back-channel and front-channel logout of their apps and the browser's cookie cleared when its session is among them, and answer with a signed LogoutResponse (Success, or PartialLogout when a session could not be ended) to the IdP's Single Logout URL, echoing the RelayState. | T |
 
 ---
 
@@ -537,7 +561,7 @@ Flows: OAUTH-AUTHZ (§16), LOGIN (§17), POL (§12), ORG (§4).
 |---|---|---|
 | REQ-CMB-04-1 | **When** an authorization request has an org context, the system shall issue a code only if the user is a member of the org (directly or through inherited admin/owner relations) **and** the org's effective policy has no unmet requirement. | T: `http::oauth_authorization_code_flow_end_to_end` (non-member denied) |
 | REQ-CMB-04-2 | **If** the only unmet requirement is a non-SSO re-authentication (the session is too old for `max_auth_age_secs`), **then** the system shall start a new login flow instead of denying. | R: `oauth::authorize::finish` |
-| REQ-CMB-04-3 | **If** an unmet requirement is not recoverable (email domain, IP allow-list) or its step-up is not yet available, **then** the system shall redirect with `access_denied` and the unmet requirements in the description. Once REQ-STEP-001 is implemented, recoverable requirements shall trigger the step-up. | R: `oauth::authorize::finish` |
+| REQ-CMB-04-3 | **If** an unmet requirement is not recoverable (email domain, IP allow-list), **then** the system shall redirect with `access_denied` and the unmet requirements in the description; recoverable requirements trigger the step-up (REQ-STEP-001). | R: `oauth::authorize::finish` |
 | REQ-CMB-04-4 | Policy shall be re-evaluated on every authorization, including SSO, against the session's authentication events. A policy tightened after sign-in shall therefore apply at the next authorization. | R: `oauth::authorize::finish` |
 | REQ-CMB-04-5 | **When** a login flow completes, the system shall have audited the session creation before any code is issued. A code never exists for an unaudited sign-in. | R: `oauth::login::password` |
 
@@ -695,30 +719,27 @@ under proof.
 | `http::attacks_are_refused` | ACCT-007, OAUTH-CODE (client binding), LOGIN (flow binding) |
 | `http::federation_jit_membership` | FED-002 |
 | `http::rate_limits_are_shared_through_redis` | REDIS-001 |
-| `http::advanced_oauth_protocols` | PKJ-001, -002, DPOP-001…004, PAR-001, DEV-001, -002, TX-001, FCL-001, OAUTH-CLIENT-001, -002, OIDC-DISC-001 |
+| `http::advanced_oauth_protocols` | PKJ-001, -002, DPOP-001…005, PAR-001, -002, DEV-001, -002, TX-001, -002, RES-001, FCL-001, -002, OAUTH-CLIENT-001, -002, OIDC-DISC-001 |
+| `http::dpop_server_nonces` | DPOP-006 |
+| `http::pg_list_objects`, `engine::list_objects_matches_brute_force` | AUTHZ-007 |
+| `http::housekeeping_purges_and_applies_retention` | OPS-007 |
+| `shutdown::sigterm_drains_in_flight_requests_and_exits` | OPS-004 |
 | `routes::tests::openapi_documents_every_route_and_nothing_else` | OPS-008 |
 | `telemetry::traces_are_exported_and_propagated` | OPS-009 |
-| `ui/e2e/console.spec.ts` (Playwright, `scripts/e2e.sh`) | UI-003 (password, refusal, reset), ACCT-001, ACCT-002, OPS-001, DEV-001, DEV-002 (hosted device page) |
+| `http::saml_sign_in`, `saml::tests` (authn) | SAML-001 … SAML-006 |
+| `http::saml_encryption_and_single_logout`, `saml::tests`, `saml::sp::tests` (authn) | SAML-003, SAML-007 … SAML-010 |
+| `ui/e2e/console.spec.ts` (Playwright, `scripts/e2e.sh`) | UI-003 (password, refusal, reset), ACCT-001, ACCT-002, OPS-001, DEV-001, DEV-002 (hosted device page), FCL-002 |
+| `ui/e2e/stages.spec.ts` | UI-003 (TOTP enrollment and step-up, recovery code, email code, passkey with a virtual authenticator, consent) |
+| `ui/e2e/admin.spec.ts` | UI-002, UI-005, IMP-007, UI-003 (external OIDC IdP) |
 
 ## 28. Known gaps
 
-Requirements verified by review only, which should gain automated tests:
+None. Two behaviours that may look like gaps are deliberate:
 
-- REQ-UI-002, REQ-UI-005, and the MFA, passkey, consent and IdP stages of REQ-UI-003:
-  the CI browser suite covers password sign-in, refusal, password reset and invitations;
-  the other stages are still checked in the manual Playwright smoke scripts.
-- REQ-OPS-004, REQ-OPS-007.
-- REQ-IMP-007: the banner and watermark are checked in the manual browser smoke test.
-
-Protocol features not yet implemented:
-
-- SAML 2.0 identity providers (REQ-SAML-001).
-- DPoP server nonces (`DPoP-Nonce`) and the `dpop_jkt` authorization request parameter;
-  proofs are protected against replay by single-use `jti`s and a 5-minute `iat` window.
-- Token exchange delegation (`actor_token`) and resource indicators (RFC 8707). Impersonation
-  therefore starts only from a browser session; there is no API-driven impersonation by token
-  exchange.
-- A per-app setting that *requires* PAR (`require_pushed_authorization_requests`).
-- Front-channel logout runs only for RP-initiated logout at `/oauth/logout`; sessions ended
-  by administrators, idle timeout or the API notify clients by back-channel logout only.
-- The OpenAPI document models request bodies, parameters and errors, not response bodies.
+- Front-channel logout needs the user's browser, so it runs when the browser signs out
+  (RP-initiated logout, hosted UI sign-out, SAML Single Logout). Sessions ended without a
+  browser (by an administrator, the API, idle timeout or expiry) notify apps by back-channel
+  logout (REQ-BCL-*).
+- IdP-initiated SAML sign-in is refused (REQ-SAML-006): an unsolicited assertion cannot be
+  bound to a sign-in the browser started, which is what stops login CSRF. IdP portals link
+  to the application, which starts an SP-initiated sign-in.

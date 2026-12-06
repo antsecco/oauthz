@@ -54,6 +54,18 @@ async fn push_inner(s: &AppState, t: &Tenancy, headers: &HeaderMap, body: &[u8])
     for k in AUTH_PARAMS {
         params.remove(*k);
     }
+    // RFC 9449 §10.1: a proof on the pushed request binds the code to its key.
+    let proof = crate::dpop::proof(s, t, headers, &axum::http::Method::POST, &crate::dpop::request_url(t, "/oauth/par"), None)
+        .await
+        .map_err(crate::dpop::oauth_error)?;
+    if let Some(jkt) = proof {
+        match params.get("dpop_jkt") {
+            Some(j) if *j != jkt => return Err(OAuthError::new(OAuthErrorCode::InvalidDpopProof, "dpop_jkt does not match the DPoP proof")),
+            _ => {
+                params.insert("dpop_jkt".into(), jkt);
+            }
+        }
+    }
     params.insert("client_id".into(), app.app.id.to_string());
     if params.get("response_type").map(String::as_str) != Some("code") {
         return Err(OAuthError::new(OAuthErrorCode::UnsupportedResponseType, "only response_type=code is supported"));

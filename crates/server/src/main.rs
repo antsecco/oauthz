@@ -44,8 +44,37 @@ async fn main() -> anyhow::Result<()> {
     let listener = tokio::net::TcpListener::bind(listen).await?;
     tracing::info!(%listen, public_url = %state.config.public_url, version = env!("CARGO_PKG_VERSION"), "oauthz listening");
     let db = state.db.clone();
-    let app = oauthz_server::app(state).into_make_service_with_connect_info::<std::net::SocketAddr>();
-    axum::serve(listener, app).with_graceful_shutdown(shutdown_signal()).await?;
+    let (stop_serving, serving_stopped) = tokio::sync::watch::channel(false);
+    tokio::spawn(async move {
+        shutdown_signal().await;
+        let _ = stop_serving.send(true);
+    });
+    let router = oauthz_server::app(state.clone());
+    let mut tls_server = None;
+    let mut plain = router.clone();
+    if let Some(settings) = state.config.tls.clone() {
+        let tls_listener = tokio::net::TcpListener::bind(settings.listen).await?;
+        tracing::info!(listen = %settings.listen, "oauthz listening for HTTPS");
+        let tls_port = settings.listen.port();
+        let tls = oauthz_server::tls::Tls::new(state.clone(), settings)?;
+        if state.config.run_workers {
+            workers.push(oauthz_server::tls::spawn_renewals(tls.clone(), serving_stopped.clone()));
+        }
+        tls_server = Some(tokio::spawn(tls.serve(tls_listener, router, serving_stopped.clone())));
+        if state.config.http_redirect {
+            plain = plain.layer(axum::middleware::from_fn(move |req, next| oauthz_server::tls::redirect_to_https(tls_port, req, next)));
+        }
+    }
+    drop(state);
+    let mut stopped = serving_stopped.clone();
+    axum::serve(listener, plain.into_make_service_with_connect_info::<std::net::SocketAddr>())
+        .with_graceful_shutdown(async move {
+            let _ = stopped.wait_for(|v| *v).await;
+        })
+        .await?;
+    if let Some(t) = tls_server {
+        let _ = t.await;
+    }
     // Let background workers finish their current round, then close the pool.
     // Both steps are bounded so a stuck connection cannot block the exit.
     let _ = stop_workers.send(true);

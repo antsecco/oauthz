@@ -10,6 +10,7 @@ data:
   OAUTHZ_TRUSTED_PROXY_HOPS: "1" # an ingress controller behind a cloud LB would be 2
   REDIS_URL: redis://redis.oauthz.svc:6379/0
   OAUTHZ_RATE_LIMIT_PER_MINUTE: "300"
+  OAUTHZ_DPOP_NONCE: "false"
   OAUTHZ_DB_MAX_CONNECTIONS: "15"
   OAUTHZ_LOG_FORMAT: json
   RUST_LOG: info,sqlx=warn,tower_http=info

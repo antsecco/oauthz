@@ -101,9 +101,16 @@ export function reauthenticate(returnTo = here()) {
   window.location.assign(`/login/start?prompt=login&return_to=${encodeURIComponent(returnTo)}`);
 }
 
-export async function signOut() {
-  await fetch("/login/logout", { method: "POST", credentials: "same-origin", headers: { [CSRF_HEADER]: "1" } });
-  window.location.assign("/ui/");
+/**
+ * Signs out with a top-level form POST, so the server can answer with the
+ * front-channel logout page of the apps this session signed in to.
+ */
+export function signOut() {
+  const f = document.createElement("form");
+  f.method = "POST";
+  f.action = "/login/logout";
+  document.body.appendChild(f);
+  f.submit();
 }
 
 export function qs(params: Record<string, string | number | undefined | null | boolean>): string {

@@ -92,6 +92,9 @@ struct CreateApp {
     token_endpoint_auth_method: Option<String>,
     #[serde(default)]
     require_dpop: bool,
+    #[serde(default)]
+    require_par: bool,
+    resource_uri: Option<String>,
     description: Option<String>,
 }
 
@@ -132,6 +135,9 @@ async fn create_app(
     if let Some(u) = &req.frontchannel_logout_uri {
         check_logout_uri(&s, "frontchannel_logout_uri", u)?;
     }
+    if let Some(u) = &req.resource_uri {
+        check_resource_uri(&s, u)?;
+    }
     let mut tx = auth.begin(&s).await?;
     let (app, secret) = apps::create(
         &mut tx,
@@ -151,6 +157,8 @@ async fn create_app(
     .await?;
     let app = if req.require_consent
         || req.require_dpop
+        || req.require_par
+        || req.resource_uri.is_some()
         || req.backchannel_logout_uri.is_some()
         || req.frontchannel_logout_uri.is_some()
         || req.description.is_some()
@@ -163,6 +171,8 @@ async fn create_app(
                 backchannel_logout_uri: Some(req.backchannel_logout_uri),
                 frontchannel_logout_uri: Some(req.frontchannel_logout_uri),
                 require_dpop: Some(req.require_dpop),
+                require_par: Some(req.require_par),
+                resource_uri: Some(req.resource_uri),
                 description: Some(req.description),
                 ..Default::default()
             },
@@ -221,6 +231,14 @@ fn check_logout_uri(s: &AppState, field: &str, u: &str) -> Result<(), ApiError> 
     Ok(())
 }
 
+/// RFC 8707 §2: a resource indicator is an absolute URI without a fragment.
+fn check_resource_uri(s: &AppState, u: &str) -> Result<(), ApiError> {
+    if u.len() > 2000 {
+        return Err(ApiError::bad_request("resource_uri is too long"));
+    }
+    check_logout_uri(s, "resource_uri", u)
+}
+
 #[derive(Deserialize)]
 struct UpdateProject {
     name: String,
@@ -267,6 +285,9 @@ async fn update_app(State(s): State<AppState>, auth: Auth, Path(id): Path<AppId>
     }
     if let Some(Some(u)) = &req.frontchannel_logout_uri {
         check_logout_uri(&s, "frontchannel_logout_uri", u)?;
+    }
+    if let Some(Some(u)) = &req.resource_uri {
+        check_resource_uri(&s, u)?;
     }
     let mut tx = auth.begin(&s).await?;
     let app = apps::update(&mut tx, id, req).await?;

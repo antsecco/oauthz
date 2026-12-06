@@ -25,6 +25,7 @@ pub mod signing;
 pub mod state;
 pub mod telemetry;
 pub mod tenancy;
+pub mod tls;
 
 use std::sync::Arc;
 
@@ -112,6 +113,7 @@ pub fn app(state: AppState) -> axum::Router {
     // Outermost first: trace, metrics, headers, limits, CORS, rate limit.
     routes::router(state.clone())
         .layer(from_fn_with_state(state.clone(), hardening::rate_limit))
+        .layer(from_fn_with_state(state.clone(), dpop::nonce_header))
         .layer(from_fn_with_state(state.clone(), hardening::cors))
         .layer(tower_http::limit::RequestBodyLimitLayer::new(c.max_body_bytes))
         .layer(tower_http::timeout::TimeoutLayer::with_status_code(

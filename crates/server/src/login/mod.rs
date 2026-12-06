@@ -21,8 +21,10 @@
 mod factors;
 pub mod federation;
 mod invite;
+pub mod ldap;
 mod page;
 mod register;
+pub mod saml_sp;
 
 use axum::Router;
 use axum::extract::{Path, Query, State};
@@ -57,6 +59,7 @@ pub fn router() -> Router<AppState> {
         .route("/login/flows/{id}/password", post(factors::password))
         .route("/login/flows/{id}/otp/send", post(factors::otp_send))
         .route("/login/flows/{id}/otp/verify", post(factors::otp_verify))
+        .route("/login/flows/{id}/otp/link", get(factors::otp_link))
         .route("/login/flows/{id}/totp", post(factors::totp))
         .route("/login/flows/{id}/totp/enroll", post(factors::totp_enroll))
         .route("/login/flows/{id}/recovery", post(factors::recovery))
@@ -69,14 +72,18 @@ pub fn router() -> Router<AppState> {
         .route("/login/flows/{id}/continue", post(continue_flow))
         .route("/login/flows/{id}/consent", post(consent))
         .route("/login/flows/{id}/idp/{idp}", get(federation::start))
-        .route("/login/callback", get(federation::callback))
+        .route("/login/callback", get(federation::callback).post(federation::callback_form_post))
+        .route("/login/saml/acs", post(federation::saml_acs))
+        .route("/login/saml/continue", get(federation::saml_continue))
+        .route("/login/saml/{idp}/metadata", get(federation::saml_metadata))
+        .route("/login/saml/{idp}/slo", get(saml_sp::slo))
         .route("/login/invitations/accept", post(invite::accept))
 }
 
 /// Where a completed flow sends the user.
 #[derive(Debug, Clone)]
 pub enum Target {
-    Authorize(AuthRequest),
+    Authorize(Box<AuthRequest>),
     /// A same-origin path of the hosted UI (validated: starts with `/`,
     /// not `//`, no backslashes).
     Local {
@@ -195,7 +202,7 @@ pub async fn load(s: &AppState, t: &Tenancy, headers: &HeaderMap, id: &str) -> R
         let rt = flow.request.get("return_to").and_then(Value::as_str).and_then(safe_return_to).unwrap_or_else(|| "/ui/account".into());
         Target::Local { return_to: rt }
     } else {
-        Target::Authorize(serde_json::from_value(flow.request.clone()).map_err(|e| ApiError::internal(e.to_string()))?)
+        Target::Authorize(Box::new(serde_json::from_value(flow.request.clone()).map_err(|e| ApiError::internal(e.to_string()))?))
     };
     let settings = oauthz_store::tenants::settings(&s.db, t.tenant_id).await?;
     let user = match flow.user_id {
@@ -665,6 +672,7 @@ async fn complete(s: &AppState, t: &Tenancy, ctx: FlowCtx, meta: &RequestMeta, r
                 )
             }
         };
+        saml_sp::attach_to_session(tx.conn(), &ctx.flow.id.to_string(), session.id).await?;
         oauthz_store::users::record_success(tx.conn(), user.id).await?;
         let client_id = match &ctx.target {
             Target::Authorize(r) => Some(r.client_id.clone()),
@@ -786,13 +794,38 @@ async fn consent(State(s): State<AppState>, t: Tenancy, Meta(meta): Meta, header
     }
 }
 
-/// Ends the browser session (hosted UI sign-out). Requires the CSRF header.
+/// A same-origin top-level form submission (the hosted UI's sign-out
+/// button), told apart from cross-site posts by the browser's fetch
+/// metadata or `Origin`.
+fn same_origin_form(t: &Tenancy, headers: &HeaderMap) -> bool {
+    let form = headers.get(header::CONTENT_TYPE).and_then(|v| v.to_str().ok()).is_some_and(|v| v.starts_with("application/x-www-form-urlencoded"));
+    let site = headers.get("sec-fetch-site").and_then(|v| v.to_str().ok());
+    let origin = headers.get(header::ORIGIN).and_then(|v| v.to_str().ok());
+    let issuer_origin = url::Url::parse(&t.issuer).map(|u| u.origin().ascii_serialization()).unwrap_or_default();
+    form && match site {
+        Some(s) => s == "same-origin" && origin.is_none_or(|o| o == issuer_origin),
+        None => origin == Some(issuer_origin.as_str()),
+    }
+}
+
+/// Ends the browser session (hosted UI sign-out). Accepts a fetch with the
+/// CSRF header (answered with 204), or a same-origin form POST, answered
+/// with the front-channel logout page of the apps the session signed in to
+/// (OIDC Front-Channel Logout), which then continues to the hosted UI.
 async fn logout(State(s): State<AppState>, t: Tenancy, Meta(meta): Meta, headers: HeaderMap) -> Response {
-    if !crate::auth::has_csrf_header(&headers) {
+    let page = same_origin_form(&t, &headers);
+    if !page && !crate::auth::has_csrf_header(&headers) {
         return ApiError::forbidden("missing CSRF header").into_response();
     }
     let mut cookies = vec![set_cookie(&s, SESSION_COOKIE, "", "/", 0)];
+    let mut frames = Vec::new();
+    let home = format!("{}/ui/", t.issuer.trim_end_matches('/'));
+    let mut saml_next = None;
     if let Some(sess) = crate::oauth::authorize::current_session(&s, &t, &headers).await {
+        frames = crate::oauth::userinfo::frontchannel_frames(&s, &t, &sess).await;
+        if page {
+            saml_next = saml_sp::logout_start(&s, &t, sess.id, Some(&home)).await;
+        }
         // Signing out of an impersonation ends it and gives the impersonator
         // their own session back.
         let imp = match sess.impersonation_id {
@@ -806,7 +839,16 @@ async fn logout(State(s): State<AppState>, t: Tenancy, Meta(meta): Meta, headers
             cookies = crate::impersonation::restore_cookies(&s, &t, &headers, &i).await;
         }
     }
-    let mut resp = StatusCode::NO_CONTENT.into_response();
+    let mut resp = if !page {
+        StatusCode::NO_CONTENT.into_response()
+    } else if frames.is_empty() {
+        Redirect::to(saml_next.as_deref().unwrap_or("/ui/")).into_response()
+    } else {
+        let next = url::Url::parse(saml_next.as_deref().unwrap_or(&home)).ok();
+        let mut r = crate::oauth::userinfo::frontchannel_page(&t.issuer, &frames, next.as_ref(), String::new());
+        r.headers_mut().remove(header::SET_COOKIE);
+        r
+    };
     for c in cookies {
         if let Ok(v) = c.parse() {
             resp.headers_mut().append(header::SET_COOKIE, v);

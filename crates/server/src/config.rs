@@ -72,6 +72,9 @@ pub struct Config {
     pub request_timeout_secs: u64,
     /// `OAUTHZ_MAX_BODY_BYTES` (default 1 MiB).
     pub max_body_bytes: usize,
+    /// `OAUTHZ_DPOP_NONCE` (default false): require server-provided nonces in
+    /// DPoP proofs (RFC 9449 §8, §9).
+    pub dpop_nonce: bool,
     /// `OAUTHZ_RATE_LIMIT_PER_MINUTE` (default 300): API and token requests
     /// per client IP per minute; sign-in steps get half (0 disables). Shared
     /// across replicas when `REDIS_URL` is set.
@@ -83,6 +86,11 @@ pub struct Config {
     pub metrics: bool,
     /// `OAUTHZ_METRICS_TOKEN` (optional): require `Authorization: Bearer <token>` on `/metrics`.
     pub metrics_token: Option<String>,
+    /// Built-in HTTPS (`OAUTHZ_TLS_LISTEN`), with ACME or fixed certificates.
+    pub tls: Option<crate::tls::TlsSettings>,
+    /// With built-in HTTPS: the plain listener redirects to it (except
+    /// health and metrics). `OAUTHZ_HTTP_REDIRECT`, default on.
+    pub http_redirect: bool,
 }
 
 pub const DEFAULT_BREACH_RANGE_URL: &str = "https://api.pwnedpasswords.com/range/";
@@ -108,6 +116,24 @@ impl Config {
         };
         let public_url: Url = var("OAUTHZ_PUBLIC_URL").unwrap_or_else(|| "http://localhost:8080".into()).parse().context("OAUTHZ_PUBLIC_URL")?;
         Self::validate_public_url(&public_url)?;
+        let tls = match var("OAUTHZ_TLS_LISTEN") {
+            None => None,
+            Some(l) => {
+                if public_url.scheme() != "https" {
+                    bail!("OAUTHZ_TLS_LISTEN needs an https OAUTHZ_PUBLIC_URL");
+                }
+                let source = match (var("OAUTHZ_TLS_CERT_FILE"), var("OAUTHZ_TLS_KEY_FILE")) {
+                    (Some(cert), Some(key)) => crate::tls::CertSource::Files { cert: cert.into(), key: key.into() },
+                    (None, None) => crate::tls::CertSource::Acme {
+                        directory: var("OAUTHZ_ACME_DIRECTORY").unwrap_or_else(|| crate::tls::LETS_ENCRYPT.into()),
+                        contact: var("OAUTHZ_ACME_EMAIL"),
+                        ca_file: var("OAUTHZ_ACME_CA_FILE").map(Into::into),
+                    },
+                    _ => bail!("set both OAUTHZ_TLS_CERT_FILE and OAUTHZ_TLS_KEY_FILE, or neither (ACME)"),
+                };
+                Some(crate::tls::TlsSettings { listen: l.parse().context("OAUTHZ_TLS_LISTEN")?, source })
+            }
+        };
         Ok(Self {
             region: var("OAUTHZ_REGION").context("OAUTHZ_REGION is required (e.g. eu1)")?,
             database_url: secret("DATABASE_URL")?.context("DATABASE_URL is required")?,
@@ -142,10 +168,13 @@ impl Config {
             db_max_connections: num(var("OAUTHZ_DB_MAX_CONNECTIONS"), 20, "OAUTHZ_DB_MAX_CONNECTIONS")?,
             request_timeout_secs: num(var("OAUTHZ_REQUEST_TIMEOUT_SECS"), 30, "OAUTHZ_REQUEST_TIMEOUT_SECS")?,
             max_body_bytes: num(var("OAUTHZ_MAX_BODY_BYTES"), 1 << 20, "OAUTHZ_MAX_BODY_BYTES")?,
+            dpop_nonce: var("OAUTHZ_DPOP_NONCE").is_some_and(|v| v == "true" || v == "1"),
             rate_limit_per_minute: num(var("OAUTHZ_RATE_LIMIT_PER_MINUTE"), 300, "OAUTHZ_RATE_LIMIT_PER_MINUTE")?,
             allow_private_outbound: var("OAUTHZ_ALLOW_PRIVATE_OUTBOUND").is_some_and(|v| v == "true" || v == "1"),
             metrics: var("OAUTHZ_METRICS").is_none_or(|v| v == "true" || v == "1"),
             metrics_token: secret("OAUTHZ_METRICS_TOKEN")?,
+            tls,
+            http_redirect: var("OAUTHZ_HTTP_REDIRECT").is_none_or(|v| v == "true" || v == "1"),
         })
     }
 
@@ -175,10 +204,13 @@ impl Config {
             db_max_connections: 5,
             request_timeout_secs: 30,
             max_body_bytes: 1 << 20,
+            dpop_nonce: false,
             rate_limit_per_minute: 0,
             allow_private_outbound: true,
             metrics: true,
             metrics_token: None,
+            tls: None,
+            http_redirect: true,
         }
     }
 

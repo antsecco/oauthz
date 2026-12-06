@@ -30,6 +30,8 @@ struct Row {
     jwks: Option<serde_json::Value>,
     token_endpoint_auth_method: Option<String>,
     require_dpop: bool,
+    require_par: bool,
+    resource_uri: Option<String>,
     description: Option<String>,
 }
 
@@ -77,6 +79,8 @@ impl TryFrom<Row> for AppRecord {
                 jwks: r.jwks,
                 token_endpoint_auth_method: r.token_endpoint_auth_method,
                 require_dpop: r.require_dpop,
+                require_par: r.require_par,
+                resource_uri: r.resource_uri,
                 description: r.description,
             },
             secret_hash,
@@ -87,7 +91,7 @@ impl TryFrom<Row> for AppRecord {
 const COLS: &str = "id, tenant_id, project_id, name, app_type, client_secret_hash, redirect_uris, \
                     post_logout_redirect_uris, allowed_scopes, grant_types, allowed_orgs, require_consent, \
                     backchannel_logout_uri, frontchannel_logout_uri, jwks, token_endpoint_auth_method, \
-                    require_dpop, description";
+                    require_dpop, require_par, resource_uri, description";
 
 pub const DEVICE_CODE: &str = "urn:ietf:params:oauth:grant-type:device_code";
 pub const TOKEN_EXCHANGE: &str = "urn:ietf:params:oauth:grant-type:token-exchange";
@@ -233,6 +237,16 @@ pub async fn get(pool: &PgPool, tenant_id: TenantId, app_id: AppId) -> Result<Ap
         .try_into()
 }
 
+/// The app whose RFC 8707 resource indicator is `uri`, if any.
+pub async fn by_resource(pool: &PgPool, tenant_id: TenantId, uri: &str) -> Result<Option<App>> {
+    let row: Option<Row> = sqlx::query_as(sqlx::AssertSqlSafe(format!("SELECT {COLS} FROM apps WHERE tenant_id = $1 AND resource_uri = $2")))
+        .bind(tenant_id.to_string())
+        .bind(uri)
+        .fetch_optional(pool)
+        .await?;
+    row.map(|r| AppRecord::try_from(r).map(|a| a.app)).transpose()
+}
+
 pub async fn list(pool: &PgPool, tenant_id: TenantId, project_id: Option<ProjectId>, page: crate::Keyset<'_>) -> Result<Vec<App>> {
     sqlx::query_as::<_, Row>(sqlx::AssertSqlSafe(format!(
         "SELECT {COLS} FROM apps WHERE tenant_id = $1 AND ($2::text IS NULL OR project_id = $2) AND ($3::text IS NULL OR id COLLATE \"C\" > $3)
@@ -271,6 +285,9 @@ pub struct AppPatch {
     #[serde(default, deserialize_with = "crate::double_option")]
     pub token_endpoint_auth_method: Option<Option<String>>,
     pub require_dpop: Option<bool>,
+    pub require_par: Option<bool>,
+    #[serde(default, deserialize_with = "crate::double_option")]
+    pub resource_uri: Option<Option<String>>,
 }
 
 /// Applies a patch, re-checking the same invariants as [`create`]. The
@@ -325,6 +342,12 @@ pub async fn update(tx: &mut AuditedTx, app_id: AppId, p: AppPatch) -> Result<Ap
     if let Some(v) = p.require_dpop {
         app.require_dpop = v;
     }
+    if let Some(v) = p.require_par {
+        app.require_par = v;
+    }
+    if let Some(v) = p.resource_uri {
+        app.resource_uri = v;
+    }
     let confidential = is_confidential(app.app_type);
     if let Some(v) = p.grant_types {
         check_grant_types(confidential, &v)?;
@@ -339,7 +362,7 @@ pub async fn update(tx: &mut AuditedTx, app_id: AppId, p: AppPatch) -> Result<Ap
         "UPDATE apps SET name = $3, description = $4, redirect_uris = $5, post_logout_redirect_uris = $6,
                 allowed_scopes = $7, grant_types = $8, allowed_orgs = $9, require_consent = $10,
                 backchannel_logout_uri = $11, frontchannel_logout_uri = $12, jwks = $13,
-                token_endpoint_auth_method = $14, require_dpop = $15, updated_at = now()
+                token_endpoint_auth_method = $14, require_dpop = $15, require_par = $16, resource_uri = $17, updated_at = now()
           WHERE id = $1 AND tenant_id = $2",
     )
     .bind(app_id.to_string())
@@ -357,8 +380,14 @@ pub async fn update(tx: &mut AuditedTx, app_id: AppId, p: AppPatch) -> Result<Ap
     .bind(&app.jwks)
     .bind(&app.token_endpoint_auth_method)
     .bind(app.require_dpop)
+    .bind(app.require_par)
+    .bind(&app.resource_uri)
     .execute(tx.conn())
-    .await?;
+    .await
+    .map_err(|e| match e {
+        sqlx::Error::Database(d) if d.is_unique_violation() => StoreError::Conflict("another app already uses this resource_uri".into()),
+        e => e.into(),
+    })?;
     tx.record(Event::new(EventType::AppUpdated).resource(app_id).data(json!({
         "name": app.name, "redirect_uris": app.redirect_uris, "grant_types": app.grant_types,
         "allowed_scopes": app.allowed_scopes, "allowed_orgs": app.allowed_orgs,
@@ -367,6 +396,8 @@ pub async fn update(tx: &mut AuditedTx, app_id: AppId, p: AppPatch) -> Result<Ap
         "jwks_kids": app.jwks.as_ref().and_then(|j| j.get("keys")).and_then(serde_json::Value::as_array)
             .map(|ks| ks.iter().filter_map(|k| k.get("kid").cloned()).collect::<Vec<_>>()),
         "require_dpop": app.require_dpop,
+        "require_par": app.require_par,
+        "resource_uri": app.resource_uri,
     })));
     Ok(app)
 }

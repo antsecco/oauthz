@@ -40,14 +40,19 @@ impl TupleStore for PgTupleStore {
         Ok(rows.into_iter().map(|(t, i, r)| subject_from(t, i, r)).collect())
     }
 
-    async fn objects_of_type(&self, object_type: &str) -> Result<Vec<ObjectRef>, AuthzStoreError> {
-        let rows: Vec<(String,)> = sqlx::query_as("SELECT DISTINCT object_id FROM relation_tuples WHERE tenant_id = $1 AND object_type = $2 ORDER BY 1")
-            .bind(&self.tenant_id)
-            .bind(object_type)
-            .fetch_all(&self.pool)
-            .await
-            .map_err(err)?;
-        Ok(rows.into_iter().map(|(id,)| ObjectRef::new(object_type, id)).collect())
+    async fn read_reverse(&self, subject: &SubjectRef) -> Result<Vec<(ObjectRef, String)>, AuthzStoreError> {
+        let rows: Vec<(String, String, String)> = sqlx::query_as(
+            "SELECT object_type, object_id, relation FROM relation_tuples
+              WHERE tenant_id = $1 AND subject_type = $2 AND subject_id = $3 AND subject_relation = $4",
+        )
+        .bind(&self.tenant_id)
+        .bind(&subject.object.object_type)
+        .bind(&subject.object.id)
+        .bind(subject.relation.as_deref().unwrap_or_default())
+        .fetch_all(&self.pool)
+        .await
+        .map_err(err)?;
+        Ok(rows.into_iter().map(|(t, i, r)| (ObjectRef::new(t, i), r)).collect())
     }
 
     async fn write(&self, writes: &[Tuple], deletes: &[Tuple]) -> Result<(), AuthzStoreError> {

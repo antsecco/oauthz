@@ -3,8 +3,8 @@
 A self-hostable, OIDC-compliant identity, authentication and authorization
 platform written in Rust (backend) with a React UI.
 
-> Status: foundation. This document is the source of truth for design
-> decisions; sections marked **(planned)** are not implemented yet.
+> Status: implemented. This document is the source of truth for design
+> decisions and describes the code on this branch.
 
 ---
 
@@ -20,7 +20,8 @@ platform written in Rust (backend) with a React UI.
   entitlements, exposed through a simple check/list API.
 - Every login method: password, passkeys (WebAuthn), TOTP, email/SMS OTP,
   magic links, social (Google, GitHub, Apple, Microsoft, generic OIDC/OAuth2),
-  enterprise SSO (OIDC, SAML 2.0), LDAP (planned).
+  enterprise SSO (OIDC, SAML 2.0), LDAP / Active Directory (password sign-in
+  checked against the directory with a search-then-bind or a DN template).
 - Service accounts, personal access tokens (PATs), API keys.
 - Fully customizable UI, per tenant and per organization, including custom
   domains.
@@ -111,8 +112,9 @@ deployment base domain cannot be claimed as custom domains.
 
 Custom domains are verified with a DNS TXT record
 (`_oauthz-challenge.<domain>` = token) or HTTP-01. TLS can either be
-terminated by a fronting proxy or handled by the built-in ACME client
-(planned, `rustls-acme`). The OIDC issuer is **per host**, so each custom
+terminated by a fronting proxy or by oauthz itself (`OAUTHZ_TLS_LISTEN`),
+which orders certificates on demand from an ACME CA with TLS-ALPN-01 for every
+host it serves and keeps them, sealed, in Postgres for all replicas. The OIDC issuer is **per host**, so each custom
 domain is a fully standards-compliant issuer with its own discovery document.
 Tokens carry `tenant_id` and `org_id` claims.
 
@@ -149,8 +151,12 @@ Implemented in `crates/authz`. Zanzibar-style:
   `org:acme#admin@user:alice`, `org:acme-emea#parent@org:acme`,
   `project:web#viewer@team:frontend#member`.
 - APIs: `check(object, relation, subject)`, `list_objects(type, relation,
-  subject)`, `list_subjects(object, relation)`, `expand`, write/delete
-  tuples with consistency tokens (zookies).
+  subject)` and schema-validated, atomic tuple writes and deletes. Tuples
+  live in Postgres, so a check reads committed state (no consistency tokens
+  are needed). `list_objects` expands backwards from the subject through
+  the subject index (usersets, computed relations, tuple-to-userset links)
+  and confirms each candidate with `check`, so its cost follows what the
+  subject can reach, not the number of objects.
 - A built-in schema models platform permissions (who can manage which org),
   and tenants can extend it with their own types for their own products.
 - Roles are sugar: a role is a named set of relations granted at a scope.
@@ -191,8 +197,7 @@ Implemented in `crates/authz`. Zanzibar-style:
   password, passkey, choose IdP, MFA, consent, org picker, …) plus allowed
   actions. The UI only renders steps, so any UI (ours, a customized one, a
   native mobile app) can drive login safely.
-- **Building blocks** (`crates/authn`, implemented and tested; not yet wired
-  into a login flow):
+- **Building blocks** (`crates/authn`, used by the login flow):
   - TOTP (RFC 6238, verified against the RFC test vectors), with replay
     protection: the last accepted time step is stored per credential.
   - Email/SMS one-time codes. Codes are stored as an HMAC under a server-held
@@ -205,7 +210,12 @@ Implemented in `crates/authz`. Zanzibar-style:
   - Delivery: SMTP (lettre), Twilio, and a generic signed-HTTP provider for
     email and SMS (any vendor), plus a log provider for development.
 - **Social / SSO**: generic OIDC and OAuth2 connectors, presets for common
-  providers, SAML 2.0 SP (planned `samael`). IdPs can be tenant- or
+  providers, a SAML 2.0 SP (`oauthz_authn::saml`: a narrow XML-DSig
+  verifier with its own exclusive C14N over `roxmltree`, so no libxml2/xmlsec
+  dependency; XML Encryption for encrypted assertions, RSA-OAEP and AES-GCM/CBC
+  on aws-lc-rs; HTTP-Redirect signing; Single Logout in both directions). Each
+  SAML IdP gets its own SP key pair (sealed) and certificate, published in the
+  SP metadata. IdPs can be tenant- or
   org-scoped. Account linking happens on verified email or an explicit link.
 - **Sessions**: server-side, stored in Postgres, cached in Redis when it is
   configured. Each session records an auth event log (method, IdP, time) used
@@ -262,8 +272,13 @@ Implemented in `crates/authz`. Zanzibar-style:
   an authorization request (account, org restriction, membership, policy).
 - Token exchange (RFC 8693) lets a confidential client trade a user access
   token issued to or for it for one with fewer scopes or another app of the
-  tenant as audience. The result keeps `sub`, `sid`, `org_id` and `act`,
-  never outlives the original, and has no refresh or ID token.
+  tenant (or a registered RFC 8707 resource indicator) as audience. The
+  result keeps `sub`, `sid`, `org_id` and `act`, never outlives the original,
+  and has no refresh or ID token. With an `actor_token` (for example the
+  client's own client-credentials token) it is delegated: a nested `act`
+  names the actor on top of any earlier actor.
+- Resource indicators (RFC 8707): an app may register a `resource_uri`;
+  `resource` on any token request makes that URI the access token's `aud`.
 - Front-channel logout: `/oauth/logout` renders hidden iframes to the
   session's apps' `frontchannel_logout_uri` (with `iss` and `sid`) before
   redirecting; back-channel logout tokens are sent for every session end.
@@ -281,7 +296,12 @@ Implemented in `crates/authz`. Zanzibar-style:
 - An OpenAPI 3.1 document at `/api/v1/openapi.json`, generated from the
   router and the handlers' request types by `scripts/gen-openapi.py`. A test
   fails if a routed operation is missing from it (or a documented one is no
-  longer routed), and CI checks the committed file is current. There is no
+  longer routed), and CI checks the committed file is current. Response
+  schemas are inferred from the responses the HTTP test suite records
+  (`scripts/infer-response-schemas.py`, completed with the Rust field
+  types), and the suite checks every successful response against them, so
+  a changed response shape fails the tests until the schemas are
+  regenerated. There is no
   bundled interactive viewer; any OpenAPI tool can load the URL.
 - Admin APIs authenticate with OAuth2 bearer tokens (the platform's own
   tokens), so the admin console is just another OIDC client.
@@ -340,8 +360,7 @@ Implemented in `crates/authz`. Zanzibar-style:
 | `oauthz-authn`   | TOTP, OTP, CAPTCHA, passkeys, email/SMS delivery      |
 | `oauthz-logic`   | dependency-free security decisions, Kani-verified     |
 | `oauthz-oidc`    | keys/JWKS (aws-lc-rs), JWS/JWT, PKCE, redirect/scope, client assertions and DPoP proofs |
-| `oauthz-server`  | axum HTTP server, OIDC endpoints, API, config         |
-| *(planned)* `oauthz-scim`, `oauthz-cli` |
+| `oauthz-server`  | axum HTTP server, OIDC endpoints, API, SCIM 2.0, SAML/LDAP sign-in, config; the `oauthz` binary (`serve`, `healthcheck`, `rekey`, `version`) |
 
 ## 14. Decisions log
 
@@ -349,7 +368,7 @@ Implemented in `crates/authz`. Zanzibar-style:
 - Storage: plain sqlx + Postgres (see §12).
 - Core model: CRUD plus a transactional audit log, not event sourcing.
 - UI: Vite + React Router.
-- SCIM 2.0 inbound provisioning is required (planned, §17).
+- SCIM 2.0 inbound provisioning is required (§17).
 - JOSE: implemented directly on aws-lc-rs (no JWT crate), for control over
   algorithm confusion and key formats.
 - Verification: security decisions live in `oauthz-logic`, which has no
@@ -363,9 +382,10 @@ Implemented in `crates/authz`. Zanzibar-style:
 - Observability: Prometheus metrics, JSON logs, and OpenTelemetry traces
   configured only by the standard `OTEL_*` variables (OTLP/HTTP, W3C trace
   context in and out). Spans never record query strings.
-- Token exchange is limited to downscoping and audience changes of a token
-  the client already holds; delegation (`actor_token`) and impersonation by
-  exchange are deliberately not offered.
+- Token exchange is limited to downscoping, audience changes and delegation
+  of tokens the client already holds; impersonation by exchange is
+  deliberately not offered (impersonation starts from a reviewed browser
+  session with its banner, watermark and time limit).
 
 ## 15. Auditing
 

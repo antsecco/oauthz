@@ -17,9 +17,10 @@ pub trait TupleStore: Send + Sync {
     /// All subjects `s` such that `object#relation@s` exists.
     fn read(&self, object: &ObjectRef, relation: &str) -> impl Future<Output = Result<Vec<SubjectRef>, StoreError>> + Send;
 
-    /// All objects of a type that appear in at least one tuple.
-    /// Used by the (naive) `list_objects` implementation.
-    fn objects_of_type(&self, object_type: &str) -> impl Future<Output = Result<Vec<ObjectRef>, StoreError>> + Send;
+    /// All `(object, relation)` such that `object#relation@subject` exists,
+    /// matching the subject exactly (type, id and relation). Used by
+    /// `list_objects` to expand backwards from a subject.
+    fn read_reverse(&self, subject: &SubjectRef) -> impl Future<Output = Result<Vec<(ObjectRef, String)>, StoreError>> + Send;
 
     /// Atomically applies writes and deletes. Writing an existing tuple and
     /// deleting a missing one are no-ops.
@@ -43,10 +44,9 @@ impl TupleStore for MemoryStore {
         Ok(g.get(&(object.clone(), relation.to_owned())).map(|s| s.iter().cloned().collect()).unwrap_or_default())
     }
 
-    async fn objects_of_type(&self, object_type: &str) -> Result<Vec<ObjectRef>, StoreError> {
+    async fn read_reverse(&self, subject: &SubjectRef) -> Result<Vec<(ObjectRef, String)>, StoreError> {
         let g = self.inner.read().await;
-        let set: BTreeSet<_> = g.keys().filter(|(o, _)| o.object_type == object_type).map(|(o, _)| o.clone()).collect();
-        Ok(set.into_iter().collect())
+        Ok(g.iter().filter(|(_, subjects)| subjects.contains(subject)).map(|(k, _)| k.clone()).collect())
     }
 
     async fn write(&self, writes: &[Tuple], deletes: &[Tuple]) -> Result<(), StoreError> {

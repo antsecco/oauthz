@@ -80,7 +80,16 @@ impl PasskeyService {
         existing: &[Passkey],
     ) -> Result<(CreationChallengeResponse, PasskeyRegistration), PasskeyError> {
         let exclude = (!existing.is_empty()).then(|| existing.iter().map(|p| p.cred_id().clone()).collect());
-        self.webauthn.start_passkey_registration(user_handle, user_name, display_name, exclude).map_err(cer)
+        let (ccr, state) = self.webauthn.start_passkey_registration(user_handle, user_name, display_name, exclude).map_err(cer)?;
+        // Ask for a discoverable credential, so the usernameless "Sign in
+        // with a passkey" works. Preferred, not required: security keys
+        // without free slots still register (and work once identified).
+        let mut v = serde_json::to_value(&ccr).map_err(|e| PasskeyError::Config(e.to_string()))?;
+        if let Some(sel) = v.pointer_mut("/publicKey/authenticatorSelection").and_then(serde_json::Value::as_object_mut) {
+            sel.insert("residentKey".into(), serde_json::json!("preferred"));
+        }
+        let ccr = serde_json::from_value(v).map_err(|e| PasskeyError::Config(e.to_string()))?;
+        Ok((ccr, state))
     }
 
     pub fn finish_registration(&self, response: &RegisterPublicKeyCredential, state: &PasskeyRegistration) -> Result<Passkey, PasskeyError> {
@@ -131,6 +140,7 @@ mod tests {
         let json = serde_json::to_value(&challenge).unwrap();
         assert_eq!(json["publicKey"]["rp"]["id"], "login.acme.com");
         assert_eq!(json["publicKey"]["authenticatorSelection"]["userVerification"], "required");
+        assert_eq!(json["publicKey"]["authenticatorSelection"]["residentKey"], "preferred", "discoverable, for usernameless sign-in");
         // Ceremony state round-trips (stored server-side between requests).
         let s = serde_json::to_string(&state).unwrap();
         let _: PasskeyRegistration = serde_json::from_str(&s).unwrap();

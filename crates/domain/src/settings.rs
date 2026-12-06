@@ -24,6 +24,9 @@ pub struct LoginSettings {
     pub password: bool,
     pub passkey: bool,
     pub email_otp: bool,
+    /// Email sign-in codes also carry a sign-in link, which completes the
+    /// step when opened in the browser that started the sign-in.
+    pub magic_link: bool,
     pub sms_otp: bool,
     pub totp: bool,
     pub recovery_codes: bool,
@@ -41,6 +44,7 @@ impl Default for LoginSettings {
             password: true,
             passkey: true,
             email_otp: true,
+            magic_link: true,
             sms_otp: false,
             totp: true,
             recovery_codes: true,

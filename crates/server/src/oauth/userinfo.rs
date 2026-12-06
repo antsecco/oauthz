@@ -41,6 +41,14 @@ pub async fn userinfo(State(s): State<AppState>, t: Tenancy, method: axum::http:
     if let Err(e) =
         crate::dpop::check_presentation(&s, &t, &headers, &crate::dpop::Presented { scheme, token, method: &method, path: "/oauth/userinfo" }, &claims).await
     {
+        if e == crate::dpop::USE_NONCE {
+            let mut r = (StatusCode::UNAUTHORIZED, Json(json!({"error": e, "error_description": "a DPoP nonce is required"}))).into_response();
+            r.headers_mut().insert(
+                header::WWW_AUTHENTICATE,
+                header::HeaderValue::from_static("DPoP error=\"use_dpop_nonce\", error_description=\"a DPoP nonce is required\""),
+            );
+            return r;
+        }
         return bearer_error("invalid_token", e);
     }
     let scopes = scope::parse(claims.get("scope").and_then(Value::as_str).unwrap_or_default()).unwrap_or_default();
@@ -121,22 +129,7 @@ pub async fn logout(State(s): State<AppState>, t: Tenancy, Meta(meta): Meta, hea
         _ => None,
     };
 
-    let mut frames = Vec::new();
-    if let Some(session) = current_session(&s, &t, &headers).await {
-        if let Ok(mut c) = s.db.acquire().await {
-            for uri in oauthz_store::oauth::frontchannel_targets(&mut c, session.id).await.unwrap_or_default() {
-                if let Ok(mut u) = url::Url::parse(&uri) {
-                    u.query_pairs_mut().append_pair("iss", &t.issuer).append_pair("sid", &session.id.to_string());
-                    frames.push(u);
-                }
-            }
-        }
-        if let Err(e) = super::end_session(&s, &t, &session, &meta).await {
-            return e.into_response();
-        }
-    }
-    let clear = set_cookie(&s, SESSION_COOKIE, "", "/", 0);
-    let next = match redirect {
+    let mut next = match redirect {
         Some(uri) => {
             let mut u = match url::Url::parse(&uri) {
                 Ok(u) => u,
@@ -149,6 +142,18 @@ pub async fn logout(State(s): State<AppState>, t: Tenancy, Meta(meta): Meta, hea
         }
         None => None,
     };
+    let mut frames = Vec::new();
+    if let Some(session) = current_session(&s, &t, &headers).await {
+        frames = frontchannel_frames(&s, &t, &session).await;
+        // SAML Single Logout: on to the IdP, which comes back to `next`.
+        if let Some(u) = crate::login::saml_sp::logout_start(&s, &t, session.id, next.as_ref().map(url::Url::as_str)).await {
+            next = url::Url::parse(&u).ok();
+        }
+        if let Err(e) = super::end_session(&s, &t, &session, &meta).await {
+            return e.into_response();
+        }
+    }
+    let clear = set_cookie(&s, SESSION_COOKIE, "", "/", 0);
     if frames.is_empty() {
         return match next {
             Some(u) => ([(header::SET_COOKIE, clear)], Redirect::to(u.as_str())).into_response(),
@@ -158,13 +163,28 @@ pub async fn logout(State(s): State<AppState>, t: Tenancy, Meta(meta): Meta, hea
     frontchannel_page(&t.issuer, &frames, next.as_ref(), clear)
 }
 
-fn signed_out(issuer: &str) -> String {
+/// The front-channel logout URIs of the apps a session signed in to, with
+/// `iss` and `sid`.
+pub(crate) async fn frontchannel_frames(s: &AppState, t: &Tenancy, session: &oauthz_store::oauth::Session) -> Vec<url::Url> {
+    let mut frames = Vec::new();
+    if let Ok(mut c) = s.db.acquire().await {
+        for uri in oauthz_store::oauth::frontchannel_targets(&mut c, session.id).await.unwrap_or_default() {
+            if let Ok(mut u) = url::Url::parse(&uri) {
+                u.query_pairs_mut().append_pair("iss", &t.issuer).append_pair("sid", &session.id.to_string());
+                frames.push(u);
+            }
+        }
+    }
+    frames
+}
+
+pub(crate) fn signed_out(issuer: &str) -> String {
     format!("<!doctype html><meta charset=utf-8><title>Signed out</title><p>You have been signed out of {}.</p>", html_escape(issuer))
 }
 
 /// OIDC Front-Channel Logout 1.0: load each client's logout URI in a hidden
 /// iframe, then continue (meta refresh: the CSP allows no inline script).
-fn frontchannel_page(issuer: &str, frames: &[url::Url], next: Option<&url::Url>, clear: String) -> Response {
+pub(crate) fn frontchannel_page(issuer: &str, frames: &[url::Url], next: Option<&url::Url>, clear: String) -> Response {
     let iframes: String = frames.iter().map(|u| format!("<iframe src=\"{}\" hidden title=\"sign-out\"></iframe>", html_escape(u.as_str()))).collect();
     let refresh = next.map(|u| format!("<meta http-equiv=\"refresh\" content=\"2;url={}\">", html_escape(u.as_str()))).unwrap_or_default();
     let body = match next {

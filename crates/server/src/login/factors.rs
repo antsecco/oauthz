@@ -106,6 +106,16 @@ pub async fn password(State(s): State<AppState>, t: Tenancy, Meta(meta): Meta, h
     let user = match user {
         Some(u) if ok && u.state == UserState::Active => u,
         other => {
+            // LDAP directories offered on this flow, with the same password.
+            let login = match &ctx.user {
+                Some(u) => u.username.clone().or_else(|| u.email.clone()).unwrap_or_default(),
+                None => step.username.trim().to_owned(),
+            };
+            match ldap_sign_in(&s, &t, &ctx, &meta, &login, &step.password).await {
+                Ok(true) => return advance(&s, &t, &id, &headers, &meta, reply, None).await,
+                Ok(false) => {}
+                Err(e) => return reply.error(&id, e),
+            }
             let reason = match &other {
                 None => "unknown_user",
                 Some(_) if !ok => "bad_password",
@@ -116,6 +126,25 @@ pub async fn password(State(s): State<AppState>, t: Tenancy, Meta(meta): Meta, h
     };
     tri!(reply, id, step_done(&s, &ctx, &user, AuthMethod::Password, None).await);
     advance(&s, &t, &id, &headers, &meta, reply, None).await
+}
+
+/// Tries the flow's LDAP directories in turn. `Ok(true)`: a directory
+/// accepted the password and the sign-in step is done. Directory errors
+/// are logged and the next directory is tried; account rules (linking,
+/// confinement) end the attempt with their error.
+async fn ldap_sign_in(s: &AppState, t: &Tenancy, ctx: &FlowCtx, meta: &oauthz_store::RequestMeta, login: &str, password: &str) -> Result<bool, ApiError> {
+    for idp in super::federation::directories(s, t, ctx.target.org_id()).await? {
+        let service = super::federation::client_secret(s, &idp)?;
+        match super::ldap::authenticate(s, &idp, service.as_deref(), login, password).await {
+            Ok(Some(ext)) => {
+                super::federation::finish(s, t, meta, ctx, &idp, &ext).await?;
+                return Ok(true);
+            }
+            Ok(None) => {}
+            Err(e) => tracing::warn!(idp = %idp.id, error = %e.detail, "LDAP directory unavailable"),
+        }
+    }
+    Ok(false)
 }
 
 // ---------------------------------------------------------------------------
@@ -173,7 +202,9 @@ pub async fn otp_send(State(s): State<AppState>, t: Tenancy, Meta(meta): Meta, h
         _ => (None, step.login.clone().unwrap_or_default()),
     };
     let purpose = if verify_email { Purpose::VerifyEmail } else { Purpose::Login };
-    let oid = tri!(reply, id, creds::send_code(&s, &t, send_to, step.channel, purpose, &dest, Some(ctx.flow.id)).await);
+    let link = (purpose == Purpose::Login && step.channel == Channel::Email && l.magic_link)
+        .then(|| format!("{}/login/flows/{}/otp/link", t.issuer, url::form_urlencoded::byte_serialize(id.as_bytes()).collect::<String>()));
+    let oid = tri!(reply, id, creds::send_code(&s, &t, send_to, step.channel, purpose, &dest, Some(ctx.flow.id), link.as_deref()).await);
     let mut state = ctx.flow.state.clone();
     state["otp"] = json!(oid);
     tri!(reply, id, oauthz_store::oauth::set_flow_state(&s.db, ctx.flow.id, &state).await);
@@ -194,19 +225,59 @@ struct CodeStep {
 pub async fn otp_verify(State(s): State<AppState>, t: Tenancy, Meta(meta): Meta, headers: HeaderMap, Path(id): Path<String>, body: Bytes) -> Response {
     let reply = Reply::from_headers(&headers);
     let step: CodeStep = tri!(reply, id, reply.parse(&body));
-    let ctx = tri!(reply, id, load(&s, &t, &headers, &id).await);
+    verify_otp(&s, &t, &meta, &headers, &id, &step.code, reply, false).await
+}
+
+#[derive(Deserialize)]
+pub struct LinkQuery {
+    code: Option<String>,
+}
+
+/// Magic link: the emailed sign-in link. It carries the code of the flow's
+/// current email challenge and completes the step only in the browser
+/// holding the flow cookie (a forwarded link, or a mail scanner fetching
+/// it, gets nowhere and uses no attempt).
+pub async fn otp_link(
+    State(s): State<AppState>,
+    t: Tenancy,
+    Meta(meta): Meta,
+    headers: HeaderMap,
+    Path(id): Path<String>,
+    axum::extract::Query(q): axum::extract::Query<LinkQuery>,
+) -> Response {
+    let reply = Reply::Form;
+    verify_otp(&s, &t, &meta, &headers, &id, q.code.as_deref().unwrap_or_default(), reply, true).await
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn verify_otp(
+    s: &AppState,
+    t: &Tenancy,
+    meta: &oauthz_store::RequestMeta,
+    headers: &HeaderMap,
+    id: &str,
+    code: &str,
+    reply: Reply,
+    link: bool,
+) -> Response {
+    let (s, t, id) = (s.clone(), t.clone(), id.to_owned());
+    let ctx = tri!(reply, id, load(&s, &t, headers, &id).await);
+    if link {
+        tri!(reply, id, method_enabled(&ctx, ctx.settings.login.email_otp && ctx.settings.login.magic_link));
+    }
     let Some(oid) = ctx.flow.state.get("otp").and_then(Value::as_str).and_then(|o| o.parse::<OtpId>().ok()) else {
         return reply.error(&id, ApiError::bad_request("request a code first"));
     };
-    tri!(reply, id, begin_attempt(&s, &t, &ctx, &meta, ctx.user.as_ref(), "email_otp").await);
-    let verified = tri!(reply, id, creds::verify_code(&s, &t, oid, &step.code).await);
-    let Some((Some(uid), purpose, channel)) = verified.filter(|(_, p, _)| p == "login" || p == "verify_email") else {
-        let e = fail_step(&s, &t, &ctx, &meta, ctx.user.as_ref(), "otp", "bad_code").await;
+    tri!(reply, id, begin_attempt(&s, &t, &ctx, meta, ctx.user.as_ref(), "email_otp").await);
+    let verified = tri!(reply, id, creds::verify_code(&s, &t, oid, code).await);
+    let allowed = |p: &str| if link { p == "login" } else { p == "login" || p == "verify_email" };
+    let Some((Some(uid), purpose, channel)) = verified.filter(|(_, p, c)| allowed(p) && (!link || c == "email")) else {
+        let e = fail_step(&s, &t, &ctx, meta, ctx.user.as_ref(), "otp", "bad_code").await;
         return reply.error(&id, e);
     };
     let user = tri!(reply, id, oauthz_store::users::get(&s.db, t.tenant_id, uid).await);
     if user.state != UserState::Active || ctx.user.as_ref().is_some_and(|u| u.id != user.id) {
-        let e = fail_step(&s, &t, &ctx, &meta, Some(&user), "otp", "inactive_or_mismatch").await;
+        let e = fail_step(&s, &t, &ctx, meta, Some(&user), "otp", "inactive_or_mismatch").await;
         return reply.error(&id, e);
     }
     if purpose == "verify_email" {
@@ -224,9 +295,13 @@ pub async fn otp_verify(State(s): State<AppState>, t: Tenancy, Meta(meta): Meta,
         .await;
         tri!(reply, id, r);
     }
-    let method = if channel == "sms" { AuthMethod::SmsOtp } else { AuthMethod::EmailOtp };
+    let method = match (link, channel.as_str()) {
+        (true, _) => AuthMethod::MagicLink,
+        (false, "sms") => AuthMethod::SmsOtp,
+        _ => AuthMethod::EmailOtp,
+    };
     tri!(reply, id, step_done(&s, &ctx, &user, method, None).await);
-    advance(&s, &t, &id, &headers, &meta, reply, None).await
+    advance(&s, &t, &id, headers, meta, reply, None).await
 }
 
 // ---------------------------------------------------------------------------
@@ -480,7 +555,7 @@ pub async fn password_forgot(State(s): State<AppState>, t: Tenancy, Meta(meta): 
     let user = tri!(reply, id, oauthz_store::users::find_by_login(&s.db, t.tenant_id, login).await)
         .filter(|u| u.state == UserState::Active && u.email_verified && u.email.is_some());
     let dest = user.as_ref().and_then(|u| u.email.clone()).unwrap_or_else(|| login.to_owned());
-    let oid = tri!(reply, id, creds::send_code(&s, &t, user.as_ref(), Channel::Email, Purpose::Recovery, &dest, Some(ctx.flow.id)).await);
+    let oid = tri!(reply, id, creds::send_code(&s, &t, user.as_ref(), Channel::Email, Purpose::Recovery, &dest, Some(ctx.flow.id), None).await);
     let mut state = ctx.flow.state.clone();
     state["reset_otp"] = json!(oid);
     tri!(reply, id, oauthz_store::oauth::set_flow_state(&s.db, ctx.flow.id, &state).await);

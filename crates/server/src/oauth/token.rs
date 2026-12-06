@@ -73,6 +73,7 @@ pub struct TokenForm {
     pub(super) subject_token: Option<String>,
     pub(super) subject_token_type: Option<String>,
     pub(super) actor_token: Option<String>,
+    pub(super) actor_token_type: Option<String>,
     pub(super) requested_token_type: Option<String>,
     pub(super) audience: Option<String>,
     pub(super) resource: Option<String>,
@@ -191,9 +192,9 @@ async fn token_inner(s: &AppState, t: &Tenancy, meta: RequestMeta, headers: &Hea
         return Err(OAuthError::new(OAuthErrorCode::UnauthorizedClient, format!("client may not use {grant_type}")));
     }
     // RFC 9449: a proof binds the issued tokens to its key.
-    let dpop = crate::dpop::proof(s, headers, &axum::http::Method::POST, &crate::dpop::request_url(t, "/oauth/token"), None)
+    let dpop = crate::dpop::proof(s, t, headers, &axum::http::Method::POST, &crate::dpop::request_url(t, "/oauth/token"), None)
         .await
-        .map_err(|e| OAuthError::new(OAuthErrorCode::InvalidDpopProof, e))?;
+        .map_err(crate::dpop::oauth_error)?;
     if app.app.require_dpop && dpop.is_none() {
         return Err(OAuthError::new(OAuthErrorCode::InvalidDpopProof, "this client must send a DPoP proof"));
     }
@@ -214,6 +215,7 @@ async fn token_inner(s: &AppState, t: &Tenancy, meta: RequestMeta, headers: &Hea
                     subject_token: f.subject_token.as_deref(),
                     subject_token_type: f.subject_token_type.as_deref(),
                     actor_token: f.actor_token.as_deref(),
+                    actor_token_type: f.actor_token_type.as_deref(),
                     requested_token_type: f.requested_token_type.as_deref(),
                     audience: f.audience.as_deref(),
                     resource: f.resource.as_deref(),
@@ -240,6 +242,7 @@ async fn still_member(s: &AppState, t: &Tenancy, org: Option<&str>, user: UserId
 
 async fn code_grant(s: &AppState, t: &Tenancy, ctx: AuditCtx, app: &AppRecord, f: &TokenForm, dpop: Option<&str>) -> Result<Value, OAuthError> {
     let code = f.code.as_deref().ok_or_else(|| OAuthError::invalid_request("code is required"))?;
+    let audience = resource_audience(s, t, f.resource.as_deref()).await?;
     let code_hash = hash(code);
     let mut tx = AuditedTx::begin(&s.db, ctx).await.map_err(db_error)?;
     let row = store::lock_code(tx.conn(), t.tenant_id, &code_hash).await.map_err(db_error)?;
@@ -253,6 +256,9 @@ async fn code_grant(s: &AppState, t: &Tenancy, ctx: AuditCtx, app: &AppRecord, f
     };
     match (redeem_code(facts), row) {
         (CodeOutcome::Issue, Some(row)) => {
+            if row.dpop_jkt.as_deref().is_some_and(|j| dpop != Some(j)) {
+                return Err(OAuthError::new(OAuthErrorCode::InvalidDpopProof, "the authorization code is bound to another DPoP key (dpop_jkt)"));
+            }
             let user = active_user(s, t, &row.user_id).await.ok_or_else(|| OAuthError::invalid_grant("user is no longer active"))?;
             let sid: SessionId = row.session_id.parse().map_err(db_error)?;
             if store::live_session(tx.conn(), t.tenant_id, sid).await.map_err(db_error)?.is_none() {
@@ -278,7 +284,7 @@ async fn code_grant(s: &AppState, t: &Tenancy, ctx: AuditCtx, app: &AppRecord, f
                     nonce: row.nonce.clone(),
                     refresh_family: Some(family.clone()),
                     dpop_jkt: dpop.map(str::to_owned),
-                    audience: None,
+                    audience,
                     act: None,
                     not_after: None,
                 },
@@ -315,6 +321,7 @@ async fn refresh_grant(s: &AppState, t: &Tenancy, ctx: AuditCtx, app: &AppRecord
         return Err(OAuthError::invalid_grant("malformed refresh token"));
     }
     let rt_hash = hash(rt);
+    let audience = resource_audience(s, t, f.resource.as_deref()).await?;
     let mut tx = AuditedTx::begin(&s.db, ctx).await.map_err(db_error)?;
     let row = store::lock_refresh(tx.conn(), t.tenant_id, &rt_hash).await.map_err(db_error)?;
     // A DPoP-bound refresh token only works with a proof of the same key
@@ -375,7 +382,7 @@ async fn refresh_grant(s: &AppState, t: &Tenancy, ctx: AuditCtx, app: &AppRecord
                     nonce: None,
                     refresh_family: Some(row.family_id.clone()),
                     dpop_jkt: dpop.map(str::to_owned),
-                    audience: None,
+                    audience,
                     act: None,
                     not_after: None,
                 },
@@ -397,6 +404,18 @@ async fn refresh_grant(s: &AppState, t: &Tenancy, ctx: AuditCtx, app: &AppRecord
     }
 }
 
+/// RFC 8707: a token requested for `resource` names it as its audience.
+/// The resource must be the registered `resource_uri` of an app of the
+/// tenant.
+pub(super) async fn resource_audience(s: &AppState, t: &Tenancy, resource: Option<&str>) -> Result<Option<String>, OAuthError> {
+    let Some(r) = resource else { return Ok(None) };
+    match apps::by_resource(&s.db, t.tenant_id, r).await {
+        Ok(Some(_)) => Ok(Some(r.to_owned())),
+        Ok(None) => Err(OAuthError::new(OAuthErrorCode::InvalidTarget, "resource is not a registered resource indicator of this tenant")),
+        Err(e) => Err(db_error(e)),
+    }
+}
+
 async fn client_credentials(s: &AppState, t: &Tenancy, ctx: AuditCtx, app: &AppRecord, f: &TokenForm, dpop: Option<&str>) -> Result<Value, OAuthError> {
     if !is_confidential(app.app.app_type) {
         return Err(OAuthError::new(OAuthErrorCode::UnauthorizedClient, "client_credentials requires a confidential client"));
@@ -407,6 +426,7 @@ async fn client_credentials(s: &AppState, t: &Tenancy, ctx: AuditCtx, app: &AppR
         .into_iter()
         .filter(|s| !["openid", "offline_access", "profile", "email", "phone"].contains(&s.as_str()))
         .collect();
+    let audience = resource_audience(s, t, f.resource.as_deref()).await?;
     let mut tx = AuditedTx::begin(&s.db, ctx).await.map_err(db_error)?;
     let issued = issue(
         s,
@@ -424,7 +444,7 @@ async fn client_credentials(s: &AppState, t: &Tenancy, ctx: AuditCtx, app: &AppR
             nonce: None,
             refresh_family: None,
             dpop_jkt: dpop.map(str::to_owned),
-            audience: None,
+            audience,
             act: None,
             not_after: None,
         },

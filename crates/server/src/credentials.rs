@@ -184,6 +184,7 @@ pub const SEND_LIMITS: oauthz_store::otp::SendLimits =
 /// Issues a challenge and sends the code. With `user = None` (unknown
 /// login) the challenge is recorded but nothing is sent, so responses do
 /// not reveal whether an account exists.
+#[allow(clippy::too_many_arguments)]
 pub async fn send_code(
     s: &AppState,
     t: &Tenancy,
@@ -192,6 +193,7 @@ pub async fn send_code(
     purpose: Purpose,
     destination: &str,
     flow: Option<FlowId>,
+    link: Option<&str>,
 ) -> Result<OtpId, ApiError> {
     let oid = OtpId::generate();
     let policy = OtpPolicy::default();
@@ -243,12 +245,23 @@ pub async fn send_code(
     let minutes = policy.ttl.whole_minutes();
     match channel {
         Channel::Email => {
+            // Magic link: the same code, in a link back to the flow.
+            let url = link.map(|l| format!("{l}?code={code}"));
+            let (link_text, link_html) = match &url {
+                Some(u) => (
+                    format!("\n\nOr sign in with this link, in the browser where you started:\n{u}"),
+                    format!("<p><a href=\"{0}\">Sign in</a> (open it in the browser where you started)</p>", crate::oauth::authorize::html_escape(u)),
+                ),
+                None => (String::new(), String::new()),
+            };
             let msg = EmailMessage {
                 to: destination.to_owned(),
                 subject: format!("Your {brand} {what} code: {code}"),
-                text: format!("Your {brand} {what} code is {code}\n\nIt expires in {minutes} minutes. If you did not request it, ignore this email."),
+                text: format!(
+                    "Your {brand} {what} code is {code}{link_text}\n\nIt expires in {minutes} minutes. If you did not request it, ignore this email."
+                ),
                 html: Some(format!(
-                    "<p>Your {brand} {what} code is</p><p style=\"font-size:28px;font-weight:600;letter-spacing:4px\">{code}</p>\
+                    "<p>Your {brand} {what} code is</p><p style=\"font-size:28px;font-weight:600;letter-spacing:4px\">{code}</p>{link_html}\
                      <p>It expires in {minutes} minutes. If you did not request it, ignore this email.</p>",
                     brand = crate::oauth::authorize::html_escape(&brand)
                 )),

@@ -16,7 +16,7 @@ mod exchange;
 mod issue;
 mod par;
 mod token;
-mod userinfo;
+pub(crate) mod userinfo;
 
 use axum::Router;
 use axum::http::HeaderMap;
@@ -70,6 +70,9 @@ pub struct AuthRequest {
     /// `prompt=consent`: ask even if the scopes were granted before.
     #[serde(default)]
     pub force_consent: bool,
+    /// RFC 9449 §10: bind the code to this DPoP key thumbprint.
+    #[serde(default)]
+    pub dpop_jkt: Option<String>,
 }
 
 /// 256 random bits, base64url.

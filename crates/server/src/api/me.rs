@@ -361,7 +361,7 @@ async fn verify_send(State(s): State<AppState>, auth: Auth, Path(channel): Path<
         _ => None,
     }
     .ok_or_else(|| ApiError::bad_request(format!("no unverified {channel} on your account")))?;
-    let oid = creds::send_code(&s, &auth.tenancy, Some(&user), ch, purpose, &dest, None).await?;
+    let oid = creds::send_code(&s, &auth.tenancy, Some(&user), ch, purpose, &dest, None, None).await?;
     Ok(Json(json!({"challenge_id": oid})))
 }
 

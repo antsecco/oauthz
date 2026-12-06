@@ -69,6 +69,15 @@ pub async fn check_url(config: &Config, url: &str) -> Result<(), ApiError> {
     }
     let host = u.host_str().ok_or_else(|| ApiError::bad_request("URL without host"))?;
     let port = u.port_or_known_default().unwrap_or(443);
+    check_host(config, host, port).await
+}
+
+/// Refuses a host that resolves to a non-public address, unless private
+/// outbound targets are allowed.
+pub async fn check_host(config: &Config, host: &str, port: u16) -> Result<(), ApiError> {
+    if config.allow_private_outbound {
+        return Ok(());
+    }
     let host = host.trim_start_matches('[').trim_end_matches(']');
     let addrs: Vec<IpAddr> = match host.parse::<IpAddr>() {
         Ok(ip) => vec![ip],

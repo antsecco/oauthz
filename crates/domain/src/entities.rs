@@ -255,6 +255,13 @@ pub struct App {
     /// Tokens must be bound to a DPoP key (RFC 9449).
     #[serde(default)]
     pub require_dpop: bool,
+    /// Authorization requests must be pushed first (RFC 9126 §6).
+    #[serde(default)]
+    pub require_par: bool,
+    /// RFC 8707 resource indicator: tokens requested for this resource get
+    /// it as their audience.
+    #[serde(default)]
+    pub resource_uri: Option<String>,
     #[serde(default)]
     pub description: Option<String>,
 }
