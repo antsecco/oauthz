@@ -2,6 +2,7 @@
 
 pub mod actions_runtime;
 pub mod api;
+pub mod audit_stream;
 pub mod auth;
 pub mod bootstrap;
 pub mod cache;
@@ -60,6 +61,10 @@ pub async fn init(config: Config, dns: Option<Arc<dyn dns::TxtResolver>>) -> any
         .await?;
     MIGRATOR.run(&db).await?;
     oauthz_store::deployment::load_kdf(&db, &mut sealer).await?;
+    // Queue audit events for the configured sinks from here on, first-start
+    // events included (also on instances that do not run the workers).
+    let sink_names: Vec<String> = config.audit_sinks.iter().map(|k| k.name.clone()).collect();
+    oauthz_store::audit::stream::register(&db, &sink_names).await?;
     let default_tenant = bootstrap::ensure_default_tenant(&db, &config).await?;
     bootstrap::ensure_super_admin(&db, &config, default_tenant).await?;
     let limiter = hardening::Limiter::new(config.redis_url.as_deref()).await?;
@@ -81,7 +86,7 @@ pub async fn init(config: Config, dns: Option<Arc<dyn dns::TxtResolver>>) -> any
     }
     let http = http.build()?;
     let config_cache_ttl = config.cache_ttl_secs;
-    Ok(AppState {
+    let state = AppState {
         config: Arc::new(config),
         db,
         sealer,
@@ -93,7 +98,8 @@ pub async fn init(config: Config, dns: Option<Arc<dyn dns::TxtResolver>>) -> any
         metrics: Arc::new(metrics),
         caches: Arc::new(cache::Caches::new(config_cache_ttl)),
         hash_permits: Arc::new(tokio::sync::Semaphore::new(std::thread::available_parallelism().map(|n| n.get()).unwrap_or(2).max(2))),
-    })
+    };
+    Ok(state)
 }
 
 /// `oauthz rekey`: re-seals every secret at rest under the primary master

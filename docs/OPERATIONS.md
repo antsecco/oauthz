@@ -282,6 +282,8 @@ at most one Argon2 computation per CPU core at a time; excess sign-ins wait.
   webhook on `event:*`) to WORM storage or your SIEM: an attacker who controls the
   database can rebuild the whole chain, but not the copy you already hold. Keep the
   last exported `hash` to anchor the next export.
+* For a continuous copy, stream every event to your log pipeline as it is
+  committed (see [Audit streaming](#audit-streaming)).
 * Retention (`audit_retention_days`) deletes the oldest events; the chain then
   starts at the oldest remaining event. Events written before chaining existed
   have no hash and are reported as `unchained`.
@@ -290,6 +292,75 @@ at most one Argon2 computation per CPU core at a time; excess sign-ins wait.
   obligations. Set a retention period that matches your policy. Deleting a user
   does not rewrite past events (that would break the chain); answer erasure
   requests by expiring them through retention, or by deleting the tenant.
+
+## Audit streaming
+
+Besides being stored (and hash-chained) with the change that caused them,
+audit events can be streamed as JSON Lines to log endpoints: a SIEM's HTTP
+collector, Vector / Fluent Bit / Logstash over TCP, a file a log shipper
+tails, or standard output for the cluster's log collector. Configure sinks
+with `OAUTHZ_AUDIT_SINKS` (a JSON array; use `OAUTHZ_AUDIT_SINKS_FILE` when it
+holds credentials):
+
+```json
+[
+  {"name": "siem", "type": "http", "url": "https://siem.example.com/ingest",
+   "headers": {"Authorization": "Bearer …"}, "gzip": true},
+  {"name": "vector", "type": "tcp", "address": "vector.logging:9000", "tls": true,
+   "event_types": ["session.*", "user.*", "impersonation.*"]},
+  {"name": "disk", "type": "file", "path": "/var/lib/oauthz/audit.jsonl",
+   "omit_fields": ["ip", "user_agent"]},
+  {"name": "stdout", "type": "stdout", "exclude_event_types": ["token.issued"]}
+]
+```
+
+| Field | Sinks | |
+|---|---|---|
+| `name` | all | unique, `a-z 0-9 - _`; names the sink's queue |
+| `type` | all | `http`, `tcp`, `file` or `stdout` |
+| `event_types` | all | only these types: `session.login_failed`, a group `session.*`, or `*` (default: all) |
+| `exclude_event_types` | all | never these (same patterns) |
+| `tenants` | all | only events of these tenant ids (default: all) |
+| `omit_fields` | all | top-level fields left out, e.g. `ip`, `user_agent`, `data` |
+| `batch_size` | all | events per batch, 1–5000 (default 500) |
+| `poll_interval_ms` | all | idle polling interval (default 1000) |
+| `url`, `headers`, `gzip`, `timeout_secs`, `ca_file` | http | a batch is one `POST` of `application/x-ndjson`; any 2xx accepts it |
+| `address`, `tls`, `server_name`, `ca_file` | tcp | `host:port`; one connection, kept open, lines written as they come |
+| `path` | file | appended (mode 0600) and synced after each batch |
+
+Each line is one event, the same object as `GET /api/v1/audit/export`, plus
+`"kind": "oauthz.audit"` to tell it from other logs:
+
+```json
+{"kind":"oauthz.audit","seq":1042,"id":"zid:eu1:event:…","tenant_id":"zid:eu1:tenant:…","org_id":null,
+ "event_type":"session.login_failed","actor_type":"anonymous","actor_id":null,"actor_cred_id":null,
+ "resource_type":"user","resource_id":"zid:eu1:user:…","request_id":"…","ip":"203.0.113.7",
+ "user_agent":"…","data":{"reason":"bad_password"},"impersonator_id":null,
+ "created_at":"2026-12-06T10:15:02.123Z","prev_hash":"…","hash":"…"}
+```
+
+* **Delivery is at least once.** A trigger queues each committed event for every
+  registered sink in the same transaction, so nothing committed is missed and
+  nothing rolled back is sent. A batch leaves a sink's queue only when the sink
+  took it (2xx, a completed TCP write, a synced file); failures are retried with
+  backoff (up to a minute) and survive restarts. De-duplicate on `id`. Within a
+  sink, batches are in `seq` order per instance; with several replicas
+  delivering, batches can interleave, so order by `seq` (per tenant) if needed.
+* A sink that is down keeps its backlog and does not hold up other sinks or
+  requests. Alert on `oauthz_audit_sink_backlog` and
+  `oauthz_audit_sink_failures_total`; `oauthz_audit_sink_events_total` counts
+  delivered and filtered events.
+* Events are queued for a sink from when it is first configured (first-start
+  events included on a new deployment); export history with
+  `GET /api/v1/audit/export`. A sink removed from every instance's configuration
+  is dropped, with its backlog, after 7 days. Retention deletes events still
+  queued for a sink that has been down longer than the retention period.
+* Workers run on instances with `OAUTHZ_RUN_WORKERS` (the default); any
+  instance queues. Sink endpoints are configured by the operator, so private
+  addresses are allowed (unlike webhooks). HTTPS and TLS verify the server
+  certificate against the public roots plus `ca_file`.
+* The container's root filesystem is read-only: write file sinks under
+  `/var/lib/oauthz` or a mounted volume.
 
 ## Incident playbook
 

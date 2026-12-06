@@ -184,6 +184,7 @@ pub struct Metrics {
     sum_us: [AtomicU64; 7],
     pub rate_limited: AtomicU64,
     started: std::sync::OnceLock<Instant>,
+    audit_sinks: std::sync::Mutex<crate::audit_stream::StatsMap>,
 }
 
 fn group(path: &str) -> usize {
@@ -261,10 +262,35 @@ impl Metrics {
         let _ = writeln!(o, "# TYPE oauthz_uptime_seconds gauge");
         let up = self.started.get_or_init(Instant::now).elapsed().as_secs();
         let _ = writeln!(o, "oauthz_uptime_seconds {up}");
+        let sinks = self.audit_sinks.lock().unwrap_or_else(|e| e.into_inner()).clone();
+        if !sinks.is_empty() {
+            let _ = writeln!(o, "# HELP oauthz_audit_sink_events_total Audit events taken from a sink's queue, by outcome.");
+            let _ = writeln!(o, "# TYPE oauthz_audit_sink_events_total counter");
+            for (name, st) in &sinks {
+                let _ = writeln!(o, "oauthz_audit_sink_events_total{{sink=\"{name}\",outcome=\"delivered\"}} {}", st.delivered);
+                let _ = writeln!(o, "oauthz_audit_sink_events_total{{sink=\"{name}\",outcome=\"filtered\"}} {}", st.filtered);
+            }
+            let _ = writeln!(o, "# HELP oauthz_audit_sink_failures_total Failed deliveries of a batch to a sink.");
+            let _ = writeln!(o, "# TYPE oauthz_audit_sink_failures_total counter");
+            for (name, st) in &sinks {
+                let _ = writeln!(o, "oauthz_audit_sink_failures_total{{sink=\"{name}\"}} {}", st.failures);
+            }
+            let _ = writeln!(o, "# HELP oauthz_audit_sink_backlog Audit events waiting for a sink (sampled).");
+            let _ = writeln!(o, "# TYPE oauthz_audit_sink_backlog gauge");
+            for (name, st) in &sinks {
+                let _ = writeln!(o, "oauthz_audit_sink_backlog{{sink=\"{name}\"}} {}", st.backlog);
+            }
+        }
         let _ = writeln!(o, "# HELP oauthz_build_info Build information.");
         let _ = writeln!(o, "# TYPE oauthz_build_info gauge");
         let _ = writeln!(o, "oauthz_build_info{{version=\"{}\"}} 1", env!("CARGO_PKG_VERSION"));
         o
+    }
+
+    /// Updates the delivery counters of an audit sink.
+    pub fn audit_sink(&self, name: &str, f: impl FnOnce(&mut crate::audit_stream::SinkStats)) {
+        let mut m = self.audit_sinks.lock().unwrap_or_else(|e| e.into_inner());
+        f(m.entry(name.to_owned()).or_default());
     }
 
     pub fn start(&self) {

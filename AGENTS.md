@@ -78,6 +78,8 @@ browser tests, `cargo audit`, Kani and the Helm checks.
 * **Writes are audited.** Store functions that write take `&mut AuditedTx`
   and record an `EventType` in the same transaction; add new event types to the
   catalog in `crates/store/src/audit.rs`. Reads take `&PgPool`.
+  Committed events are also streamed to the configured sinks
+  (`audit_stream.rs`); nothing extra is needed for a new event type.
 * **SQL** uses bound parameters. Dynamic SQL needs `sqlx::AssertSqlSafe` and a
   comment on why the interpolated part is safe (identifiers from code, never
   input).

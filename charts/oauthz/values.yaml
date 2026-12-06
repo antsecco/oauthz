@@ -62,6 +62,27 @@ routes: {}
 #  ui: /portal
 #  api: /manage/v1
 
+# Stream audit events as JSON Lines to log endpoints (OAUTHZ_AUDIT_SINKS;
+# docs/OPERATIONS.md "Audit streaming"). Stored in the chart's Secret, as
+# sinks may hold credentials. File sinks: write under /var/lib/oauthz or an
+# extraVolumes mount (the root filesystem is read-only).
+auditSinks: []
+#  - name: stdout
+#    type: stdout
+#  - name: siem
+#    type: http
+#    url: https://siem.example.com/ingest
+#    headers: { Authorization: "Bearer ..." }
+#    gzip: true
+#    event_types: ["session.*", "user.*"]
+#    omit_fields: [ip, user_agent]
+#  - name: vector
+#    type: tcp
+#    address: vector.logging:9000
+# Or take the JSON array from an existing Secret.
+auditSinksExistingSecret: ""
+auditSinksExistingSecretKey: OAUTHZ_AUDIT_SINKS
+
 # Extra environment variables for the server container.
 extraEnv: []
 #  - name: OTEL_EXPORTER_OTLP_ENDPOINT

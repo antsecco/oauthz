@@ -155,6 +155,7 @@ Unless a section header says otherwise, every requirement in it is
 | REQ-AUD-006 | **When** a security-relevant non-mutation occurs (e.g. a failed login), the system shall record it as a standalone event. | T: `http::oauth_authorization_code_flow_end_to_end` |
 | REQ-AUD-007 | The system shall let tenant admins query all of their tenant's events, and org admins only their org's events. | T: `http::management_audit_and_actions` |
 | REQ-AUD-008 | Every event type shall have a stable name and a description in one catalog, exposed at `/api/v1/actions/events`. | T: `audit::tests::catalog_is_consistent` |
+| REQ-AUD-009 | **Where** audit sinks are configured (`OAUTHZ_AUDIT_SINKS`: HTTP, TCP, file or stdout, each with event type, tenant and field filters), the system shall queue every committed audit event for each sink in the transaction that records it, and deliver it to the sink as one JSON line (`"kind": "oauthz.audit"`, the export fields) until the sink accepts it. A failing sink shall keep its backlog without delaying requests or other sinks; delivered events shall not be sent again, and delivery and failures shall be counted in the metrics. An invalid sink configuration shall stop the server at start. | T: `http::audit_events_stream_to_jsonl_sinks`, unit `audit_stream::tests` |
 
 ## 9. Actions v2: webhooks and function hooks (ACT)
 

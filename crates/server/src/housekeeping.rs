@@ -40,6 +40,16 @@ pub async fn run_once(state: &AppState) {
         Ok(_) => {}
         Err(e) => tracing::warn!(error = %e, "purge failed"),
     }
+    // Keep this instance's audit sinks registered; drop sinks no instance
+    // has had configured for a week, with their backlog.
+    if let Err(e) = crate::audit_stream::register(state).await {
+        tracing::warn!(error = %e, "refreshing audit sinks failed");
+    }
+    match oauthz_store::audit::stream::expire(&state.db, crate::audit_stream::SINK_EXPIRY_DAYS).await {
+        Ok(n) if n > 0 => tracing::info!(sinks = n, "dropped audit sinks no instance has configured"),
+        Ok(_) => {}
+        Err(e) => tracing::warn!(error = %e, "expiring audit sinks failed"),
+    }
     let tenants = match oauthz_store::tenants::list(&state.db, oauthz_store::Keyset::ALL).await {
         Ok(t) => t,
         Err(e) => return tracing::warn!(error = %e, "listing tenants for retention failed"),

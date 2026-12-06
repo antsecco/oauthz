@@ -408,6 +408,13 @@ Auditing is enforced by the write path, not left to convention:
   everything; org admins see their org's events.
 - System operations (tenant creation) are recorded both in the system
   tenant and in the affected tenant.
+- Streaming (`audit_stream.rs`): an `AFTER INSERT` trigger on
+  `audit_events` queues each event for every sink registered in
+  `audit_sinks` (`audit_sink_queue`, same transaction). Per-sink workers
+  claim the oldest queued rows with `FOR UPDATE SKIP LOCKED`, ship them as
+  JSON Lines (HTTP, TCP, file, stdout) while holding the locks, and delete
+  them only after the sink accepted the batch: at-least-once delivery that
+  survives crashes and scales across replicas.
 
 ## 16. Actions (webhooks), modeled on Zitadel Actions v2
 

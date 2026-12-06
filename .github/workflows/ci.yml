@@ -154,16 +154,27 @@ jobs:
           helm install oauthz charts/oauthz --wait --timeout 10m \
             --set image.repository=oauthz --set image.tag=ci --set image.pullPolicy=Never
           helm test oauthz --logs
-          test -n "$(kubectl exec deploy/oauthz -- oauthz bootstrap-token)"
+          pat=$(kubectl exec deploy/oauthz -- oauthz bootstrap-token)
+          test -n "$pat"
           key=$(kubectl get secret oauthz -o jsonpath='{.data.OAUTHZ_MASTER_KEYS}')
           pw=$(kubectl get secret oauthz-postgresql -o jsonpath='{.data.password}')
           # Upgrades keep the generated master key and database password.
           helm upgrade oauthz charts/oauthz --wait --timeout 10m \
             --set image.repository=oauthz --set image.tag=ci --set image.pullPolicy=Never --set redis.enabled=true \
-            --set routes.token=/connect/token
+            --set routes.token=/connect/token \
+            --set 'auditSinks[0].name=stdout' --set 'auditSinks[0].type=stdout'
           [ "$key" = "$(kubectl get secret oauthz -o jsonpath='{.data.OAUTHZ_MASTER_KEYS}')" ]
           [ "$pw" = "$(kubectl get secret oauthz-postgresql -o jsonpath='{.data.password}')" ]
           helm test oauthz --logs
+          # Audit events reach the stdout sink as JSON Lines.
+          kubectl run mkorg --rm -i --restart=Never --image=docker.io/library/busybox:1.37 -- \
+            wget -q -O - --header 'Host: oauthz.default.svc.cluster.local' --header "Authorization: Bearer $pat" \
+            --header 'Content-Type: application/json' --post-data '{"slug":"helm-ci","name":"Helm CI"}' http://oauthz/api/v1/orgs
+          for _ in $(seq 1 30); do
+            kubectl logs deploy/oauthz | grep -F '"event_type":"org.created"' > /dev/null && break
+            sleep 2
+          done
+          kubectl logs deploy/oauthz | grep -m3 -F '"event_type":"org.created"'
           disco=$(kubectl run disco --rm -i --restart=Never --image=docker.io/library/busybox:1.37 -- \
             wget -q -O - --header 'Host: oauthz.default.svc.cluster.local' http://oauthz/.well-known/openid-configuration)
           echo "$disco"

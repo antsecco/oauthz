@@ -94,6 +94,9 @@ pub struct Config {
     /// Public paths of the well-known routes (`OAUTHZ_ROUTE_<NAME>`,
     /// `OAUTHZ_ROUTES`); see `paths`.
     pub routes: crate::paths::Routes,
+    /// `OAUTHZ_AUDIT_SINKS` (JSON array, or `_FILE`): where audit events are
+    /// streamed as JSON Lines besides being stored; see `audit_stream`.
+    pub audit_sinks: Vec<crate::audit_stream::Sink>,
 }
 
 pub const DEFAULT_BREACH_RANGE_URL: &str = "https://api.pwnedpasswords.com/range/";
@@ -179,6 +182,10 @@ impl Config {
             tls,
             http_redirect: var("OAUTHZ_HTTP_REDIRECT").is_none_or(|v| v == "true" || v == "1"),
             routes: crate::paths::Routes::from_env(var)?,
+            audit_sinks: match secret("OAUTHZ_AUDIT_SINKS")? {
+                Some(j) => crate::audit_stream::parse(&j)?,
+                None => Vec::new(),
+            },
         })
     }
 
@@ -216,6 +223,7 @@ impl Config {
             tls: None,
             http_redirect: true,
             routes: crate::paths::Routes::default(),
+            audit_sinks: Vec::new(),
         }
     }
 

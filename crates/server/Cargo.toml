@@ -55,12 +55,13 @@ rustls = { version = "0.23", default-features = false, features = ["aws_lc_rs", 
 tower = { version = "0.5", features = ["util"] }
 x509-parser = "0.18"
 hyper-util = { version = "0.1.21", features = ["server-auto", "server-graceful", "tokio", "service", "http1", "http2"] }
+flate2 = "1.1.11"
+webpki-roots = "1"
 
 [dev-dependencies]
 ldap3_proto = "0.9.0"
 tokio-util = { version = "0.7", features = ["codec"] }
 http-body-util = "0.1"
 data-encoding = "2"
-flate2 = "1.1.11"
 roxmltree = "0.21.2"
 aws-lc-rs = "1.19.0"
