@@ -57,7 +57,8 @@ The management API covers tenants, tenant settings and providers, orgs (+ member
 domains, users (+ state, password, sessions, credentials, MFA reset, memberships, identities, tokens),
 teams, custom roles, impersonation, projects, apps, service accounts and tokens, IdPs, SCIM tokens, signing keys, ReBAC,
 Actions and audit. Its OpenAPI 3.1 document is served at `/api/v1/openapi.json` (generated from the router by
-`scripts/gen-openapi.py`).
+`scripts/gen-openapi.py`, with response schemas checked against every response in the test suite; after changing a
+response shape, re-record them as described in `scripts/infer-response-schemas.py`).
 
 ## Deploy
 

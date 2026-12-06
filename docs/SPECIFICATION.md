@@ -414,7 +414,7 @@ Unless a section header says otherwise, every requirement in it is
 | REQ-OPS-005 | `GET /tls/ask?domain=<host>` shall answer 200 only for the canonical host, existing tenant / root-org subdomains and verified custom domains, and 404 otherwise. | T: `http::hosted_ui_is_served_with_spa_fallback` (404 case) |
 | REQ-OPS-006 | The system shall refuse outbound requests (webhooks, IdPs, back-channel logout) to private, loopback and link-local addresses unless `OAUTHZ_ALLOW_PRIVATE_OUTBOUND` is set. | T: `outbound` unit tests |
 | REQ-OPS-007 | The system shall purge expired flows, codes, OTPs, sessions, tokens, used JWT ids, pushed requests, device codes and invitations, and apply per-tenant audit retention periodically. | T: `http::housekeeping_purges_and_applies_retention` |
-| REQ-OPS-008 | The system shall serve an OpenAPI 3.1 document of the management API at `/api/v1/openapi.json`, generated from the router (`scripts/gen-openapi.py`); every routed operation shall be documented and every documented operation routed. | T: `routes::tests::openapi_documents_every_route_and_nothing_else`; CI `gen-openapi.py --check` |
+| REQ-OPS-008 | The system shall serve an OpenAPI 3.1 document of the management API at `/api/v1/openapi.json`, generated from the router (`scripts/gen-openapi.py`); every routed operation shall be documented, with its response body schema, and every documented operation routed. Every successful response the test suite sees shall match its documented schema. | T: `routes::tests::openapi_documents_every_route_and_nothing_else`, every `http::*` test (response check), `http::api_tour`; CI `gen-openapi.py --check` |
 | REQ-OPS-009 | **Where** `OTEL_EXPORTER_OTLP_ENDPOINT` (or `…_TRACES_ENDPOINT`) is set, the system shall export request spans over OTLP/HTTP, continue an incoming W3C `traceparent`, and send `traceparent` on outgoing Actions calls. Span names and attributes shall carry the method and path only, never the query string. | T: `telemetry::traces_are_exported_and_propagated` |
 
 ### 25.6 Custom roles (ROLE) and impersonation (IMP)
@@ -731,4 +731,3 @@ Protocol features not yet implemented:
   are not supported (REQ-SAML-003, REQ-SAML-006).
 - Front-channel logout runs only for RP-initiated logout at `/oauth/logout`; sessions ended
   by administrators, idle timeout or the API notify clients by back-channel logout only.
-- The OpenAPI document models request bodies, parameters and errors, not response bodies.

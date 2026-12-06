@@ -9,6 +9,9 @@
 
 use std::sync::{Arc, Mutex};
 
+#[path = "support/openapi.rs"]
+mod openapi_check;
+
 use axum::body::Body;
 use axum::http::{Method, Request, StatusCode};
 use http_body_util::BodyExt;
@@ -83,6 +86,7 @@ async fn setup_with(tweak: impl FnOnce(&mut oauthz_server::Config)) -> Option<Ct
 }
 
 async fn call(app: &axum::Router, method: Method, host: &str, path: &str, token: Option<&str>, body: Option<Value>) -> (StatusCode, Value) {
+    let method_name = method.clone();
     let mut req = Request::builder().method(method).uri(path).header("host", host).header("x-forwarded-for", "203.0.113.7");
     if let Some(t) = token {
         req = req.header("authorization", format!("Bearer {t}"));
@@ -94,6 +98,7 @@ async fn call(app: &axum::Router, method: Method, host: &str, path: &str, token:
     let res = app.clone().oneshot(req).await.unwrap();
     let status = res.status();
     let bytes = res.into_body().collect().await.unwrap().to_bytes();
+    openapi_check::observe(method_name.as_str(), path, status.as_u16(), &bytes);
     (status, serde_json::from_slice(&bytes).unwrap_or(Value::Null))
 }
 
@@ -434,6 +439,7 @@ impl Raw {
 }
 
 async fn raw(app: &axum::Router, method: Method, path: &str, headers: &[(&str, String)], body: Option<String>) -> Raw {
+    let method_name = method.clone();
     let mut req = Request::builder().method(method).uri(path).header("host", BASE);
     if !headers.iter().any(|(k, _)| k.eq_ignore_ascii_case("x-forwarded-for")) {
         req = req.header("x-forwarded-for", "203.0.113.7");
@@ -445,6 +451,7 @@ async fn raw(app: &axum::Router, method: Method, path: &str, headers: &[(&str, S
     let status = res.status();
     let headers = res.headers().clone();
     let body = res.into_body().collect().await.unwrap().to_bytes().to_vec();
+    openapi_check::observe(method_name.as_str(), path, status.as_u16(), &body);
     Raw { status, headers, body }
 }
 
@@ -1509,6 +1516,7 @@ async fn hosted_ui_is_served_with_spa_fallback() {
 // ---------------------------------------------------------------------------
 
 async fn hraw(app: &axum::Router, method: Method, host: &str, path: &str, headers: &[(&str, String)], body: Option<Value>) -> Raw {
+    let method_name = method.clone();
     let mut req = Request::builder().method(method).uri(path).header("host", host).header("x-forwarded-for", "203.0.113.9");
     for (k, v) in headers {
         req = req.header(*k, v);
@@ -1521,6 +1529,7 @@ async fn hraw(app: &axum::Router, method: Method, host: &str, path: &str, header
     let status = res.status();
     let headers = res.headers().clone();
     let body = res.into_body().collect().await.unwrap().to_bytes().to_vec();
+    openapi_check::observe(method_name.as_str(), path, status.as_u16(), &body);
     Raw { status, headers, body }
 }
 
@@ -3799,4 +3808,151 @@ async fn housekeeping_purges_and_applies_retention() {
     let events: Vec<(String,)> =
         sqlx::query_as("SELECT id FROM audit_events WHERE tenant_id = $1 ORDER BY 1").bind(&tenant).fetch_all(&state.db).await.unwrap();
     assert_eq!(events, vec![("zid:test1:event:kept".to_owned(),)], "audit retention");
+}
+
+/// Every management API operation answers once with its documented
+/// response (each call is checked against openapi.json by `observe`).
+/// Covers the endpoints the scenario tests above do not reach.
+#[tokio::test]
+async fn api_tour() {
+    let Ctx { app, super_token, _guard: _g, .. } = skip_without_db!();
+    let su = Some(super_token.as_str());
+    let ok = |want: StatusCode| {
+        move |(s, b): (StatusCode, Value)| {
+            assert_eq!(s, want, "{b}");
+            b
+        }
+    };
+    let call_ok = |m: Method, path: String, body: Option<Value>, want: StatusCode| {
+        let app = app.clone();
+        let tok = super_token.clone();
+        async move { ok(want)(call(&app, m, BASE, &path, Some(&tok), body).await) }
+    };
+    let id = |v: &Value| v["id"].as_str().unwrap().to_owned();
+    let e = |s: &str| urlencoding(s);
+
+    // Directory.
+    let org = call_ok(Method::POST, "/api/v1/orgs".into(), Some(json!({"slug": "tour", "name": "Tour"})), StatusCode::CREATED).await;
+    let org_id = id(&org);
+    let user = call_ok(
+        Method::POST,
+        "/api/v1/users".into(),
+        Some(json!({"username": "tourist", "email": "tourist@example.com", "password": "a tourist's long password"})),
+        StatusCode::CREATED,
+    )
+    .await;
+    let uid = id(&user);
+    call_ok(Method::PATCH, format!("/api/v1/users/{}", e(&uid)), Some(json!({"display_name": "Tourist"})), StatusCode::OK).await;
+    call_ok(Method::POST, format!("/api/v1/orgs/{}/members", e(&org_id)), Some(json!({"principal_id": uid, "role": "member"})), StatusCode::NO_CONTENT).await;
+    for p in ["credentials", "memberships", "tokens"] {
+        call_ok(Method::GET, format!("/api/v1/users/{}/{p}", e(&uid)), None, StatusCode::OK).await;
+    }
+    let team = call_ok(Method::POST, "/api/v1/teams".into(), Some(json!({"org_id": org_id, "slug": "guides", "name": "Guides"})), StatusCode::CREATED).await;
+    let team_id = id(&team);
+    call_ok(Method::GET, "/api/v1/teams".into(), None, StatusCode::OK).await;
+    call_ok(Method::GET, format!("/api/v1/teams/{}", e(&team_id)), None, StatusCode::OK).await;
+    call_ok(Method::PATCH, format!("/api/v1/teams/{}", e(&team_id)), Some(json!({"name": "Tour guides"})), StatusCode::OK).await;
+    call_ok(Method::GET, format!("/api/v1/teams/{}/members", e(&team_id)), None, StatusCode::OK).await;
+    let sa = call_ok(Method::POST, "/api/v1/service-accounts".into(), Some(json!({"name": "tour-bot", "org_id": org_id})), StatusCode::CREATED).await;
+    call_ok(Method::GET, "/api/v1/service-accounts".into(), None, StatusCode::OK).await;
+    call_ok(Method::GET, format!("/api/v1/service-accounts/{}", e(&id(&sa))), None, StatusCode::OK).await;
+    let role = call_ok(
+        Method::POST,
+        "/api/v1/roles".into(),
+        Some(json!({"key": "tour-guide", "name": "Tour guide", "permissions": ["auditor"]})),
+        StatusCode::CREATED,
+    )
+    .await;
+    let role_id = id(&role);
+    call_ok(Method::GET, "/api/v1/roles".into(), None, StatusCode::OK).await;
+    call_ok(Method::GET, format!("/api/v1/roles/{}", e(&role_id)), None, StatusCode::OK).await;
+    call_ok(Method::PATCH, format!("/api/v1/roles/{}", e(&role_id)), Some(json!({"name": "Senior tour guide"})), StatusCode::OK).await;
+    call_ok(Method::POST, format!("/api/v1/roles/{}/assignees", e(&role_id)), Some(json!({"assignee_id": uid})), StatusCode::NO_CONTENT).await;
+    call_ok(Method::GET, format!("/api/v1/roles/{}/assignees", e(&role_id)), None, StatusCode::OK).await;
+
+    // Projects and apps.
+    let project = call_ok(Method::POST, "/api/v1/projects".into(), Some(json!({"org_id": org_id, "slug": "tour", "name": "Tour"})), StatusCode::CREATED).await;
+    let pid = id(&project);
+    call_ok(Method::GET, "/api/v1/projects".into(), None, StatusCode::OK).await;
+    call_ok(Method::GET, format!("/api/v1/projects/{}", e(&pid)), None, StatusCode::OK).await;
+    let app_rec = call_ok(
+        Method::POST,
+        format!("/api/v1/projects/{}/apps", e(&pid)),
+        Some(json!({"name": "Tour web", "app_type": "web", "redirect_uris": ["https://tour.example/cb"]})),
+        StatusCode::CREATED,
+    )
+    .await;
+    let app_id = app_rec["client_id"].as_str().unwrap().to_owned();
+    call_ok(Method::GET, format!("/api/v1/projects/{}/apps", e(&pid)), None, StatusCode::OK).await;
+    call_ok(Method::GET, "/api/v1/apps".into(), None, StatusCode::OK).await;
+    call_ok(Method::GET, format!("/api/v1/apps/{}", e(&app_id)), None, StatusCode::OK).await;
+    call_ok(Method::POST, format!("/api/v1/apps/{}/secret", e(&app_id)), None, StatusCode::OK).await;
+
+    // Tenant configuration.
+    call_ok(Method::GET, "/api/v1/tenant".into(), None, StatusCode::OK).await;
+    call_ok(Method::PATCH, "/api/v1/tenant".into(), Some(json!({"name": "Default"})), StatusCode::OK).await;
+    call_ok(Method::GET, "/api/v1/keys".into(), None, StatusCode::OK).await;
+    let dom = call_ok(Method::POST, "/api/v1/domains".into(), Some(json!({"hostname": "login.tour.example"})), StatusCode::CREATED).await;
+    call_ok(Method::GET, "/api/v1/domains".into(), None, StatusCode::OK).await;
+    call_ok(Method::GET, format!("/api/v1/domains/{}", e(&id(&dom))), None, StatusCode::OK).await;
+    let idp = call_ok(
+        Method::POST,
+        "/api/v1/idps".into(),
+        Some(json!({"kind": "oidc", "name": "Tour SSO", "config": {"client_id": "c", "issuer": "https://sso.tour.example"}})),
+        StatusCode::CREATED,
+    )
+    .await;
+    call_ok(Method::GET, "/api/v1/idps".into(), None, StatusCode::OK).await;
+    call_ok(Method::GET, format!("/api/v1/idps/{}", e(&id(&idp))), None, StatusCode::OK).await;
+    call_ok(Method::PATCH, format!("/api/v1/idps/{}", e(&id(&idp))), Some(json!({"name": "Tour single sign-on"})), StatusCode::OK).await;
+    let target = call_ok(
+        Method::POST,
+        "/api/v1/actions/targets".into(),
+        Some(json!({"name": "tour-hook", "target_type": "webhook", "endpoint": "https://hooks.tour.example/in"})),
+        StatusCode::CREATED,
+    )
+    .await;
+    for p in ["/api/v1/actions/events", "/api/v1/actions/executions", "/api/v1/actions/targets"] {
+        call_ok(Method::GET, p.into(), None, StatusCode::OK).await;
+    }
+    call_ok(Method::GET, format!("/api/v1/actions/targets/{}", e(&id(&target))), None, StatusCode::OK).await;
+    let r = raw(&app, Method::GET, "/api/v1/audit/export", &[("authorization", format!("Bearer {super_token}"))], None).await;
+    assert_eq!(r.status, StatusCode::OK);
+    assert!(String::from_utf8_lossy(&r.body).lines().all(|l| serde_json::from_str::<Value>(l).is_ok()), "NDJSON");
+    let (s, _) = call(&app, Method::GET, BASE, "/api/v1/openapi.json", None, None).await;
+    assert_eq!(s, StatusCode::OK);
+
+    // Platform.
+    let tenants = call_ok(Method::GET, "/api/v1/system/tenants".into(), None, StatusCode::OK).await;
+    let tid = tenants["tenants"][0]["id"].as_str().unwrap().to_owned();
+    call_ok(Method::GET, format!("/api/v1/system/tenants/{}", e(&tid)), None, StatusCode::OK).await;
+    call_ok(Method::PATCH, format!("/api/v1/system/tenants/{}", e(&tid)), Some(json!({"name": "Default"})), StatusCode::OK).await;
+    call_ok(Method::GET, "/api/v1/system/impersonators".into(), None, StatusCode::OK).await;
+
+    // Self-service, as the user in a browser session.
+    let cookie = browser_sign_in(&app, BASE, "tourist", "a tourist's long password").await;
+    let me = |m: Method, p: &str, body: Option<Value>| {
+        let (app, cookie, p) = (app.clone(), cookie.clone(), p.to_owned());
+        async move { ui_call(&app, BASE, m, &p, &cookie, body).await }
+    };
+    for p in ["/api/v1/me/audit", "/api/v1/me/credentials", "/api/v1/me/identities", "/api/v1/me/tokens"] {
+        let r = me(Method::GET, p, None).await;
+        assert_eq!(r.status, StatusCode::OK, "{p}: {}", String::from_utf8_lossy(&r.body));
+    }
+    let r = me(Method::POST, "/api/v1/me/verify/email", None).await;
+    assert_eq!(r.status, StatusCode::OK, "{}", String::from_utf8_lossy(&r.body));
+    let r = me(Method::POST, "/api/v1/me/totp", Some(json!({}))).await;
+    assert!(r.status.is_success(), "{}", String::from_utf8_lossy(&r.body));
+    let enroll = r.json();
+    let code = totp_code(enroll["secret"].as_str().unwrap());
+    let r = me(Method::POST, &format!("/api/v1/me/totp/{}/confirm", e(&id(&enroll))), Some(json!({"code": code}))).await;
+    assert!(r.status.is_success(), "{}", String::from_utf8_lossy(&r.body));
+    let r = me(Method::POST, "/api/v1/me/recovery-codes", None).await;
+    assert!(r.status.is_success(), "{}", String::from_utf8_lossy(&r.body));
+    let r = me(Method::POST, "/api/v1/me/passkeys", Some(json!({"name": "Laptop"}))).await;
+    assert!(r.status.is_success(), "{}", String::from_utf8_lossy(&r.body));
+    let r = me(Method::DELETE, "/api/v1/me/sessions", None).await;
+    assert!(r.status.is_success(), "{}", String::from_utf8_lossy(&r.body));
+    let _ = su;
+    call_ok(Method::DELETE, format!("/api/v1/users/{}/sessions", e(&uid)), None, StatusCode::OK).await;
 }

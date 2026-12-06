@@ -292,7 +292,12 @@ Implemented in `crates/authz`. Zanzibar-style:
 - An OpenAPI 3.1 document at `/api/v1/openapi.json`, generated from the
   router and the handlers' request types by `scripts/gen-openapi.py`. A test
   fails if a routed operation is missing from it (or a documented one is no
-  longer routed), and CI checks the committed file is current. There is no
+  longer routed), and CI checks the committed file is current. Response
+  schemas are inferred from the responses the HTTP test suite records
+  (`scripts/infer-response-schemas.py`, completed with the Rust field
+  types), and the suite checks every successful response against them, so
+  a changed response shape fails the tests until the schemas are
+  regenerated. There is no
   bundled interactive viewer; any OpenAPI tool can load the URL.
 - Admin APIs authenticate with OAuth2 bearer tokens (the platform's own
   tokens), so the admin console is just another OIDC client.

@@ -19,6 +19,10 @@ import sys
 ROOT = pathlib.Path(__file__).resolve().parent.parent
 SRC = ROOT / "crates/server/src"
 OUT = ROOT / "crates/server/openapi.json"
+# Response schemas inferred from the test suite's responses
+# (scripts/infer-response-schemas.py); every response is checked against them.
+RESPONSES = json.loads((ROOT / "crates/server/openapi-responses.json").read_text())
+MISSING = []
 
 FILES = sorted((SRC / "api").glob("*.rs")) + [SRC / "impersonation.rs"]
 # Request types defined outside the handlers' files.
@@ -247,8 +251,19 @@ def operation(file: pathlib.Path, sources, src, path, method, name):
     else:
         status, desc = "200", "OK"
     ok = {"description": desc}
-    if status != "204":
-        ok["content"] = {"application/json": {"schema": {"type": "object"}}}
+    key = f"{method} {path}"
+    if key == "get /api/v1/audit/export":
+        ok["content"] = {"application/x-ndjson": {"schema": {"type": "object", "description": "One audit event per line, oldest first."}}}
+    elif status != "204":
+        rec = RESPONSES.get(key)
+        if rec is None:
+            MISSING.append(key)
+            schema_ = {"type": "object"}
+        else:
+            status = str(rec["status"])
+            ok["description"] = {"200": "OK", "201": "Created"}.get(status, ok["description"])
+            schema_ = rec["schema"]
+        ok["content"] = {"application/json": {"schema": schema_}}
     op["responses"] = {status: ok, "default": {"$ref": "#/components/responses/Problem"}}
     if "Auth" not in sig and "auth:" not in sig:
         op["security"] = []
@@ -282,8 +297,9 @@ def main():
                 "Errors are RFC 9457 problem details; the machine-readable code is the last segment of `type`. "
                 "List endpoints page with `after`/`limit` and return `next` (null on the last page). "
                 "OAuth 2.0 / OpenID Connect endpoints are described by /.well-known/openid-configuration. "
-                "Generated from the router by scripts/gen-openapi.py; request schemas are taken from the handlers' "
-                "request types, response schemas are not modelled in detail."
+                "Generated from the router by scripts/gen-openapi.py: request schemas come from the handlers' request "
+                "types; response schemas are inferred from the test suite's responses and every response the suite "
+                "sees is checked against them."
             ),
         },
         "servers": [{"url": "/", "description": "The tenant host"}],
@@ -323,6 +339,8 @@ def main():
             "responses": {"Problem": {"description": "Error", "content": {"application/problem+json": {"schema": {"$ref": "#/components/schemas/Problem"}}}}},
         },
     }
+    if MISSING:
+        sys.exit("no recorded response schema for: " + ", ".join(MISSING) + " (see scripts/infer-response-schemas.py)")
     text = json.dumps(doc, indent=2, ensure_ascii=False) + "\n"
     if "--check" in sys.argv:
         if OUT.read_text() != text:
