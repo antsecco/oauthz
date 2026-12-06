@@ -3685,3 +3685,118 @@ async fn pg_list_objects() {
     assert_eq!(list("can_view", "user:carol").await, ["lone"]);
     assert!(list("can_manage", "user:carol").await.is_empty());
 }
+
+/// REQ-OPS-007: one housekeeping round purges what expired past its grace
+/// period, keeps everything else, and applies the tenant's audit retention.
+#[tokio::test]
+async fn housekeeping_purges_and_applies_retention() {
+    let Ctx { state, _guard: _g, .. } = skip_without_db!();
+    let tenant = TenantId::generate().to_string();
+    sqlx::query("INSERT INTO tenants (id, slug, name, settings) VALUES ($1, 'hk', 'Housekeeping', $2)")
+        .bind(&tenant)
+        .bind(json!({"audit_retention_days": 30}))
+        .execute(&state.db)
+        .await
+        .unwrap();
+    // Seed rows directly; replica mode skips foreign keys and the audit
+    // log's append-only triggers, so each table can be seeded on its own.
+    let mut c = state.db.acquire().await.unwrap();
+    sqlx::query("SET session_replication_role = replica").execute(&mut *c).await.unwrap();
+    // (table, insert with $1 = tenant, $2 = key, $3 = expires_at)
+    let tables: [(&str, &str); 12] = [
+        (
+            "authorization_codes",
+            "INSERT INTO authorization_codes (code_hash, tenant_id, app_id, user_id, session_id, redirect_uri, scopes, code_challenge, auth_time, expires_at) VALUES (convert_to($2, 'UTF8'), $1, 'a', 'u', 's', 'https://x', '{}', 'c', now(), $3)",
+        ),
+        ("login_flows", "INSERT INTO login_flows (id, tenant_id, binding_hash, request, expires_at) VALUES ($2, $1, '\\x00', '{}', $3)"),
+        ("revoked_tokens", "INSERT INTO revoked_tokens (jti, tenant_id, expires_at) VALUES ($2, $1, $3)"),
+        (
+            "refresh_tokens",
+            "INSERT INTO refresh_tokens (token_hash, tenant_id, family_id, app_id, subject_type, subject_id, scopes, expires_at) VALUES (convert_to($2, 'UTF8'), $1, 'f', 'a', 'user', 'u', '{}', $3)",
+        ),
+        ("sessions", "INSERT INTO sessions (id, tenant_id, user_id, token_hash, expires_at) VALUES ($2, $1, 'u', convert_to($2, 'UTF8'), $3)"),
+        (
+            "otp_challenges",
+            "INSERT INTO otp_challenges (id, tenant_id, channel, purpose, destination, code_hash, expires_at) VALUES ($2, $1, 'email', 'login', 'x@example.com', '\\x00', $3)",
+        ),
+        (
+            "federation_states",
+            "INSERT INTO federation_states (state_hash, tenant_id, flow_id, idp_id, nonce, pkce_verifier, redirect_uri, expires_at) VALUES (convert_to($2, 'UTF8'), $1, 'f', 'i', 'n', 'v', 'https://x', $3)",
+        ),
+        ("used_jtis", "INSERT INTO used_jtis (jti_hash, expires_at) SELECT convert_to($1 || $2, 'UTF8'), $3"),
+        (
+            "par_requests",
+            "INSERT INTO par_requests (request_uri_hash, tenant_id, app_id, params, expires_at) VALUES (convert_to($2, 'UTF8'), $1, 'a', '{}', $3)",
+        ),
+        (
+            "device_codes",
+            "INSERT INTO device_codes (id, tenant_id, app_id, device_code_hash, user_code, scopes, expires_at) VALUES ($2, $1, 'a', convert_to($2, 'UTF8'), $2, '{}', $3)",
+        ),
+        ("invitations", "INSERT INTO invitations (id, tenant_id, user_id, token_hash, expires_at) VALUES ($2, $1, 'u', convert_to($2, 'UTF8'), $3)"),
+        ("credentials", "INSERT INTO credentials (id, tenant_id, user_id, kind, data, confirmed, created_at) VALUES ($2, $1, 'u', 'totp', '{}', false, $3)"),
+    ];
+    let now = time::OffsetDateTime::now_utc();
+    // Grace periods: none for revocation lists and used JWT ids, 30 days
+    // for invitations, one day for everything else.
+    let windows = |table: &str| match table {
+        "revoked_tokens" | "used_jtis" => (now - time::Duration::hours(1), now + time::Duration::hours(1)),
+        "invitations" => (now - time::Duration::days(31), now - time::Duration::days(29)),
+        _ => (now - time::Duration::days(2), now - time::Duration::hours(12)),
+    };
+    for (table, insert) in &tables {
+        let (expired, fresh) = windows(table);
+        for (key, at) in [("old", expired), ("kept", fresh)] {
+            sqlx::query(sqlx::AssertSqlSafe(*insert))
+                .bind(&tenant)
+                .bind(format!("{table}-{key}"))
+                .bind(at)
+                .execute(&mut *c)
+                .await
+                .unwrap_or_else(|e| panic!("{table}: {e}"));
+        }
+    }
+    // A revoked session past its grace goes even though it has not expired.
+    sqlx::query("INSERT INTO sessions (id, tenant_id, user_id, token_hash, expires_at, revoked_at) VALUES ('revoked', $1, 'u', '\\x01', now() + interval '1 day', now() - interval '2 days')")
+        .bind(&tenant)
+        .execute(&mut *c)
+        .await
+        .unwrap();
+    for (id, age) in [("old", 31), ("kept", 29)] {
+        sqlx::query(
+            "INSERT INTO audit_events (id, tenant_id, event_type, actor_type, created_at) VALUES ($1, $2, 'user.created', 'system', now() - make_interval(days => $3))",
+        )
+        .bind(format!("zid:test1:event:{id}"))
+        .bind(&tenant)
+        .bind(age)
+        .execute(&mut *c)
+        .await
+        .unwrap();
+    }
+    sqlx::query("SET session_replication_role = DEFAULT").execute(&mut *c).await.unwrap();
+    drop(c);
+
+    oauthz_server::housekeeping::run_once(&state).await;
+
+    for (table, _) in &tables {
+        let key_col = match *table {
+            "authorization_codes" => "convert_from(code_hash, 'UTF8')",
+            "refresh_tokens" => "convert_from(token_hash, 'UTF8')",
+            "federation_states" => "convert_from(state_hash, 'UTF8')",
+            "par_requests" => "convert_from(request_uri_hash, 'UTF8')",
+            "used_jtis" => "substr(convert_from(jti_hash, 'UTF8'), length($1) + 1)",
+            "revoked_tokens" => "jti",
+            _ => "id",
+        };
+        let tenant_filter = if *table == "used_jtis" { "convert_from(jti_hash, 'UTF8') LIKE $1 || '%'" } else { "tenant_id = $1" };
+        let left: Vec<(String,)> = sqlx::query_as(sqlx::AssertSqlSafe(format!("SELECT {key_col} FROM {table} WHERE {tenant_filter} ORDER BY 1")))
+            .bind(&tenant)
+            .fetch_all(&state.db)
+            .await
+            .unwrap();
+        let want = vec![format!("{table}-kept")];
+        assert_eq!(left.into_iter().map(|(k,)| k).collect::<Vec<_>>(), want, "{table}");
+    }
+    let events: Vec<(String,)> =
+        sqlx::query_as("SELECT id FROM audit_events WHERE tenant_id = $1 ORDER BY 1").bind(&tenant).fetch_all(&state.db).await.unwrap();
+    assert_eq!(events, vec![("zid:test1:event:kept".to_owned(),)], "audit retention");
+}

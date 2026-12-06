@@ -410,10 +410,10 @@ Unless a section header says otherwise, every requirement in it is
 | REQ-OPS-001 | The system shall set security headers on every response (CSP with `frame-ancestors 'none'` on HTML, HSTS, `nosniff`, `DENY` framing, referrer policy). | T: `http::hardening_headers_cors_rate_limit_and_metrics` |
 | REQ-OPS-002 | The system shall rate-limit the login, token and API route groups per client IP and answer 429 with `Retry-After` when exceeded. | T: `http::hardening_headers_cors_rate_limit_and_metrics` |
 | REQ-OPS-003 | **Where** metrics are enabled, the system shall expose Prometheus metrics at `/metrics`, protected by `OAUTHZ_METRICS_TOKEN` when set. | T: `http::hardening_headers_cors_rate_limit_and_metrics` |
-| REQ-OPS-004 | **When** the process receives SIGTERM or SIGINT, it shall stop accepting connections, finish in-flight requests, stop the background workers after their current round, close the database pool and exit, each step bounded by a timeout. | R; manual (container stop) |
+| REQ-OPS-004 | **When** the process receives SIGTERM or SIGINT, it shall stop accepting connections, finish in-flight requests, stop the background workers after their current round, close the database pool and exit, each step bounded by a timeout. | T: `shutdown::sigterm_drains_in_flight_requests_and_exits` |
 | REQ-OPS-005 | `GET /tls/ask?domain=<host>` shall answer 200 only for the canonical host, existing tenant / root-org subdomains and verified custom domains, and 404 otherwise. | T: `http::hosted_ui_is_served_with_spa_fallback` (404 case) |
 | REQ-OPS-006 | The system shall refuse outbound requests (webhooks, IdPs, back-channel logout) to private, loopback and link-local addresses unless `OAUTHZ_ALLOW_PRIVATE_OUTBOUND` is set. | T: `outbound` unit tests |
-| REQ-OPS-007 | The system shall purge expired flows, codes, OTPs, sessions, tokens, used JWT ids, pushed requests, device codes and invitations, and apply per-tenant audit retention periodically. | R |
+| REQ-OPS-007 | The system shall purge expired flows, codes, OTPs, sessions, tokens, used JWT ids, pushed requests, device codes and invitations, and apply per-tenant audit retention periodically. | T: `http::housekeeping_purges_and_applies_retention` |
 | REQ-OPS-008 | The system shall serve an OpenAPI 3.1 document of the management API at `/api/v1/openapi.json`, generated from the router (`scripts/gen-openapi.py`); every routed operation shall be documented and every documented operation routed. | T: `routes::tests::openapi_documents_every_route_and_nothing_else`; CI `gen-openapi.py --check` |
 | REQ-OPS-009 | **Where** `OTEL_EXPORTER_OTLP_ENDPOINT` (or `…_TRACES_ENDPOINT`) is set, the system shall export request spans over OTLP/HTTP, continue an incoming W3C `traceparent`, and send `traceparent` on outgoing Actions calls. Span names and attributes shall carry the method and path only, never the query string. | T: `telemetry::traces_are_exported_and_propagated` |
 
@@ -711,7 +711,11 @@ under proof.
 | `http::attacks_are_refused` | ACCT-007, OAUTH-CODE (client binding), LOGIN (flow binding) |
 | `http::federation_jit_membership` | FED-002 |
 | `http::rate_limits_are_shared_through_redis` | REDIS-001 |
-| `http::advanced_oauth_protocols` | PKJ-001, -002, DPOP-001…004, PAR-001, DEV-001, -002, TX-001, FCL-001, OAUTH-CLIENT-001, -002, OIDC-DISC-001 |
+| `http::advanced_oauth_protocols` | PKJ-001, -002, DPOP-001…005, PAR-001, -002, DEV-001, -002, TX-001, -002, RES-001, FCL-001, -002, OAUTH-CLIENT-001, -002, OIDC-DISC-001 |
+| `http::dpop_server_nonces` | DPOP-006 |
+| `http::pg_list_objects`, `engine::list_objects_matches_brute_force` | AUTHZ-007 |
+| `http::housekeeping_purges_and_applies_retention` | OPS-007 |
+| `shutdown::sigterm_drains_in_flight_requests_and_exits` | OPS-004 |
 | `routes::tests::openapi_documents_every_route_and_nothing_else` | OPS-008 |
 | `telemetry::traces_are_exported_and_propagated` | OPS-009 |
 | `http::saml_sign_in`, `saml::tests` (authn) | SAML-001 … SAML-006 |
@@ -724,7 +728,6 @@ Requirements verified by review only, which should gain automated tests:
 - REQ-UI-002, REQ-UI-005, and the MFA, passkey, consent and IdP stages of REQ-UI-003:
   the CI browser suite covers password sign-in, refusal, password reset and invitations;
   the other stages are still checked in the manual Playwright smoke scripts.
-- REQ-OPS-004, REQ-OPS-007.
 - REQ-IMP-007: the banner and watermark are checked in the manual browser smoke test.
 
 Protocol features not yet implemented:
