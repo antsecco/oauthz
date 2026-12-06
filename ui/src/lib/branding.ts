@@ -1,3 +1,5 @@
+import { pub } from "./routes";
+
 // Applies the tenant's / org's branding (resolved by the server from the
 // host name) to the page: theme variables, logo, favicon, custom CSS and
 // text overrides.
@@ -46,7 +48,7 @@ function vars(t: Theme | null | undefined): string {
 
 export async function loadBranding(): Promise<Branding> {
   try {
-    const res = await fetch("/api/v1/branding", { credentials: "same-origin" });
+    const res = await fetch(pub("/api/v1/branding"), { credentials: "same-origin" });
     current = res.ok ? await res.json() : {};
   } catch {
     current = {};

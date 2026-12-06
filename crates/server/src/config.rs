@@ -91,6 +91,9 @@ pub struct Config {
     /// With built-in HTTPS: the plain listener redirects to it (except
     /// health and metrics). `OAUTHZ_HTTP_REDIRECT`, default on.
     pub http_redirect: bool,
+    /// Public paths of the well-known routes (`OAUTHZ_ROUTE_<NAME>`,
+    /// `OAUTHZ_ROUTES`); see `paths`.
+    pub routes: crate::paths::Routes,
 }
 
 pub const DEFAULT_BREACH_RANGE_URL: &str = "https://api.pwnedpasswords.com/range/";
@@ -175,6 +178,7 @@ impl Config {
             metrics_token: secret("OAUTHZ_METRICS_TOKEN")?,
             tls,
             http_redirect: var("OAUTHZ_HTTP_REDIRECT").is_none_or(|v| v == "true" || v == "1"),
+            routes: crate::paths::Routes::from_env(var)?,
         })
     }
 
@@ -211,6 +215,7 @@ impl Config {
             metrics_token: None,
             tls: None,
             http_redirect: true,
+            routes: crate::paths::Routes::default(),
         }
     }
 

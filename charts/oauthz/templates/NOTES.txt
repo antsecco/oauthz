@@ -1,0 +1,49 @@
+oauthz {{ .Chart.AppVersion }} is starting as "{{ include "oauthz.fullname" . }}" in namespace {{ .Release.Namespace }}.
+
+Public URL (OAUTHZ_PUBLIC_URL): {{ include "oauthz.publicUrl" . }}
+{{- if .Values.postgresql.enabled }}
+
+Database: bundled single-instance Postgres ({{ include "oauthz.postgresql.fullname" . }}).
+  Fine to get started; for production use a managed or replicated Postgres
+  (postgresql.enabled=false, externalDatabase.url=...) and back it up.
+{{- end }}
+
+1. Wait for it:
+
+   kubectl -n {{ .Release.Namespace }} rollout status deploy/{{ include "oauthz.fullname" . }}
+
+2. Get the super-admin token written on first start:
+
+   kubectl -n {{ .Release.Namespace }} exec deploy/{{ include "oauthz.fullname" . }} -- oauthz bootstrap-token
+{{- if gt (int .Values.replicaCount) 1 }}
+
+   (only the replica that started first has it; try each pod if needed:
+   kubectl -n {{ .Release.Namespace }} get pods -l app.kubernetes.io/instance={{ .Release.Name }},app.kubernetes.io/component=server)
+{{- end }}
+
+3. Reach it:
+{{- if .Values.ingress.enabled }}
+{{- range .Values.ingress.hosts }}
+   {{ include "oauthz.publicUrl" $ }}  (ingress host {{ .host }})
+{{- end }}
+{{- else if .Values.tls.enabled }}
+   Point DNS for {{ include "oauthz.publicUrl" . | trimPrefix "https://" }} (and *.{{ include "oauthz.publicUrl" . | trimPrefix "https://" }} for tenants)
+   at the service's external address:
+   kubectl -n {{ .Release.Namespace }} get svc {{ include "oauthz.fullname" . }}
+{{- else }}
+   kubectl -n {{ .Release.Namespace }} port-forward svc/{{ include "oauthz.fullname" . }} 8080:{{ .Values.service.port }}
+   curl -H 'Host: {{ include "oauthz.publicUrl" . | trimPrefix "http://" | trimPrefix "https://" }}' http://localhost:8080/.well-known/openid-configuration
+
+   Requests are routed by Host, so browsers need a name that resolves to the
+   service: set config.publicUrl and enable the ingress (ingress.enabled=true).
+{{- end }}
+
+4. Back up the master key Secret ({{ default (include "oauthz.secretName" .) .Values.masterKey.existingSecret }}). Data sealed with it cannot
+   be read without it; the chart keeps the Secret on uninstall.
+{{- with .Values.routes }}
+
+Remapped routes:
+{{- range $name, $path := . }}
+   {{ $name }} -> {{ $path }}
+{{- end }}
+{{- end }}

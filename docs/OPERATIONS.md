@@ -71,6 +71,52 @@ OAUTHZ_ACME_EMAIL=ops@example.com   # optional account contact
 * With your own certificate instead: `OAUTHZ_TLS_CERT_FILE` and
   `OAUTHZ_TLS_KEY_FILE` (PEM; served for every host, typically a wildcard).
 
+## Routes
+
+Every public endpoint has a well-known name, and each can be served under a
+different path, e.g. to match an existing gateway's layout or an earlier
+provider's URLs. Set one route per variable, or all of them as JSON:
+
+```sh
+OAUTHZ_ROUTE_TOKEN=/connect/token
+OAUTHZ_ROUTE_UI=/portal
+OAUTHZ_ROUTES='{"api": "/manage/v1", "login": "/auth"}'   # merged; OAUTHZ_ROUTE_* wins
+```
+
+| Name | Default | |
+|---|---|---|
+| `authorize` | `/oauth/authorize` | authorization endpoint |
+| `token` | `/oauth/token` | token endpoint |
+| `par` | `/oauth/par` | pushed authorization requests |
+| `device_authorization` | `/oauth/device_authorization` | device authorization endpoint |
+| `device` | `/oauth/device` (prefix) | device verification API |
+| `introspect` | `/oauth/introspect` | token introspection |
+| `revoke` | `/oauth/revoke` | token revocation |
+| `userinfo` | `/oauth/userinfo` | UserInfo |
+| `end_session` | `/oauth/logout` | RP-initiated logout |
+| `jwks` | `/oauth/jwks` | signing keys |
+| `login` | `/login` (prefix) | sign-in flows, federation callbacks, SAML ACS |
+| `api` | `/api/v1` (prefix) | management API |
+| `scim` | `/scim/v2` (prefix) | SCIM 2.0 |
+| `ui` | `/ui` (prefix) | hosted UI |
+| `healthz`, `readyz`, `metrics` | `/healthz`, `/readyz`, `/metrics` | probes and metrics |
+| `tls_ask` | `/tls/ask` | on-demand TLS check for a fronting proxy |
+
+* Requests to a public path are served as the route's internal path; the
+  internal paths keep working too, so existing clients do not break.
+* Everything the server generates uses the public paths: discovery, the
+  `redirect_uri` shown for identity providers, SAML metadata, invitation and
+  magic links, the SCIM base URL, cookie paths, DPoP `htu` checks and client
+  assertion audiences (both forms are accepted), and the hosted UI (which
+  reads them from a `<meta name="oauthz-routes">` tag in its page).
+* Paths start with `/` and use letters, digits, `-`, `.`, `_`, `~` and `/`
+  (a trailing `/` is dropped; no `..`, `//`, query or root); they may not touch
+  `/.well-known` or overlap another route's public or internal path. A bad
+  value or an unknown name stops the server at start-up.
+* Identity providers and apps already registered with the old URLs (a
+  `redirect_uri` at an upstream IdP, an SP's ACS URL) must be updated when
+  you remap `login`.
+
 ## Production checklist
 
 - [ ] `OAUTHZ_MASTER_KEY` (or `OAUTHZ_MASTER_KEYS`): 32 random bytes, stored in a
@@ -113,6 +159,7 @@ OAUTHZ_ACME_EMAIL=ops@example.com   # optional account contact
   Run with a read-only root filesystem and all capabilities dropped.
 * `oauthz healthcheck` checks `/readyz` locally (for `HEALTHCHECK` and exec probes).
   Prefer HTTP probes in Kubernetes: `/readyz` checks the database, `/healthz` only the process.
+* `oauthz bootstrap-token` prints the first-start super-admin token from `OAUTHZ_BOOTSTRAP_PAT_FILE` (the image has no shell): `kubectl exec deploy/oauthz -- oauthz bootstrap-token`.
 * On SIGTERM the server stops accepting connections, finishes in-flight requests,
   lets the workers finish their round, then closes the pool. Give it 30 s or more
   (`terminationGracePeriodSeconds`), and a few seconds of `preStop` sleep so the

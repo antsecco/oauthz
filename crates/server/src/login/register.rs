@@ -83,6 +83,6 @@ pub async fn register(State(s): State<AppState>, t: Tenancy, Meta(meta): Meta, h
     .await;
     match r {
         Ok(()) => advance(&s, &t, &id, &headers, &meta, reply, None).await,
-        Err(e) => reply.error(&id, e),
+        Err(e) => reply.error(&s, &id, e),
     }
 }

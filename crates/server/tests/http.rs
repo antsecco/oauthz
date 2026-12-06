@@ -4609,7 +4609,9 @@ async fn builtin_tls_serving_and_refusals() {
     assert_eq!(failures, 1, "no second order while backing off");
 
     // The plain listener redirects to HTTPS, except health and metrics.
-    let plain = oauthz_server::app(state.clone()).layer(axum::middleware::from_fn(|req, next| oauthz_server::tls::redirect_to_https(8443, req, next)));
+    let plain = oauthz_server::app(state.clone()).layer(axum::middleware::from_fn(|req, next| {
+        oauthz_server::tls::redirect_to_https(8443, std::sync::Arc::new(oauthz_server::paths::Routes::default()), req, next)
+    }));
     let r = hraw(&plain, Method::GET, BASE, "/login/start?x=1", &[], None).await;
     assert_eq!(r.status, StatusCode::PERMANENT_REDIRECT);
     assert_eq!(r.headers["location"], format!("https://{BASE}:8443/login/start?x=1").as_str());
@@ -4737,4 +4739,91 @@ async fn builtin_tls_acme_issuance_with_pebble() {
     assert_eq!(accounts, 1);
     let _ = stop.send(true);
     let _ = child.kill().await;
+}
+
+#[tokio::test]
+async fn remapped_routes_are_served_and_advertised() {
+    let dir = std::env::temp_dir().join(format!("oauthz-ui-{}", uuid::Uuid::new_v4()));
+    std::fs::create_dir_all(dir.join("assets")).unwrap();
+    std::fs::write(dir.join("index.html"), r#"<!doctype html><head><script src="/ui/assets/app-1.js"></script></head><div id=root></div>"#).unwrap();
+    std::fs::write(dir.join("assets/app-1.js"), "console.log(1)").unwrap();
+    let ui = dir.clone();
+    let routes = oauthz_server::paths::Routes::new(
+        [("token", "/connect/token"), ("jwks", "/keys"), ("api", "/manage"), ("login", "/auth"), ("ui", "/portal")].map(|(a, b)| (a.to_owned(), b.to_owned())),
+    )
+    .unwrap();
+    let Some(Ctx { app, super_token, _guard: _g, .. }) = setup_with(move |c| {
+        c.ui_dir = Some(ui);
+        c.routes = routes;
+    })
+    .await
+    else {
+        return;
+    };
+    let su = Some(super_token.as_str());
+
+    // Discovery advertises the public paths.
+    let (s, d) = get(&app, BASE, "/.well-known/openid-configuration").await;
+    assert_eq!(s, StatusCode::OK);
+    assert_eq!(d["token_endpoint"], format!("https://{BASE}/connect/token"));
+    assert_eq!(d["jwks_uri"], format!("https://{BASE}/keys"));
+    assert_eq!(d["authorization_endpoint"], format!("https://{BASE}/oauth/authorize"), "unmapped routes keep their defaults");
+    let r = raw(&app, Method::GET, "/keys", &[], None).await;
+    assert_eq!(r.status, StatusCode::OK);
+
+    // The API answers on its public prefix and on the internal one.
+    let (s, _) = call(&app, Method::GET, BASE, "/manage/me", su, None).await;
+    assert_eq!(s, StatusCode::OK);
+    let (s, _) = call(&app, Method::GET, BASE, "/api/v1/me", su, None).await;
+    assert_eq!(s, StatusCode::OK);
+    let (s, org) = call(&app, Method::POST, BASE, "/manage/orgs", su, Some(json!({"slug": "acme", "name": "Acme"}))).await;
+    assert_eq!(s, StatusCode::CREATED, "{org}");
+    let (_, proj) = call(&app, Method::POST, BASE, "/manage/projects", su, Some(json!({"org_id": org["id"], "slug": "p", "name": "P"}))).await;
+    let (s, svc) = call(
+        &app,
+        Method::POST,
+        BASE,
+        &format!("/manage/projects/{}/apps", proj["id"].as_str().unwrap()),
+        su,
+        Some(json!({"name": "Svc", "app_type": "service", "allowed_scopes": ["reports:read"]})),
+    )
+    .await;
+    assert_eq!(s, StatusCode::CREATED, "{svc}");
+    let cc = raw(
+        &app,
+        Method::POST,
+        "/connect/token",
+        &[("content-type", FORM.into())],
+        Some(enc(&[
+            ("grant_type", "client_credentials"),
+            ("client_id", svc["client_id"].as_str().unwrap()),
+            ("client_secret", svc["client_secret"].as_str().unwrap()),
+            ("scope", "reports:read"),
+        ])),
+    )
+    .await;
+    assert_eq!(cc.status, StatusCode::OK);
+    assert!(cc.json()["access_token"].is_string());
+
+    // Sign-in starts on the public login path, scopes its flow cookie to
+    // it and sends the browser to the hosted UI on its public path.
+    let r = raw(&app, Method::GET, "/auth/start?return_to=%2Fportal%2Faccount", &[], None).await;
+    assert!(r.status.is_redirection(), "{}", r.status);
+    let loc = r.headers["location"].to_str().unwrap().to_owned();
+    assert!(loc.starts_with("/portal/login?flow="), "{loc}");
+    let flow_cookie = r.headers.get_all("set-cookie").iter().map(|v| v.to_str().unwrap().to_owned()).find(|c| c.contains("Path=")).unwrap_or_default();
+    assert!(flow_cookie.contains("Path=/auth"), "{flow_cookie}");
+
+    // The root and the UI shell use the public UI path, and the shell tells
+    // the UI where everything lives.
+    let r = raw(&app, Method::GET, "/", &[], None).await;
+    assert_eq!(r.location().path(), "/portal/");
+    let r = raw(&app, Method::GET, "/portal/account", &[], None).await;
+    assert_eq!(r.status, StatusCode::OK);
+    let html = String::from_utf8_lossy(&r.body).into_owned();
+    assert!(html.contains(r#"src="/portal/assets/app-1.js""#), "{html}");
+    assert!(html.contains(r#"<meta name="oauthz-routes""#) && html.contains("/manage") && html.contains("/portal"), "{html}");
+    let r = raw(&app, Method::GET, "/portal/assets/app-1.js", &[], None).await;
+    assert_eq!(r.status, StatusCode::OK, "assets are served on the public UI path");
+    let _ = std::fs::remove_dir_all(dir);
 }

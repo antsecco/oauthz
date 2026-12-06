@@ -368,18 +368,39 @@ pub async fn cors(State(s): State<AppState>, req: Request, next: Next) -> Respon
 /// Serves the built UI under `/ui`: real files directly (long cache for
 /// hashed assets), anything else falls back to `index.html` so client-side
 /// routes work.
-pub fn ui_service(dir: &std::path::Path) -> axum::Router<AppState> {
-    use tower_http::services::{ServeDir, ServeFile};
+pub fn ui_service(dir: &std::path::Path, routes: &crate::paths::Routes) -> axum::Router<AppState> {
+    use axum::handler::HandlerWithoutStateExt as _;
+    use tower_http::services::ServeDir;
     use tower_http::set_header::SetResponseHeaderLayer;
-    let index = dir.join("index.html");
+    // The SPA shell, with the public paths it needs (see `paths`).
+    let shell = std::fs::read_to_string(dir.join("index.html")).unwrap_or_default();
+    // The build references `/ui/…` and `/login`; point them at the public
+    // paths so a proxy that only forwards those still serves the page.
+    let shell = shell
+        .replace("\"/ui/", &format!("\"{}/", routes.get("ui").trim_end_matches('/')))
+        .replace("href=\"/login\"", &format!("href=\"{}\"", routes.get("login")));
+    let meta = format!(r#"<meta name="oauthz-routes" content="{}">"#, html_attr(&routes.for_ui().to_string()));
+    let shell: std::sync::Arc<str> = match shell.find("</head>") {
+        Some(i) => format!("{}{meta}{}", &shell[..i], &shell[i..]).into(),
+        None => shell.into(),
+    };
+    let index = move || {
+        let shell = shell.clone();
+        async move { ([(header::CONTENT_TYPE, "text/html; charset=utf-8")], shell.to_string()) }
+    };
     let assets = axum::Router::new()
         .nest_service("/ui/assets", ServeDir::new(dir.join("assets")))
         .layer(SetResponseHeaderLayer::overriding(header::CACHE_CONTROL, HeaderValue::from_static("public, max-age=31536000, immutable")));
     let rest = axum::Router::new()
         // Unknown paths are client-side routes: serve the SPA shell.
-        .nest_service("/ui", ServeDir::new(dir).fallback(ServeFile::new(&index)))
+        .nest_service("/ui", ServeDir::new(dir).append_index_html_on_directories(false).fallback(index.into_service()))
         .layer(SetResponseHeaderLayer::overriding(header::CACHE_CONTROL, HeaderValue::from_static("no-cache")));
     assets.merge(rest)
+}
+
+/// Escapes text for a double-quoted HTML attribute.
+fn html_attr(v: &str) -> String {
+    v.replace('&', "&amp;").replace('"', "&quot;").replace('<', "&lt;").replace('>', "&gt;")
 }
 
 #[cfg(test)]

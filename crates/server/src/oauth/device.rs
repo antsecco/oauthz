@@ -96,7 +96,7 @@ async fn start(s: &AppState, t: &Tenancy, headers: &HeaderMap, f: &TokenForm) ->
             expires_at,
         };
         if store::create(&s.db, t.tenant_id, &row).await.map_err(server_error)? {
-            let uri = format!("{}/ui/device", t.issuer.trim_end_matches('/'));
+            let uri = s.config.routes.public_url(&t.issuer, "/ui/device");
             return Ok(json!({
                 "device_code": device_code,
                 "user_code": display(&code),

@@ -38,8 +38,8 @@ fn sp_key_context(id: IdpId) -> String {
 }
 
 /// This SP's Single Logout URL for an IdP.
-pub fn slo_url(t: &Tenancy, idp: IdpId) -> String {
-    format!("{}/login/saml/{idp}/slo", t.issuer)
+pub fn slo_url(s: &AppState, t: &Tenancy, idp: IdpId) -> String {
+    s.config.routes.public_url(&t.issuer, &format!("/login/saml/{idp}/slo"))
 }
 
 /// This SP's key pair for a SAML IdP, generated and stored on first use.
@@ -138,7 +138,7 @@ pub async fn logout_start(s: &AppState, t: &Tenancy, session_id: SessionId, next
         .bind(slo::REQUEST_TTL_SECS as f64)
         .execute(&s.db)
         .await?;
-        let (sp_entity, _) = saml_sp(t, idp.id);
+        let (sp_entity, _) = saml_sp(s, t, idp.id);
         let xml = slo::logout_request(&request_id, &sp_entity, &dest, &name_id, format.as_deref(), index.as_deref(), now());
         Ok::<_, ApiError>(Some(saml::redirect_url(&dest, "SAMLRequest", &xml, Some(&relay), Some(&key)).map_err(saml_err)?))
     }
@@ -173,7 +173,7 @@ pub async fn slo(State(s): State<AppState>, t: Tenancy, Meta(meta): Meta, header
         Err(e) => return page(StatusCode::BAD_REQUEST, &e.to_string()),
     };
     let entity = idp.config.saml_entity_id.clone().unwrap_or_default();
-    let me = slo_url(&t, idp.id);
+    let me = slo_url(&s, &t, idp.id);
     if msg.param == "SAMLResponse" {
         return logout_returned(&s, &t, &idp, &entity, &me, &msg).await;
     }
@@ -226,7 +226,7 @@ pub async fn slo(State(s): State<AppState>, t: Tenancy, Meta(meta): Meta, header
                 Ok(k) => k,
                 Err(e) => return e.into_response(),
             };
-            let (sp_entity, _) = saml_sp(&t, idp.id);
+            let (sp_entity, _) = saml_sp(&s, &t, idp.id);
             let xml = slo::logout_response(&format!("_{}", random_token()), &sp_entity, &dest, &req.id, status, now());
             match saml::redirect_url(&dest, "SAMLResponse", &xml, msg.relay_state.as_deref(), Some(&key)) {
                 Ok(u) => url::Url::parse(&u).ok(),

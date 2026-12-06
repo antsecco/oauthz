@@ -571,9 +571,14 @@ pub fn spawn_renewals(tls: Arc<Tls>, mut shutdown: tokio::sync::watch::Receiver<
 
 /// The plain-HTTP listener's answer when built-in TLS is on: health and
 /// metrics stay reachable, everything else is redirected to HTTPS.
-pub async fn redirect_to_https(tls_port: u16, req: Request<Body>, next: axum::middleware::Next) -> Response<Body> {
+pub async fn redirect_to_https(
+    tls_port: u16,
+    routes: std::sync::Arc<crate::paths::Routes>,
+    req: Request<Body>,
+    next: axum::middleware::Next,
+) -> Response<Body> {
     let path = req.uri().path();
-    if matches!(path, "/healthz" | "/readyz" | "/metrics") {
+    if ["healthz", "readyz", "metrics"].iter().any(|n| routes.is_under(path, n)) {
         return next.run(req).await;
     }
     let host = req.headers().get(axum::http::header::HOST).and_then(|h| h.to_str().ok()).and_then(|h| {

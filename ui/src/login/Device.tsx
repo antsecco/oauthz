@@ -3,6 +3,7 @@ import { useSearchParams } from "react-router";
 import { ApiError, request, signIn } from "../lib/api";
 import { branding } from "../lib/branding";
 import { Alert, Button, Field, errMsg } from "../components/ui";
+import { pub } from "../lib/routes";
 
 type Lookup = { client_id: string; client_name: string; scopes: string[]; org_id?: string | null };
 
@@ -30,7 +31,7 @@ export default function Device() {
     } catch (e) {
       // Not signed in: sign in first, then come back with the code filled in.
       if (e instanceof ApiError && e.status === 401) {
-        signIn(`/ui/device?user_code=${encodeURIComponent(code)}`);
+        signIn(pub(`/ui/device?user_code=${encodeURIComponent(code)}`));
       }
       throw e;
     }

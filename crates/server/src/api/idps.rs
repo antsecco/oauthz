@@ -31,7 +31,7 @@ async fn require(s: &AppState, auth: &Auth, org: Option<OrgId>) -> Result<(), Ap
 
 fn render(s: &AppState, t: &Tenancy, i: &Idp) -> Value {
     let saml = (i.kind == "saml").then(|| {
-        let (entity, acs) = federation::saml_sp(t, i.id);
+        let (entity, acs) = federation::saml_sp(s, t, i.id);
         json!({"sp_entity_id": entity, "acs_url": acs, "metadata_url": format!("{entity}/metadata"), "slo_url": format!("{entity}/slo")})
     });
     json!({
@@ -43,7 +43,7 @@ fn render(s: &AppState, t: &Tenancy, i: &Idp) -> Value {
         "email_domains": i.email_domains,
         "enabled": i.enabled,
         "has_client_secret": i.client_secret_sealed.is_some(),
-        "redirect_uri": format!("{}/login/callback", s.config.public_url.as_str().trim_end_matches('/')),
+        "redirect_uri": s.config.routes.public_url(s.config.public_url.as_str(), "/login/callback"),
         "saml": saml,
     })
 }

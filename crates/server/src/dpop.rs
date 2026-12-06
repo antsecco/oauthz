@@ -67,8 +67,8 @@ pub fn access_token(headers: &HeaderMap) -> Option<(Scheme, &str)> {
 
 /// The external URL of this request (the tenant's origin plus the path), as
 /// clients put it in a proof's `htu`.
-pub fn request_url(t: &Tenancy, path: &str) -> String {
-    format!("{}{path}", t.issuer.trim_end_matches('/'))
+pub fn request_url(s: &AppState, t: &Tenancy, path: &str) -> String {
+    s.config.routes.public_url(&t.issuer, path)
 }
 
 /// Verifies the request's single `DPoP` header and records its `jti`.
@@ -164,7 +164,7 @@ pub async fn check_presentation(s: &AppState, t: &Tenancy, headers: &HeaderMap, 
         (None, Scheme::Bearer) => Ok(()),
         (None, Scheme::DPoP) => Err("the access token is not DPoP-bound; use the Bearer scheme"),
         (Some(_), Scheme::Bearer) => Err("the access token is DPoP-bound; use the DPoP scheme with a proof"),
-        (Some(jkt), Scheme::DPoP) => match proof(s, t, headers, p.method, &request_url(t, p.path), Some(p.token)).await? {
+        (Some(jkt), Scheme::DPoP) => match proof(s, t, headers, p.method, &request_url(s, t, p.path), Some(p.token)).await? {
             Some(k) if k == jkt => Ok(()),
             Some(_) => Err("the DPoP proof key does not match the token binding"),
             None => Err("a DPoP proof is required"),

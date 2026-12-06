@@ -1,0 +1,275 @@
+# Default values for oauthz. Every value is optional: `helm install oauthz
+# charts/oauthz` starts a working single-replica deployment with a bundled
+# Postgres, a generated master key and generated passwords.
+
+image:
+  repository: ghcr.io/antsecco/oauthz
+  # Defaults to the chart's appVersion.
+  tag: ""
+  # Pin an image by digest (sha256:...); takes precedence over tag.
+  digest: ""
+  pullPolicy: IfNotPresent
+imagePullSecrets: []
+
+nameOverride: ""
+fullnameOverride: ""
+
+replicaCount: 1
+
+# ---------------------------------------------------------------------------
+# Server configuration (OAUTHZ_* environment variables; docs/OPERATIONS.md)
+# ---------------------------------------------------------------------------
+config:
+  # Canonical public origin (scheme and host, no path). Tenants are served at
+  # <slug>.<host>. Empty: https://<first ingress host> when the ingress is on,
+  # else http://<release>.<namespace>.svc.cluster.local.
+  publicUrl: ""
+  # Region code embedded in every identifier. Never change it after the
+  # first start.
+  region: r1
+  defaultTenantSlug: default
+  # Behind an ingress or load balancer that appends X-Forwarded-For.
+  trustProxyHeaders: true
+  trustedProxyHops: 1
+  logFormat: json
+  rustLog: info,sqlx=warn,tower_http=info
+  rateLimitPerMinute: 300
+  requestTimeoutSecs: 30
+  maxBodyBytes: 1048576
+  cacheTtlSecs: 10
+  dbMaxConnections: 20
+  # Require server nonces in DPoP proofs.
+  dpopNonce: false
+  # Allow outbound calls (webhooks, IdPs) to private addresses.
+  allowPrivateOutbound: false
+  # Run background workers (webhook delivery, purge, certificate renewal) in
+  # every replica. They coordinate through Postgres.
+  runWorkers: true
+  # Deployment-wide email and SMS providers as JSON, e.g.
+  # {"provider":"smtp","host":"smtp.example.com","port":587,"security":"starttls",
+  #  "username":"oauthz","password":"...","from":"Login <login@example.com>"}
+  # Stored in the chart's Secret. Tenants can override them in the console.
+  emailProvider: ""
+  smsProvider: ""
+
+# Serve well-known routes under other public paths (OAUTHZ_ROUTE_<NAME>).
+# Names: authorize, token, par, device_authorization, device, introspect,
+# revoke, userinfo, end_session, jwks, login, api, scim, ui, healthz, readyz,
+# metrics, tls_ask. The internal paths keep working.
+routes: {}
+#  token: /connect/token
+#  authorize: /connect/authorize
+#  ui: /portal
+#  api: /manage/v1
+
+# Extra environment variables for the server container.
+extraEnv: []
+#  - name: OTEL_EXPORTER_OTLP_ENDPOINT
+#    value: http://otel-collector:4318
+extraEnvFrom: []
+#  - secretRef:
+#      name: oauthz-extra
+
+# ---------------------------------------------------------------------------
+# Master key: seals secrets at rest. Back it up; losing it makes sealed data
+# unreadable. Generated on first install and kept on upgrade and uninstall.
+# ---------------------------------------------------------------------------
+masterKey:
+  # Use an existing Secret instead (key below holds base64 32-byte keys,
+  # comma-separated, newest first).
+  existingSecret: ""
+  existingSecretKey: OAUTHZ_MASTER_KEYS
+  # Or set it here (openssl rand -base64 32). Empty: generated.
+  value: ""
+
+# Prometheus metrics at /metrics, protected by a bearer token (generated
+# unless set or taken from an existing Secret).
+metrics:
+  enabled: true
+  token: ""
+  existingSecret: ""
+  existingSecretKey: OAUTHZ_METRICS_TOKEN
+  serviceMonitor:
+    enabled: false
+    interval: 30s
+    scrapeTimeout: 10s
+    labels: {}
+
+# ---------------------------------------------------------------------------
+# Database
+# ---------------------------------------------------------------------------
+
+# Bundled single-instance Postgres (StatefulSet). Disable it and set
+# externalDatabase for production.
+postgresql:
+  enabled: true
+  image:
+    repository: docker.io/library/postgres
+    tag: "16-alpine"
+    pullPolicy: IfNotPresent
+  auth:
+    username: oauthz
+    database: oauthz
+    # Empty: generated and kept across upgrades.
+    password: ""
+    # Existing Secret with the password under existingSecretKey.
+    existingSecret: ""
+    existingSecretKey: password
+  persistence:
+    enabled: true
+    size: 8Gi
+    storageClass: ""
+    accessModes: [ReadWriteOnce]
+  resources:
+    requests: { cpu: 100m, memory: 256Mi }
+    limits: { memory: 1Gi }
+  nodeSelector: {}
+  tolerations: []
+  affinity: {}
+
+# Used when postgresql.enabled is false. Either a full URL (stored in the
+# chart's Secret) or an existing Secret holding one.
+externalDatabase:
+  url: ""
+  # e.g. postgres://oauthz:pw@db.internal:5432/oauthz?sslmode=verify-full
+  existingSecret: ""
+  existingSecretKey: DATABASE_URL
+
+# ---------------------------------------------------------------------------
+# Redis (optional): shares rate limits and cache invalidation across replicas.
+# ---------------------------------------------------------------------------
+redis:
+  # Bundled single-instance Redis (no persistence needed).
+  enabled: false
+  image:
+    repository: docker.io/library/redis
+    tag: "7-alpine"
+    pullPolicy: IfNotPresent
+  resources:
+    requests: { cpu: 50m, memory: 64Mi }
+    limits: { memory: 256Mi }
+  # Or an external Redis.
+  url: ""
+  existingSecret: ""
+  existingSecretKey: REDIS_URL
+
+# ---------------------------------------------------------------------------
+# Networking
+# ---------------------------------------------------------------------------
+service:
+  type: ClusterIP
+  port: 80
+  annotations: {}
+  # With built-in TLS on.
+  httpsPort: 443
+  loadBalancerIP: ""
+  externalTrafficPolicy: ""
+
+ingress:
+  enabled: false
+  className: ""
+  annotations: {}
+  #  cert-manager.io/cluster-issuer: letsencrypt
+  hosts:
+    - host: auth.example.com
+      paths:
+        - path: /
+          pathType: Prefix
+  # Tenants are served on subdomains; add a wildcard host and certificate,
+  # e.g. "*.auth.example.com".
+  tls: []
+  #  - secretName: oauthz-tls
+  #    hosts: [auth.example.com, "*.auth.example.com"]
+
+# Built-in HTTPS instead of an ingress (the server terminates TLS itself and
+# orders certificates over ACME TLS-ALPN-01 for every tenant and custom
+# domain). Use with service.type LoadBalancer and an https publicUrl.
+tls:
+  enabled: false
+  containerPort: 8443
+  acme:
+    email: ""
+    # Empty: Let's Encrypt production.
+    directory: ""
+  # Serve this certificate (a kubernetes.io/tls Secret) instead of ACME.
+  existingSecret: ""
+  # Redirect plain HTTP (port 80) to HTTPS, except probes and metrics.
+  httpRedirect: true
+
+networkPolicy:
+  enabled: false
+  # Extra ingress rules (from) for the server, e.g. your ingress controller's
+  # namespace. Empty: allow from anywhere on the HTTP(S) ports.
+  ingressFrom: []
+
+# ---------------------------------------------------------------------------
+# Pods
+# ---------------------------------------------------------------------------
+serviceAccount:
+  create: true
+  name: ""
+  annotations: {}
+  automountServiceAccountToken: false
+
+podAnnotations: {}
+podLabels: {}
+
+podSecurityContext:
+  runAsNonRoot: true
+  runAsUser: 65532
+  runAsGroup: 65532
+  fsGroup: 65532
+  seccompProfile: { type: RuntimeDefault }
+
+securityContext:
+  allowPrivilegeEscalation: false
+  readOnlyRootFilesystem: true
+  capabilities: { drop: [ALL] }
+
+resources:
+  requests: { cpu: 100m, memory: 128Mi }
+  limits: { memory: 512Mi }
+
+livenessProbe:
+  httpGet: { path: /healthz, port: http }
+  periodSeconds: 10
+  failureThreshold: 6
+readinessProbe:
+  httpGet: { path: /readyz, port: http }
+  periodSeconds: 5
+  failureThreshold: 3
+startupProbe:
+  httpGet: { path: /readyz, port: http }
+  periodSeconds: 2
+  failureThreshold: 90
+
+terminationGracePeriodSeconds: 40
+# Seconds to wait before SIGTERM so load balancers drop the pod (0: off).
+# Uses the preStop sleep action (Kubernetes 1.30+); set 0 on older clusters.
+preStopSleepSeconds: 5
+
+autoscaling:
+  enabled: false
+  minReplicas: 2
+  maxReplicas: 10
+  targetCPUUtilizationPercentage: 70
+  targetMemoryUtilizationPercentage: 0
+
+podDisruptionBudget:
+  # Defaults to on when more than one replica can run.
+  enabled: null
+  minAvailable: 1
+  maxUnavailable: null
+
+nodeSelector: {}
+tolerations: []
+affinity: {}
+# Empty: spread replicas across zones and nodes.
+topologySpreadConstraints: []
+priorityClassName: ""
+
+extraVolumes: []
+extraVolumeMounts: []
+
+# Wait for Postgres before starting (bundled Postgres only).
+waitForDatabase: true

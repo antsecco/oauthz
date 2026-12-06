@@ -27,7 +27,8 @@ pub fn router(state: AppState) -> Router {
         .merge(crate::impersonation::login_router())
         .merge(crate::scim::router());
     if let Some(dir) = ui {
-        r = r.merge(crate::hardening::ui_service(&dir)).route("/", get(|| async { axum::response::Redirect::to("/ui/") }));
+        let home = format!("{}/", state.config.routes.get("ui"));
+        r = r.merge(crate::hardening::ui_service(&dir, &state.config.routes)).route("/", get(move || async move { axum::response::Redirect::to(&home) }));
     }
     r.with_state(state)
 }
@@ -57,21 +58,22 @@ async fn openapi() -> impl axum::response::IntoResponse {
 
 /// OpenID Provider metadata for the issuer serving this host. Advertises
 /// only what is implemented.
-async fn discovery(t: Tenancy) -> Json<Value> {
+async fn discovery(State(s): State<AppState>, t: Tenancy) -> Json<Value> {
     let i = &t.issuer;
+    let u = |name: &str| s.config.routes.url(i, name);
     let methods = ["client_secret_basic", "client_secret_post", "private_key_jwt", "none"];
     let algs: Vec<&str> = oauthz_oidc::keys::Alg::ALL.iter().map(|a| a.as_str()).collect();
     Json(json!({
         "issuer": i,
-        "authorization_endpoint": format!("{i}/oauth/authorize"),
-        "token_endpoint": format!("{i}/oauth/token"),
-        "userinfo_endpoint": format!("{i}/oauth/userinfo"),
-        "jwks_uri": format!("{i}/oauth/jwks"),
-        "revocation_endpoint": format!("{i}/oauth/revoke"),
-        "introspection_endpoint": format!("{i}/oauth/introspect"),
-        "end_session_endpoint": format!("{i}/oauth/logout"),
-        "pushed_authorization_request_endpoint": format!("{i}/oauth/par"),
-        "device_authorization_endpoint": format!("{i}/oauth/device_authorization"),
+        "authorization_endpoint": u("authorize"),
+        "token_endpoint": u("token"),
+        "userinfo_endpoint": u("userinfo"),
+        "jwks_uri": u("jwks"),
+        "revocation_endpoint": u("revoke"),
+        "introspection_endpoint": u("introspect"),
+        "end_session_endpoint": u("end_session"),
+        "pushed_authorization_request_endpoint": u("par"),
+        "device_authorization_endpoint": u("device_authorization"),
         "scopes_supported": ["openid", "profile", "email", "phone", "offline_access", crate::auth::API_SCOPE],
         "backchannel_logout_supported": true,
         "backchannel_logout_session_supported": true,

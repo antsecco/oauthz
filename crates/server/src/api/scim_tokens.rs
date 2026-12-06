@@ -43,7 +43,7 @@ async fn create(State(s): State<AppState>, auth: Auth, Json(req): Json<CreateTok
     let mut v = serde_json::to_value(&t).unwrap_or_default();
     // Shown once.
     v["token"] = json!(secret.plaintext);
-    v["base_url"] = json!(format!("{}/scim/v2", auth.tenancy.issuer.trim_end_matches('/')));
+    v["base_url"] = json!(s.config.routes.url(&auth.tenancy.issuer, "scim"));
     Ok((StatusCode::CREATED, Json(v)))
 }
 
@@ -56,7 +56,7 @@ async fn list(State(s): State<AppState>, auth: Auth, Query(q): Query<ListQuery>)
     require(&s, &auth, q.org_id).await?;
     Ok(Json(json!({
         "scim_tokens": scim::list(&s.db, auth.tenancy.tenant_id, q.org_id).await?,
-        "base_url": format!("{}/scim/v2", auth.tenancy.issuer.trim_end_matches('/')),
+        "base_url": s.config.routes.url(&auth.tenancy.issuer, "scim"),
     })))
 }
 

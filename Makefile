@@ -1,0 +1,127 @@
+# Shorthands for building, testing and packaging oauthz. `make help` lists them.
+
+SHELL := bash
+.DEFAULT_GOAL := help
+
+CARGO        ?= cargo
+NPM          ?= npm
+DOCKER       ?= docker
+HELM         ?= helm
+IMAGE        ?= oauthz
+TAG          ?= dev
+CHART        := charts/oauthz
+DIST         := dist
+VERSION      := $(shell sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -1)
+TARGET       ?= $(shell rustc -vV 2>/dev/null | sed -n 's/^host: //p')
+
+# The HTTP tests need a Postgres server (they create throwaway databases).
+OAUTHZ_TEST_DATABASE_URL ?= postgres://oauthz:oauthz@localhost:5432/postgres
+export OAUTHZ_TEST_DATABASE_URL
+
+.PHONY: help
+help: ## Show this help
+	@awk 'BEGIN {FS = ":.*## "} /^[a-zA-Z0-9_-]+:.*## / {printf "  \033[36m%-14s\033[0m %s\n", $$1, $$2}' $(MAKEFILE_LIST)
+
+## --- Development -------------------------------------------------------------
+
+.PHONY: dev-deps
+dev-deps: ## Start Postgres and Redis (docker compose)
+	$(DOCKER) compose up -d
+
+.PHONY: build
+build: ## Debug build of the server
+	$(CARGO) build -p oauthz-server
+
+.PHONY: release
+release: ## Optimised build of the server (target/release/oauthz)
+	$(CARGO) build --release --locked -p oauthz-server
+
+.PHONY: ui
+ui: ## Install UI dependencies and build the hosted UI (ui/dist)
+	cd ui && $(NPM) ci --no-audit --no-fund && $(NPM) run build
+
+.PHONY: ui-dev
+ui-dev: ## Vite dev server for the UI (proxies to :8080)
+	cd ui && $(NPM) run dev
+
+.PHONY: run
+run: ## Run the server with the development environment
+	set -a && . examples/env/development.env && set +a && $(CARGO) run -p oauthz-server
+
+## --- Quality -----------------------------------------------------------------
+
+.PHONY: fmt
+fmt: ## Format Rust code
+	$(CARGO) fmt --all
+
+.PHONY: lint
+lint: ## fmt check, clippy, OpenAPI freshness, UI type check
+	$(CARGO) fmt --all -- --check
+	$(CARGO) clippy --workspace --all-targets --locked -- -D warnings
+	python3 scripts/gen-openapi.py --check
+	cd ui && npx tsc --noEmit -p .
+
+.PHONY: openapi
+openapi: ## Regenerate the OpenAPI document from the router
+	python3 scripts/gen-openapi.py
+
+.PHONY: test
+test: ## Workspace tests (OAUTHZ_TEST_DATABASE_URL, optional OAUTHZ_TEST_REDIS_URL)
+	$(CARGO) test --workspace --locked
+
+.PHONY: test-cached
+test-cached: ## HTTP tests with in-process caches on
+	OAUTHZ_TEST_CACHE_TTL_SECS=10 $(CARGO) test -p oauthz-server --test http --locked
+
+.PHONY: e2e
+e2e: ui ## Browser tests (Playwright) against a fresh server
+	scripts/e2e.sh
+
+.PHONY: audit
+audit: ## Dependency advisories (cargo audit, npm audit)
+	$(CARGO) audit
+	cd ui && $(NPM) audit --omit=dev --audit-level=high
+
+.PHONY: kani
+kani: ## Formal verification harnesses
+	$(CARGO) kani -p oauthz-logic
+	$(CARGO) kani -p oauthz-zid
+
+.PHONY: check
+check: lint test ## Everything to run before a commit
+
+## --- Packaging ---------------------------------------------------------------
+
+.PHONY: image
+image: ## Container image ($(IMAGE):$(TAG))
+	$(DOCKER) build -t $(IMAGE):$(TAG) .
+
+.PHONY: package
+package: release ui ## Tarball of the binary, UI and examples in dist/
+	@mkdir -p $(DIST)/oauthz-$(VERSION)-$(TARGET)
+	cp target/release/oauthz $(DIST)/oauthz-$(VERSION)-$(TARGET)/
+	cp -r ui/dist $(DIST)/oauthz-$(VERSION)-$(TARGET)/ui
+	cp -r examples README.md LICENSE $(DIST)/oauthz-$(VERSION)-$(TARGET)/
+	tar -C $(DIST) -czf $(DIST)/oauthz-$(VERSION)-$(TARGET).tar.gz oauthz-$(VERSION)-$(TARGET)
+	@echo "$(DIST)/oauthz-$(VERSION)-$(TARGET).tar.gz"
+
+.PHONY: helm-lint
+helm-lint: ## Lint the chart and render it with and without values
+	$(HELM) lint $(CHART)
+	$(HELM) lint $(CHART) -f $(CHART)/ci/full-values.yaml
+	$(HELM) lint $(CHART) -f $(CHART)/ci/tls-values.yaml
+	$(HELM) template oauthz $(CHART) > /dev/null
+	$(HELM) template oauthz $(CHART) -f $(CHART)/ci/full-values.yaml > /dev/null
+
+.PHONY: helm-package
+helm-package: ## Package the chart into dist/
+	@mkdir -p $(DIST)
+	$(HELM) package $(CHART) -d $(DIST)
+
+.PHONY: dist
+dist: package helm-package ## Binary tarball and chart
+
+.PHONY: clean
+clean: ## Remove build outputs
+	$(CARGO) clean
+	rm -rf ui/dist $(DIST) target/e2e

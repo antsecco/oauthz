@@ -1,0 +1,135 @@
+{{/* Chart name. */}}
+{{- define "oauthz.name" -}}
+{{- default .Chart.Name .Values.nameOverride | trunc 63 | trimSuffix "-" }}
+{{- end }}
+
+{{/* Fully qualified app name. */}}
+{{- define "oauthz.fullname" -}}
+{{- if .Values.fullnameOverride }}
+{{- .Values.fullnameOverride | trunc 63 | trimSuffix "-" }}
+{{- else }}
+{{- $name := default .Chart.Name .Values.nameOverride }}
+{{- if contains $name .Release.Name }}
+{{- .Release.Name | trunc 63 | trimSuffix "-" }}
+{{- else }}
+{{- printf "%s-%s" .Release.Name $name | trunc 63 | trimSuffix "-" }}
+{{- end }}
+{{- end }}
+{{- end }}
+
+{{- define "oauthz.chart" -}}
+{{- printf "%s-%s" .Chart.Name .Chart.Version | replace "+" "_" | trunc 63 | trimSuffix "-" }}
+{{- end }}
+
+{{/* Labels shared by every component. */}}
+{{- define "oauthz.commonLabels" -}}
+helm.sh/chart: {{ include "oauthz.chart" . }}
+app.kubernetes.io/name: {{ include "oauthz.name" . }}
+app.kubernetes.io/instance: {{ .Release.Name }}
+app.kubernetes.io/version: {{ .Chart.AppVersion | quote }}
+app.kubernetes.io/managed-by: {{ .Release.Service }}
+{{- end }}
+
+{{/* Labels of the server's objects. */}}
+{{- define "oauthz.labels" -}}
+{{ include "oauthz.commonLabels" . }}
+app.kubernetes.io/component: server
+{{- end }}
+
+{{- define "oauthz.selectorLabels" -}}
+app.kubernetes.io/name: {{ include "oauthz.name" . }}
+app.kubernetes.io/instance: {{ .Release.Name }}
+app.kubernetes.io/component: server
+{{- end }}
+
+{{- define "oauthz.serviceAccountName" -}}
+{{- if .Values.serviceAccount.create }}
+{{- default (include "oauthz.fullname" .) .Values.serviceAccount.name }}
+{{- else }}
+{{- default "default" .Values.serviceAccount.name }}
+{{- end }}
+{{- end }}
+
+{{- define "oauthz.image" -}}
+{{- if .Values.image.digest -}}
+{{ .Values.image.repository }}@{{ .Values.image.digest }}
+{{- else -}}
+{{ .Values.image.repository }}:{{ default .Chart.AppVersion .Values.image.tag }}
+{{- end }}
+{{- end }}
+
+{{- define "oauthz.secretName" -}}
+{{- include "oauthz.fullname" . }}
+{{- end }}
+
+{{- define "oauthz.postgresql.fullname" -}}
+{{- printf "%s-postgresql" (include "oauthz.fullname" .) | trunc 63 | trimSuffix "-" }}
+{{- end }}
+
+{{- define "oauthz.postgresql.secretName" -}}
+{{- default (include "oauthz.postgresql.fullname" .) .Values.postgresql.auth.existingSecret }}
+{{- end }}
+
+{{- define "oauthz.redis.fullname" -}}
+{{- printf "%s-redis" (include "oauthz.fullname" .) | trunc 63 | trimSuffix "-" }}
+{{- end }}
+
+{{/*
+A value kept across upgrades: the existing Secret's key if present, else the
+given value, else a generated one. Args: (dict "ctx" . "name" secretName "key" key "value" explicit "generate" "alnum|bytes").
+*/}}
+{{- define "oauthz.persistedSecret" -}}
+{{- $existing := lookup "v1" "Secret" .ctx.Release.Namespace .name -}}
+{{- if .value -}}
+{{- .value -}}
+{{- else if and $existing $existing.data (hasKey $existing.data .key) -}}
+{{- index $existing.data .key | b64dec -}}
+{{- else if eq .generate "bytes" -}}
+{{- randBytes 32 -}}
+{{- else -}}
+{{- randAlphaNum 32 -}}
+{{- end -}}
+{{- end }}
+
+{{/* The canonical public origin. */}}
+{{- define "oauthz.publicUrl" -}}
+{{- if .Values.config.publicUrl -}}
+{{- .Values.config.publicUrl | trimSuffix "/" -}}
+{{- else if and .Values.ingress.enabled .Values.ingress.hosts -}}
+{{- $host := (index .Values.ingress.hosts 0).host -}}
+{{- $tls := false -}}
+{{- range .Values.ingress.tls }}{{ if has $host .hosts }}{{ $tls = true }}{{ end }}{{ end -}}
+{{- if $tls }}https://{{ $host }}{{ else }}http://{{ $host }}{{ end -}}
+{{- else -}}
+http://{{ include "oauthz.fullname" . }}.{{ .Release.Namespace }}.svc.cluster.local
+{{- end -}}
+{{- end }}
+
+{{/* Whether a PodDisruptionBudget makes sense. */}}
+{{- define "oauthz.pdbEnabled" -}}
+{{- if kindIs "bool" .Values.podDisruptionBudget.enabled -}}
+{{- .Values.podDisruptionBudget.enabled -}}
+{{- else if .Values.autoscaling.enabled -}}
+{{- gt (int .Values.autoscaling.minReplicas) 1 -}}
+{{- else -}}
+{{- gt (int .Values.replicaCount) 1 -}}
+{{- end -}}
+{{- end }}
+
+{{/* Validates combinations that cannot work. */}}
+{{- define "oauthz.validate" -}}
+{{- if and (not .Values.postgresql.enabled) (not .Values.externalDatabase.url) (not .Values.externalDatabase.existingSecret) -}}
+{{- fail "postgresql.enabled is false: set externalDatabase.url or externalDatabase.existingSecret" -}}
+{{- end -}}
+{{- if and .Values.tls.enabled (not (hasPrefix "https://" (include "oauthz.publicUrl" .))) -}}
+{{- fail "tls.enabled needs an https config.publicUrl" -}}
+{{- end -}}
+{{- range $name, $path := .Values.routes -}}
+{{- if not (regexMatch "^[a-z_]+$" $name) -}}
+{{- fail (printf "routes: %q is not a route name" $name) -}}
+{{- end -}}
+{{- if not (hasPrefix "/" (toString $path)) -}}
+{{- fail (printf "routes.%s: %q must start with /" $name $path) -}}
+{{- end -}}
+{{- end -}}
+{{- end }}

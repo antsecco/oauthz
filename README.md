@@ -53,6 +53,10 @@ are time-ordered.
 | `/ui/…` | hosted UI (`/ui/login`, `/ui/account`, `/ui/console`) |
 | `/healthz`, `/readyz`, `/metrics`, `/tls/ask?domain=` | probes, Prometheus, on-demand TLS check for reverse proxies |
 
+Every route has a well-known name (`token`, `authorize`, `api`, `login`, `ui`, …) and can be served under another
+path with `OAUTHZ_ROUTE_<NAME>` or `OAUTHZ_ROUTES` (JSON); discovery, links, cookies and the hosted UI follow. See
+[Routes](docs/OPERATIONS.md#routes).
+
 The management API covers tenants, tenant settings and providers, orgs (+ members, policy, branding),
 domains, users (+ state, password, sessions, credentials, MFA reset, memberships, identities, tokens),
 teams, custom roles, impersonation, projects, apps, service accounts and tokens, IdPs, SCIM tokens, signing keys, ReBAC,
@@ -75,6 +79,7 @@ Ready-made configurations live in [`examples/`](examples/):
 |---|---|
 | [`examples/env/`](examples/env/) | annotated production and development environment files |
 | [`examples/docker-compose/`](examples/docker-compose/) | Postgres + Redis + two replicas + Caddy; and a one-container trial |
+| [`charts/oauthz/`](charts/oauthz/) | Helm chart: installs with no values (bundled Postgres, generated master key and passwords); external Postgres, Redis, ingress, built-in TLS, routes, HPA, PDB |
 | [`examples/kubernetes/`](examples/kubernetes/) | Kustomize: Deployment (restricted PSS), Service, PDB, HPA, Ingress, NetworkPolicy, Redis |
 | [`examples/reverse-proxy/`](examples/reverse-proxy/) | Caddy (wildcard + on-demand TLS for custom domains) and nginx |
 | [`examples/webhook-receiver/`](examples/webhook-receiver/) | verifying signed Actions requests and adding token claims |

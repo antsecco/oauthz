@@ -1,0 +1,70 @@
+{{- if .Values.networkPolicy.enabled }}
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: {{ include "oauthz.fullname" . }}
+  labels:
+    {{- include "oauthz.labels" . | nindent 4 }}
+spec:
+  podSelector:
+    matchLabels:
+      {{- include "oauthz.selectorLabels" . | nindent 6 }}
+  policyTypes: [Ingress]
+  ingress:
+    - ports:
+        - { port: http, protocol: TCP }
+        {{- if .Values.tls.enabled }}
+        - { port: https, protocol: TCP }
+        {{- end }}
+      {{- with .Values.networkPolicy.ingressFrom }}
+      from:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+{{- if .Values.postgresql.enabled }}
+---
+# Only the server reaches the bundled Postgres.
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: {{ include "oauthz.postgresql.fullname" . }}
+  labels:
+    {{- include "oauthz.labels" . | nindent 4 }}
+spec:
+  podSelector:
+    matchLabels:
+      app.kubernetes.io/name: {{ include "oauthz.name" . }}
+      app.kubernetes.io/instance: {{ .Release.Name }}
+      app.kubernetes.io/component: postgresql
+  policyTypes: [Ingress]
+  ingress:
+    - ports:
+        - { port: postgres, protocol: TCP }
+      from:
+        - podSelector:
+            matchLabels:
+              {{- include "oauthz.selectorLabels" . | nindent 14 }}
+{{- end }}
+{{- if .Values.redis.enabled }}
+---
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: {{ include "oauthz.redis.fullname" . }}
+  labels:
+    {{- include "oauthz.labels" . | nindent 4 }}
+spec:
+  podSelector:
+    matchLabels:
+      app.kubernetes.io/name: {{ include "oauthz.name" . }}
+      app.kubernetes.io/instance: {{ .Release.Name }}
+      app.kubernetes.io/component: redis
+  policyTypes: [Ingress]
+  ingress:
+    - ports:
+        - { port: redis, protocol: TCP }
+      from:
+        - podSelector:
+            matchLabels:
+              {{- include "oauthz.selectorLabels" . | nindent 14 }}
+{{- end }}
+{{- end }}

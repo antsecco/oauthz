@@ -18,6 +18,7 @@ pub mod login;
 pub mod oauth;
 pub mod outbound;
 pub mod passwords;
+pub mod paths;
 pub mod providers;
 pub mod routes;
 pub mod scim;
@@ -111,7 +112,7 @@ pub fn app(state: AppState) -> axum::Router {
     use axum::middleware::from_fn_with_state;
     let c = state.config.clone();
     // Outermost first: trace, metrics, headers, limits, CORS, rate limit.
-    routes::router(state.clone())
+    let inner = routes::router(state.clone())
         .layer(from_fn_with_state(state.clone(), hardening::rate_limit))
         .layer(from_fn_with_state(state.clone(), dpop::nonce_header))
         .layer(from_fn_with_state(state.clone(), hardening::cors))
@@ -121,6 +122,9 @@ pub fn app(state: AppState) -> axum::Router {
             std::time::Duration::from_secs(c.request_timeout_secs),
         ))
         .layer(from_fn_with_state(state.clone(), hardening::security_headers))
-        .layer(from_fn_with_state(state, hardening::track))
-        .layer(tower_http::trace::TraceLayer::new_for_http().make_span_with(telemetry::request_span))
+        .layer(from_fn_with_state(state.clone(), hardening::track));
+    // Remapped public paths become internal ones before routing (a layer
+    // on a router runs after its routing, so wrap the whole router).
+    let inner = tower::Layer::layer(&from_fn_with_state(state, paths::rewrite), inner);
+    axum::Router::new().fallback_service(inner).layer(tower_http::trace::TraceLayer::new_for_http().make_span_with(telemetry::request_span))
 }
