@@ -18,7 +18,7 @@ concurrency:
 jobs:
   tag-image:
     runs-on: ubuntu-latest
-    timeout-minutes: 150
+    timeout-minutes: 210
     permissions:
       contents: read
       packages: write
@@ -55,7 +55,7 @@ jobs:
       - name: Wait for the image CI built for this commit
         run: |
           # CI may still be building it when the tag is pushed right after a merge.
-          for _ in $(seq 1 120); do
+          for _ in $(seq 1 190); do
             if docker buildx imagetools inspect "$IMAGE:sha-$GITHUB_SHA" > /dev/null 2>&1; then exit 0; fi
             echo "waiting for $IMAGE:sha-$GITHUB_SHA"
             sleep 60

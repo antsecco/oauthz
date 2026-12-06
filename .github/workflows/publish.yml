@@ -184,9 +184,16 @@ jobs:
       actions: read
     steps:
       - uses: actions/checkout@v4
+      # By name: the run also holds docker/build-push-action's build records,
+      # which download-artifact cannot extract.
       - uses: actions/download-artifact@v4
         with:
-          path: out
+          name: packages
+          path: out/packages
+      - uses: actions/download-artifact@v4
+        with:
+          name: reports
+          path: out/reports
       # One code scanning category per target, so each keeps its own alerts.
       - name: Code scanning (image linux/amd64)
         uses: github/codeql-action/upload-sarif@v3

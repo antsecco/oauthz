@@ -191,7 +191,8 @@ jobs:
   image:
     runs-on: ubuntu-latest
     needs: [test, ui, e2e]
-    timeout-minutes: 120
+    # The arm64 half is built under emulation: close to two hours on main.
+    timeout-minutes: 180
     permissions:
       contents: read
       packages: write
