@@ -397,10 +397,10 @@ Unless a section header says otherwise, every requirement in it is
 | Id | Requirement | Verification |
 |---|---|---|
 | REQ-UI-001 | **Where** `OAUTHZ_UI_DIR` is set, the system shall serve the hosted UI at `/ui/`, answer unknown `/ui/*` paths with the SPA shell, serve hashed assets as immutable and redirect `/` to `/ui/`. | T: `http::hosted_ui_is_served_with_spa_fallback` |
-| REQ-UI-002 | The hosted UI shall render the effective branding of the request host (theme, dark-mode theme, logo, favicon, custom CSS, text overrides). | R; browser smoke test (docs/OPERATIONS.md) |
-| REQ-UI-003 | The hosted login shall drive every flow stage through the JSON flow API: identify (password, email code, passkey, IdPs, registration, CAPTCHA), step-up, TOTP enrollment, email verification, consent, denial, and the one-time display of recovery codes. | T (browser): `ui/e2e/console.spec.ts` (password sign-in, refusal, forgotten password); R for the other stages |
+| REQ-UI-002 | The hosted UI shall render the effective branding of the request host (theme, dark-mode theme, logo, favicon, custom CSS, text overrides). | T (browser): `ui/e2e/admin.spec.ts` (branding) |
+| REQ-UI-003 | The hosted login shall drive every flow stage through the JSON flow API: identify (password, email code, passkey, IdPs, registration, CAPTCHA), step-up, TOTP enrollment, email verification, consent, denial, and the one-time display of recovery codes. | T (browser): `ui/e2e/console.spec.ts` (password, refusal, reset), `ui/e2e/stages.spec.ts` (TOTP enrollment and step-up, recovery code, email code, passkey, consent), `ui/e2e/admin.spec.ts` (external OIDC IdP) |
 | REQ-UI-004 | The UI shall send `X-OAuthz-CSRF` on every API request authenticated by the session cookie, and on `reauthentication_required` send the user through `/login/start?prompt=login` and back. | R; T: `http::mfa_otp_recovery_lockout_and_session_api` (server side) |
-| REQ-UI-005 | The console shall show each administrative section only to principals with the matching permission, and the server shall enforce every permission regardless of the UI. | R |
+| REQ-UI-005 | The console shall show each administrative section only to principals with the matching permission, and the server shall enforce every permission regardless of the UI. | T (browser): `ui/e2e/admin.spec.ts` (console permissions); T: server checks throughout `http::*` |
 
 ### 25.5 Operations (OPS)
 
@@ -429,7 +429,7 @@ Unless a section header says otherwise, every requirement in it is
 | REQ-IMP-004 | While impersonating, the system shall refuse (403 `impersonation_restricted`) changes to credentials, MFA, passkeys, recovery codes, profile, consents, linked identities, other sessions, and the creation of tokens, secrets and tenants. | T: `http::custom_roles_and_impersonation` |
 | REQ-IMP-005 | Tokens issued in an impersonation session shall carry an RFC 8693 `act` claim naming the impersonator and the impersonation id, and shall stop working when it ends. Every audit event recorded during it shall carry `impersonator_id`, and `impersonation.requested/started/ended` shall be recorded in both the target's and the impersonator's tenant. | T: `http::custom_roles_and_impersonation` |
 | REQ-IMP-006 | **When** the impersonator stops, signs out, the session is revoked, a tenant administrator ends it, or it expires, the system shall end it, revoke its session and tokens, and restore the impersonator's own session where it still exists. | T: `http::custom_roles_and_impersonation` |
-| REQ-IMP-007 | The hosted UI shall show, on every page while impersonating, a banner that cannot be dismissed and a full-screen watermark naming the impersonator and the user, with the reason, the time left and a "Stop impersonating" action. | R; browser smoke test |
+| REQ-IMP-007 | The hosted UI shall show, on every page while impersonating, a banner that cannot be dismissed and a full-screen watermark naming the impersonator and the user, with the reason, the time left and a "Stop impersonating" action. | T (browser): `ui/e2e/admin.spec.ts` (impersonation banner) |
 
 ### 25.7 Privilege boundaries and abuse limits (PRIV)
 
@@ -719,16 +719,11 @@ under proof.
 | `routes::tests::openapi_documents_every_route_and_nothing_else` | OPS-008 |
 | `telemetry::traces_are_exported_and_propagated` | OPS-009 |
 | `http::saml_sign_in`, `saml::tests` (authn) | SAML-001 … SAML-006 |
-| `ui/e2e/console.spec.ts` (Playwright, `scripts/e2e.sh`) | UI-003 (password, refusal, reset), ACCT-001, ACCT-002, OPS-001, DEV-001, DEV-002 (hosted device page) |
+| `ui/e2e/console.spec.ts` (Playwright, `scripts/e2e.sh`) | UI-003 (password, refusal, reset), ACCT-001, ACCT-002, OPS-001, DEV-001, DEV-002 (hosted device page), FCL-002 |
+| `ui/e2e/stages.spec.ts` | UI-003 (TOTP enrollment and step-up, recovery code, email code, passkey with a virtual authenticator, consent) |
+| `ui/e2e/admin.spec.ts` | UI-002, UI-005, IMP-007, UI-003 (external OIDC IdP) |
 
 ## 28. Known gaps
-
-Requirements verified by review only, which should gain automated tests:
-
-- REQ-UI-002, REQ-UI-005, and the MFA, passkey, consent and IdP stages of REQ-UI-003:
-  the CI browser suite covers password sign-in, refusal, password reset and invitations;
-  the other stages are still checked in the manual Playwright smoke scripts.
-- REQ-IMP-007: the banner and watermark are checked in the manual browser smoke test.
 
 Protocol features not yet implemented:
 

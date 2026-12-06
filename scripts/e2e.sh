@@ -34,6 +34,7 @@ env -i PATH="$PATH" HOME="$HOME" \
   OAUTHZ_EMAIL_PROVIDER='{"provider":"log"}' \
   OAUTHZ_SMS_PROVIDER='{"provider":"log"}' \
   OAUTHZ_RATE_LIMIT_PER_MINUTE=10000 \
+  OAUTHZ_ALLOW_PRIVATE_OUTBOUND=true \
   RUST_LOG=info OAUTHZ_LOG_FORMAT=json \
   target/debug/oauthz serve >"$work/server.log" 2>&1 &
 server=$!

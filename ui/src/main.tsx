@@ -42,6 +42,12 @@ function Home() {
   return <Navigate to={canAdmin(me) ? "/console" : "/account"} replace />;
 }
 
+/** The console is for people who administer something; others get their account. */
+function ConsoleGate() {
+  const { me } = useMe();
+  return canAdmin(me) ? <ConsoleShell /> : <Navigate to="/account" replace />;
+}
+
 function NotFound() {
   return (
     <div className="auth-wrap">
@@ -71,7 +77,7 @@ const router = createBrowserRouter(
       children: [
         { index: true, element: <Home /> },
         { path: "/account", element: <AccountShell />, children: accountRoutes },
-        { path: "/console", element: <ConsoleShell />, children: consoleRoutes },
+        { path: "/console", element: <ConsoleGate />, children: consoleRoutes },
       ],
     },
     { path: "*", element: <NotFound /> },
