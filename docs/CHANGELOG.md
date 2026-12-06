@@ -14,6 +14,10 @@ automatically on start).
   are refused with `invalidFilter`.
 - GitHub providers find the `/emails` endpoint after the userinfo path
   when its URL has a query string.
+- Approving consent asked for by `prompt=consent` completes the
+  authorization; it ended in `access_denied`.
+- A locked account can no longer sign in with an emailed code as its first
+  step: the code is answered like a wrong one, as for a password.
 - **Mutual TLS is required by default.** `oauthz serve` refuses to start
   without `OAUTHZ_TLS_LISTEN`, a server certificate (`OAUTHZ_TLS_CERT_FILE`,
   `OAUTHZ_TLS_KEY_FILE`, or ACME) and the CA client certificates must chain to

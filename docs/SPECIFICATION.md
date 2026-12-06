@@ -292,7 +292,7 @@ Unless a section header says otherwise, every requirement in it is
 |---|---|---|
 | REQ-LOGIN-001 | **When** interaction is needed, the system shall freeze the validated authorization request into a flow that expires after 30 minutes. It shall bind the flow to the browser with a random cookie (`HttpOnly`, `SameSite=Lax`, `Path=/login`, `Secure` on https), storing only the cookie's hash. | T: `http::oauth_authorization_code_flow_end_to_end` |
 | REQ-LOGIN-002 | **If** a flow request arrives without the matching binding cookie, **then** the system shall reject it with 403. This protects against flow theft and login CSRF. | T: `http::oauth_authorization_code_flow_end_to_end` |
-| REQ-LOGIN-003 | **If** a flow is completed or expired, **then** the system shall reject further steps with 410. | R: `oauth::login::load_bound_flow` |
+| REQ-LOGIN-003 | **If** a flow is completed or expired, **then** the system shall reject further steps with 410. | T: `flows::flow_lifecycle` |
 | REQ-LOGIN-004 | The system shall allow at most 5 credential attempts per flow. | R: `oauth::login::password` |
 | REQ-LOGIN-005 | **If** the credentials are wrong, the account is unknown or the account is inactive, **then** the system shall answer with one generic message and record `session.login_failed` with the reason. | T: `http::oauth_authorization_code_flow_end_to_end`, `factors::password_and_code_refusals`, `factors::usernameless_passkey_sign_in` |
 | REQ-LOGIN-006 | **When** the password step succeeds, the system shall do three things in one audited transaction: create a session that records the authentication event, mark the flow completed (single use), and record `session.login_succeeded`. It shall then set the session cookie. | T: `http::oauth_authorization_code_flow_end_to_end` |
@@ -393,7 +393,7 @@ Unless a section header says otherwise, every requirement in it is
 
 | Id | Requirement | Verification |
 |---|---|---|
-| REQ-STEP-001 | **When** a policy's unmet requirements are all step-up kinds, the login flow shall ask for the missing factor (TOTP, email/SMS OTP, passkey, recovery code or re-authentication) instead of denying access. | T: `http::mfa_otp_recovery_lockout_and_session_api`, `http::org_restrictions_key_rotation_and_membership_revocation`, `factors::passkey_as_second_factor`, `factors::totp_steps` |
+| REQ-STEP-001 | **When** a policy's unmet requirements are all step-up kinds, the login flow shall ask for the missing factor (TOTP, email/SMS OTP, passkey, recovery code or re-authentication) instead of denying access. | T: `http::mfa_otp_recovery_lockout_and_session_api`, `http::org_restrictions_key_rotation_and_membership_revocation`, `factors::passkey_as_second_factor`, `factors::totp_steps`, `flows::org_policy_stages` |
 | REQ-STEP-002 | **Where** the tenant MFA mode is `required`, **when** a user without a second factor signs in, the login flow shall enroll TOTP (or use a verified email code when email OTP is enabled) before completing. | T: `http::mfa_otp_recovery_lockout_and_session_api` |
 
 ### 25.4 Hosted UI (UI)
@@ -454,7 +454,7 @@ Unless a section header says otherwise, every requirement in it is
 | REQ-PRIV-007 | The system shall send at most one code per destination per 30 s, 5 per 10 minutes per tenant and 20 per hour across tenants, serialized per destination. | T: `http::pat_scopes_and_code_send_throttling` |
 | REQ-PRIV-008 | **Where** proxy headers are trusted, the client IP shall be the `X-Forwarded-For` entry `OAUTHZ_TRUSTED_PROXY_HOPS` places from the right. | T: `auth::tests::xff_takes_the_entry_written_by_the_trusted_proxy` |
 | REQ-PRIV-009 | Custom CSS shall contain no markup, script, `url()`, `@import`, `image-set()` or backslash escapes (checked on save and on serve), and the hosted UI shall not apply it while impersonating. | T: `branding::tests::layering` |
-| REQ-PRIV-010 | **If** an account is locked, **then** a credential step shall answer exactly like a wrong credential (after the same hashing work) and shall not extend the lock. Passkey steps shall be neither blocked by nor counted towards the lock. The flow attempt budget shall be counted atomically. | T: `http::mfa_otp_recovery_lockout_and_session_api` |
+| REQ-PRIV-010 | **If** an account is locked, **then** a credential step shall answer exactly like a wrong credential (after the same hashing work) and shall not extend the lock; a code sent to a login name shall be checked against the lock once it names the account. Passkey steps shall be neither blocked by nor counted towards the lock. The flow attempt budget shall be counted atomically. | T: `http::mfa_otp_recovery_lockout_and_session_api`, `flows::attempt_budget_and_lock` |
 | REQ-PRIV-011 | Only confidential clients shall introspect tokens, and introspection shall not return profile claims. | T: `http::oauth_authorization_code_flow_end_to_end` |
 | REQ-PRIV-012 | **Where** a tenant sets `session_idle_timeout_secs`, a session unused for that long shall end. Access, ID and refresh token lifetimes shall follow the tenant's settings within fixed bounds. | T: `http::session_idle_timeout_and_token_lifetimes` |
 | REQ-PRIV-013 | Every audit event shall carry `prev_hash` and `hash` chaining it to the previous event of its tenant. `GET /api/v1/audit/verify` shall report events whose content or link no longer matches, and `GET /api/v1/audit/export` shall stream the events with their hashes. | T: `http::audit_chain_detects_tampering_and_exports` |
@@ -463,7 +463,7 @@ Unless a section header says otherwise, every requirement in it is
 | REQ-PRIV-016 | On https deployments, session cookies shall use the `__Host-` prefix and flow cookies the `__Secure-` prefix, and only the prefixed names shall be read. | T: every `http::` test (cookie names) |
 | REQ-PRIV-017 | **Unless** private outbound targets are allowed, outbound calls (webhooks, IdPs, HTTP email/SMS, back-channel logout) shall use https. | R: `outbound::check_url` |
 | REQ-PRIV-018 | On https deployments, the `log` email/SMS provider shall be refused at start-up, when configured for a tenant, and at delivery, unless `OAUTHZ_ALLOW_LOG_PROVIDER` is set. | R: `init`, `api::tenant::put_provider`, `providers` |
-| REQ-PRIV-019 | **When** an authorization request has `prompt=consent`, the system shall ask for consent even if the scopes were granted before, and approving it shall complete the flow. | T: `http::consent_and_self_registration` |
+| REQ-PRIV-019 | **When** an authorization request has `prompt=consent`, the system shall ask for consent even if the scopes were granted before, and approving it shall complete the flow with an authorization code. | T: `http::consent_and_self_registration`, `flows::consent_decisions` |
 | REQ-PRIV-020 | **Where** a tenant sets `passkey_rp_id` (its own host or a verified domain), passkeys shall bind to it on all of the tenant's hosts, and `https://{rp_id}/.well-known/webauthn` shall list the tenant's origins. | T: `http::shared_passkey_rp_id_publishes_related_origins` |
 
 ### 25.8 Account lifecycle, secrets and lists (ACCT)
@@ -742,6 +742,7 @@ under proof.
 | `me::*` (software passkey authenticator) | ACCT-008, contact verification, sessions, consents |
 | `factors::*` (software passkey authenticator) | LOGIN-005, STEP-001, PK-001 |
 | `acme::*` (in-process ACME CA) | OPS-010, OPS-011 |
+| `flows::*` | LOGIN-003, PRIV-010, PRIV-019, STEP-001 |
 | `ui/e2e/console.spec.ts` (Playwright, `scripts/e2e.sh`) | UI-003 (password, refusal, reset), ACCT-001, ACCT-002, OPS-001, DEV-001, DEV-002 (hosted device page), FCL-002 |
 | `ui/e2e/stages.spec.ts` | UI-003 (TOTP enrollment and step-up, recovery code, email code, passkey with a virtual authenticator, consent) |
 | `ui/e2e/admin.spec.ts` | UI-002, UI-005, IMP-007, UI-003 (external OIDC IdP) |

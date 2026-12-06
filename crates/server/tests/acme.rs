@@ -420,7 +420,7 @@ async fn acme_issuance_reuse_and_renewal() {
     // It gives up when nothing arrives in time …
     sqlx::query("DELETE FROM tls_certificates").execute(&state.db).await.unwrap();
     let (_, tls4) = start_tls(&state, source.clone()).await;
-    tls4.set_issue_wait(std::time::Duration::from_millis(100));
+    tls4.set_issue_wait(std::time::Duration::from_secs(1));
     assert!(tls4.certificate(Some(BASE)).await.unwrap_err().to_string().contains("no certificate"));
     // … or when its own order takes too long.
     reset(&state).await;

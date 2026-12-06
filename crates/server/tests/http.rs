@@ -955,6 +955,7 @@ async fn consent_and_self_registration() {
     assert_eq!(f["stage"], "consent", "{f}");
     let r = step(&app, &flow, &fc, "consent", json!({"approve": true})).await;
     assert_eq!(r.json()["status"], "complete", "{}", r.json());
+    let _ = code_from(&r);
     // Revoking consent brings it back; prompt=none then fails with consent_required.
     let consents = raw(&app, Method::GET, "/api/v1/me/consents", &[("cookie", session.clone()), ("x-oauthz-csrf", "1".into())], None).await.json();
     assert_eq!(consents["consents"].as_array().map(Vec::len), Some(1), "{consents}");

@@ -703,7 +703,7 @@ async fn complete(s: &AppState, t: &Tenancy, ctx: FlowCtx, meta: &RequestMeta, r
     }
     let url = match &ctx.target {
         Target::Local { return_to } => return_to.clone(),
-        Target::Authorize(req) => match finish(s, t, req, &session, meta).await {
+        Target::Authorize(req) => match finish(s, t, &consent_settled(req, &ctx.flow.state), &session, meta).await {
             Ok(url) => url,
             Err(Finish::Internal(e)) => return e.into_response(),
             Err(Finish::Denied(e)) => location(&error_redirect(&req.redirect_uri, req.state.as_deref(), &t.issuer, &e)),
@@ -716,6 +716,16 @@ async fn complete(s: &AppState, t: &Tenancy, ctx: FlowCtx, meta: &RequestMeta, r
         },
     };
     redirect_reply(reply, &url, cookies, extra)
+}
+
+/// The request as `finish` should see it: consent given in this flow
+/// answers `prompt=consent`, so it is not asked for again.
+fn consent_settled(req: &AuthRequest, state: &Value) -> AuthRequest {
+    let mut req = req.clone();
+    if state.get("consented").and_then(Value::as_bool) == Some(true) {
+        req.force_consent = false;
+    }
+    req
 }
 
 pub fn location(r: &Response) -> String {
@@ -911,19 +921,27 @@ pub async fn begin_attempt(s: &AppState, t: &Tenancy, ctx: &FlowCtx, meta: &Requ
     if ctx.flow.attempts >= MAX_FLOW_ATTEMPTS || store::flow_attempt(&s.db, ctx.flow.id).await? > MAX_FLOW_ATTEMPTS {
         return Err(ApiError::new(StatusCode::TOO_MANY_REQUESTS, "too_many_attempts", "too many attempts; start again"));
     }
-    if let Some(u) = user {
-        let (_, locked_until) = oauthz_store::users::lockout_state(&s.db, u.id).await?;
-        if !oauthz_logic::lockout::may_attempt(now().unix_timestamp(), locked_until.map(|l| l.unix_timestamp())) {
-            if method == "password" {
-                let _ = s.verify_password("locked".into(), None).await;
-            }
-            let audit = AuditCtx { tenant_id: t.tenant_id, actor: Actor::anonymous(), meta: meta.clone() };
-            let ev = Event::new(EventType::LoginFailed).resource(u.id).data(json!({"reason": "account_locked", "flow_id": ctx.flow.id, "method": method}));
-            oauthz_store::audit::record(&s.db, audit, vec![ev]).await?;
-            return Err(failed(ctx, method));
-        }
+    match user {
+        Some(u) => refuse_if_locked(s, t, ctx, meta, u, method).await,
+        None => Ok(()),
     }
-    Ok(())
+}
+
+/// Answers a locked account like a wrong credential. Also for a step that
+/// learns who the user is only from the credential itself (a code sent to
+/// a login name), once it has.
+pub async fn refuse_if_locked(s: &AppState, t: &Tenancy, ctx: &FlowCtx, meta: &RequestMeta, u: &User, method: &str) -> Result<(), ApiError> {
+    let (_, locked_until) = oauthz_store::users::lockout_state(&s.db, u.id).await?;
+    if oauthz_logic::lockout::may_attempt(now().unix_timestamp(), locked_until.map(|l| l.unix_timestamp())) {
+        return Ok(());
+    }
+    if method == "password" {
+        let _ = s.verify_password("locked".into(), None).await;
+    }
+    let audit = AuditCtx { tenant_id: t.tenant_id, actor: Actor::anonymous(), meta: meta.clone() };
+    let ev = Event::new(EventType::LoginFailed).resource(u.id).data(json!({"reason": "account_locked", "flow_id": ctx.flow.id, "method": method}));
+    oauthz_store::audit::record(&s.db, audit, vec![ev]).await?;
+    Err(failed(ctx, method))
 }
 
 /// Records a completed step on the flow.
