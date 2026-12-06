@@ -106,6 +106,16 @@ pub async fn password(State(s): State<AppState>, t: Tenancy, Meta(meta): Meta, h
     let user = match user {
         Some(u) if ok && u.state == UserState::Active => u,
         other => {
+            // LDAP directories offered on this flow, with the same password.
+            let login = match &ctx.user {
+                Some(u) => u.username.clone().or_else(|| u.email.clone()).unwrap_or_default(),
+                None => step.username.trim().to_owned(),
+            };
+            match ldap_sign_in(&s, &t, &ctx, &meta, &login, &step.password).await {
+                Ok(true) => return advance(&s, &t, &id, &headers, &meta, reply, None).await,
+                Ok(false) => {}
+                Err(e) => return reply.error(&id, e),
+            }
             let reason = match &other {
                 None => "unknown_user",
                 Some(_) if !ok => "bad_password",
@@ -116,6 +126,25 @@ pub async fn password(State(s): State<AppState>, t: Tenancy, Meta(meta): Meta, h
     };
     tri!(reply, id, step_done(&s, &ctx, &user, AuthMethod::Password, None).await);
     advance(&s, &t, &id, &headers, &meta, reply, None).await
+}
+
+/// Tries the flow's LDAP directories in turn. `Ok(true)`: a directory
+/// accepted the password and the sign-in step is done. Directory errors
+/// are logged and the next directory is tried; account rules (linking,
+/// confinement) end the attempt with their error.
+async fn ldap_sign_in(s: &AppState, t: &Tenancy, ctx: &FlowCtx, meta: &oauthz_store::RequestMeta, login: &str, password: &str) -> Result<bool, ApiError> {
+    for idp in super::federation::directories(s, t, ctx.target.org_id()).await? {
+        let service = super::federation::client_secret(s, &idp)?;
+        match super::ldap::authenticate(s, &idp, service.as_deref(), login, password).await {
+            Ok(Some(ext)) => {
+                super::federation::finish(s, t, meta, ctx, &idp, &ext).await?;
+                return Ok(true);
+            }
+            Ok(None) => {}
+            Err(e) => tracing::warn!(idp = %idp.id, error = %e.detail, "LDAP directory unavailable"),
+        }
+    }
+    Ok(false)
 }
 
 // ---------------------------------------------------------------------------

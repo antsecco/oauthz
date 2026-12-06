@@ -3,8 +3,8 @@
 A self-hostable, OIDC-compliant identity, authentication and authorization
 platform written in Rust (backend) with a React UI.
 
-> Status: foundation. This document is the source of truth for design
-> decisions; sections marked **(planned)** are not implemented yet.
+> Status: implemented. This document is the source of truth for design
+> decisions and describes the code on this branch.
 
 ---
 
@@ -20,7 +20,8 @@ platform written in Rust (backend) with a React UI.
   entitlements, exposed through a simple check/list API.
 - Every login method: password, passkeys (WebAuthn), TOTP, email/SMS OTP,
   magic links, social (Google, GitHub, Apple, Microsoft, generic OIDC/OAuth2),
-  enterprise SSO (OIDC, SAML 2.0), LDAP (planned).
+  enterprise SSO (OIDC, SAML 2.0), LDAP / Active Directory (password sign-in
+  checked against the directory with a search-then-bind or a DN template).
 - Service accounts, personal access tokens (PATs), API keys.
 - Fully customizable UI, per tenant and per organization, including custom
   domains.
@@ -358,8 +359,7 @@ Implemented in `crates/authz`. Zanzibar-style:
 | `oauthz-authn`   | TOTP, OTP, CAPTCHA, passkeys, email/SMS delivery      |
 | `oauthz-logic`   | dependency-free security decisions, Kani-verified     |
 | `oauthz-oidc`    | keys/JWKS (aws-lc-rs), JWS/JWT, PKCE, redirect/scope, client assertions and DPoP proofs |
-| `oauthz-server`  | axum HTTP server, OIDC endpoints, API, config         |
-| *(planned)* `oauthz-scim`, `oauthz-cli` |
+| `oauthz-server`  | axum HTTP server, OIDC endpoints, API, SCIM 2.0, SAML/LDAP sign-in, config; the `oauthz` binary (`serve`, `healthcheck`, `rekey`, `version`) |
 
 ## 14. Decisions log
 

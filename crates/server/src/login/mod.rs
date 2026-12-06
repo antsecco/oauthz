@@ -21,6 +21,7 @@
 mod factors;
 pub mod federation;
 mod invite;
+pub mod ldap;
 mod page;
 mod register;
 pub mod saml_sp;

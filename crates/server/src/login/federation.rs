@@ -31,7 +31,7 @@ use crate::oauth::{hash, now, random_token};
 use crate::state::AppState;
 use crate::tenancy::Tenancy;
 
-pub const KINDS: [&str; 8] = ["oidc", "oauth2", "google", "microsoft", "github", "gitlab", "apple", "saml"];
+pub const KINDS: [&str; 9] = ["oidc", "oauth2", "google", "microsoft", "github", "gitlab", "apple", "saml", "ldap"];
 
 const STATE_TTL_SECS: i64 = 600;
 
@@ -79,9 +79,27 @@ pub struct IdpConfig {
     /// not stored itself.
     #[serde(skip_serializing)]
     pub saml_metadata: Option<String>,
-    /// SAML has no `email_verified`: set this when the IdP only asserts
-    /// addresses it has verified, so they count as verified here.
+    /// SAML and LDAP have no `email_verified`: set this when the IdP only
+    /// asserts addresses it has verified, so they count as verified here.
     pub trust_email: bool,
+    /// LDAP: `ldaps://host[:port]` or `ldap://host[:port]`.
+    pub ldap_url: Option<String>,
+    /// LDAP: upgrade an `ldap://` connection with StartTLS.
+    pub ldap_start_tls: bool,
+    /// LDAP: service account DN for searching (its password is the
+    /// provider's client secret); without it the search is anonymous.
+    pub ldap_bind_dn: Option<String>,
+    /// LDAP: where to search for users.
+    pub ldap_base_dn: Option<String>,
+    /// LDAP: the search filter, `{login}` standing for the escaped login
+    /// name (default `(|(uid={login})(mail={login}))`).
+    pub ldap_user_filter: Option<String>,
+    /// LDAP: instead of searching, bind directly to this DN, e.g.
+    /// `uid={login},ou=people,dc=example,dc=com`.
+    pub ldap_user_dn_template: Option<String>,
+    /// LDAP: the attribute that identifies a user for good (default
+    /// `entryUUID`; the DN is used when it is missing).
+    pub ldap_id_attribute: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -199,11 +217,39 @@ pub async fn offered(s: &AppState, t: &Tenancy, org: Option<OrgId>, only: Option
     let mut out = Vec::new();
     for r in rows {
         let i = idp_from_row(r)?;
-        if only.is_none_or(|ids| ids.contains(&i.id)) {
+        // Directories are used by the password step, not as buttons.
+        if i.kind != "ldap" && only.is_none_or(|ids| ids.contains(&i.id)) {
             out.push(info(&i));
         }
     }
     Ok(out)
+}
+
+/// The LDAP directories offered on this login (tenant-wide, or of the org
+/// and its ancestors), oldest first.
+pub async fn directories(s: &AppState, t: &Tenancy, org: Option<OrgId>) -> Result<Vec<Idp>, ApiError> {
+    let rows: Vec<IdpRow> = sqlx::query_as(sqlx::AssertSqlSafe(format!(
+        "SELECT {IDP_COLS} FROM identity_providers i
+          WHERE i.tenant_id = $1 AND i.enabled AND i.kind = 'ldap'
+            AND (i.org_id IS NULL OR i.org_id IN (SELECT unnest(o.ancestors || o.id) FROM orgs o WHERE o.id = $2))
+          ORDER BY i.created_at"
+    )))
+    .bind(t.tenant_id.to_string())
+    .bind(org.map(|o| o.to_string()))
+    .fetch_all(&s.db)
+    .await?;
+    rows.into_iter().map(idp_from_row).collect()
+}
+
+/// The provider's client secret, opened.
+pub fn client_secret(s: &AppState, idp: &Idp) -> Result<Option<String>, ApiError> {
+    match &idp.client_secret_sealed {
+        Some(sealed) => Ok(Some(
+            String::from_utf8(s.sealer.open(&secret_context(idp.id), sealed).map_err(|e| ApiError::internal(e.to_string()))?)
+                .map_err(|e| ApiError::internal(e.to_string()))?,
+        )),
+        None => Ok(None),
+    }
 }
 
 fn preset(kind: &str, cfg: &IdpConfig) -> Result<(Option<String>, Vec<String>), ApiError> {
@@ -301,6 +347,10 @@ fn is_https(u: &str) -> bool {
 pub fn prepare_config(kind: &str, cfg: &mut IdpConfig) -> Result<(), ApiError> {
     if !KINDS.contains(&kind) {
         return Err(ApiError::bad_request(format!("kind must be one of {KINDS:?}")));
+    }
+    if kind == "ldap" {
+        cfg.saml_metadata = None;
+        return super::ldap::check_config(cfg);
     }
     if kind == "saml" {
         if let Some(xml) = cfg.saml_metadata.take() {
@@ -832,7 +882,7 @@ async fn jit_membership(s: &AppState, t: &Tenancy, idp: &Idp, org: OrgId, user: 
 
 /// Completes a federated sign-in: domain policy, account resolution,
 /// JIT membership and the org-IdP confinement rule.
-async fn finish(s: &AppState, t: &Tenancy, meta: &oauthz_store::RequestMeta, ctx: &FlowCtx, idp: &Idp, ext: &External) -> Result<(), ApiError> {
+pub(super) async fn finish(s: &AppState, t: &Tenancy, meta: &oauthz_store::RequestMeta, ctx: &FlowCtx, idp: &Idp, ext: &External) -> Result<(), ApiError> {
     if !idp.email_domains.is_empty() {
         let dom_ok = ext.email_verified
             && ext.email.as_deref().and_then(|e| e.rsplit_once('@')).is_some_and(|(_, d)| idp.email_domains.iter().any(|x| x.eq_ignore_ascii_case(d)));

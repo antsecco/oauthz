@@ -4295,3 +4295,176 @@ async fn api_tour() {
     let _ = su;
     call_ok(Method::DELETE, format!("/api/v1/users/{}/sessions", e(&uid)), None, StatusCode::OK).await;
 }
+
+/// A tiny in-process LDAP directory: one service account and one person.
+struct MockLdap {
+    url: String,
+    /// (dn, password) of every bind received.
+    binds: Arc<Mutex<Vec<(String, String)>>>,
+    /// Every search filter received.
+    filters: Arc<Mutex<Vec<String>>>,
+}
+
+async fn mock_ldap() -> MockLdap {
+    use futures::{SinkExt as _, StreamExt as _};
+    use ldap3_proto::proto::{LdapFilter, LdapPartialAttribute, LdapSearchResultEntry};
+    use ldap3_proto::{LdapCodec, ServerOps};
+    const PERSON: &str = "uid=lee,ou=people,dc=example,dc=com";
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("ldap://{}", listener.local_addr().unwrap());
+    let binds = Arc::new(Mutex::new(Vec::new()));
+    let filters = Arc::new(Mutex::new(Vec::new()));
+    let (b, f) = (binds.clone(), filters.clone());
+    tokio::spawn(async move {
+        loop {
+            let Ok((sock, _)) = listener.accept().await else { return };
+            let (b, f) = (b.clone(), f.clone());
+            tokio::spawn(async move {
+                let (r, w) = sock.into_split();
+                let mut r = tokio_util::codec::FramedRead::new(r, LdapCodec::default());
+                let mut w = tokio_util::codec::FramedWrite::new(w, LdapCodec::default());
+                while let Some(Ok(msg)) = r.next().await {
+                    let replies = match ServerOps::try_from(msg) {
+                        Ok(ServerOps::SimpleBind(sbr)) => {
+                            b.lock().unwrap().push((sbr.dn.clone(), sbr.pw.clone()));
+                            let ok =
+                                matches!((sbr.dn.as_str(), sbr.pw.as_str()), ("cn=svc,dc=example,dc=com", "service secret") | (PERSON, "lee's directory pw"));
+                            vec![if ok { sbr.gen_success() } else { sbr.gen_invalid_cred() }]
+                        }
+                        Ok(ServerOps::Search(lsr)) => {
+                            f.lock().unwrap().push(format!("{:?}", lsr.filter));
+                            let wanted =
+                                |a: &str, v: &str| (a.eq_ignore_ascii_case("uid") && v == "lee") || (a.eq_ignore_ascii_case("mail") && v == "lee@corp.example");
+                            let hit = match &lsr.filter {
+                                LdapFilter::Or(fs) => fs.iter().any(|x| matches!(x, LdapFilter::Equality(a, v) if wanted(a, v))),
+                                LdapFilter::Equality(a, v) => wanted(a, v),
+                                LdapFilter::Present(_) => lsr.base == PERSON,
+                                _ => false,
+                            };
+                            let attr = |t: &str, v: &str| LdapPartialAttribute { atype: t.into(), vals: vec![v.as_bytes().to_vec()] };
+                            let mut out = Vec::new();
+                            if hit {
+                                out.push(lsr.gen_result_entry(LdapSearchResultEntry {
+                                    dn: PERSON.into(),
+                                    attributes: vec![
+                                        attr("entryUUID", "5d1f0c1e-0000-4000-8000-00000000lee1"),
+                                        attr("uid", "lee"),
+                                        attr("mail", "lee@corp.example"),
+                                        attr("cn", "Lee Directory"),
+                                        attr("givenName", "Lee"),
+                                        attr("sn", "Directory"),
+                                    ],
+                                }));
+                            }
+                            out.push(lsr.gen_success());
+                            out
+                        }
+                        _ => return,
+                    };
+                    for m in replies {
+                        if w.send(m).await.is_err() {
+                            return;
+                        }
+                    }
+                }
+            });
+        }
+    });
+    MockLdap { url, binds, filters }
+}
+
+#[tokio::test]
+async fn ldap_sign_in() {
+    let Ctx { app, super_token, _guard: _g, .. } = skip_without_db!();
+    let su = Some(super_token.as_str());
+    let dir = mock_ldap().await;
+    // Settings are validated.
+    for (cfg, want) in [
+        (json!({"ldap_url": "http://x", "ldap_base_dn": "dc=example,dc=com"}), "ldap_url"),
+        (json!({"ldap_url": dir.url}), "ldap_base_dn"),
+        (json!({"ldap_url": dir.url, "ldap_user_dn_template": "uid=x,dc=example,dc=com"}), "{login}"),
+        (json!({"ldap_url": dir.url, "ldap_base_dn": "dc=example,dc=com", "ldap_user_filter": "uid=x"}), "ldap_user_filter"),
+    ] {
+        let (s, b) = call(&app, Method::POST, BASE, "/api/v1/idps", su, Some(json!({"kind": "ldap", "name": "Corp", "config": cfg}))).await;
+        assert_eq!(s, StatusCode::BAD_REQUEST, "{b}");
+        assert!(b.to_string().contains(want), "{want}: {b}");
+    }
+    let config = json!({
+        "ldap_url": dir.url, "ldap_bind_dn": "cn=svc,dc=example,dc=com", "ldap_base_dn": "ou=people,dc=example,dc=com",
+        "jit_users": true, "trust_email": true,
+    });
+    let (s, b) =
+        call(&app, Method::POST, BASE, "/api/v1/idps", su, Some(json!({"kind": "ldap", "name": "Corp", "config": config, "client_secret": "service secret"})))
+            .await;
+    assert_eq!(s, StatusCode::CREATED, "{b}");
+    assert_eq!(b["has_client_secret"], true);
+    // A directory is not a button on the login page.
+    let r = hraw(&app, Method::GET, BASE, "/login/start?return_to=%2Fui%2F", &[], None).await;
+    let flow = query(&r.location(), "flow").unwrap();
+    let fc = r.cookies().into_iter().find(|c| c.starts_with("__Secure-oauthz_flow_")).unwrap();
+    let (_, f) = call(&app, Method::GET, BASE, &format!("/login/flows/{flow}"), None, None).await;
+    assert!(!f.to_string().contains("\"Corp\""), "{f}");
+
+    let attempt = |login: &'static str, password: &'static str| {
+        let (app, fc, flow) = (app.clone(), fc.clone(), flow.clone());
+        async move {
+            hraw(&app, Method::POST, BASE, &format!("/login/flows/{flow}/password"), &[("cookie", fc)], Some(json!({"username": login, "password": password})))
+                .await
+        }
+    };
+    // A wrong password, a filter injection and an empty password are refused.
+    let r = attempt("lee", "wrong").await;
+    assert_eq!(r.status, StatusCode::UNAUTHORIZED, "{}", String::from_utf8_lossy(&r.body));
+    let r = attempt("*", "lee's directory pw").await;
+    assert_eq!(r.status, StatusCode::UNAUTHORIZED);
+    let filters = dir.filters.lock().unwrap().clone();
+    assert!(filters.iter().all(|f| !f.contains("Substring") && !f.contains("Present")), "the login name was escaped: {filters:?}");
+    assert!(filters.iter().any(|f| f.contains("\"*\"")), "{filters:?}");
+    let before = dir.binds.lock().unwrap().len();
+    let r = attempt("lee", "").await;
+    assert!(r.status.is_client_error());
+    assert!(dir.binds.lock().unwrap()[before..].iter().all(|(_, p)| !p.is_empty()), "an empty password is never sent");
+    // The service account searched; the person bound with their password.
+    let binds = dir.binds.lock().unwrap().clone();
+    assert!(binds.iter().any(|(d, p)| d == "cn=svc,dc=example,dc=com" && p == "service secret"));
+    assert!(binds.iter().any(|(d, p)| d.starts_with("uid=lee,") && p == "wrong"));
+
+    // The right password signs in (JIT user from the entry), by uid or mail.
+    let r = attempt("lee", "lee's directory pw").await;
+    assert!(r.status.is_success() || r.status.is_redirection(), "{}", String::from_utf8_lossy(&r.body));
+    assert!(r.cookies().iter().any(|c| c.starts_with("__Host-oauthz_session=") && c.len() > 25), "signed in");
+    let (_, users) = call(&app, Method::GET, BASE, "/api/v1/users?q=lee%40corp", su, None).await;
+    assert_eq!(users["users"].as_array().unwrap().len(), 1, "{users}");
+    assert_eq!(users["users"][0]["display_name"], "Lee Directory", "{users}");
+    assert_eq!(users["users"][0]["email_verified"], true);
+    let lee = browser_sign_in(&app, BASE, "lee@corp.example", "lee's directory pw").await;
+    let r = ui_call(&app, BASE, Method::GET, "/api/v1/me", &lee, None).await;
+    assert_eq!(r.json()["user"]["id"], users["users"][0]["id"], "the same account");
+
+    // DN-template mode: bind as the formatted DN, then read the entry.
+    let idp_id = b["id"].as_str().unwrap();
+    let template = json!({"ldap_url": dir.url, "ldap_user_dn_template": "uid={login},ou=people,dc=example,dc=com", "jit_users": true, "trust_email": true});
+    let (s, b2) = call(&app, Method::PATCH, BASE, &format!("/api/v1/idps/{idp_id}"), su, Some(json!({"config": template, "client_secret": ""}))).await;
+    assert_eq!(s, StatusCode::OK, "{b2}");
+    let before = dir.binds.lock().unwrap().len();
+    let lee2 = browser_sign_in(&app, BASE, "lee", "lee's directory pw").await;
+    let r = ui_call(&app, BASE, Method::GET, "/api/v1/me", &lee2, None).await;
+    assert_eq!(r.json()["user"]["id"], users["users"][0]["id"], "the same account");
+    let binds = dir.binds.lock().unwrap()[before..].to_vec();
+    assert!(binds.iter().all(|(d, _)| d != "cn=svc,dc=example,dc=com"), "no service bind: {binds:?}");
+    // A DN-special login name is escaped, so it cannot address another entry.
+    let r = hraw(&app, Method::GET, BASE, "/login/start?return_to=%2Fui%2F", &[], None).await;
+    let flow = query(&r.location(), "flow").unwrap();
+    let fc = r.cookies().into_iter().find(|c| c.starts_with("__Secure-oauthz_flow_")).unwrap();
+    let r = hraw(
+        &app,
+        Method::POST,
+        BASE,
+        &format!("/login/flows/{flow}/password"),
+        &[("cookie", fc)],
+        Some(json!({"username": "lee,ou=people", "password": "x"})),
+    )
+    .await;
+    assert_eq!(r.status, StatusCode::UNAUTHORIZED);
+    assert!(dir.binds.lock().unwrap().iter().any(|(d, _)| d.starts_with("uid=lee\\,ou\\=people,")), "{:?}", dir.binds.lock().unwrap());
+}
