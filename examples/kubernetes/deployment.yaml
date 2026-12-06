@@ -37,7 +37,7 @@ spec:
             matchLabels: { app.kubernetes.io/name: oauthz }
       containers:
         - name: oauthz
-          image: ghcr.io/antsecco/oauthz:0.1.0
+          image: ghcr.io/antsecco/oauthz:0.1.0-alpha.1
           imagePullPolicy: IfNotPresent
           args: ["serve"]
           ports:

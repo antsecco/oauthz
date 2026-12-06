@@ -1,0 +1,92 @@
+name: Release
+
+# Pushing a version tag (v0.1.0-alpha.1, v0.1.0, ...) releases the image CI
+# already built, tested and pushed for that commit: it is re-tagged, never
+# rebuilt. See docs/RELEASING.md.
+
+on:
+  push:
+    tags: ["v*"]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  tag-image:
+    runs-on: ubuntu-latest
+    timeout-minutes: 150
+    permissions:
+      contents: read
+      packages: write
+    outputs:
+      version: ${{ steps.v.outputs.version }}
+      prerelease: ${{ steps.v.outputs.prerelease }}
+      digest: ${{ steps.tag.outputs.digest }}
+    env:
+      IMAGE: ghcr.io/${{ github.repository }}
+    steps:
+      - uses: actions/checkout@v4
+      - id: v
+        name: Version
+        run: |
+          version=${GITHUB_REF_NAME#v}
+          cargo=$(grep -m1 '^version = ' Cargo.toml | cut -d'"' -f2)
+          if [ "$version" != "$cargo" ]; then
+            echo "::error::tag $GITHUB_REF_NAME does not match the workspace version $cargo (run scripts/set-version.sh first)"
+            exit 1
+          fi
+          chart=$(sed -nE 's/^version: (.*)/\1/p' charts/oauthz/Chart.yaml)
+          if [ "$version" != "$chart" ]; then
+            echo "::error::tag $GITHUB_REF_NAME does not match the chart version $chart"
+            exit 1
+          fi
+          echo "version=$version" >> "$GITHUB_OUTPUT"
+          if [[ $version == *-* ]]; then echo "prerelease=true"; else echo "prerelease=false"; fi >> "$GITHUB_OUTPUT"
+      - uses: docker/setup-buildx-action@v3
+      - uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+      - name: Wait for the image CI built for this commit
+        run: |
+          # CI may still be building it when the tag is pushed right after a merge.
+          for _ in $(seq 1 120); do
+            if docker buildx imagetools inspect "$IMAGE:sha-$GITHUB_SHA" > /dev/null 2>&1; then exit 0; fi
+            echo "waiting for $IMAGE:sha-$GITHUB_SHA"
+            sleep 60
+          done
+          echo "::error::$IMAGE:sha-$GITHUB_SHA was not published: did CI pass for this commit on main?"
+          exit 1
+      - id: tag
+        name: Add the release tags
+        env:
+          VERSION: ${{ steps.v.outputs.version }}
+          PRERELEASE: ${{ steps.v.outputs.prerelease }}
+        run: |
+          tags=(-t "$IMAGE:$VERSION")
+          [ "$PRERELEASE" = false ] && tags+=(-t "$IMAGE:latest")
+          docker buildx imagetools create "${tags[@]}" "$IMAGE:sha-$GITHUB_SHA"
+          digest=$(docker buildx imagetools inspect "$IMAGE:$VERSION" --format '{{json .Manifest}}' | jq -r .digest)
+          [ "$digest" = "$(docker buildx imagetools inspect "$IMAGE:sha-$GITHUB_SHA" --format '{{json .Manifest}}' | jq -r .digest)" ]
+          echo "digest=$digest" >> "$GITHUB_OUTPUT"
+          echo "$IMAGE:$VERSION -> $digest"
+
+  publish:
+    needs: [tag-image]
+    permissions:
+      contents: write
+      packages: write
+      security-events: write
+      actions: read
+    uses: ./.github/workflows/publish.yml
+    with:
+      version: ${{ needs.tag-image.outputs.version }}
+      image_tag: sha-${{ github.sha }}
+      digest: ${{ needs.tag-image.outputs.digest }}
+      release_tag: ${{ github.ref_name }}
+      prerelease: ${{ needs.tag-image.outputs.prerelease == 'true' }}

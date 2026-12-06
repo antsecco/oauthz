@@ -1,0 +1,85 @@
+# Building from source
+
+## Prerequisites
+
+| | |
+|---|---|
+| Rust | stable, 1.97 or newer (`rustup`) |
+| Node.js | 22, for the hosted UI |
+| Docker | for Postgres/Redis in development and for the image |
+| Postgres | 14 or newer (16 in development) |
+| Optional | Helm 3 (chart), Playwright's Chromium (browser tests), [Kani](https://model-checking.github.io/kani/) (proofs), `cargo-audit` |
+
+`make help` lists every shorthand used below.
+
+## Run it locally
+
+```bash
+make dev-deps        # docker compose up -d: Postgres :5432, Redis :6379
+make ui              # npm ci + build of the hosted UI into ui/dist
+make run             # cargo run with examples/env/development.env
+```
+
+The server listens on `http://localhost:8080` and serves the UI from
+`./ui/dist` at `/ui`. With the development environment, emails and SMS
+(including one-time codes) are written to the server log, and the bootstrap
+token to `./bootstrap-admin.pat`. For UI work, `make ui-dev` starts Vite with
+hot reload, proxying the API to `:8080`.
+
+## Build
+
+| Command | Output |
+|---|---|
+| `make build` | debug binary `target/debug/oauthz` |
+| `make release` | optimised binary `target/release/oauthz` |
+| `make ui` | `ui/dist` |
+| `make image` | container image `oauthz:dev` (`IMAGE=… TAG=…` to change) |
+| `make package` | `dist/oauthz-<version>-<target>.tar.gz`: binary, UI, examples |
+| `make helm-package` | `dist/oauthz-<version>.tgz` |
+| `make dist` | both |
+
+The image build needs no local toolchain: `docker build -t oauthz .` (behind a
+Docker Hub rate limit add `--build-arg BASE_REGISTRY=mirror.gcr.io/library`).
+It compiles the UI and the server in build stages and copies them into a
+distroless runtime image.
+
+The binary takes a subcommand: `serve` (default), `healthcheck`, `rekey`,
+`bootstrap-token` and `version`.
+
+## Test
+
+The HTTP tests create a throwaway database per test on a Postgres server:
+
+```bash
+export OAUTHZ_TEST_DATABASE_URL=postgres://oauthz:oauthz@localhost:5432/postgres
+make test            # cargo test --workspace
+make test-cached     # the HTTP tests again with in-process caches on
+make lint            # fmt check, clippy -D warnings, OpenAPI freshness, tsc
+make e2e             # Playwright browser tests against a fresh server
+make audit           # cargo audit and npm audit
+make kani            # formal proofs of the security decisions and identifiers
+make helm-lint       # lint and render the chart
+```
+
+Without `OAUTHZ_TEST_DATABASE_URL` the HTTP tests pass without running, so set
+it. `OAUTHZ_TEST_REDIS_URL=redis://localhost:6379` adds the shared rate-limit
+test. Browser tests need `(cd ui && npx playwright install chromium)` once.
+
+## Repository layout
+
+```
+crates/zid      zid identifiers
+crates/authz    ReBAC engine
+crates/domain   entities and domain logic, the master-key sealer
+crates/store    Postgres persistence, audited transactions, outbox, audit stream queue
+crates/authn    passwords, TOTP, OTP, CAPTCHA, passkeys, email/SMS
+crates/logic    Kani-verified security decisions (no dependencies)
+crates/oidc     keys, JWKS, JWT, PKCE, redirect/scope rules
+crates/server   HTTP server (binary `oauthz`)
+ui/             hosted UI (React, Vite, React Router; Playwright tests in ui/e2e)
+migrations/     Postgres migrations, applied at start-up
+charts/oauthz/  Helm chart
+examples/       deployment and integration samples
+scripts/        OpenAPI generation, schema inference, e2e runner, SAML fixtures
+docs/           documentation
+```

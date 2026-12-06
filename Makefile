@@ -121,6 +121,10 @@ helm-package: ## Package the chart into dist/
 .PHONY: dist
 dist: package helm-package ## Binary tarball and chart
 
+.PHONY: set-version
+set-version: ## Set the release version everywhere (make set-version V=0.1.0-alpha.2)
+	scripts/set-version.sh $(V)
+
 .PHONY: clean
 clean: ## Remove build outputs
 	$(CARGO) clean

@@ -2,8 +2,8 @@ apiVersion: v2
 name: oauthz
 description: Multi-tenant OpenID Connect / OAuth 2 provider with ReBAC authorization, SCIM, federation and a hosted UI.
 type: application
-version: 0.1.0
-appVersion: "0.1.0"
+version: 0.1.0-alpha.1
+appVersion: "0.1.0-alpha.1"
 kubeVersion: ">=1.25.0-0"
 home: https://github.com/antsecco/oauthz
 sources:
