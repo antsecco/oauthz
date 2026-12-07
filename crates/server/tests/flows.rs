@@ -488,12 +488,14 @@ async fn captcha_guards_the_first_step() {
     assert!(r.status.is_success(), "{}", r.json());
 
     // Self-registration is guarded the same way.
-    let reg = |token: &str| json!({"email": "joe@example.com", "password": "joe's long password", "captcha_token": token});
+    let reg = |token: &str| json!({"email": "joe@example.com", "username": "joe", "password": "joe's long password", "captcha_token": token});
     let (flow, fc) = local_flow(&app, &[]).await;
     let r = step(&app, &flow, &fc, "register", reg("bad")).await;
     assert_eq!((r.status, detail(&r)), (StatusCode::BAD_REQUEST, "captcha_failed".into()), "{}", r.json());
     let r = step(&app, &flow, &fc, "register", reg("good")).await;
     assert!(r.status.is_success(), "{}", r.json());
+    let username: Option<String> = sqlx::query_scalar("SELECT username FROM users WHERE email = 'joe@example.com'").fetch_one(&state.db).await.unwrap();
+    assert_eq!(username.as_deref(), Some("joe"));
 }
 
 /// What a flow shows of the account it identified, and the requests a step

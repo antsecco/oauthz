@@ -84,6 +84,9 @@ async fn authorization_requests() {
     // An org-restricted app needs an org context: its org or a descendant,
     // as a parameter or from the host.
     assert_eq!(error(at(&restricted, String::new()).await), "invalid_request");
+    let nowhere = oauthz_zid::OrgId::generate();
+    let r = at(&restricted, format!("&org_id={}", url::form_urlencoded::byte_serialize(nowhere.to_string().as_bytes()).collect::<String>())).await;
+    assert_eq!(query(&r.location(), "error_description").as_deref(), Some("unknown org_id"), "an org that does not exist");
     assert!(query(&at(&restricted, format!("&org_id={child}")).await.location(), "code").is_some(), "a descendant of the allowed org");
     let (_, ctx) = get(&app, BASE, "/api/v1/context").await;
     let org_host = format!("alpha.{}.auth.example.com", ctx["tenant_slug"].as_str().unwrap());

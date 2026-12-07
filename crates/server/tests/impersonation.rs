@@ -328,6 +328,13 @@ async fn tickets_restore_and_expiry() {
     assert_eq!(r.status, StatusCode::OK, "{}", String::from_utf8_lossy(&r.body));
     assert_eq!(r.json()["redirect"], format!("https://{BASE}/ui/console/audit"));
     assert_eq!(named_cookie(&r, "__Host-oauthz_session").as_deref(), Some("__Host-oauthz_session="));
+    // One stored without a return address goes back to the hosted UI.
+    let start = w.start(&sup, &alice, json!({"reason": "ticket 4"})).await.json();
+    let r = w.redeem(BASE, &start, None).await;
+    let imp = named_cookie(&r, "__Host-oauthz_session").unwrap();
+    sqlx::query("UPDATE impersonations SET return_url = NULL WHERE ended_at IS NULL").execute(&state.db).await.unwrap();
+    let r = w.ui(&imp, Method::DELETE, "/api/v1/me/impersonation", None).await;
+    assert_eq!(r.json()["redirect"], "/ui/", "{}", String::from_utf8_lossy(&r.body));
     let r = w.ui(&sup, Method::DELETE, "/api/v1/me/impersonation", None).await;
     assert_eq!(r.status, StatusCode::BAD_REQUEST, "not impersonating");
 

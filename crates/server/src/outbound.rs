@@ -67,7 +67,8 @@ pub async fn check_url(config: &Config, url: &str) -> Result<(), ApiError> {
     if u.scheme() != "https" {
         return Err(ApiError::bad_request("outbound calls must use https (OAUTHZ_ALLOW_PRIVATE_OUTBOUND=true also allows http, for development)"));
     }
-    let host = u.host_str().ok_or_else(|| ApiError::bad_request("URL without host"))?;
+    // An https URL always has a host: the parser refuses one without.
+    let host = u.host_str().unwrap_or_default();
     let port = u.port_or_known_default().unwrap_or(443);
     check_host(config, host, port).await
 }

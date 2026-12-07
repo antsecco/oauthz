@@ -202,6 +202,7 @@ async fn management_audit_and_actions() {
     // Still confined: no root orgs, no tenant-wide audit.
     assert_eq!(call(&app, Method::POST, acme, "/api/v1/orgs", bot, Some(json!({"slug": "r", "name": "R"}))).await.0, StatusCode::FORBIDDEN);
     assert_eq!(call(&app, Method::GET, acme, "/api/v1/audit", bot, None).await.0, StatusCode::FORBIDDEN);
+    assert_eq!(call(&app, Method::GET, acme, "/api/v1/audit?org_id=garbage", bot, None).await.0, StatusCode::BAD_REQUEST);
     let (s, scoped) = call(&app, Method::GET, acme, &format!("/api/v1/audit?org_id={corp_id}"), bot, None).await;
     assert_eq!(s, StatusCode::OK);
     assert!(scoped["events"].as_array().unwrap().iter().all(|e| e["org_id"] == corp_id.as_str()));
@@ -1328,6 +1329,8 @@ async fn org_restrictions_key_rotation_and_membership_revocation() {
     // 2. Key rotation: tokens signed by the previous key stay valid during the
     //    grace period, and the old key stays in the JWKS.
     let before = raw(&app, Method::GET, "/oauth/jwks", &[], None).await.json()["keys"].as_array().unwrap().len();
+    let (s, e) = req(Method::POST, "/api/v1/keys/rotate".into(), Some(json!({"alg": "HS256"}))).await;
+    assert_eq!(s, StatusCode::BAD_REQUEST, "only asymmetric algorithms: {e}");
     let (s, rot) = req(Method::POST, "/api/v1/keys/rotate".into(), Some(json!({}))).await;
     assert_eq!(s, StatusCode::OK, "{rot}");
     let after = raw(&app, Method::GET, "/oauth/jwks", &[], None).await.json()["keys"].as_array().unwrap().len();
@@ -2659,6 +2662,9 @@ async fn federation_jit_membership() {
     .await;
     assert_eq!(s, StatusCode::CREATED, "{b}");
     let idp_id = b["id"].as_str().unwrap().to_owned();
+    let (_, listed) = call(&app, Method::GET, BASE, &format!("/api/v1/idps?org_id={org}"), su, None).await;
+    let ids: Vec<&str> = listed["idps"].as_array().unwrap().iter().map(|i| i["id"].as_str().unwrap()).collect();
+    assert_eq!(ids, [idp_id.as_str()], "only the org's providers: {listed}");
     let (_, p) = call(&app, Method::POST, BASE, "/api/v1/projects", su, Some(json!({"org_id": org, "slug": "jit", "name": "JIT"}))).await;
     let (_, a) = call(
         &app,
@@ -2689,6 +2695,12 @@ async fn federation_jit_membership() {
     assert_eq!(m.len(), 1, "{m:?}");
     assert_eq!(m[0]["source"], "jit");
     assert_eq!(m[0]["roles"], json!(["member"]));
+    // The account lists the identity it was created from.
+    let uid = m[0]["principal_id"].as_str().or(m[0]["id"].as_str()).unwrap().to_owned();
+    let (_, ids) = call(&app, Method::GET, BASE, &format!("/api/v1/users/{uid}/identities"), su, None).await;
+    assert_eq!(ids["identities"].as_array().map(Vec::len), Some(1), "{ids}");
+    assert_eq!((&ids["identities"][0]["idp_name"], &ids["identities"][0]["subject"]), (&json!("JIT SSO"), &json!("jit-2")), "{ids}");
+    assert!(ids["identities"][0]["linked_at"].is_string(), "{ids}");
     // A second sign-in does not add it again.
     let (flow, fc) = authorize_flow(&app, &client, &org).await;
     idp.sign_in(&app, &flow, &fc, &idp_id, "jit-2", "second@jit.example").await;

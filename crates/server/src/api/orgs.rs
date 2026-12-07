@@ -35,7 +35,7 @@ async fn render(s: &AppState, auth: &Auth, org: &Org) -> Result<Value, ApiError>
     let mut urls = Vec::new();
     if org.parent_id.is_none() {
         let u = &s.config.public_url;
-        let port = u.port().map(|p| format!(":{p}")).unwrap_or_default();
+        let port = crate::tenancy::port_suffix(u);
         urls.push(format!("{}://{}.{}.{}{port}", u.scheme(), org.slug, auth.tenancy.tenant_slug, s.config.base_domain()));
     }
     for d in oauthz_store::domains::list(&s.db, org.tenant_id, Some(org.id)).await? {

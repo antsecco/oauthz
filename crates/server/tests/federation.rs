@@ -505,7 +505,7 @@ async fn start_and_callback_errors() {
     )
     .await;
     err_has(login_error(&r), "not started with a SAML");
-    for path in [format!("/login/saml/{idp}/metadata"), "/login/saml/nope/metadata".into()] {
+    for path in [format!("/login/saml/{idp}/metadata"), "/login/saml/nope/metadata".into(), format!("/login/saml/{}/metadata", oauthz_zid::IdpId::generate())] {
         assert_eq!(raw(&app, Method::GET, &path, &[], None).await.status, StatusCode::NOT_FOUND, "{path}");
     }
 

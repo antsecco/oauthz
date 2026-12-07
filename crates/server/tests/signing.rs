@@ -88,6 +88,11 @@ async fn signing_keys_under_races_corruption_and_stale_caches() {
         ("no user subject", mint(json!({"sub": "service"})), "access token has no user subject"),
         ("unknown user", mint(json!({"sub": oauthz_zid::UserId::generate().to_string()})), "unknown user"),
         ("actor claim without an id", mint(json!({"sub": user, "act": {"impersonation_id": 7}})), "unsupported actor claim"),
+        (
+            "actor claim naming no impersonation",
+            mint(json!({"sub": user, "act": {"impersonation_id": oauthz_zid::ImpersonationId::generate().to_string()}})),
+            "unknown impersonation",
+        ),
     ] {
         let (status, body) = me(token).await;
         assert_eq!(status, axum::http::StatusCode::UNAUTHORIZED, "{why}: {body}");

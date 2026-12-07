@@ -237,6 +237,12 @@ mod tests {
     }
 
     #[test]
+    #[should_panic(expected = "unknown route nope")]
+    fn an_unknown_route_name_is_a_bug() {
+        let _ = Routes::default().get("nope");
+    }
+
+    #[test]
     fn defaults_are_the_internal_paths() {
         let r = Routes::default();
         assert_eq!(r.get("token"), "/oauth/token");
