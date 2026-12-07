@@ -338,6 +338,10 @@ async fn token_exchange_refusals() {
         .token(&w.web, &[("grant_type", TOKEN_EXCHANGE), ("subject_token", &at), ("subject_token_type", "urn:ietf:params:oauth:token-type:refresh_token")])
         .await;
     refused(&r, "invalid_request", "a refresh token as subject");
+    let r = w.token(&w.web, &[("grant_type", TOKEN_EXCHANGE), ("subject_token_type", ACCESS_TOKEN)]).await;
+    refused(&r, "invalid_request", "no subject token");
+    // A client's own token (no user) cannot be exchanged.
+    refused(&exchange(actor.clone(), vec![]).await, "invalid_grant", "a client token as subject");
     // Tokens that don't verify, or were revoked, are invalid grants.
     refused(&exchange("not-a-token".into(), vec![]).await, "invalid_grant", "an unverifiable subject token");
     let as_actor = |t: &str| vec![("actor_token", t.to_owned()), ("actor_token_type", ACCESS_TOKEN.to_owned())];

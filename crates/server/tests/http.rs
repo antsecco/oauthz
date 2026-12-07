@@ -115,6 +115,15 @@ async fn management_audit_and_actions() {
     let admin = Some(admin_token.as_str());
     let (s, _) = call(&app, Method::POST, BASE, "/api/v1/system/tenants", su, Some(json!({"slug": "acme", "name": "Dup"}))).await;
     assert_eq!(s, StatusCode::CONFLICT);
+    // The tenant list pages, each tenant with its URL.
+    let (s, page) = call(&app, Method::GET, BASE, "/api/v1/system/tenants?limit=1", su, None).await;
+    assert_eq!(s, StatusCode::OK, "{page}");
+    let after = page["next"].as_str().expect("a second page").to_owned();
+    let (_, rest) = call(&app, Method::GET, BASE, &format!("/api/v1/system/tenants?after={after}"), su, None).await;
+    let mut urls: Vec<&str> =
+        page["tenants"].as_array().unwrap().iter().chain(rest["tenants"].as_array().unwrap()).map(|t| t["url"].as_str().unwrap()).collect();
+    urls.sort_unstable();
+    assert_eq!(urls, ["https://acme.auth.example.com", "https://auth.example.com"], "{page} {rest}");
 
     // Tokens are bound to their tenant's hosts; tenant admins are not super admins.
     assert_eq!(call(&app, Method::GET, BASE, "/api/v1/me", admin, None).await.0, StatusCode::UNAUTHORIZED);

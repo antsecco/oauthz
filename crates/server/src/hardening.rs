@@ -444,6 +444,27 @@ mod tests {
         assert_eq!(bucket("/ui/assets/a.js", &Method::GET), None);
     }
 
+    /// The local limiter counts per bucket and address, drops stale windows
+    /// once it holds too many, and sweeps windows of past minutes.
+    #[tokio::test]
+    async fn local_windows_are_pruned_and_swept() {
+        let l = Limiter { windows: Mutex::default(), redis: None };
+        let ip: IpAddr = "203.0.113.1".parse().unwrap();
+        assert_eq!((l.hit("login", ip).await, l.hit("login", ip).await, l.hit("token", ip).await), (1, 2, 1));
+        let now = Limiter::minute();
+        {
+            let mut w = l.windows.lock().unwrap();
+            for i in 0..100_001u32 {
+                w.insert(("login", IpAddr::from(i.to_be_bytes())), (now - 1, 1));
+            }
+        }
+        assert_eq!(l.hit("login", ip).await, 3, "the current window survives pruning");
+        assert_eq!(l.windows.lock().unwrap().len(), 2, "windows of past minutes are dropped");
+        l.windows.lock().unwrap().insert(("api", ip), (now - 1, 9));
+        l.sweep();
+        assert_eq!(l.windows.lock().unwrap().len(), 2);
+    }
+
     #[test]
     fn metrics_render() {
         let m = Metrics::default();

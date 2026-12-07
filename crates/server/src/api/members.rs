@@ -7,7 +7,7 @@ use axum::{Json, Router};
 use oauthz_authz::ObjectRef;
 use oauthz_domain::Principal;
 use oauthz_store::members;
-use oauthz_zid::{Kind, OrgId, Zid};
+use oauthz_zid::{OrgId, Zid};
 use serde::Deserialize;
 use serde_json::{Value, json};
 
@@ -20,10 +20,12 @@ pub fn router() -> Router<AppState> {
 }
 
 pub(crate) fn principal(z: Zid) -> Result<Principal, ApiError> {
-    match z.kind() {
-        Kind::User => Ok(Principal::User(z.typed().map_err(|e| ApiError::bad_request(e.to_string()))?)),
-        Kind::ServiceAccount => Ok(Principal::ServiceAccount(z.typed().map_err(|e| ApiError::bad_request(e.to_string()))?)),
-        _ => Err(ApiError::bad_request("principal must be a user or service account zid")),
+    if let Ok(u) = z.typed() {
+        Ok(Principal::User(u))
+    } else if let Ok(sa) = z.typed() {
+        Ok(Principal::ServiceAccount(sa))
+    } else {
+        Err(ApiError::bad_request("principal must be a user or service account zid"))
     }
 }
 
