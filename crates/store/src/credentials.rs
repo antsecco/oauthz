@@ -267,3 +267,16 @@ pub async fn use_recovery_code(conn: &mut PgConnection, user_id: UserId, code_ha
     .rows_affected();
     Ok(n > 0)
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn kinds_round_trip() {
+        for k in [Kind::Password, Kind::Passkey, Kind::Totp, Kind::RecoveryCodes] {
+            assert_eq!(Kind::parse(k.as_str()).unwrap(), k);
+        }
+        assert!(matches!(Kind::parse("sms"), Err(StoreError::Corrupt(_))));
+    }
+}

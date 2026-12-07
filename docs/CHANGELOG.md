@@ -7,6 +7,8 @@ automatically on start).
 
 ## Unreleased
 
+- Fixed: replacing a SCIM group's members also removed the team's
+  service-account members, which SCIM does not manage; they are now kept.
 - Fixed: on first start, if the default tenant's creation event could not
   be recorded, the tenant stayed without it and later starts never
   recorded it; the tenant and its event are now committed together.

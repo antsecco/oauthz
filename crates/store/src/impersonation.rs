@@ -250,21 +250,6 @@ pub async fn list(pool: &PgPool, tenant_id: TenantId, q: &ImpersonationQuery) ->
     rows.into_iter().map(imp).collect()
 }
 
-/// Ends every running impersonation of `user` (e.g. when the user is
-/// deactivated); returns their session ids so the caller can revoke them.
-pub async fn end_all_for_target(conn: &mut PgConnection, tenant_id: TenantId, user: UserId, reason: &str) -> Result<Vec<String>> {
-    let rows: Vec<(Option<String>,)> = sqlx::query_as(
-        "UPDATE impersonations SET ended_at = now(), end_reason = $3, ticket_hash = NULL
-          WHERE tenant_id = $1 AND target_user_id = $2 AND ended_at IS NULL RETURNING session_id",
-    )
-    .bind(tenant_id.to_string())
-    .bind(user.to_string())
-    .bind(reason)
-    .fetch_all(conn)
-    .await?;
-    Ok(rows.into_iter().filter_map(|(s,)| s).collect())
-}
-
 /// Records `impersonation.started` / `impersonation.ended` in the target
 /// tenant and, when the actor came from another tenant, in the actor's too.
 pub fn record(tx: &mut AuditedTx, i: &Impersonation, event: EventType, extra: serde_json::Value) {

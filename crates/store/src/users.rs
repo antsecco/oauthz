@@ -156,17 +156,6 @@ pub async fn get(pool: &PgPool, tenant_id: TenantId, user_id: UserId) -> Result<
         .try_into()
 }
 
-pub async fn list(pool: &PgPool, tenant_id: TenantId, limit: i64) -> Result<Vec<User>> {
-    sqlx::query_as::<_, Row>(sqlx::AssertSqlSafe(format!("SELECT {COLS} FROM users WHERE tenant_id = $1 ORDER BY created_at LIMIT $2")))
-        .bind(tenant_id.to_string())
-        .bind(limit.clamp(1, 1000))
-        .fetch_all(pool)
-        .await?
-        .into_iter()
-        .map(User::try_from)
-        .collect()
-}
-
 /// Finds a user by username, or by verified email, and returns it with its
 /// password hash (if it has one).
 pub async fn find_for_login(pool: &PgPool, tenant_id: TenantId, login: &str) -> Result<Option<(User, Option<String>)>> {
@@ -510,4 +499,17 @@ pub async fn scim_query(
         .fetch_all(pool)
         .await?;
     Ok((rows.into_iter().map(User::try_from).collect::<Result<_>>()?, total))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn states_round_trip() {
+        for st in [UserState::Active, UserState::Locked, UserState::Disabled, UserState::Pending] {
+            assert_eq!(parse_state(state_str(st)).unwrap(), st);
+        }
+        assert!(matches!(parse_state("frozen"), Err(StoreError::Corrupt(_))));
+    }
 }

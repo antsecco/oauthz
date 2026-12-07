@@ -754,7 +754,7 @@ async fn team_slug(s: &AppState, a: &ScimAuth, org: OrgId, name: &str) -> Result
 }
 
 /// Resolves group member references to users the token can see.
-async fn member_users(s: &AppState, a: &ScimAuth, v: &Value) -> Result<Vec<Principal>, ScimError> {
+async fn member_users(s: &AppState, a: &ScimAuth, v: &Value) -> Result<Vec<UserId>, ScimError> {
     let mut out = Vec::new();
     let Some(arr) = v.as_array() else {
         return if v.is_null() { Ok(out) } else { Err(ScimError::bad("invalidValue", "members must be an array")) };
@@ -762,7 +762,7 @@ async fn member_users(s: &AppState, a: &ScimAuth, v: &Value) -> Result<Vec<Princ
     for m in arr {
         let id = m.get("value").and_then(Value::as_str).ok_or_else(|| ScimError::bad("invalidValue", "member without value"))?;
         let u = a.user(s, id).await.map_err(|_| ScimError::bad("invalidValue", format!("unknown member {id}")))?;
-        out.push(Principal::User(u.id));
+        out.push(u.id);
     }
     Ok(out)
 }
@@ -842,8 +842,8 @@ async fn patch_group(State(s): State<AppState>, a: ScimAuth, Path(id): Path<Stri
         let path = op.path.as_deref().map(str::to_ascii_lowercase);
         match (kind.as_str(), path.as_deref()) {
             ("add", Some("members")) => {
-                for p in member_users(&s, &a, &op.value).await? {
-                    teams::add_member(&mut tx, &t, p, "member").await?;
+                for u in member_users(&s, &a, &op.value).await? {
+                    teams::add_member(&mut tx, &t, Principal::User(u), "member").await?;
                 }
             }
             ("replace", Some("members")) => {
@@ -854,8 +854,8 @@ async fn patch_group(State(s): State<AppState>, a: ScimAuth, Path(id): Path<Stri
                 if op.value.is_null() {
                     teams::set_members(&mut tx, &t, &[]).await?;
                 } else {
-                    for p in member_users(&s, &a, &op.value).await? {
-                        teams::remove_member(&mut tx, &t, p).await?;
+                    for u in member_users(&s, &a, &op.value).await? {
+                        teams::remove_member(&mut tx, &t, Principal::User(u)).await?;
                     }
                 }
             }
@@ -885,8 +885,8 @@ async fn patch_group(State(s): State<AppState>, a: ScimAuth, Path(id): Path<Stri
                     if kind == "replace" {
                         teams::set_members(&mut tx, &t, &users).await?;
                     } else {
-                        for p in users {
-                            teams::add_member(&mut tx, &t, p, "member").await?;
+                        for u in users {
+                            teams::add_member(&mut tx, &t, Principal::User(u), "member").await?;
                         }
                     }
                 }
