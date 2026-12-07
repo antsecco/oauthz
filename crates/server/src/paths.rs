@@ -216,16 +216,19 @@ pub async fn rewrite(
             Some(q) => format!("{internal}?{q}"),
             None => internal,
         };
-        let mut parts = original.clone().into_parts();
-        if let Ok(p) = pq.parse() {
-            parts.path_and_query = Some(p);
-            if let Ok(uri) = axum::http::Uri::from_parts(parts) {
-                req.extensions_mut().insert(axum::extract::OriginalUri(original));
-                *req.uri_mut() = uri;
-            }
+        if let Some(uri) = with_path(&original, &pq) {
+            req.extensions_mut().insert(axum::extract::OriginalUri(original));
+            *req.uri_mut() = uri;
         }
     }
     next.run(req).await
+}
+
+/// `uri` with its path and query replaced; None if the result is no URI.
+fn with_path(uri: &axum::http::Uri, path_and_query: &str) -> Option<axum::http::Uri> {
+    let mut parts = uri.clone().into_parts();
+    parts.path_and_query = Some(path_and_query.parse().ok()?);
+    axum::http::Uri::from_parts(parts).ok()
 }
 
 #[cfg(test)]
@@ -234,6 +237,14 @@ mod tests {
 
     fn routes(pairs: &[(&str, &str)]) -> anyhow::Result<Routes> {
         Routes::new(pairs.iter().map(|(a, b)| ((*a).to_owned(), (*b).to_owned())))
+    }
+
+    #[test]
+    fn with_path_keeps_scheme_and_authority() {
+        let u: axum::http::Uri = "https://auth.example.com/public/x?a=1".parse().unwrap();
+        assert_eq!(with_path(&u, "/internal/x?a=1").unwrap().to_string(), "https://auth.example.com/internal/x?a=1");
+        assert_eq!(with_path(&"/p".parse().unwrap(), "/q").unwrap().to_string(), "/q");
+        assert!(with_path(&u, "/not a path").is_none());
     }
 
     #[test]

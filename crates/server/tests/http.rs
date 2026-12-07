@@ -82,7 +82,7 @@ async fn host_routing_discovery_and_branding() {
     assert_eq!(c["org_id"], emea.as_str());
     assert_eq!(c["issuer"], "https://login.acme-emea.io");
 
-    for host in ["evil.com", "unverified.acme.io", "nope.auth.example.com", "x.y.z.auth.example.com"] {
+    for host in ["evil.com", "unverified.acme.io", "nope.auth.example.com", "x.y.z.auth.example.com", "noorg.acme.auth.example.com"] {
         let (_, d) = get(&app, host, "/.well-known/openid-configuration").await;
         assert_eq!(d["issuer"], "https://auth.example.com", "{host}");
     }
@@ -93,6 +93,17 @@ async fn host_routing_discovery_and_branding() {
     assert_eq!(b["logo_url"], "https://cdn/acme.svg");
     assert_eq!(b["theme"]["primary_color"], "#e00");
     assert_eq!(b["theme"]["font_family"], "Inter");
+
+    // CSS stored before the current rules is not served.
+    sqlx::query("UPDATE tenants SET branding = branding || '{\"custom_css\": \"body { background: url(https://evil.example/x) }\"}' WHERE id = $1")
+        .bind(&tenant)
+        .execute(&db)
+        .await
+        .unwrap();
+    let (s, b) = get(&app, "acme.auth.example.com", "/api/v1/branding").await;
+    assert_eq!(s, StatusCode::OK);
+    assert_eq!(b["custom_css"], Value::Null, "{b}");
+    assert_eq!(b["display_name"], "Acme");
 }
 
 #[tokio::test]
@@ -2640,6 +2651,72 @@ async fn list_endpoints_paginate_with_cursors() {
     assert_eq!(members.len(), 5);
     let (s, b) = call(&app, Method::GET, BASE, "/api/v1/orgs?limit=100000", su, None).await;
     assert_eq!(s, StatusCode::OK, "limits are clamped: {b}");
+
+    // Projects and apps page the same way.
+    let mut projects = Vec::new();
+    for i in 0..3 {
+        let (_, p) = call(&app, Method::POST, BASE, "/api/v1/projects", su, Some(json!({"org_id": ids[0], "slug": format!("p{i}"), "name": "P"}))).await;
+        projects.push(p["id"].as_str().unwrap().to_owned());
+    }
+    assert_eq!(all_pages(&app, &super_token, "/api/v1/projects", "projects", 2).await, projects);
+    let mut apps = Vec::new();
+    for i in 0..3 {
+        let body = json!({"name": format!("a{i}"), "app_type": "web", "redirect_uris": ["https://app.example/cb"]});
+        let (s, a) = call(&app, Method::POST, BASE, &format!("/api/v1/projects/{}/apps", projects[0]), su, Some(body)).await;
+        assert_eq!(s, StatusCode::CREATED, "{a}");
+        apps.push(a["id"].as_str().unwrap().to_owned());
+    }
+    assert_eq!(all_pages(&app, &super_token, "/api/v1/apps", "apps", 2).await, apps);
+}
+
+/// Edges of the API plumbing: a child org is removed with rights on its
+/// parent, metrics stay hidden unless enabled, CORS answers no origin for an
+/// unknown host or unreadable settings, and an export that fails mid-stream
+/// ends the body with an error instead of a silently short file.
+#[tokio::test]
+async fn api_plumbing_edges() {
+    use axum::{body::Body, http::Request};
+    use http_body_util::BodyExt;
+    use tower::ServiceExt;
+    let Some(Ctx { app, state, super_token, _guard: _g, .. }) = setup_with(|c| c.metrics = false).await else { return };
+    let su = Some(super_token.as_str());
+    let (_, parent) = call(&app, Method::POST, BASE, "/api/v1/orgs", su, Some(json!({"slug": "parent", "name": "Parent"}))).await;
+    let (_, child) = call(&app, Method::POST, BASE, "/api/v1/orgs", su, Some(json!({"slug": "child", "name": "Child", "parent_id": parent["id"]}))).await;
+    let (s, _) = call(&app, Method::DELETE, BASE, &format!("/api/v1/orgs/{}", child["id"].as_str().unwrap()), su, None).await;
+    assert_eq!(s, StatusCode::NO_CONTENT);
+    let (s, _) = call(&app, Method::GET, BASE, &format!("/api/v1/orgs/{}", child["id"].as_str().unwrap()), su, None).await;
+    assert_eq!(s, StatusCode::NOT_FOUND);
+
+    assert_eq!(raw(&app, Method::GET, "/metrics", &[], None).await.status, StatusCode::NOT_FOUND, "metrics can be turned off");
+
+    let preflight = |host: &'static str| {
+        Request::builder()
+            .method(Method::OPTIONS)
+            .uri("/api/v1/me")
+            .header("host", host)
+            .header("origin", "https://spa.example")
+            .header("access-control-request-method", "GET")
+            .body(Body::empty())
+            .unwrap()
+    };
+    let r = app.clone().oneshot(preflight("unknown.example.net")).await.unwrap();
+    assert!(r.headers().get("access-control-allow-origin").is_none(), "no tenant, no origin");
+    sqlx::query("UPDATE tenants SET settings = '{\"cors_origins\": 5}'").execute(&state.db).await.unwrap();
+    let r = app.clone().oneshot(preflight(BASE)).await.unwrap();
+    assert!(r.headers().get("access-control-allow-origin").is_none(), "unreadable settings allow no origin");
+    sqlx::query("UPDATE tenants SET settings = '{}'").execute(&state.db).await.unwrap();
+
+    sqlx::query("ALTER TABLE audit_events RENAME TO audit_events_gone").execute(&state.db).await.unwrap();
+    let req = Request::builder()
+        .uri("/api/v1/audit/export")
+        .header("host", BASE)
+        .header("authorization", format!("Bearer {super_token}"))
+        .body(Body::empty())
+        .unwrap();
+    let r = app.clone().oneshot(req).await.unwrap();
+    assert_eq!(r.status(), StatusCode::OK, "the stream starts before the first page is read");
+    assert!(r.into_body().collect().await.is_err(), "a failed page ends the body with an error");
+    sqlx::query("ALTER TABLE audit_events_gone RENAME TO audit_events").execute(&state.db).await.unwrap();
 }
 
 /// REQ-FED-002: an org whose policy enables JIT provisioning gains the
@@ -3007,6 +3084,23 @@ async fn advanced_oauth_protocols() {
     assert_eq!(i.json()["token_type"], "DPoP");
     let r = cc(assertion(&client_key, &pkj_id, &token_url), vec![("dpop", dpop(&dkey, "POST", "/oauth/userinfo", None))]).await;
     assert_eq!(r.json()["error"], "invalid_dpop_proof", "htu must be the token endpoint");
+    let two = vec![("dpop", dpop(&dkey, "POST", "/oauth/token", None)), ("dpop", dpop(&dkey, "POST", "/oauth/token", None))];
+    let r = cc(assertion(&client_key, &pkj_id, &token_url), two).await;
+    assert_eq!(r.json()["error"], "invalid_dpop_proof", "one proof per request");
+    assert!(r.json()["error_description"].as_str().unwrap().contains("more than one"));
+    // A proof whose jti cannot be recorded is refused, never accepted unchecked.
+    sqlx::query("ALTER TABLE used_jtis RENAME TO used_jtis_gone").execute(&state.db).await.unwrap();
+    let r = raw(
+        &app,
+        Method::POST,
+        "/oauth/token",
+        &[("content-type", FORM.into()), basic(&other_id, &other_secret), ("dpop", dpop(&dkey, "POST", "/oauth/token", None))],
+        Some(enc(&[("grant_type", "client_credentials")])),
+    )
+    .await;
+    sqlx::query("ALTER TABLE used_jtis_gone RENAME TO used_jtis").execute(&state.db).await.unwrap();
+    assert_eq!(r.json()["error"], "invalid_dpop_proof");
+    assert_eq!(r.json()["error_description"], "DPoP proof could not be checked");
 
     // Authorization code with DPoP: bound access token for userinfo.
     let (res, session) = sign_in(&app, &pkj_id, &org_id, "alice", "correct horse battery").await;

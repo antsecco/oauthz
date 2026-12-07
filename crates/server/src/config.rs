@@ -433,14 +433,10 @@ mod env_tests {
         assert!(c.trust_proxy_headers && c.allow_log_provider && !c.run_workers && c.log_json && c.dpop_nonce && !c.metrics);
         assert!(c.email_provider.is_some() && c.sms_provider.is_some() && c.ui_dir.is_some() && c.metrics_token.is_some());
         assert_eq!(c.audit_sinks.len(), 1);
-        match c.tls.unwrap().source {
-            crate::tls::CertSource::Acme { directory, contact, ca_file } => {
-                assert_eq!(directory, crate::tls::LETS_ENCRYPT);
-                assert_eq!(contact.as_deref(), Some("ops@example.com"));
-                assert!(ca_file.is_some());
-            }
-            other => panic!("{other:?}"),
-        }
+        let Some(crate::tls::CertSource::Acme { directory, contact, ca_file }) = c.tls.map(|t| t.source) else { panic!("ACME expected") };
+        assert_eq!(directory, crate::tls::LETS_ENCRYPT);
+        assert_eq!(contact.as_deref(), Some("ops@example.com"));
+        assert!(ca_file.is_some());
         std::fs::remove_dir_all(&dir).unwrap();
     }
 

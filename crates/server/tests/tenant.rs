@@ -151,6 +151,16 @@ async fn providers_that_cannot_send() {
         assert_eq!(s, StatusCode::BAD_GATEWAY, "{kind}: {e}");
         assert!(e["type"].as_str().unwrap_or_default().ends_with("delivery_failed"), "{kind}: {e}");
     }
+    // The same through SMTP and Twilio, which are not signed webhooks.
+    let smtp = json!({"provider": "smtp", "host": "127.0.0.1", "port": 1, "security": "none", "from": "ops@example.com"});
+    let twilio = json!({"provider": "twilio", "account_sid": "AC1", "auth_token": "t", "from": "+15555550199", "api_base": "http://127.0.0.1:1"});
+    for (kind, path, body) in [("email", "/api/v1/tenant/providers/email", smtp), ("sms", "/api/v1/tenant/providers/sms", twilio)] {
+        let (s, b) = su(Method::PUT, path, Some(body)).await;
+        assert_eq!(s, StatusCode::OK, "{b}");
+        let (s, e) = test(kind).await;
+        assert_eq!(s, StatusCode::BAD_GATEWAY, "{kind}: {e}");
+        assert!(e["type"].as_str().unwrap_or_default().ends_with("delivery_failed"), "{kind}: {e}");
+    }
 
     // A stored configuration that does not open, or opens to something
     // that is not a configuration.
@@ -182,4 +192,53 @@ async fn tenancy_resolution_edges() {
         .unwrap();
     let r = hraw(&app, Method::GET, "corrupt.example", "/.well-known/openid-configuration", &[], None).await;
     assert_eq!(r.status, StatusCode::INTERNAL_SERVER_ERROR, "{}", String::from_utf8_lossy(&r.body));
+}
+
+/// First-start bootstrap run again (`bootstrap.rs`): a restart changes
+/// nothing, a token file left from an earlier start blocks a new super admin,
+/// a super admin granted by a concurrent start is respected, and a token file
+/// written for a commit that fails is removed again.
+#[tokio::test]
+async fn bootstrap_on_restart_and_failure() {
+    use oauthz_server::bootstrap::{ensure_default_tenant, ensure_super_admin};
+    let Ctx { state, _guard: _g, .. } = skip_without_db!();
+    let cfg = (*state.config).clone();
+    let db = &state.db;
+    let tenant = ensure_default_tenant(db, &cfg).await.unwrap();
+    ensure_super_admin(db, &cfg, tenant).await.unwrap();
+    let tenants: (i64,) = sqlx::query_as("SELECT count(*) FROM tenants").fetch_one(db).await.unwrap();
+    assert_eq!(tenants.0, 1, "a restart creates no second default tenant");
+    let created: (i64,) = sqlx::query_as("SELECT count(*) FROM audit_events WHERE event_type = 'tenant.created'").fetch_one(db).await.unwrap();
+    assert_eq!(created.0, 1, "and records no second creation");
+
+    sqlx::query("DELETE FROM relation_tuples WHERE object_type = 'system'").execute(db).await.unwrap();
+    let e = ensure_super_admin(db, &cfg, tenant).await.unwrap_err().to_string();
+    assert!(e.contains("is present; remove it"), "{e}");
+
+    // Another start granted a super admin between the first check and the lock.
+    std::fs::remove_file(&cfg.bootstrap_pat_file).unwrap();
+    sqlx::query(
+        "INSERT INTO relation_tuples (tenant_id, object_type, object_id, relation, subject_type, subject_id, subject_relation)
+         VALUES ($1, 'system', 'elsewhere', 'super_admin', 'service_account', 'other', '')",
+    )
+    .bind(tenant.to_string())
+    .execute(db)
+    .await
+    .unwrap();
+    ensure_super_admin(db, &cfg, tenant).await.unwrap();
+    assert!(!cfg.bootstrap_pat_file.exists(), "no token is written when a super admin appeared meanwhile");
+    sqlx::query("DELETE FROM relation_tuples WHERE object_type = 'system'").execute(db).await.unwrap();
+
+    // The commit fails after the token file was written: the file goes again.
+    sqlx::raw_sql(
+        "CREATE FUNCTION fail_at_commit() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN RAISE EXCEPTION 'commit refused'; END $$;
+         CREATE CONSTRAINT TRIGGER fail_at_commit AFTER INSERT ON relation_tuples DEFERRABLE INITIALLY DEFERRED
+             FOR EACH ROW EXECUTE FUNCTION fail_at_commit();",
+    )
+    .execute(db)
+    .await
+    .unwrap();
+    let e = ensure_super_admin(db, &cfg, tenant).await.unwrap_err().to_string();
+    assert!(e.contains("commit refused"), "{e}");
+    assert!(!cfg.bootstrap_pat_file.exists(), "the token of a failed commit is removed");
 }
