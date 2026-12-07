@@ -49,6 +49,18 @@ async fn tls_receiver(dir: &std::path::Path) -> (std::net::SocketAddr, std::path
     (addr, ca, lines)
 }
 
+/// A TCP listener that hangs up on every connection.
+async fn hanging_up() -> std::net::SocketAddr {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        while let Ok((sock, _)) = listener.accept().await {
+            drop(sock);
+        }
+    });
+    addr
+}
+
 /// An HTTP endpoint that answers 503 to everything.
 async fn refusing_endpoint() -> std::net::SocketAddr {
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -64,12 +76,14 @@ async fn workers_ship_and_retry() {
     std::fs::create_dir_all(&dir).unwrap();
     let (tls_addr, ca, tls_lines) = tls_receiver(&dir).await;
     let refusing = refusing_endpoint().await;
+    let hangup = hanging_up().await;
     let sinks = json!([
         {"name": "vector", "type": "tcp", "address": format!("localhost:{}", tls_addr.port()), "tls": true,
          "server_name": "logs.internal", "ca_file": ca, "poll_interval_ms": 50},
         {"name": "siem", "type": "http", "url": format!("http://{refusing}/ingest"), "poll_interval_ms": 50},
         {"name": "nowhere", "type": "file", "path": dir.join("missing/dir/audit.jsonl")},
         {"name": "out", "type": "stdout", "event_types": ["org.*"]},
+        {"name": "hangup", "type": "tcp", "address": hangup.to_string(), "batch_size": 1, "poll_interval_ms": 50},
         {"name": "broken", "type": "tcp", "address": "localhost:1", "tls": true, "ca_file": dir.join("no-such-ca.pem")}
     ]);
     let parsed = oauthz_server::audit_stream::parse(&sinks.to_string()).unwrap();
@@ -103,6 +117,18 @@ async fn workers_ship_and_retry() {
     let m = raw(&app, Method::GET, "/metrics", &[], None).await;
     let text = String::from_utf8_lossy(&m.body).into_owned();
     assert!(text.contains(r#"oauthz_audit_sink_failures_total{sink="siem"}"#), "{text}");
+    // A peer that hangs up fails a write sooner or later; the sink
+    // reconnects and keeps the batch.
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+    loop {
+        let m = raw(&app, Method::GET, "/metrics", &[], None).await;
+        if String::from_utf8_lossy(&m.body).contains(r#"oauthz_audit_sink_failures_total{sink="hangup"}"#) {
+            break;
+        }
+        assert!(std::time::Instant::now() < deadline, "writes to a closed connection never failed");
+        call(&app, Method::POST, BASE, "/api/v1/orgs", Some(&super_token), Some(json!({"slug": format!("o{}", rand::random::<u32>()), "name": "More"}))).await;
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+    }
 
     // Workers stop with the server.
     stop.send(true).unwrap();
