@@ -476,7 +476,11 @@ mod tests {
         assert_eq!(l.hit("api", ip).await, 1);
         l.windows.lock().unwrap().insert(("token", ip), (now, 5));
         l.sweep();
-        assert_eq!(l.windows.lock().unwrap().len(), 1, "only the window of the current minute is kept");
+        // The `api` window may be swept too if the minute just turned: assert
+        // only what holds either way.
+        let w = l.windows.lock().unwrap();
+        assert!(!w.contains_key(&("token", ip)), "a window of a past minute is swept");
+        assert!(w.len() <= 1, "only a window of the current minute can be kept");
     }
 
     /// Answers every RESP command with an error: the connection opens (the
