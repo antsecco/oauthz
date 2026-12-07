@@ -64,10 +64,6 @@ impl Sealer {
         Self::from_keys(&bytes.iter().map(Vec::as_slice).collect::<Vec<_>>())
     }
 
-    pub fn from_bytes(key: &[u8]) -> Result<Self, CryptoError> {
-        Self::from_keys(&[key])
-    }
-
     /// A keyring, newest (primary) first.
     pub fn from_keys(keys: &[&[u8]]) -> Result<Self, CryptoError> {
         if keys.is_empty() {
@@ -177,6 +173,8 @@ mod tests {
         assert_eq!(s.derive_key("a"), s.derive_key("a"));
         assert_ne!(s.derive_key("a"), s.derive_key("b"));
         assert_ne!(s.derive_key("a"), other.derive_key("a"));
+        assert!(Sealer::from_base64(" , ").is_err(), "an empty keyring");
+        assert_eq!(format!("{s:?}"), "Sealer(<redacted>)");
     }
 
     #[test]

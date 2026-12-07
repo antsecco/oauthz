@@ -44,6 +44,7 @@ mod tests {
         assert_eq!(t, Some(vec![]));
         assert!(!admits(t.as_deref(), &1, |a, b| a == b));
         assert_eq!(tighten::<u8>(None, None, |a, b| a == b), None);
+        assert!(admits(None, &1, |a: &i32, b| a == b), "no list admits everything");
     }
 }
 

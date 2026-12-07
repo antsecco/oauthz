@@ -62,18 +62,6 @@ impl<S: TupleStore> Engine<S> {
         Self { schema, store, max_depth: DEFAULT_MAX_DEPTH }
     }
 
-    pub fn with_max_depth(mut self, d: u32) -> Self {
-        self.max_depth = d;
-        self
-    }
-
-    pub fn schema(&self) -> &Schema {
-        &self.schema
-    }
-    pub fn store(&self) -> &S {
-        &self.store
-    }
-
     /// Validates a tuple against the schema: the relation must exist and
     /// directly allow the subject's type (and relation / wildcard form).
     pub fn validate_tuple(&self, t: &Tuple) -> Result<(), AuthzError> {

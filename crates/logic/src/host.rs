@@ -73,6 +73,7 @@ mod tests {
         assert_eq!(classify("a..auth.example.com", b), HostClass::Other);
         assert_eq!(classify("evilauth.example.com", b), HostClass::Other);
         assert_eq!(classify("auth.example.com.evil", b), HostClass::Other);
+        assert_eq!(classify("acme.auth.example.com", ""), HostClass::Other, "no base: nothing is a subdomain");
     }
 }
 

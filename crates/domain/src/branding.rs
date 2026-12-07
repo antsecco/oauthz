@@ -213,4 +213,41 @@ mod tests {
         assert_eq!(eff.texts["en"]["login.title"], "Sign in to EMEA");
         assert_eq!(eff.texts["en"]["login.subtitle"], "Welcome");
     }
+
+    #[test]
+    fn validation() {
+        let theme = |t: Theme| Branding { theme: t, ..Default::default() }.validate();
+        assert!(theme(Theme { primary_color: Some("#0af".into()), border_radius: Some("4px".into()), ..Default::default() }).is_ok());
+        for bad in ["red;}body{display:none", "a<b", "x\\61", "\u{7}"] {
+            let e = theme(Theme { text_color: Some(bad.into()), ..Default::default() }).unwrap_err();
+            assert!(e.starts_with("theme.text_color"), "{bad}: {e}");
+        }
+        assert!(theme(Theme { font_family: Some("x".repeat(201)), ..Default::default() }).is_err(), "too long a CSS value");
+        // The dark theme is checked too.
+        let dark = Theme { error_color: Some("}".into()), ..Default::default() };
+        let e = theme(Theme { dark: Some(Box::new(dark)), ..Default::default() }).unwrap_err();
+        assert!(e.starts_with("theme.error_color"), "{e}");
+
+        let url = |u: &str| Branding { logo_url: Some(u.into()), ..Default::default() }.validate();
+        for ok in ["https://cdn.example/logo.svg", "http://localhost/l.png", "/ui/logo.svg", "data:image/png;base64,AA"] {
+            assert!(url(ok).is_ok(), "{ok}");
+        }
+        for bad in ["javascript:alert(1)", "//evil.example/x", "https://x/\"a", "https://x/<", &format!("https://x/{}", "a".repeat(2048))] {
+            assert!(url(bad).is_err(), "{bad}");
+        }
+        let long_name = Branding { display_name: Some("n".repeat(201)), ..Default::default() };
+        assert_eq!(long_name.validate().unwrap_err(), "display_name is too long");
+    }
+
+    #[test]
+    fn dark_themes_layer_field_by_field() {
+        let base = Theme {
+            dark: Some(Box::new(Theme { primary_color: Some("#111".into()), text_color: Some("#eee".into()), ..Default::default() })),
+            ..Default::default()
+        };
+        let top = Theme { dark: Some(Box::new(Theme { primary_color: Some("#222".into()), ..Default::default() })), ..Default::default() };
+        let dark = base.layer(&top).dark.unwrap();
+        assert_eq!((dark.primary_color.as_deref(), dark.text_color.as_deref()), (Some("#222"), Some("#eee")));
+        assert_eq!(base.layer(&Theme::default()).dark, base.dark, "a top without a dark theme keeps the base's");
+    }
 }

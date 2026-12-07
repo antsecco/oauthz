@@ -80,6 +80,18 @@ pub fn redeem_refresh(f: RefreshFacts) -> RefreshOutcome {
     RefreshOutcome::Rotate
 }
 
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn unknown_codes_are_invalid() {
+        let f = CodeFacts { found: false, consumed: false, expired: false, client_matches: true, redirect_matches: true, pkce_ok: true };
+        assert_eq!(redeem_code(f), CodeOutcome::Invalid);
+        assert_eq!(redeem_code(CodeFacts { found: true, ..f }), CodeOutcome::Issue);
+    }
+}
+
 #[cfg(kani)]
 mod proofs {
     use super::*;

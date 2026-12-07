@@ -94,12 +94,6 @@ pub struct PersonalAccessToken {
     pub created_at: OffsetDateTime,
 }
 
-impl PersonalAccessToken {
-    pub fn is_expired(&self, now: OffsetDateTime) -> bool {
-        self.expires_at.is_some_and(|e| e <= now)
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;

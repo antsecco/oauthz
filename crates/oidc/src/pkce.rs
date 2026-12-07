@@ -41,5 +41,6 @@ mod tests {
         assert!(check_challenge(Some(c), None).is_err());
         assert!(check_challenge(Some(c), Some("plain")).is_err());
         assert!(check_challenge(None, Some("S256")).is_err());
+        assert_eq!(check_challenge(Some("too-short"), Some("S256")), Err("malformed code_challenge"));
     }
 }

@@ -29,11 +29,6 @@ impl AuthMethod {
         matches!(self, Self::Totp | Self::SmsOtp | Self::EmailOtp | Self::Passkey | Self::RecoveryCode)
     }
 
-    /// Phishing-resistant methods, which satisfy MFA on their own.
-    pub fn is_phishing_resistant_mfa(self) -> bool {
-        matches!(self, Self::Passkey)
-    }
-
     /// Bit of this method in [`oauthz_logic::mfa`].
     pub fn mfa_bit(self) -> u16 {
         use oauthz_logic::mfa;
@@ -325,6 +320,11 @@ mod tests {
             ip_allowlist: Some(vec!["10.1.0.0/16".parse().unwrap(), "172.16.0.0/12".parse().unwrap()]),
             ..Default::default()
         };
+        assert_eq!(MembershipPolicy::effective([]), MembershipPolicy::default(), "no orgs, no requirements");
+        // The narrower block wins whichever side holds it.
+        let wide = MembershipPolicy { ip_allowlist: Some(vec!["10.0.0.0/8".parse().unwrap()]), ..Default::default() };
+        let narrow = MembershipPolicy { ip_allowlist: Some(vec!["10.2.0.0/16".parse().unwrap()]), ..Default::default() };
+        assert_eq!(narrow.tighten(&wide).ip_allowlist, narrow.ip_allowlist);
         let eff = MembershipPolicy::effective([&parent, &child]);
         assert!(eff.sso_required && eff.mfa_required);
         assert_eq!(eff.sso_idps, Some(vec![b]));
@@ -338,5 +338,23 @@ mod tests {
         let eff = MembershipPolicy::effective([&base, &disjoint]);
         assert_eq!(eff.email_domains, Some(vec![]));
         assert!(!eff.evaluate(&ctx(&[ev(AuthMethod::Password, None, 1)])).is_empty());
+    }
+
+    #[test]
+    fn method_bits_and_amr() {
+        use oauthz_logic::mfa;
+        let all = [
+            (AuthMethod::Password, mfa::PASSWORD, "pwd"),
+            (AuthMethod::Passkey, mfa::PASSKEY, "hwk"),
+            (AuthMethod::Totp, mfa::TOTP, "otp"),
+            (AuthMethod::EmailOtp, mfa::EMAIL, "email"),
+            (AuthMethod::MagicLink, mfa::EMAIL, "email"),
+            (AuthMethod::SmsOtp, mfa::SMS, "sms"),
+            (AuthMethod::RecoveryCode, mfa::RECOVERY, "kba"),
+            (AuthMethod::Federated, mfa::FEDERATED, "fed"),
+        ];
+        for (m, bit, amr) in all {
+            assert_eq!((m.mfa_bit(), m.amr()), (bit, amr), "{m:?}");
+        }
     }
 }

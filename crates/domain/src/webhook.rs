@@ -50,7 +50,8 @@ pub fn verify(header: &str, key: &str, body: &[u8], now: i64, tolerance_secs: i6
     if sigs.is_empty() {
         return Err(VerifyError::Malformed);
     }
-    if (now - ts).abs() > tolerance_secs {
+    // `ts` is the sender's: `abs_diff` cannot overflow, as `now - ts` can.
+    if now.abs_diff(ts) > tolerance_secs.unsigned_abs() {
         return Err(VerifyError::Expired);
     }
     if sigs.iter().any(|s| mac(key, ts, body).verify_slice(s).is_ok()) { Ok(()) } else { Err(VerifyError::Mismatch) }
@@ -69,5 +70,9 @@ mod tests {
         assert_eq!(verify(&h, "k", b"{ }", 1010, 300), Err(VerifyError::Mismatch));
         assert_eq!(verify(&h, "k", b"{}", 2000, 300), Err(VerifyError::Expired));
         assert_eq!(verify("v1=00", "k", b"{}", 0, 300), Err(VerifyError::Malformed));
+        assert_eq!(verify("t=1000", "k", b"{}", 1000, 300), Err(VerifyError::Malformed), "no signature");
+        assert_eq!(verify(&format!("{h},v0=ignored"), "k", b"{}", 1010, 300), Ok(()), "unknown parts are ignored");
+        // A timestamp whose distance from now does not fit an i64 is refused, not an overflow.
+        assert_eq!(verify(&sign("k", i64::MIN, b"{}"), "k", b"{}", 1000, 300), Err(VerifyError::Expired));
     }
 }
