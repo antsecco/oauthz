@@ -27,9 +27,11 @@ const cssVar = (page: Page, name: string) => page.evaluate((n) => getComputedSty
 test("the hosted UI renders the tenant's branding", async ({ page, request }) => {
   const before = (await admin(request, "GET", "/api/v1/tenant")).body.branding ?? {};
   const logo = "data:image/svg+xml;base64," + Buffer.from('<svg xmlns="http://www.w3.org/2000/svg" width="8" height="8"/>').toString("base64");
+  const logoDark = "data:image/svg+xml;base64," + Buffer.from('<svg xmlns="http://www.w3.org/2000/svg" width="9" height="9"/>').toString("base64");
   const branding = {
     display_name: "Branded Inc",
     logo_url: logo,
+    logo_dark_url: logoDark,
     favicon_url: "/favicon-branded.ico",
     theme: { primary_color: "#123456", dark: { primary_color: "#abcdef" } },
     custom_css: ".auth-card { outline: 7px solid rgb(1, 2, 3); }",
@@ -41,15 +43,26 @@ test("the hosted UI renders the tenant's branding", async ({ page, request }) =>
     await page.goto("/ui/");
     await expect(page).toHaveURL(/\/login/);
     await expect(page.locator(`img[src="${logo}"]`)).toBeVisible();
+    await expect(page.locator(".auth-card svg.mark")).toHaveCount(1); // only the "Secured by oauthz" mark
     await expect(page.getByRole("button", { name: "Lost your password?" })).toBeVisible();
     expect(await cssVar(page, "--primary")).toBe("#123456");
     expect(await page.locator(".auth-card").evaluate((e) => getComputedStyle(e).outlineColor)).toBe("rgb(1, 2, 3)");
     expect(await page.locator("link[rel=icon]").getAttribute("href")).toBe("/favicon-branded.ico");
     await page.emulateMedia({ colorScheme: "dark" });
     expect(await cssVar(page, "--primary")).toBe("#abcdef");
+    await expect.poll(() => page.locator(`img[src="${logo}"]`).evaluate((e) => (e as HTMLImageElement).currentSrc)).toBe(logoDark);
   } finally {
     expect((await admin(request, "PATCH", "/api/v1/tenant", { branding: before })).status).toBe(200);
   }
+});
+
+test("without a tenant logo, the hosted UI shows the oauthz mark", async ({ page, request }) => {
+  const before = (await admin(request, "GET", "/api/v1/tenant")).body.branding ?? {};
+  expect(before.logo_url ?? null).toBeNull();
+  await page.goto("/ui/");
+  await expect(page).toHaveURL(/\/login/);
+  await expect(page.locator(".auth-card .brand svg.mark")).toBeVisible();
+  await expect(page.locator(".auth-card .brand img")).toHaveCount(0);
 });
 
 test("the console shows only what the signed-in person may administer, and the API agrees", async ({ page, request }) => {

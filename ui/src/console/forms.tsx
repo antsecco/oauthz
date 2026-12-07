@@ -7,7 +7,7 @@ import { Button, Check, ErrorText, Field, JsonField, lines, Modal, useAction } f
 export const nul = (s: string | null | undefined) => (s && s.trim() ? s.trim() : null);
 
 const THEME_FIELDS: [string, string, string][] = [
-  ["primary_color", "Primary color", "#4f46e5"],
+  ["primary_color", "Primary color", "#1c1917"],
   ["background_color", "Background", "#f7f7f9"],
   ["text_color", "Text", "#16161a"],
   ["error_color", "Error", "#dc2626"],

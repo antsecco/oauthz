@@ -3,6 +3,7 @@ import { useSearchParams } from "react-router";
 import QRCode from "qrcode";
 import { ApiError } from "../lib/api";
 import { branding, t } from "../lib/branding";
+import { Logo, Mark } from "../components/Brand";
 import { getPasskey, passkeysSupported } from "../lib/webauthn";
 import { Alert, Button, Field, Loading, Spinner } from "../components/ui";
 import { pub } from "../lib/routes";
@@ -132,7 +133,7 @@ export default function Login() {
     <div className="auth-wrap">
       <main className="auth-card">
         <div className="brand">
-          {b.logo_url ? <img src={b.logo_url} alt={b.display_name ?? ""} /> : null}
+          <Logo b={b} size={48} alt={b.display_name ?? ""} />
           <h1>{title}</h1>
           {flow?.client ? (
             <div className="muted">
@@ -148,7 +149,7 @@ export default function Login() {
             {b.privacy_url ? <a href={b.privacy_url}>{t("login.privacy", "Privacy")}</a> : null}
             {b.support_email ? <a href={`mailto:${b.support_email}`}>{t("login.help", "Help")}</a> : null}
           </div>
-          {b.hide_powered_by ? null : <div style={{ marginTop: 6 }}>Secured by oauthz</div>}
+          {b.hide_powered_by ? null : <div className="powered-by"><Mark size={14} /> Secured by oauthz</div>}
         </footer>
       </main>
     </div>

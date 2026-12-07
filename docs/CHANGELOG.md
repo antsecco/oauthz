@@ -30,6 +30,10 @@ automatically on start).
   authorization; it ended in `access_denied`.
 - A locked account can no longer sign in with an emailed code as its first
   step: the code is answered like a wrong one, as for a password.
+- **New look for the hosted UI.** The default theme uses the new oauthz mark
+  and colours (near-black and orange); where a tenant or org sets no logo,
+  the sign-in pages and console show the mark. The dark-mode logo
+  (`logo_dark_url`) is now used. Tenants that set a primary colour keep it.
 - **Mutual TLS is required by default.** `oauthz serve` refuses to start
   without `OAUTHZ_TLS_LISTEN`, a server certificate (`OAUTHZ_TLS_CERT_FILE`,
   `OAUTHZ_TLS_KEY_FILE`, or ACME) and the CA client certificates must chain to
