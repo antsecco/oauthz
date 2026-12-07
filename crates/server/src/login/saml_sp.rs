@@ -53,9 +53,11 @@ pub async fn sp_key(s: &AppState, t: &Tenancy, idp: IdpId) -> Result<saml::SpKey
     let (sealed, cert) = match row {
         (Some(k), Some(c)) => (k, c),
         _ => {
+            // RSA key generation is CPU-bound. A blocking task fails to join
+            // only if it panicked, so that panic propagates.
             let g = tokio::task::spawn_blocking(move || saml::SpKey::generate(&format!("oauthz SAML SP {idp}"), now()))
                 .await
-                .map_err(|e| ApiError::internal(e.to_string()))?
+                .expect("SP key generation panicked")
                 .map_err(saml_err)?;
             let sealed = s.sealer.seal(&sp_key_context(idp), &g.pkcs8);
             // Whoever stores a key first wins; a concurrent loser reads it.
@@ -207,10 +209,7 @@ pub async fn slo(State(s): State<AppState>, t: Tenancy, Meta(meta): Meta, header
     let current = crate::oauth::authorize::current_session(&s, &t, &headers).await.map(|c| c.id);
     let (mut frames, mut partial, mut clear) = (Vec::new(), false, false);
     for sid in sids.iter().filter_map(|x| x.parse::<SessionId>().ok()) {
-        let sess = match s.db.acquire().await {
-            Ok(mut c) => oauthz_store::oauth::live_session(&mut c, t.tenant_id, sid).await.ok().flatten(),
-            Err(_) => None,
-        };
+        let sess = async { oauthz_store::oauth::live_session(&mut *s.db.acquire().await.ok()?, t.tenant_id, sid).await.ok().flatten() }.await;
         let Some(sess) = sess else { continue };
         frames.extend(crate::oauth::userinfo::frontchannel_frames(&s, &t, &sess).await);
         if crate::oauth::end_session(&s, &t, &sess, &meta).await.is_err() {

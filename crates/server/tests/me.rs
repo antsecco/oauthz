@@ -278,7 +278,7 @@ async fn sessions_consents_and_identities() {
 /// `auth_time` is recent.
 #[tokio::test]
 async fn access_tokens_carry_their_sign_in_time() {
-    let Ctx { app, super_token, _guard: _g, .. } = skip_without_db!();
+    let Ctx { app, state, super_token, _guard: _g, .. } = skip_without_db!();
     let su = Some(super_token.as_str());
     let uid = user(&app, su, "fi", json!({})).await;
     let (_, o) = call(&app, Method::POST, BASE, "/api/v1/orgs", su, Some(json!({"slug": "fi", "name": "Fi"}))).await;
@@ -321,6 +321,29 @@ async fn access_tokens_carry_their_sign_in_time() {
     )
     .await;
     let at = r.json()["access_token"].as_str().expect("access token").to_owned();
+
+    // Only Bearer and DPoP are understood.
+    let r = hraw(&app, Method::GET, BASE, "/api/v1/me", &[("authorization", format!("Basic {at}"))], None).await;
+    assert_eq!(r.status, StatusCode::UNAUTHORIZED);
+    // The org's policy is judged by the token's session too.
+    let org_path = format!("/api/v1/orgs/{org}");
+    assert_eq!(call(&app, Method::GET, BASE, &org_path, Some(&at), None).await.0, StatusCode::OK);
+    call(&app, Method::PATCH, BASE, &org_path, su, Some(json!({"policy": {"ip_allowlist": ["10.0.0.0/8"]}}))).await;
+    let r = hraw(&app, Method::GET, BASE, &org_path, &[("authorization", format!("Bearer {at}")), ("x-forwarded-for", "203.0.113.7".into())], None).await;
+    assert_eq!(r.status, StatusCode::FORBIDDEN, "{}", String::from_utf8_lossy(&r.body));
+    call(&app, Method::PATCH, BASE, &org_path, su, Some(json!({"policy": {}}))).await;
+    // A disabled account's tokens and sessions stop working, whatever
+    // revoked (or did not revoke) them.
+    let disable = |st: &'static str| {
+        let (db, uid) = (state.db.clone(), uid.clone());
+        async move { sqlx::query("UPDATE users SET state = $1 WHERE id = $2").bind(st).bind(uid).execute(&db).await.unwrap() }
+    };
+    disable("disabled").await;
+    assert_eq!(call(&app, Method::GET, BASE, "/api/v1/me", Some(&at), None).await.0, StatusCode::UNAUTHORIZED);
+    assert_eq!(ui_call(&app, BASE, Method::GET, "/api/v1/me", &me.cookie, None).await.status, StatusCode::UNAUTHORIZED);
+    disable("active").await;
+    assert_eq!(call(&app, Method::GET, BASE, "/api/v1/me", Some(&at), None).await.0, StatusCode::OK);
+
     let (s, b) = call(
         &app,
         Method::PUT,
@@ -331,4 +354,8 @@ async fn access_tokens_carry_their_sign_in_time() {
     )
     .await;
     assert_eq!(s, StatusCode::NO_CONTENT, "{b}");
+    // A revoked access token is refused.
+    let r = raw(&app, Method::POST, "/oauth/revoke", &[("content-type", FORM.into()), basic(client, secret)], Some(enc(&[("token", &at)]))).await;
+    assert_eq!(r.status, StatusCode::OK);
+    assert_eq!(call(&app, Method::GET, BASE, "/api/v1/me", Some(&at), None).await.0, StatusCode::UNAUTHORIZED);
 }

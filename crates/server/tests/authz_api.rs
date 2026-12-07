@@ -64,9 +64,12 @@ async fn tuple_writes_and_checks() {
     assert_eq!(r.status, StatusCode::FORBIDDEN, "{}", String::from_utf8_lossy(&r.body));
     assert!(r.json()["detail"].as_str().unwrap_or_default().contains("while impersonating"), "{}", r.json());
 
-    // Relationships that can't be read: a server error, never a "no".
+    // Relationships that can't be read: a server error, never a "no". The
+    // caller checks itself, so no admin guard runs before the engine.
+    let check = json!({"object": format!("org:{org}"), "relation": "can_view"});
+    let r = ui_call(&app, BASE, Method::POST, "/api/v1/authz/check", &boss_c, Some(check.clone())).await;
+    assert_eq!(r.status, StatusCode::OK, "{}", String::from_utf8_lossy(&r.body));
     sqlx::query("ALTER TABLE relation_tuples RENAME TO relation_tuples_gone").execute(&state.db).await.unwrap();
-    let check = json!({"object": format!("org:{org}"), "relation": "can_view", "subject": format!("user:{adm}")});
     let r = ui_call(&app, BASE, Method::POST, "/api/v1/authz/check", &boss_c, Some(check)).await;
     assert_eq!(r.status, StatusCode::INTERNAL_SERVER_ERROR, "{}", String::from_utf8_lossy(&r.body));
     sqlx::query("ALTER TABLE relation_tuples_gone RENAME TO relation_tuples").execute(&state.db).await.unwrap();

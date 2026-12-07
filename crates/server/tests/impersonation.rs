@@ -392,6 +392,20 @@ async fn tickets_restore_and_expiry() {
     let (s, e) = call(&app, Method::DELETE, BASE, "/api/v1/me/impersonation", Some(&access), None).await;
     assert_eq!(s, StatusCode::BAD_REQUEST, "{e}");
     assert!(e["detail"].as_str().unwrap().contains("browser session"), "{e}");
+    // The token stops working once its impersonation is over, even while
+    // the session behind it lives on.
+    let iid = jwt_claims(&access)["act"]["impersonation_id"].as_str().expect("impersonation act").to_owned();
+    let set_ended = |ended: bool| {
+        let (db, iid) = (state.db.clone(), iid.clone());
+        async move {
+            sqlx::query("UPDATE impersonations SET ended_at = CASE WHEN $2 THEN now() END WHERE id = $1").bind(iid).bind(ended).execute(&db).await.unwrap();
+        }
+    };
+    set_ended(true).await;
+    let (s, e) = call(&app, Method::GET, BASE, "/api/v1/me", Some(&access), None).await;
+    assert_eq!(s, StatusCode::UNAUTHORIZED, "{e}");
+    assert!(e["type"].as_str().unwrap_or_default().ends_with("impersonation_ended"), "{e}");
+    set_ended(false).await;
     let r = w.ui(&imp, Method::DELETE, "/api/v1/me/impersonation", None).await;
     assert_eq!(r.status, StatusCode::OK);
 

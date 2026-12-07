@@ -2211,6 +2211,14 @@ async fn org_policy_applies_to_management_api() {
     let r = from("10.1.2.3").await;
     assert_eq!(r.status, StatusCode::OK, "{}", String::from_utf8_lossy(&r.body));
     assert_eq!(call(&app, Method::GET, BASE, &path, su, None).await.0, StatusCode::OK, "service accounts are not members");
+    // Tenant administrators are not held to an org's policy either.
+    let (_, t) = call(&app, Method::POST, BASE, "/api/v1/users", su, Some(json!({"username": "tess", "password": "tess's long password"}))).await;
+    let tenant = alpha_tenant(&app).await;
+    call(&app, Method::POST, BASE, "/api/v1/authz/tuples", su, Some(json!({"writes": [format!("tenant:{tenant}#admin@user:{}", t["id"].as_str().unwrap())]})))
+        .await;
+    let tess = browser_sign_in(&app, BASE, "tess", "tess's long password").await;
+    let r = hraw(&app, Method::GET, BASE, &path, &[("cookie", tess), ("x-oauthz-csrf", "1".into()), ("x-forwarded-for", "203.0.113.7".into())], None).await;
+    assert_eq!(r.status, StatusCode::OK, "{}", String::from_utf8_lossy(&r.body));
 
     // MFA: a password-only session, or an unscoped PAT, does not qualify; an
     // org-scoped PAT needs a qualifying session to be created.
@@ -2227,7 +2235,7 @@ async fn org_policy_applies_to_management_api() {
 
 #[tokio::test]
 async fn shared_passkey_rp_id_publishes_related_origins() {
-    let Ctx { app, super_token, _guard: _g, .. } = skip_without_db!();
+    let Ctx { app, state, super_token, _guard: _g, .. } = skip_without_db!();
     let su = Some(super_token.as_str());
     assert_eq!(get(&app, BASE, "/.well-known/webauthn").await.0, StatusCode::NOT_FOUND, "off by default");
     let (_, mut settings) = call(&app, Method::GET, BASE, "/api/v1/tenant/settings", su, None).await;
@@ -2239,6 +2247,34 @@ async fn shared_passkey_rp_id_publishes_related_origins() {
     let (s, w) = get(&app, BASE, "/.well-known/webauthn").await;
     assert_eq!(s, StatusCode::OK, "{w}");
     assert!(w["origins"].as_array().unwrap().iter().any(|o| o == &format!("https://{BASE}")), "{w}");
+
+    // Root orgs' hosts and verified custom domains are related origins;
+    // child orgs (served on their root's host) and unverified domains not.
+    let (_, root) = call(&app, Method::POST, BASE, "/api/v1/orgs", su, Some(json!({"slug": "acme", "name": "Acme"}))).await;
+    let (s, child) = call(&app, Method::POST, BASE, "/api/v1/orgs", su, Some(json!({"slug": "acme-eu", "name": "Acme EU", "parent_id": root["id"]}))).await;
+    assert_eq!(s, StatusCode::CREATED, "{child}");
+    let tenant = alpha_tenant(&app).await;
+    for (host, status) in [("login.acme.test", "verified"), ("pending.acme.test", "pending")] {
+        sqlx::query("INSERT INTO domains (id, tenant_id, org_id, hostname, status, verification_token) VALUES ($1, $2, $3, $4, $5, 'tok')")
+            .bind(oauthz_zid::DomainId::generate().to_string())
+            .bind(&tenant)
+            .bind(root["id"].as_str())
+            .bind(host)
+            .bind(status)
+            .execute(&state.db)
+            .await
+            .unwrap();
+    }
+    let (_, w) = get(&app, BASE, "/.well-known/webauthn").await;
+    let origins: Vec<&str> = w["origins"].as_array().unwrap().iter().filter_map(Value::as_str).collect();
+    assert!(origins.contains(&"https://login.acme.test"), "{w}");
+    assert!(origins.iter().any(|o| o.starts_with("https://acme.")), "{w}");
+    assert!(!origins.iter().any(|o| o.contains("acme-eu.") || o.contains("pending.")), "{w}");
+    // On a related origin, passkeys are for the shared RP ID.
+    let (flow, fc) = local_flow(&app, &[]).await;
+    let r = hraw(&app, Method::POST, "login.acme.test", &format!("/login/flows/{flow}/passkey/options"), &[("cookie", fc)], Some(json!({}))).await;
+    assert_eq!(r.status, StatusCode::OK, "{}", String::from_utf8_lossy(&r.body));
+    assert!(r.json().to_string().contains(&format!("\"rpId\":\"{BASE}\"")), "{}", r.json());
 }
 
 /// A stand-in for the breached-password range API, listing `listed`.
@@ -3603,7 +3639,7 @@ fn saml_idp_redirect(key: &oauthz_oidc::SigningKey, param: &str, xml: &str, rela
 #[tokio::test]
 async fn saml_encryption_and_single_logout() {
     use oauthz_authn::saml::{self, slo};
-    let Ctx { app, super_token, _guard: _g, .. } = skip_without_db!();
+    let Ctx { app, state, super_token, _guard: _g, .. } = skip_without_db!();
     let su = Some(super_token.as_str());
     let (_, o) = call(&app, Method::POST, BASE, "/api/v1/orgs", su, Some(json!({"slug": "slo", "name": "SLO Co"}))).await;
     let org = o["id"].as_str().unwrap().to_owned();
@@ -3766,6 +3802,120 @@ async fn saml_encryption_and_single_logout() {
     assert_eq!(ui_call(&app, BASE, Method::GET, "/api/v1/me", &other, None).await.status, StatusCode::OK, "other users stay signed in");
     // A replayed request is refused.
     assert_eq!(raw(&app, Method::GET, &format!("/login/saml/{idp_id}/slo?{q}"), &[], None).await.status, StatusCode::BAD_REQUEST);
+
+    let db = state.db.clone();
+    let sql = |q: String| {
+        let db = db.clone();
+        async move {
+            sqlx::query(sqlx::AssertSqlSafe(q.clone())).execute(&db).await.unwrap_or_else(|e| panic!("{q}: {e}"));
+        }
+    };
+    let slo_get = |q: String, cookie: Option<String>| {
+        let (app, idp_id) = (app.clone(), idp_id.clone());
+        async move { raw(&app, Method::GET, &format!("/login/saml/{idp_id}/slo?{q}"), &cookie.map(|c| vec![("cookie", c)]).unwrap_or_default(), None).await }
+    };
+    let logout = |session: String| {
+        let app = app.clone();
+        async move {
+            let h = [("cookie", session), ("content-type", FORM.to_owned()), ("sec-fetch-site", "same-origin".into()), ("origin", format!("https://{BASE}"))];
+            raw(&app, Method::POST, "/login/logout", &h, Some(String::new())).await
+        }
+    };
+    let strip = |q: String, drop: &[&str]| q.split('&').filter(|p| !drop.iter().any(|d| p.starts_with(d))).collect::<Vec<_>>().join("&");
+
+    // Unknown IdPs have no SLO endpoint.
+    assert_eq!(raw(&app, Method::GET, "/login/saml/not-an-id/slo", &[], None).await.status, StatusCode::NOT_FOUND);
+    // A LogoutResponse without RelayState can't be matched to a sign-out.
+    let q = strip(saml_idp_redirect(&key, "SAMLResponse", &answer2, "x"), &["Sig", "RelayState"]);
+    let r = slo_get(q, None).await;
+    assert_eq!(r.status, StatusCode::BAD_REQUEST);
+    assert!(String::from_utf8_lossy(&r.body).contains("missing RelayState"));
+
+    // The IdP answers a sign-out with a partial status: the local sign-out
+    // stands and the browser goes on.
+    let session = sign_in_as("slo6", "_e6").await;
+    let m = saml::read_redirect(logout(session).await.location().query().unwrap(), &sp_keys, true).unwrap();
+    let lr_id = roxmltree::Document::parse(&m.xml).unwrap().root_element().attribute("ID").unwrap().to_owned();
+    let partial = slo::logout_response("_idp-resp3", SAML_IDP, &slo_url, &lr_id, slo::PARTIAL_LOGOUT, time::OffsetDateTime::now_utc());
+    let r = slo_get(saml_idp_redirect(&key, "SAMLResponse", &partial, m.relay_state.as_deref().unwrap()), None).await;
+    assert_eq!(r.status, StatusCode::SEE_OTHER, "{}", String::from_utf8_lossy(&r.body));
+    assert_eq!(r.location().as_str(), format!("https://{BASE}/ui/"));
+
+    // Without the pending-logout table, SAML is skipped on sign-out and
+    // LogoutResponses fail; the local sign-out still happens.
+    let session = sign_in_as("slo7", "_e7").await;
+    sql("ALTER TABLE saml_logouts RENAME TO saml_logouts_gone".into()).await;
+    let r = logout(session.clone()).await;
+    assert!(!r.location().as_str().starts_with("https://idp.saml.test/"), "{}", r.location());
+    assert_eq!(ui_call(&app, BASE, Method::GET, "/api/v1/me", &session, None).await.status, StatusCode::UNAUTHORIZED);
+    assert_eq!(slo_get(saml_idp_redirect(&key, "SAMLResponse", &partial, "relay"), None).await.status, StatusCode::INTERNAL_SERVER_ERROR);
+    sql("ALTER TABLE saml_logouts_gone RENAME TO saml_logouts".into()).await;
+
+    // A LogoutRequest meant for another SP is refused.
+    let elsewhere = request("_lr2", "slo2").replace(&slo_url, "https://elsewhere.example/slo");
+    assert_eq!(slo_get(saml_idp_redirect(&key, "SAMLRequest", &elsewhere, "r"), None).await.status, StatusCode::BAD_REQUEST);
+    // Storage failures while handling a LogoutRequest answer 500.
+    sql("ALTER TABLE used_jtis RENAME TO used_jtis_gone".into()).await;
+    assert_eq!(slo_get(saml_idp_redirect(&key, "SAMLRequest", &request("_lr3", "slo2"), "r"), None).await.status, StatusCode::INTERNAL_SERVER_ERROR);
+    sql("ALTER TABLE used_jtis_gone RENAME TO used_jtis".into()).await;
+    sql("ALTER TABLE saml_sessions RENAME TO saml_sessions_gone".into()).await;
+    assert_eq!(slo_get(saml_idp_redirect(&key, "SAMLRequest", &request("_lr4", "slo2"), "r"), None).await.status, StatusCode::INTERNAL_SERVER_ERROR);
+    sql("ALTER TABLE saml_sessions_gone RENAME TO saml_sessions".into()).await;
+
+    // A session that can't be ended makes the answer a PartialLogout.
+    let stuck = sign_in_as("slo8", "_e8").await;
+    sql("CREATE FUNCTION no_revoke() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN RAISE EXCEPTION 'no'; END $$".into()).await;
+    sql("CREATE TRIGGER no_revoke BEFORE UPDATE ON sessions FOR EACH ROW WHEN (NEW.revoked_at IS NOT NULL) EXECUTE FUNCTION no_revoke()".into()).await;
+    let r = slo_get(saml_idp_redirect(&key, "SAMLRequest", &request("_lr5", "slo8"), "r"), None).await;
+    sql("DROP TRIGGER no_revoke ON sessions".into()).await;
+    assert_eq!(r.status, StatusCode::SEE_OTHER, "{}", String::from_utf8_lossy(&r.body));
+    let m = saml::read_redirect(r.location().query().unwrap(), &sp_keys, true).unwrap();
+    assert!(m.xml.contains(slo::PARTIAL_LOGOUT), "{}", m.xml);
+    assert_eq!(ui_call(&app, BASE, Method::GET, "/api/v1/me", &stuck, None).await.status, StatusCode::OK);
+
+    // Apps with front-channel logout get the front-channel page, which
+    // clears this browser's cookie only when its session ended.
+    let (s, b) = call(
+        &app,
+        Method::PATCH,
+        BASE,
+        &format!("/api/v1/apps/{}", a["id"].as_str().unwrap()),
+        su,
+        Some(json!({"frontchannel_logout_uri": "https://app.example/fc"})),
+    )
+    .await;
+    assert_eq!(s, StatusCode::OK, "{b}");
+    let mine = sign_in_as("slo9", "_e9").await;
+    sign_in_as("slo10", "_e10").await;
+    // (the app redeems its codes: that is what lists it on the sessions)
+    let app_id = a["id"].as_str().unwrap();
+    sql(format!("INSERT INTO session_clients (session_id, app_id) SELECT session_id, '{app_id}' FROM saml_sessions WHERE name_id IN ('slo9', 'slo10')")).await;
+    let r = slo_get(saml_idp_redirect(&key, "SAMLRequest", &request("_lr6", "slo9"), "r"), Some(mine)).await;
+    assert_eq!(r.status, StatusCode::OK, "{}", String::from_utf8_lossy(&r.body));
+    assert!(String::from_utf8_lossy(&r.body).contains("https://app.example/fc"));
+    assert!(r.cookies().iter().any(|c| c == "__Host-oauthz_session="));
+    let r = slo_get(saml_idp_redirect(&key, "SAMLRequest", &request("_lr7", "slo10"), "r"), None).await;
+    assert_eq!(r.status, StatusCode::OK, "{}", String::from_utf8_lossy(&r.body));
+    assert!(r.cookies().is_empty(), "{:?}", r.cookies());
+
+    // Misconfigured IdPs (as stored before validation existed, or edited by
+    // hand) fail cleanly.
+    let set = |patch: &str| format!("UPDATE identity_providers SET {patch} WHERE id = '{idp_id}'");
+    sql(set("config = config || '{\"saml_slo_response_url\": \"not a url\"}'")).await;
+    assert_eq!(slo_get(saml_idp_redirect(&key, "SAMLRequest", &request("_lr8", "nobody"), "r"), None).await.status, StatusCode::BAD_GATEWAY);
+    sql(set("config = config - 'saml_slo_response_url' - 'saml_slo_url'")).await;
+    let r = slo_get(saml_idp_redirect(&key, "SAMLRequest", &request("_lr9", "nobody"), "r"), None).await;
+    assert_eq!(r.status, StatusCode::OK, "with nowhere to answer, the user sees a signed-out page");
+    sql(set("config = config || '{\"saml_slo_url\": \"https://idp.saml.test/slo\"}', sp_key_sealed = '\\x00'")).await;
+    assert_eq!(slo_get(saml_idp_redirect(&key, "SAMLRequest", &request("_lr10", "nobody"), "r"), None).await.status, StatusCode::INTERNAL_SERVER_ERROR);
+    // An SP key that can't be stored.
+    sql(set("sp_key_sealed = NULL, sp_certificate = NULL")).await;
+    sql("CREATE FUNCTION keep_key() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN RETURN NULL; END $$".into()).await;
+    sql("CREATE TRIGGER keep_key BEFORE UPDATE ON identity_providers FOR EACH ROW EXECUTE FUNCTION keep_key()".into()).await;
+    assert_eq!(slo_get(saml_idp_redirect(&key, "SAMLRequest", &request("_lr11", "nobody"), "r"), None).await.status, StatusCode::INTERNAL_SERVER_ERROR);
+    sql("DROP TRIGGER keep_key ON identity_providers".into()).await;
+    sql(set("config = jsonb_set(config, '{saml_certificates}', '[\"garbage\"]')")).await;
+    assert_eq!(slo_get(saml_idp_redirect(&key, "SAMLRequest", &request("_lr12", "nobody"), "r"), None).await.status, StatusCode::BAD_GATEWAY);
 }
 
 #[tokio::test]
