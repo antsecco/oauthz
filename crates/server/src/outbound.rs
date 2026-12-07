@@ -127,4 +127,30 @@ mod tests {
             assert!(is_public(ip.parse().unwrap()), "{ip}");
         }
     }
+
+    #[tokio::test]
+    async fn urls_and_hosts() {
+        let mut c = Config::for_tests("postgres://unused", &oauthz_domain::crypto::Sealer::generate_key(), "https://auth.example.com");
+        let detail = |r: Result<(), ApiError>| r.err().map(|e| e.detail).unwrap_or_default();
+        // Development deployments may call anything over http(s).
+        assert!(check_url(&c, "http://127.0.0.1:8080/hook").await.is_ok());
+        assert!(detail(check_url(&c, "ftp://example.com/").await).contains("http(s)"));
+        c.allow_private_outbound = false;
+        assert!(detail(check_url(&c, "not a url").await).contains("invalid URL"));
+        assert!(detail(check_url(&c, "http://1.1.1.1/").await).contains("must use https"));
+        assert!(check_url(&c, "https://1.1.1.1/").await.is_ok());
+        for private in ["https://10.0.0.1/", "https://[::1]:8443/", "https://localhost/"] {
+            assert!(detail(check_url(&c, private).await).contains("non-public"), "{private}");
+        }
+        assert!(detail(check_host(&c, "no-such-host.invalid", 443).await).contains("no-such-host.invalid"));
+    }
+
+    #[tokio::test]
+    async fn resolver_drops_private_addresses() {
+        let resolve = |n: &str| PublicResolver.resolve(n.parse().unwrap());
+        let ok: Vec<SocketAddr> = resolve("1.1.1.1").await.unwrap().collect();
+        assert_eq!(ok, vec!["1.1.1.1:0".parse().unwrap()]);
+        let err = resolve("127.0.0.1").await.err().unwrap().to_string();
+        assert!(err.contains("no public address"), "{err}");
+    }
 }

@@ -2397,12 +2397,64 @@ async fn master_key_rotation_reseals_secrets() {
         .await
         .unwrap();
 
+    // An action target's signing key, an IdP's client secret and SAML SP
+    // key, an ACME account and a TOTP secret.
+    let (s, b) = call(&app, Method::POST, BASE, "/api/v1/actions/targets", su, Some(json!({"name": "t", "target_type": "webhook", "endpoint": url}))).await;
+    assert_eq!(s, StatusCode::CREATED, "{b}");
+    let (s, idp) = call(
+        &app,
+        Method::POST,
+        BASE,
+        "/api/v1/idps",
+        su,
+        Some(json!({"kind": "oidc", "name": "Rot", "config": {"client_id": "c", "issuer": "https://idp.example"}, "client_secret": "s3cret"})),
+    )
+    .await;
+    assert_eq!(s, StatusCode::CREATED, "{idp}");
+    let idp_id = idp["id"].as_str().unwrap();
+    sqlx::query("UPDATE identity_providers SET sp_key_sealed = $2 WHERE id = $1")
+        .bind(idp_id)
+        .bind(state.sealer.seal(&format!("idp_sp_key:{idp_id}"), b"sp key"))
+        .execute(&state.db)
+        .await
+        .unwrap();
+    let acme = "https://acme.example/directory";
+    sqlx::query("INSERT INTO acme_accounts (directory, credentials_sealed) VALUES ($1, $2)")
+        .bind(acme)
+        .bind(state.sealer.seal(&format!("acme_account:{acme}"), b"account"))
+        .execute(&state.db)
+        .await
+        .unwrap();
+    let (_, u) = call(&app, Method::POST, BASE, "/api/v1/users", su, Some(json!({"username": "totp-user"}))).await;
+    let (uid, tenant) = (u["id"].as_str().unwrap().to_owned(), u["tenant_id"].as_str().unwrap().to_owned());
+    let totp = |sealed: Option<Vec<u8>>| {
+        use base64::Engine as _;
+        let data = sealed.map_or(json!({}), |b| json!({"sealed": base64::engine::general_purpose::STANDARD.encode(b)}));
+        sqlx::query("INSERT INTO credentials (id, tenant_id, user_id, kind, data) VALUES ($1, $2, $3, 'totp', $4)")
+            .bind(uuid::Uuid::new_v4().to_string())
+            .bind(tenant.clone())
+            .bind(uid.clone())
+            .bind(data)
+            .execute(&state.db)
+    };
+    totp(Some(state.sealer.seal(&format!("totp:{uid}"), b"totp secret"))).await.unwrap();
+
     // Rotate: new key first, re-seal, then run with the new key alone.
     let new_key = oauthz_domain::crypto::Sealer::generate_key();
     let mut config = (*state.config).clone();
     config.master_key = format!("{new_key},{}", state.config.master_key);
     let report = oauthz_server::rekey(&config).await.unwrap();
-    for kind in ["signing_keys", "tenant_providers", "deployment_secrets", "tls_certificates"] {
+    for kind in [
+        "signing_keys",
+        "tenant_providers",
+        "deployment_secrets",
+        "tls_certificates",
+        "action_targets",
+        "identity_providers",
+        "saml_sp_keys",
+        "acme_accounts",
+        "totp",
+    ] {
         assert!(report.resealed.get(kind).copied().unwrap_or(0) >= 1, "{kind}: {report:?}");
     }
     let again = oauthz_server::rekey(&config).await.unwrap();
@@ -2410,7 +2462,7 @@ async fn master_key_rotation_reseals_secrets() {
 
     let new_key_copy = new_key.clone();
     config.master_key = new_key;
-    let rotated = oauthz_server::init(config, Some(Arc::new(StaticResolver::default()))).await.unwrap();
+    let rotated = oauthz_server::init(config.clone(), Some(Arc::new(StaticResolver::default()))).await.unwrap();
     assert_eq!(rotated.sealer.derive_key("otp-codes"), derived, "OTP and recovery-code hashes stay valid");
     let app2 = oauthz_server::app(rotated);
     assert_eq!(token(app2.clone()).await, StatusCode::OK, "the re-sealed signing key opens with the new key");
@@ -2420,6 +2472,9 @@ async fn master_key_rotation_reseals_secrets() {
     let sealed: Vec<u8> = sqlx::query_scalar("SELECT key_sealed FROM tls_certificates").fetch_one(&state.db).await.unwrap();
     let new_sealer = oauthz_domain::crypto::Sealer::from_base64(&new_key_copy).unwrap();
     assert_eq!(new_sealer.open(&format!("tls_key:{BASE}"), &sealed).unwrap(), b"pkcs8");
+    // A TOTP credential without its sealed secret stops the run.
+    totp(None).await.unwrap();
+    assert!(oauthz_server::rekey(&config).await.is_err());
 }
 
 /// Follows `next` cursors; every row of a paginated list.

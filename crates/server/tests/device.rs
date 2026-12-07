@@ -1,0 +1,167 @@
+//! Device authorization grant edge cases (`oauth/device.rs`): clients and
+//! scopes that may not use it, organizations, codes that expired or no
+//! longer name a session, who may approve, and storage failures. The happy
+//! path is in `http::oauth_client_features`.
+
+#[path = "support/openapi.rs"]
+mod openapi_check;
+#[macro_use]
+#[path = "support/harness.rs"]
+mod harness;
+use harness::*;
+
+use axum::body::Body;
+use axum::http::{Method, Request, StatusCode};
+use http_body_util::BodyExt;
+use serde_json::{Value, json};
+use tower::ServiceExt;
+
+const DEVICE_GRANT: &str = "urn:ietf:params:oauth:grant-type:device_code";
+
+/// A form POST to `host`.
+async fn form_at(app: &axum::Router, host: &str, path: &str, pairs: &[(&str, &str)]) -> (StatusCode, Value) {
+    let req = Request::builder().method(Method::POST).uri(path).header("host", host).header("content-type", FORM).body(Body::from(enc(pairs))).unwrap();
+    let res = app.clone().oneshot(req).await.unwrap();
+    let status = res.status();
+    let body = res.into_body().collect().await.unwrap().to_bytes();
+    (status, serde_json::from_slice(&body).unwrap_or(Value::Null))
+}
+
+fn pw(name: &str) -> String {
+    format!("{name}'s long password")
+}
+
+#[tokio::test]
+async fn device_grant_edges() {
+    let Ctx { app, state, super_token, _guard: _g, .. } = skip_without_db!();
+    let su = |m: Method, path: String, body: Option<Value>| {
+        let (app, tok) = (app.clone(), super_token.clone());
+        async move { call(&app, m, BASE, &path, Some(&tok), body).await }
+    };
+    let mut ids = std::collections::HashMap::new();
+    for name in ["alice", "bob", "carol", "support"] {
+        let (s, u) =
+            su(Method::POST, "/api/v1/users".into(), Some(json!({"username": name, "email": format!("{name}@example.com"), "password": pw(name)}))).await;
+        assert_eq!(s, StatusCode::CREATED, "{u}");
+        ids.insert(name, u["id"].as_str().unwrap().to_owned());
+    }
+    let (_, org) = su(Method::POST, "/api/v1/orgs".into(), Some(json!({"slug": "alpha", "name": "Alpha"}))).await;
+    let alpha = org["id"].as_str().unwrap().to_owned();
+    let (s, _) = su(Method::POST, format!("/api/v1/orgs/{alpha}/members"), Some(json!({"principal_id": ids["alice"], "role": "member"}))).await;
+    assert_eq!(s, StatusCode::NO_CONTENT);
+    let (_, p) = su(Method::POST, "/api/v1/projects".into(), Some(json!({"org_id": alpha, "slug": "p", "name": "P"}))).await;
+    let pid = p["id"].as_str().unwrap().to_owned();
+    let new_app = |body: Value| {
+        let pid = pid.clone();
+        async move {
+            let (s, a) = su(Method::POST, format!("/api/v1/projects/{pid}/apps"), Some(body)).await;
+            assert_eq!(s, StatusCode::CREATED, "{a}");
+            a["client_id"].as_str().unwrap().to_owned()
+        }
+    };
+    let tv = new_app(json!({"name": "TV", "app_type": "native", "grant_types": [DEVICE_GRANT]})).await;
+    let phone = new_app(json!({"name": "Phone", "app_type": "native", "redirect_uris": ["https://app.example/cb"]})).await;
+    let console = new_app(json!({"name": "Console", "app_type": "native", "grant_types": [DEVICE_GRANT], "allowed_scopes": ["openid", "oauthz:api"]})).await;
+
+    let start = |client: String, extra: Vec<(&'static str, String)>, host: &'static str| {
+        let app = app.clone();
+        async move {
+            let mut pairs: Vec<(&str, &str)> = vec![("client_id", &client)];
+            if !extra.iter().any(|(k, _)| *k == "scope") {
+                pairs.push(("scope", "openid"));
+            }
+            pairs.extend(extra.iter().map(|(k, v)| (*k, v.as_str())));
+            form_at(&app, host, "/oauth/device_authorization", &pairs).await
+        }
+    };
+    let poll = |client: String, code: String| {
+        let app = app.clone();
+        async move { form_at(&app, BASE, "/oauth/token", &[("grant_type", DEVICE_GRANT), ("device_code", &code), ("client_id", &client)]).await }
+    };
+    let err = |r: (StatusCode, Value)| r.1["error"].as_str().unwrap_or_default().to_owned();
+
+    // Who may start one, for what.
+    assert_eq!(err(start(phone.clone(), vec![], BASE).await), "unauthorized_client");
+    assert_eq!(err(start(console.clone(), vec![("scope", "openid oauthz:api".into())], BASE).await), "invalid_scope");
+    assert_eq!(err(start(tv.clone(), vec![("org_id", "nonsense".into())], BASE).await), "invalid_request");
+    let (s, dv) = start(tv.clone(), vec![("org_id", alpha.clone())], BASE).await;
+    assert_eq!(s, StatusCode::OK, "{dv}");
+    let (_, ctx) = get(&app, BASE, "/api/v1/context").await;
+    let org_host: &'static str = Box::leak(format!("alpha.{}.auth.example.com", ctx["tenant_slug"].as_str().unwrap()).into_boxed_str());
+    let (s, on_host) = start(tv.clone(), vec![], org_host).await;
+    assert_eq!(s, StatusCode::OK, "{on_host}");
+
+    // Unknown codes, codes of another client, expired codes.
+    let code = |v: &Value, k: &str| v[k].as_str().unwrap().to_owned();
+    assert_eq!(err(poll(tv.clone(), "nope".into()).await), "invalid_grant");
+    assert_eq!(err(poll(console.clone(), code(&dv, "device_code")).await), "invalid_grant");
+    let (_, old) = start(tv.clone(), vec![], BASE).await;
+    sqlx::query("UPDATE device_codes SET expires_at = now() - interval '1 second' WHERE user_code = $1")
+        .bind(code(&old, "user_code").replace('-', ""))
+        .execute(&state.db)
+        .await
+        .unwrap();
+    assert_eq!(err(poll(tv.clone(), code(&old, "device_code")).await), "expired_token");
+
+    // Approving for an organization: members only, under its sign-in policy.
+    let alice = browser_sign_in(&app, BASE, "alice", &pw("alice")).await;
+    let bob = browser_sign_in(&app, BASE, "bob", &pw("bob")).await;
+    let decide = |cookie: String, user_code: String, approve: bool| {
+        let app = app.clone();
+        async move { ui_call(&app, BASE, Method::POST, "/oauth/device/decide", &cookie, Some(json!({"user_code": user_code, "approve": approve}))).await }
+    };
+    let lookup = ui_call(&app, BASE, Method::POST, "/oauth/device/lookup", &alice, Some(json!({"user_code": code(&on_host, "user_code")}))).await;
+    assert_eq!(lookup.json()["org_id"], alpha.as_str(), "the org of the host");
+    let r = decide(bob.clone(), code(&dv, "user_code"), true).await;
+    assert_eq!(r.status, StatusCode::FORBIDDEN);
+    assert!(r.json()["detail"].as_str().unwrap().contains("not a member"), "{}", r.json());
+    su(Method::PATCH, format!("/api/v1/orgs/{alpha}"), Some(json!({"policy": {"mfa_required": true}}))).await;
+    let r = decide(alice.clone(), code(&dv, "user_code"), true).await;
+    assert_eq!(r.status, StatusCode::FORBIDDEN);
+    assert!(r.json()["type"].as_str().unwrap().ends_with("/policy_not_satisfied"), "{}", r.json());
+    su(Method::PATCH, format!("/api/v1/orgs/{alpha}"), Some(json!({"policy": {}}))).await;
+    assert_eq!(decide(alice.clone(), code(&dv, "user_code"), true).await.status, StatusCode::NO_CONTENT);
+
+    // The approving session ended before the device collected its tokens.
+    sqlx::query("UPDATE sessions SET expires_at = now() - interval '1 second' WHERE user_id = $1").bind(&ids["alice"]).execute(&state.db).await.unwrap();
+    let r = poll(tv.clone(), code(&dv, "device_code")).await;
+    assert_eq!(err(r.clone()), "invalid_grant");
+    assert!(r.1["error_description"].as_str().unwrap().contains("session has ended"), "{}", r.1);
+    // An approval without its user (not written by oauthz) is refused.
+    let (_, odd) = start(tv.clone(), vec![], BASE).await;
+    sqlx::query("UPDATE device_codes SET status = 'approved' WHERE user_code = $1")
+        .bind(code(&odd, "user_code").replace('-', ""))
+        .execute(&state.db)
+        .await
+        .unwrap();
+    assert_eq!(err(poll(tv.clone(), code(&odd, "device_code")).await), "invalid_grant");
+
+    // Inactive accounts and impersonators cannot approve.
+    let (_, pending) = start(tv.clone(), vec![], BASE).await;
+    let carol = browser_sign_in(&app, BASE, "carol", &pw("carol")).await;
+    sqlx::query("UPDATE users SET state = 'locked' WHERE id = $1").bind(&ids["carol"]).execute(&state.db).await.unwrap();
+    let r = decide(carol, code(&pending, "user_code"), true).await;
+    assert_eq!(r.status, StatusCode::FORBIDDEN, "{}", String::from_utf8_lossy(&r.body));
+    let (_, role) = su(Method::POST, "/api/v1/roles".into(), Some(json!({"key": "support", "name": "Support", "permissions": ["impersonator"]}))).await;
+    su(Method::POST, format!("/api/v1/roles/{}/assignees", role["id"].as_str().unwrap()), Some(json!({"assignee_id": ids["support"]}))).await;
+    let sup = browser_sign_in(&app, BASE, "support", &pw("support")).await;
+    let r = ui_call(&app, BASE, Method::POST, &format!("/api/v1/users/{}/impersonate", ids["bob"]), &sup, Some(json!({"reason": "ticket 1"}))).await;
+    assert_eq!(r.status, StatusCode::CREATED, "{}", String::from_utf8_lossy(&r.body));
+    let url = url::Url::parse(r.json()["url"].as_str().unwrap()).unwrap();
+    let redeemed = hraw(&app, Method::GET, BASE, &format!("{}?{}", url.path(), url.query().unwrap()), &[], None).await;
+    let imp = named_cookie(&redeemed, "__Host-oauthz_session").expect("impersonated session");
+    let r = decide(imp, code(&pending, "user_code"), false).await;
+    assert_eq!(r.status, StatusCode::FORBIDDEN);
+    assert!(r.json()["detail"].as_str().unwrap().contains("impersonating"), "{}", r.json());
+
+    // Storage failures: no insert succeeds, then every user code is taken.
+    sqlx::query("ALTER TABLE device_codes ADD CONSTRAINT no_rows CHECK (false) NOT VALID").execute(&state.db).await.unwrap();
+    let r = start(tv.clone(), vec![], BASE).await;
+    assert_eq!((r.0, r.1["error_description"].as_str()), (StatusCode::INTERNAL_SERVER_ERROR, Some("internal error")), "{}", r.1);
+    sqlx::query("ALTER TABLE device_codes DROP CONSTRAINT no_rows").execute(&state.db).await.unwrap();
+    sqlx::query("DELETE FROM device_codes").execute(&state.db).await.unwrap();
+    sqlx::query("CREATE UNIQUE INDEX one_code ON device_codes ((true))").execute(&state.db).await.unwrap();
+    assert_eq!(start(tv.clone(), vec![], BASE).await.0, StatusCode::OK);
+    let r = start(tv.clone(), vec![], BASE).await;
+    assert_eq!(r.1["error_description"], "could not allocate a user code", "{}", r.1);
+}

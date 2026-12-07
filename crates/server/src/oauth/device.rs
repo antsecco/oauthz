@@ -269,9 +269,8 @@ pub async fn decide(State(s): State<AppState>, t: Tenancy, Meta(meta): Meta, hea
         },
     )
     .await?;
-    if !decided {
-        return Err(ApiError::new(StatusCode::NOT_FOUND, "invalid_user_code", "this code is invalid or has expired"));
-    }
+    // Decided by a concurrent request since `pending` read it.
+    decided.then_some(()).ok_or_else(|| ApiError::new(StatusCode::NOT_FOUND, "invalid_user_code", "this code is invalid or has expired"))?;
     tx.record(Event::new(EventType::DeviceAuthorizationDecided).resource(user.id).data(json!({
         "client_id": app.app.id, "approved": d.approve, "scopes": row.scopes, "org_id": row.org_id,
     })));

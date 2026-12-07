@@ -55,12 +55,11 @@ pub async fn userinfo(State(s): State<AppState>, t: Tenancy, method: axum::http:
     if !scope::contains(&scopes, "openid") {
         return (StatusCode::FORBIDDEN, Json(json!({"error": "insufficient_scope", "error_description": "openid scope required"}))).into_response();
     }
-    let Some(uid) = claims.get("sub").and_then(Value::as_str).and_then(|s| s.parse::<UserId>().ok()) else {
-        return bearer_error("invalid_token", "token has no user subject");
-    };
-    let Ok(user) = oauthz_store::users::get(&s.db, t.tenant_id, uid).await else {
-        return bearer_error("invalid_token", "unknown subject");
-    };
+    // Clients get no `openid` scope, and a user's tokens die with their
+    // sessions, so this is a guard rather than a path.
+    let uid = claims.get("sub").and_then(Value::as_str).and_then(|s| s.parse::<UserId>().ok());
+    let user = futures::future::OptionFuture::from(uid.map(|u| oauthz_store::users::get(&s.db, t.tenant_id, u))).await.and_then(Result::ok);
+    let Some(user) = user else { return bearer_error("invalid_token", "token has no known user subject") };
     let mut out = user_claims(&user, &scopes);
     out.insert("sub".into(), json!(user.id));
     out.insert("tenant_id".into(), json!(t.tenant_id));
@@ -99,7 +98,7 @@ pub struct LogoutParams {
 /// RP-initiated logout (OIDC RP-Initiated Logout 1.0): ends the browser
 /// session and its refresh tokens, then redirects to a registered
 /// post-logout URI.
-pub async fn logout(State(s): State<AppState>, t: Tenancy, Meta(meta): Meta, headers: HeaderMap, Query(p): Query<LogoutParams>) -> Response {
+pub async fn logout(State(s): State<AppState>, t: Tenancy, Meta(meta): Meta, headers: HeaderMap, Query(p): Query<LogoutParams>) -> Result<Response, ApiError> {
     // Identify the client: from a valid id_token_hint (expiry ignored, as
     // the spec allows) or client_id.
     let hinted_client = match &p.id_token_hint {
@@ -108,7 +107,7 @@ pub async fn logout(State(s): State<AppState>, t: Tenancy, Meta(meta): Meta, hea
             let v = Validation { issuer: &t.issuer, typ: None, now: i64::MIN, leeway: 0 };
             match jwt::verify(hint, &jwks, &v) {
                 Ok(c) => c.get("aud").and_then(Value::as_str).map(str::to_owned),
-                Err(_) => return (StatusCode::BAD_REQUEST, Html("invalid id_token_hint")).into_response(),
+                Err(_) => return Ok((StatusCode::BAD_REQUEST, Html("invalid id_token_hint")).into_response()),
             }
         }
         None => None,
@@ -122,26 +121,20 @@ pub async fn logout(State(s): State<AppState>, t: Tenancy, Meta(meta): Meta, hea
             };
             match app {
                 Some(a) if a.app.post_logout_redirect_uris.iter().any(|r| r == uri) => Some(uri.clone()),
-                _ => return (StatusCode::BAD_REQUEST, Html("post_logout_redirect_uri is not registered")).into_response(),
+                _ => return Ok((StatusCode::BAD_REQUEST, Html("post_logout_redirect_uri is not registered")).into_response()),
             }
         }
-        (Some(_), None) => return (StatusCode::BAD_REQUEST, Html("post_logout_redirect_uri requires client_id or id_token_hint")).into_response(),
+        (Some(_), None) => return Ok((StatusCode::BAD_REQUEST, Html("post_logout_redirect_uri requires client_id or id_token_hint")).into_response()),
         _ => None,
     };
 
-    let mut next = match redirect {
-        Some(uri) => {
-            let mut u = match url::Url::parse(&uri) {
-                Ok(u) => u,
-                Err(_) => return StatusCode::BAD_REQUEST.into_response(),
-            };
-            if let Some(st) = &p.state {
-                u.query_pairs_mut().append_pair("state", st);
-            }
-            Some(u)
+    // Registered post-logout URIs were validated as URLs.
+    let mut next = redirect.and_then(|uri| url::Url::parse(&uri).ok()).map(|mut u| {
+        if let Some(st) = &p.state {
+            u.query_pairs_mut().append_pair("state", st);
         }
-        None => None,
-    };
+        u
+    });
     let mut frames = Vec::new();
     if let Some(session) = current_session(&s, &t, &headers).await {
         frames = frontchannel_frames(&s, &t, &session).await;
@@ -149,18 +142,16 @@ pub async fn logout(State(s): State<AppState>, t: Tenancy, Meta(meta): Meta, hea
         if let Some(u) = crate::login::saml_sp::logout_start(&s, &t, session.id, next.as_ref().map(url::Url::as_str)).await {
             next = url::Url::parse(&u).ok();
         }
-        if let Err(e) = super::end_session(&s, &t, &session, &meta).await {
-            return e.into_response();
-        }
+        super::end_session(&s, &t, &session, &meta).await?;
     }
     let clear = set_cookie(&s, SESSION_COOKIE, "", "/", 0);
     if frames.is_empty() {
-        return match next {
+        return Ok(match next {
             Some(u) => ([(header::SET_COOKIE, clear)], Redirect::to(u.as_str())).into_response(),
             None => ([(header::SET_COOKIE, clear)], Html(signed_out(&t.issuer))).into_response(),
-        };
+        });
     }
-    frontchannel_page(&t.issuer, &frames, next.as_ref(), clear)
+    Ok(frontchannel_page(&t.issuer, &frames, next.as_ref(), clear))
 }
 
 /// The front-channel logout URIs of the apps a session signed in to, with
