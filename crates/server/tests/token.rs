@@ -1,0 +1,230 @@
+//! Token, introspection and revocation endpoints (`oauth/token.rs`): client
+//! authentication mistakes, grants a client may not use, codes and refresh
+//! tokens that outlived their session or membership, and storage failures.
+
+#[path = "support/openapi.rs"]
+mod openapi_check;
+#[macro_use]
+#[path = "support/harness.rs"]
+mod harness;
+use harness::*;
+
+use axum::http::{Method, StatusCode};
+use serde_json::{Value, json};
+
+const VERIFIER: &str = "dBjftJeZ4CVP-mB92K27uhbUJU1p1r_wW1gFWFOEjXk";
+const CHALLENGE: &str = "E9Melhoa2OwvFrEMTJguCHaoeK1t8URWbuGJSstw-cM";
+
+struct World {
+    app: axum::Router,
+    su: String,
+    org: String,
+    web: (String, String),
+    other: (String, String),
+}
+
+impl World {
+    async fn new(app: &axum::Router, su: &str) -> Self {
+        let api = |m: Method, path: String, body: Value| {
+            let (app, su) = (app.clone(), su.to_owned());
+            async move {
+                let (s, b) = call(&app, m, BASE, &path, Some(&su), Some(body)).await;
+                assert!(s.is_success(), "{path}: {b}");
+                b
+            }
+        };
+        let org = api(Method::POST, "/api/v1/orgs".into(), json!({"slug": "corp", "name": "Corp"})).await["id"].as_str().unwrap().to_owned();
+        let pid = api(Method::POST, "/api/v1/projects".into(), json!({"org_id": org, "slug": "p", "name": "P"})).await["id"].as_str().unwrap().to_owned();
+        let mk = |name: &str, grants: Value| {
+            api(
+                Method::POST,
+                format!("/api/v1/projects/{pid}/apps"),
+                json!({"name": name, "app_type": "web", "redirect_uris": ["https://app.example/cb"], "grant_types": grants,
+                       "allowed_scopes": ["openid", "email", "offline_access", "orders:read"]}),
+            )
+        };
+        let creds = |a: Value| (a["client_id"].as_str().unwrap().to_owned(), a["client_secret"].as_str().unwrap().to_owned());
+        let web = creds(mk("Web", json!(["authorization_code", "refresh_token", "client_credentials"])).await);
+        let other = creds(mk("Other", json!(["authorization_code", "refresh_token"])).await);
+        World { app: app.clone(), su: su.to_owned(), org, web, other }
+    }
+
+    async fn api(&self, m: Method, path: &str, body: Option<Value>) -> (StatusCode, Value) {
+        call(&self.app, m, BASE, path, Some(&self.su), body).await
+    }
+
+    async fn member(&self, name: &str) -> String {
+        let (s, u) = self
+            .api(
+                Method::POST,
+                "/api/v1/users",
+                Some(json!({"username": name, "email": format!("{name}@example.com"), "password": format!("{name}'s long password")})),
+            )
+            .await;
+        assert_eq!(s, StatusCode::CREATED, "{u}");
+        let id = u["id"].as_str().unwrap().to_owned();
+        let (s, _) = self.api(Method::POST, &format!("/api/v1/orgs/{}/members", self.org), Some(json!({"principal_id": id}))).await;
+        assert_eq!(s, StatusCode::NO_CONTENT);
+        id
+    }
+
+    /// Signs `name` in through an authorization request of the web app;
+    /// returns (code, session cookie).
+    async fn code(&self, name: &str) -> (String, String) {
+        let url = format!(
+            "/oauth/authorize?response_type=code&client_id={}&redirect_uri=https%3A%2F%2Fapp.example%2Fcb&scope=openid%20offline_access\
+             &state=s&code_challenge={CHALLENGE}&code_challenge_method=S256&org_id={}",
+            self.web.0, self.org
+        );
+        let r = raw(&self.app, Method::GET, &url, &[], None).await;
+        let flow = query(&r.location(), "flow").expect("flow");
+        let fc = r.cookies().into_iter().find(|c| c.starts_with("__Secure-oauthz_flow_")).unwrap();
+        let r = step(&self.app, &flow, &fc, "password", json!({"username": name, "password": format!("{name}'s long password")})).await;
+        let to = url::Url::parse(r.json()["redirect_to"].as_str().unwrap_or_else(|| panic!("{}", r.json()))).unwrap();
+        (query(&to, "code").expect("code"), session_cookie(&r))
+    }
+
+    async fn token(&self, client: &(String, String), pairs: &[(&str, &str)]) -> Raw {
+        raw(&self.app, Method::POST, "/oauth/token", &[("content-type", FORM.into()), basic(&client.0, &client.1)], Some(enc(pairs))).await
+    }
+
+    async fn redeem(&self, code: &str) -> Raw {
+        self.token(&self.web, &[("grant_type", "authorization_code"), ("code", code), ("redirect_uri", "https://app.example/cb"), ("code_verifier", VERIFIER)])
+            .await
+    }
+
+    async fn post(&self, path: &str, headers: &[(&str, String)], pairs: &[(&str, &str)]) -> Raw {
+        let mut h = vec![("content-type", FORM.to_owned())];
+        h.extend(headers.iter().cloned());
+        raw(&self.app, Method::POST, path, &h, Some(enc(pairs))).await
+    }
+}
+
+fn oauth_error(r: &Raw) -> (StatusCode, String) {
+    (r.status, r.json()["error"].as_str().unwrap_or_default().to_owned())
+}
+
+/// An unsigned JWT naming `sub`: enough for the endpoint to find the client.
+fn assertion(sub: &str) -> String {
+    use base64::Engine as _;
+    let b = |v: Value| base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(v.to_string());
+    format!("{}.{}.c2ln", b(json!({"alg": "ES256"})), b(json!({"sub": sub})))
+}
+
+#[tokio::test]
+async fn client_authentication_and_grants() {
+    let Ctx { app, super_token, _guard: _g, .. } = skip_without_db!();
+    let w = World::new(&app, &super_token).await;
+    let (web, _) = w.web.clone();
+
+    // Basic credentials for one client, client_id for another.
+    let r = w.post("/oauth/token", &[basic(&w.web.0, &w.web.1)], &[("grant_type", "client_credentials"), ("client_id", &w.other.0)]).await;
+    assert_eq!(oauth_error(&r), (StatusCode::UNAUTHORIZED, "invalid_client".into()));
+    // Assertions: of the registered type, for the client named, by a
+    // client registered for them.
+    let a = assertion(&web);
+    let r = w.post("/oauth/token", &[], &[("grant_type", "client_credentials"), ("client_assertion", &a), ("client_assertion_type", "jwt")]).await;
+    assert_eq!(oauth_error(&r), (StatusCode::UNAUTHORIZED, "invalid_client".into()));
+    let jwt_bearer = "urn:ietf:params:oauth:client-assertion-type:jwt-bearer";
+    let r = w
+        .post(
+            "/oauth/token",
+            &[],
+            &[("grant_type", "client_credentials"), ("client_assertion", &a), ("client_assertion_type", jwt_bearer), ("client_id", &w.other.0)],
+        )
+        .await;
+    assert_eq!(oauth_error(&r), (StatusCode::UNAUTHORIZED, "invalid_client".into()));
+    let r = w.post("/oauth/token", &[], &[("grant_type", "client_credentials"), ("client_assertion", &a), ("client_assertion_type", jwt_bearer)]).await;
+    assert_eq!(oauth_error(&r), (StatusCode::UNAUTHORIZED, "invalid_client".into()), "the web app uses a secret");
+
+    // Grants: unknown to the server, or not registered for the client.
+    let r = w.token(&w.web, &[("grant_type", "password"), ("username", "a"), ("password", "b")]).await;
+    assert_eq!(oauth_error(&r), (StatusCode::BAD_REQUEST, "unsupported_grant_type".into()));
+    let r = w.token(&w.other, &[("grant_type", "client_credentials")]).await;
+    assert_eq!(oauth_error(&r), (StatusCode::BAD_REQUEST, "unauthorized_client".into()));
+
+    // Client credentials for a registered resource only.
+    let r = w.token(&w.web, &[("grant_type", "client_credentials"), ("scope", "orders:read"), ("resource", "https://api.example/")]).await;
+    assert_eq!(oauth_error(&r), (StatusCode::BAD_REQUEST, "invalid_target".into()));
+    let r = w.token(&w.web, &[("grant_type", "client_credentials"), ("scope", "orders:read openid")]).await;
+    assert_eq!(r.status, StatusCode::OK, "{}", String::from_utf8_lossy(&r.body));
+    let cc = r.json();
+    assert_eq!(cc["scope"], "orders:read", "no OIDC scopes without a user: {cc}");
+    let access = cc["access_token"].as_str().unwrap().to_owned();
+
+    // Introspection and revocation: client authentication and the token
+    // parameter are required.
+    for path in ["/oauth/introspect", "/oauth/revoke"] {
+        let r = w.post(path, &[basic(&w.web.0, "wrong")], &[("token", &access)]).await;
+        assert_eq!(oauth_error(&r), (StatusCode::UNAUTHORIZED, "invalid_client".into()), "{path}");
+        let r = w.post(path, &[basic(&w.web.0, &w.web.1)], &[]).await;
+        assert_eq!(oauth_error(&r), (StatusCode::BAD_REQUEST, "invalid_request".into()), "{path}");
+    }
+    let r = w.post("/oauth/introspect", &[basic(&w.web.0, &w.web.1)], &[("token", &access)]).await;
+    assert_eq!((r.json()["active"].as_bool(), r.json()["token_type"].as_str()), (Some(true), Some("Bearer")), "{}", r.json());
+    // Revoking something that is no token is fine (RFC 7009 §2.2).
+    let r = w.post("/oauth/revoke", &[basic(&w.web.0, &w.web.1)], &[("token", "not-a-token")]).await;
+    assert_eq!(r.status, StatusCode::OK);
+}
+
+#[tokio::test]
+async fn codes_and_refresh_tokens_outlive_nothing() {
+    let Ctx { app, state, super_token, _guard: _g, .. } = skip_without_db!();
+    let w = World::new(&app, &super_token).await;
+    let alice = w.member("alice").await;
+    let bob = w.member("bob").await;
+
+    // A code whose session ended before it was redeemed.
+    let (code, cookie) = w.code("alice").await;
+    let r = raw(&app, Method::POST, "/login/logout", &[("cookie", cookie), ("x-oauthz-csrf", "1".into())], None).await;
+    assert!(r.status.is_success() || r.status.is_redirection());
+    let r = w.redeem(&code).await;
+    assert_eq!(oauth_error(&r), (StatusCode::BAD_REQUEST, "invalid_grant".into()));
+    assert!(r.json()["error_description"].as_str().unwrap().contains("session has ended"), "{}", r.json());
+
+    // A code for an org its user has since left.
+    let (code, _) = w.code("bob").await;
+    let (s, _) = w.api(Method::DELETE, &format!("/api/v1/orgs/{}/members/{bob}", w.org), None).await;
+    assert_eq!(s, StatusCode::NO_CONTENT);
+    let r = w.redeem(&code).await;
+    assert!(r.json()["error_description"].as_str().unwrap().contains("no longer a member"), "{}", r.json());
+
+    // Refresh tokens: introspected only by their client, unknown ones are
+    // nothing, and refreshing without `scope` keeps the grant.
+    let (code, _) = w.code("alice").await;
+    let t = w.redeem(&code).await.json();
+    let rt = t["refresh_token"].as_str().unwrap_or_else(|| panic!("{t}")).to_owned();
+    let r = w.post("/oauth/introspect", &[basic(&w.web.0, &w.web.1)], &[("token", &rt)]).await.json();
+    assert_eq!((r["active"].as_bool(), r["token_type"].as_str(), r["sub"].as_str()), (Some(true), Some("refresh_token"), Some(alice.as_str())), "{r}");
+    let r = w.post("/oauth/introspect", &[basic(&w.other.0, &w.other.1)], &[("token", &rt)]).await.json();
+    assert_eq!(r["active"], false, "another client's refresh token");
+    let unknown = format!("{}AAAA", &rt[..rt.len() - 4]);
+    let r = w.post("/oauth/introspect", &[basic(&w.web.0, &w.web.1)], &[("token", &unknown)]).await.json();
+    assert_eq!(r["active"], false);
+    let r = w.token(&w.web, &[("grant_type", "refresh_token"), ("refresh_token", &unknown)]).await;
+    assert_eq!(oauth_error(&r), (StatusCode::BAD_REQUEST, "invalid_grant".into()));
+    let r = w.token(&w.web, &[("grant_type", "refresh_token"), ("refresh_token", &rt)]).await;
+    assert_eq!(r.status, StatusCode::OK, "{}", String::from_utf8_lossy(&r.body));
+    let rt = r.json()["refresh_token"].as_str().unwrap().to_owned();
+    // Another client can't revoke it; its own client can.
+    let r = w.post("/oauth/revoke", &[basic(&w.other.0, &w.other.1)], &[("token", &rt)]).await;
+    assert_eq!(r.status, StatusCode::OK);
+    let r = w.post("/oauth/introspect", &[basic(&w.web.0, &w.web.1)], &[("token", &rt)]).await.json();
+    assert_eq!(r["active"], true, "still live after another client's revocation");
+    let r = w.post("/oauth/revoke", &[basic(&w.web.0, &w.web.1)], &[("token", &rt)]).await;
+    assert_eq!(r.status, StatusCode::OK);
+    let r = w.post("/oauth/introspect", &[basic(&w.web.0, &w.web.1)], &[("token", &rt)]).await.json();
+    assert_eq!(r["active"], false, "revoked by its client");
+    let r = w.token(&w.web, &[("grant_type", "refresh_token"), ("refresh_token", "not-a-refresh-token")]).await;
+    assert_eq!(oauth_error(&r), (StatusCode::BAD_REQUEST, "invalid_grant".into()));
+
+    // Storage failures are server errors, never a token.
+    sqlx::query("ALTER TABLE refresh_tokens RENAME TO refresh_tokens_gone").execute(&state.db).await.unwrap();
+    let r = w.token(&w.web, &[("grant_type", "refresh_token"), ("refresh_token", &rt)]).await;
+    assert_eq!(oauth_error(&r), (StatusCode::INTERNAL_SERVER_ERROR, "server_error".into()));
+    let r = w.post("/oauth/revoke", &[basic(&w.web.0, &w.web.1)], &[("token", &rt)]).await;
+    assert_eq!(oauth_error(&r), (StatusCode::INTERNAL_SERVER_ERROR, "server_error".into()));
+    let r = w.post("/oauth/introspect", &[basic(&w.web.0, &w.web.1)], &[("token", &rt)]).await.json();
+    assert_eq!(r["active"], false);
+    sqlx::query("ALTER TABLE refresh_tokens_gone RENAME TO refresh_tokens").execute(&state.db).await.unwrap();
+}

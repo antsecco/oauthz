@@ -305,10 +305,11 @@ Unless a section header says otherwise, every requirement in it is
 |---|---|---|
 | REQ-OAUTH-CLIENT-001 | The system shall authenticate confidential clients with `client_secret_basic`, `client_secret_post` or `private_key_jwt` (§25.9). It shall accept public clients with `none` (client_id only). **Where** an app registers a `token_endpoint_auth_method`, only that method shall be accepted. | T: `http::oauth_authorization_code_flow_end_to_end`, `http::advanced_oauth_protocols` |
 | REQ-OAUTH-CLIENT-002 | **If** a request uses more than one authentication method, a confidential client sends no secret, or a public client sends one, **then** the system shall reject it. | T: `http::advanced_oauth_protocols`; R: `oauth::token::authenticate_client` |
-| REQ-OAUTH-CLIENT-003 | **If** client authentication fails, **then** the system shall respond 401 `invalid_client` with `WWW-Authenticate`. | T: `http::oauth_authorization_code_flow_end_to_end` |
+| REQ-OAUTH-CLIENT-003 | **If** client authentication fails, **then** the system shall respond 401 `invalid_client` with `WWW-Authenticate`. | T: `http::oauth_authorization_code_flow_end_to_end`, `token::client_authentication_and_grants` |
 | REQ-OAUTH-CLIENT-004 | **When** decoding Basic credentials, the system shall split at the last colon, because client ids (zids) contain colons. | T: `http::oauth_authorization_code_flow_end_to_end` |
 | REQ-OAUTH-CLIENT-005 | Every token endpoint response shall carry `Cache-Control: no-store`. | T: `http::oauth_authorization_code_flow_end_to_end` |
-| REQ-OAUTH-CLIENT-006 | **If** a client uses a grant type it is not registered for, **then** the system shall respond `unauthorized_client`. | R: `oauth::token::token_inner` |
+| REQ-OAUTH-CLIENT-006 | **If** the `grant_type` is not one the system implements, **then** the system shall respond `unsupported_grant_type`; **if** a client uses a grant type it is not registered for, or `client_credentials` or token exchange without being confidential, **then** `unauthorized_client`. | T: `token::client_authentication_and_grants`; R: `oauth::token::token_inner` |
+| REQ-OAUTH-CLIENT-007 | **If** storage fails while a token, introspection or revocation request is handled, **then** the system shall respond 500 `server_error` (introspection: inactive) and issue or change nothing. | T: `token::codes_and_refresh_tokens_outlive_nothing` |
 
 ## 19. Token endpoint — authorization code grant (OAUTH-CODE)
 
@@ -319,7 +320,7 @@ Unless a section header says otherwise, every requirement in it is
 | REQ-OAUTH-CODE-003 | A consumed code shall never yield tokens again. | K: `logic::grant::proofs::code_redemption`; T: `http::oauth_authorization_code_flow_end_to_end` |
 | REQ-OAUTH-CODE-004 | **If** the owning client presents an already-consumed code, **then** the system shall respond `invalid_grant`, revoke the refresh family and the access token issued from it, and record `token.code_replay_detected`. Other clients shall get `invalid_grant` only. | K: `logic::grant::proofs::code_redemption`; T: `http::oauth_authorization_code_flow_end_to_end` |
 | REQ-OAUTH-CODE-005 | The PKCE verifier shall be 43–128 unreserved characters, and `BASE64URL(SHA256(verifier))` shall equal the challenge, compared in constant time. | K: `logic::pkce::proofs::verifier_syntax`, `logic::pkce::proofs::ct_eq_is_equality`; T: `oidc::pkce::tests::rfc7636_appendix_b` |
-| REQ-OAUTH-CODE-006 | **If**, at redemption, the user is inactive, the session has ended, or the user is no longer a member of the code's org, **then** the system shall respond `invalid_grant`. | T: `http::oauth_authorization_code_flow_end_to_end` (session); R: `oauth::token::code_grant` |
+| REQ-OAUTH-CODE-006 | **If**, at redemption, the user is inactive, the session has ended, or the user is no longer a member of the code's org, **then** the system shall respond `invalid_grant`. | T: `http::oauth_authorization_code_flow_end_to_end` (session), `token::codes_and_refresh_tokens_outlive_nothing`; R: `oauth::token::code_grant` |
 | REQ-OAUTH-CODE-007 | **When** tokens are issued, the system shall return an RFC 9068 access token (`typ: at+jwt`, 15 min). With `openid`, it shall add an ID token (1 h) carrying `nonce`, `at_hash`, `auth_time`, `amr`, `sid`, `azp` and `org_id`. It shall add a refresh token (30 d) when the client may refresh. | T: `http::oauth_authorization_code_flow_end_to_end` |
 | REQ-OAUTH-CODE-008 | **When** tokens are issued, the system shall record `token.issued` with the client, grant type, subject, scopes, jti and refresh family. | T: `http::oauth_authorization_code_flow_end_to_end` |
 
@@ -331,7 +332,7 @@ Unless a section header says otherwise, every requirement in it is
 | REQ-OAUTH-RT-002 | **If** the owning client presents a used token of an unrevoked family, **then** the system shall revoke the whole family, record `token.refresh_reuse_detected`, and respond `invalid_grant`. | K: `logic::grant::proofs::refresh_rotation`; T: `http::oauth_authorization_code_flow_end_to_end` |
 | REQ-OAUTH-RT-003 | A used or revoked refresh token shall never be rotated. | K: `logic::grant::proofs::refresh_rotation` |
 | REQ-OAUTH-RT-004 | **If** the requested scope exceeds the original grant, **then** the system shall respond `invalid_scope`. | K: `logic::allow_list::proofs::subset_sound`; T: `http::oauth_authorization_code_flow_end_to_end` |
-| REQ-OAUTH-RT-005 | "Subject active" shall mean: the user is active, the bound session (if any) is live, and the user is still a member of the bound org (if any). | R: `oauth::token::refresh_grant` |
+| REQ-OAUTH-RT-005 | "Subject active" shall mean: the user is active, the bound session (if any) is live, and the user is still a member of the bound org (if any). | T: `token::codes_and_refresh_tokens_outlive_nothing`; R: `oauth::token::refresh_grant` |
 
 ## 21. Token endpoint — client credentials grant (OAUTH-CC)
 
@@ -346,10 +347,10 @@ Unless a section header says otherwise, every requirement in it is
 |---|---|---|
 | REQ-OAUTH-UI-001 | UserInfo shall require a valid, unrevoked access token with `openid` whose session (if any) is live. It shall return only the claims the token's scopes allow. | T: `http::oauth_authorization_code_flow_end_to_end` |
 | REQ-OAUTH-UI-002 | **If** the bearer token is missing or invalid, **then** the system shall respond 401 with a `WWW-Authenticate: Bearer` challenge. | T: `http::oauth_authorization_code_flow_end_to_end` |
-| REQ-OAUTH-INT-001 | Introspection shall require client authentication. For a token that is invalid, expired, revoked, or bound to an ended session, it shall return `{"active": false}`. | T: `http::oauth_authorization_code_flow_end_to_end` |
-| REQ-OAUTH-INT-002 | Introspection shall report a refresh token as active only to the client it was issued to. | R: `oauth::token::introspect` |
+| REQ-OAUTH-INT-001 | Introspection shall require client authentication. For a token that is invalid, expired, revoked, or bound to an ended session, it shall return `{"active": false}`. | T: `http::oauth_authorization_code_flow_end_to_end`, `token::client_authentication_and_grants` |
+| REQ-OAUTH-INT-002 | Introspection shall report a refresh token as active only to the client it was issued to. | T: `token::codes_and_refresh_tokens_outlive_nothing`; R: `oauth::token::introspect` |
 | REQ-OAUTH-REV-001 | **When** a client revokes one of its refresh tokens, the system shall revoke the whole family. When it revokes one of its access tokens, the system shall deny-list the token's jti until it expires. Either way it shall record `token.revoked`. | T: `http::oauth_authorization_code_flow_end_to_end` |
-| REQ-OAUTH-REV-002 | **If** the token is unknown, malformed or belongs to another client, **then** revocation shall still answer 200 (RFC 7009 §2.2) and change nothing. | T: `http::oauth_authorization_code_flow_end_to_end` |
+| REQ-OAUTH-REV-002 | **If** the token is unknown, malformed or belongs to another client, **then** revocation shall still answer 200 (RFC 7009 §2.2) and change nothing. | T: `http::oauth_authorization_code_flow_end_to_end`, `token::client_authentication_and_grants`, `token::codes_and_refresh_tokens_outlive_nothing` |
 | REQ-OAUTH-LOGOUT-001 | **When** logout is requested, the system shall end the browser session, revoke its refresh tokens, clear the cookie, and record `session.logged_out`. | T: `http::oauth_authorization_code_flow_end_to_end` |
 | REQ-OAUTH-LOGOUT-002 | **If** `post_logout_redirect_uri` is not registered for the client identified by `client_id` or a valid `id_token_hint`, **then** the system shall not redirect. | T: `http::oauth_authorization_code_flow_end_to_end` |
 

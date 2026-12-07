@@ -28,12 +28,6 @@ use crate::tenancy::Tenancy;
 /// `WWW-Authenticate` on 401).
 pub struct OAuthReply(pub OAuthError);
 
-impl From<OAuthError> for OAuthReply {
-    fn from(e: OAuthError) -> Self {
-        Self(e)
-    }
-}
-
 impl IntoResponse for OAuthReply {
     fn into_response(self) -> Response {
         let status = StatusCode::from_u16(self.0.status()).unwrap_or(StatusCode::BAD_REQUEST);
@@ -191,7 +185,9 @@ pub async fn token(State(s): State<AppState>, t: Tenancy, Meta(meta): Meta, head
 async fn token_inner(s: &AppState, t: &Tenancy, meta: RequestMeta, headers: &HeaderMap, f: &TokenForm) -> Result<Value, OAuthError> {
     let app = authenticate_client(s, t, headers, f).await?;
     let grant_type = f.grant_type.as_deref().ok_or_else(|| OAuthError::invalid_request("grant_type is required"))?;
-    if !app.app.grant_types.iter().any(|g| g == grant_type) {
+    let kind =
+        GrantKind::parse(grant_type).ok_or_else(|| OAuthError::new(OAuthErrorCode::UnsupportedGrantType, format!("unsupported grant_type {grant_type}")))?;
+    if !apps::may_use_grant(&app.app, grant_type) {
         return Err(OAuthError::new(OAuthErrorCode::UnauthorizedClient, format!("client may not use {grant_type}")));
     }
     // RFC 9449: a proof binds the issued tokens to its key.
@@ -203,12 +199,12 @@ async fn token_inner(s: &AppState, t: &Tenancy, meta: RequestMeta, headers: &Hea
     }
     let ctx = audit_ctx(t, &app, meta);
     let dpop = dpop.as_deref();
-    match grant_type {
-        "authorization_code" => code_grant(s, t, ctx, &app, f, dpop).await,
-        "refresh_token" => refresh_grant(s, t, ctx, &app, f, dpop).await,
-        "client_credentials" => client_credentials(s, t, ctx, &app, f, dpop).await,
-        apps::DEVICE_CODE => super::device::device_grant(s, t, ctx, &app, f.device_code.as_deref(), dpop).await,
-        apps::TOKEN_EXCHANGE => {
+    match kind {
+        GrantKind::Code => code_grant(s, t, ctx, &app, f, dpop).await,
+        GrantKind::Refresh => refresh_grant(s, t, ctx, &app, f, dpop).await,
+        GrantKind::ClientCredentials => client_credentials(s, t, ctx, &app, f, dpop).await,
+        GrantKind::Device => super::device::device_grant(s, t, ctx, &app, f.device_code.as_deref(), dpop).await,
+        GrantKind::Exchange => {
             super::exchange::exchange(
                 s,
                 t,
@@ -228,7 +224,28 @@ async fn token_inner(s: &AppState, t: &Tenancy, meta: RequestMeta, headers: &Hea
             )
             .await
         }
-        other => Err(OAuthError::new(OAuthErrorCode::UnsupportedGrantType, format!("unsupported grant_type {other}"))),
+    }
+}
+
+/// The grant types the token endpoint implements (`apps::GRANT_TYPES`).
+enum GrantKind {
+    Code,
+    Refresh,
+    ClientCredentials,
+    Device,
+    Exchange,
+}
+
+impl GrantKind {
+    fn parse(g: &str) -> Option<Self> {
+        Some(match g {
+            "authorization_code" => Self::Code,
+            "refresh_token" => Self::Refresh,
+            "client_credentials" => Self::ClientCredentials,
+            apps::DEVICE_CODE => Self::Device,
+            apps::TOKEN_EXCHANGE => Self::Exchange,
+            _ => return None,
+        })
     }
 }
 
@@ -299,15 +316,13 @@ async fn code_grant(s: &AppState, t: &Tenancy, ctx: AuditCtx, app: &AppRecord, f
             Ok(issued.body)
         }
         (CodeOutcome::Replay, Some(row)) => {
-            // RFC 6749 §4.1.2: revoke what was issued from this code.
-            if let Some(family) = &row.family_id {
-                store::revoke_family(tx.conn(), t.tenant_id, family).await.map_err(db_error)?;
-            }
-            if let Some(jti) = &row.access_jti {
-                // Long enough to outlive any access token issued from the code.
-                let exp = now() + time::Duration::seconds(super::MAX_ACCESS_TTL_SECS);
-                store::revoke_jti(tx.conn(), t.tenant_id, jti, exp).await.map_err(db_error)?;
-            }
+            // RFC 6749 §4.1.2: revoke what was issued from this code (a
+            // consumed code always names both).
+            let (Some(family), Some(jti)) = (&row.family_id, &row.access_jti) else { return Err(db_error("consumed code without its grant")) };
+            store::revoke_family(tx.conn(), t.tenant_id, family).await.map_err(db_error)?;
+            // Long enough to outlive any access token issued from the code.
+            let exp = now() + time::Duration::seconds(super::MAX_ACCESS_TTL_SECS);
+            store::revoke_jti(tx.conn(), t.tenant_id, jti, exp).await.map_err(db_error)?;
             tx.record(Event::new(EventType::CodeReplayDetected).data(json!({
                 "client_id": app.app.id, "user_id": row.user_id, "refresh_family": row.family_id, "jti": row.access_jti,
             })));
@@ -344,10 +359,7 @@ async fn refresh_grant(s: &AppState, t: &Tenancy, ctx: AuditCtx, app: &AppRecord
         None => None,
     };
     let session_live = match row.as_ref().and_then(|r| r.session_id.as_deref()) {
-        Some(sid) => match sid.parse::<SessionId>() {
-            Ok(sid) => store::live_session(tx.conn(), t.tenant_id, sid).await.map_err(db_error)?.is_some(),
-            Err(_) => false,
-        },
+        Some(sid) => store::session_live(tx.conn(), t.tenant_id, sid).await.map_err(db_error)?,
         None => true,
     };
     let member = match (&row, &user) {
@@ -412,17 +424,14 @@ async fn refresh_grant(s: &AppState, t: &Tenancy, ctx: AuditCtx, app: &AppRecord
 /// tenant.
 pub(super) async fn resource_audience(s: &AppState, t: &Tenancy, resource: Option<&str>) -> Result<Option<String>, OAuthError> {
     let Some(r) = resource else { return Ok(None) };
-    match apps::by_resource(&s.db, t.tenant_id, r).await {
-        Ok(Some(_)) => Ok(Some(r.to_owned())),
-        Ok(None) => Err(OAuthError::new(OAuthErrorCode::InvalidTarget, "resource is not a registered resource indicator of this tenant")),
-        Err(e) => Err(db_error(e)),
-    }
+    let registered = apps::by_resource(&s.db, t.tenant_id, r).await.map_err(db_error)?;
+    registered
+        .map(|_| Some(r.to_owned()))
+        .ok_or_else(|| OAuthError::new(OAuthErrorCode::InvalidTarget, "resource is not a registered resource indicator of this tenant"))
 }
 
 async fn client_credentials(s: &AppState, t: &Tenancy, ctx: AuditCtx, app: &AppRecord, f: &TokenForm, dpop: Option<&str>) -> Result<Value, OAuthError> {
-    if !is_confidential(app.app.app_type) {
-        return Err(OAuthError::new(OAuthErrorCode::UnauthorizedClient, "client_credentials requires a confidential client"));
-    }
+    // Confidential clients only: apps::may_use_grant.
     let requested = scope::parse(f.scope.as_deref().unwrap_or_default()).map_err(OAuthError::invalid_scope)?;
     // No user, so no OIDC scopes.
     let scopes: Vec<String> = scope::grant(&requested, &app.app.allowed_scopes)
@@ -464,10 +473,7 @@ pub async fn access_token_live(s: &AppState, t: &Tenancy, claims: &Value) -> boo
         return false;
     }
     match claims.get("sid").and_then(Value::as_str) {
-        Some(sid) => match (sid.parse::<SessionId>(), s.db.acquire().await) {
-            (Ok(sid), Ok(mut c)) => store::live_session(&mut c, t.tenant_id, sid).await.ok().flatten().is_some(),
-            _ => false,
-        },
+        Some(sid) => store::session_live(&s.db, t.tenant_id, sid).await.unwrap_or(false),
         None => true,
     }
 }
@@ -525,14 +531,13 @@ pub async fn introspect(State(s): State<AppState>, t: Tenancy, headers: HeaderMa
                 "locale",
                 "address",
             ];
-            let mut out = claims;
-            if let Some(m) = out.as_object_mut() {
-                m.retain(|k, _| !PROFILE.contains(&k.as_str()));
-            }
-            out["active"] = json!(true);
             // RFC 9449 §6.2: bound tokens report `cnf` (kept) and the scheme.
-            out["token_type"] = json!(if crate::dpop::bound_jkt(&out).is_some() { "DPoP" } else { "Bearer" });
-            reply(out)
+            let token_type = if crate::dpop::bound_jkt(&claims).is_some() { "DPoP" } else { "Bearer" };
+            let Value::Object(mut out) = claims else { return inactive() };
+            out.retain(|k, _| !PROFILE.contains(&k.as_str()));
+            out.insert("active".into(), json!(true));
+            out.insert("token_type".into(), json!(token_type));
+            reply(Value::Object(out))
         }
         _ => inactive(),
     }
@@ -570,9 +575,6 @@ pub async fn revoke(State(s): State<AppState>, t: Tenancy, Meta(meta): Meta, hea
         Ok(())
     }
     .await;
-    match result {
-        // RFC 7009 §2.2: invalid or unknown tokens also get 200.
-        Ok(()) => StatusCode::OK.into_response(),
-        Err(e) => OAuthReply(e).into_response(),
-    }
+    // RFC 7009 §2.2: invalid or unknown tokens also get 200.
+    result.map_or_else(|e| OAuthReply(e).into_response(), |()| StatusCode::OK.into_response())
 }

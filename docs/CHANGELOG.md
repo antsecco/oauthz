@@ -7,6 +7,8 @@ automatically on start).
 
 ## Unreleased
 
+- The token endpoint answers a `grant_type` it does not implement with
+  `unsupported_grant_type`; it answered `unauthorized_client`.
 - The client certificate (`OAUTHZ_CLIENT_TLS_CERT_FILE`) is presented
   to SMTP relays; building the SMTP TLS settings failed with
   `BadEncoding` whenever one was configured, so no email was sent.

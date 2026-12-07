@@ -98,13 +98,21 @@ pub const TOKEN_EXCHANGE: &str = "urn:ietf:params:oauth:grant-type:token-exchang
 pub const GRANT_TYPES: [&str; 5] = ["authorization_code", "refresh_token", "client_credentials", DEVICE_CODE, TOKEN_EXCHANGE];
 pub const AUTH_METHODS: [&str; 4] = ["client_secret_basic", "client_secret_post", "private_key_jwt", "none"];
 
+/// Grant types only confidential clients may use.
+const CONFIDENTIAL_GRANTS: [&str; 2] = ["client_credentials", TOKEN_EXCHANGE];
+
+/// May `app` use `grant`: registered for it, and fit for its kind.
+pub fn may_use_grant(app: &App, grant: &str) -> bool {
+    app.grant_types.iter().any(|g| g == grant) && (is_confidential(app.app_type) || !CONFIDENTIAL_GRANTS.contains(&grant))
+}
+
 /// Grant types an app of this kind may use.
 fn check_grant_types(confidential: bool, grant_types: &[String]) -> Result<()> {
     for g in grant_types {
         if !GRANT_TYPES.contains(&g.as_str()) {
             return Err(StoreError::Invalid(format!("unsupported grant type {g:?}")));
         }
-        if (g == "client_credentials" || g == TOKEN_EXCHANGE) && !confidential {
+        if CONFIDENTIAL_GRANTS.contains(&g.as_str()) && !confidential {
             return Err(StoreError::Invalid(format!("{g} requires a confidential client")));
         }
     }
