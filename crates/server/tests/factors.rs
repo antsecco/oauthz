@@ -298,10 +298,19 @@ async fn totp_steps() {
     // The previous window's code (within skew), so the current one is still
     // unspent for the step-up below; not right before a window turns, or it
     // would fall out of the skew before the server sees it.
-    away_from_window_edge().await;
-    let code = totp_code_at(&secret, -30);
-    let r = ui_call(&app, BASE, Method::POST, &format!("/api/v1/me/totp/{cid}/confirm"), &cookie, Some(json!({"code": code}))).await;
-    assert!(r.status.is_success(), "{}", String::from_utf8_lossy(&r.body));
+    // If the window turns anyway before the server checks it, try again;
+    // a refusal within the window is a failure.
+    let window = || time::OffsetDateTime::now_utc().unix_timestamp() / 30;
+    let code = loop {
+        away_from_window_edge().await;
+        let began = window();
+        let code = totp_code_at(&secret, -30);
+        let r = ui_call(&app, BASE, Method::POST, &format!("/api/v1/me/totp/{cid}/confirm"), &cookie, Some(json!({"code": code}))).await;
+        if r.status.is_success() {
+            break code;
+        }
+        assert_ne!(window(), began, "refused within its window: {}", String::from_utf8_lossy(&r.body));
+    };
     assert!(err(&step(&app, &flow, &fc, "totp", json!({"code": code})).await).contains("no pending enrollment"));
 
     // The enrolled authenticator as second factor: a wrong code, then the right one.

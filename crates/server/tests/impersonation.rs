@@ -151,6 +151,14 @@ async fn who_may_impersonate_whom() {
     let r = w.start(&sup, &alice, json!({"reason": "ticket 4", "return_to": "/ui/console/audit"})).await;
     assert_eq!(r.status, StatusCode::CREATED, "{}", String::from_utf8_lossy(&r.body));
     let start = r.json();
+    assert_eq!(start["ticket_expires_in"], 120);
+    // A ticket lasts no longer than its impersonation.
+    let r = w.start(&sup, &alice, json!({"reason": "ticket 4b", "minutes": 1})).await;
+    assert_eq!(r.status, StatusCode::CREATED, "{}", String::from_utf8_lossy(&r.body));
+    let short = r.json();
+    assert_eq!(short["ticket_expires_in"], 60);
+    // Out of the history counted below.
+    sqlx::query("DELETE FROM impersonations WHERE id = $1").bind(short["impersonation"]["id"].as_str().unwrap()).execute(&state.db).await.unwrap();
 
     // Asking while impersonating: no.
     let r = w.redeem(BASE, &start, Some(&sup)).await;

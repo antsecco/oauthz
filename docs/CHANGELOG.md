@@ -14,6 +14,9 @@ automatically on start).
   fault (and `invalid_grant` when the user could not be), and revoking an access token answered 200 without revoking it
   when the signing keys could not be loaded; both now answer 500
   `server_error`.
+- Fixed: starting a one-minute impersonation reported a 120-second ticket
+  (`ticket_expires_in`); the ticket lasts only as long as the
+  impersonation, and the response now says 60.
 - Fixed: a `function:` execution that lists a target more than once
   calls it once per listing; the repeats were dropped.
 - Fixed: impersonations whose session had already been purged were not

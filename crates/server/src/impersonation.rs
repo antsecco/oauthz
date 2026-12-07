@@ -324,7 +324,8 @@ async fn issue_ticket(
     Ok(json!({
         "impersonation": i,
         "url": url.as_str(),
-        "ticket_expires_in": store::TICKET_TTL_SECS,
+        // Redeemable only while the impersonation itself lasts.
+        "ticket_expires_in": store::TICKET_TTL_SECS.min(minutes * 60),
     }))
 }
 
