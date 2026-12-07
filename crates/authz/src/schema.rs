@@ -527,6 +527,34 @@ mod tests {
             ("type a\n  relation p: [a]\n  relation r: nope from p", "define relation nope"),
             ("type a\n  relation p: [a] or q\n  relation q: [a]\n  relation r: q from p", "must be a direct"),
             ("type u\ntype a\n  relation p: [u:*]\n  relation r: x from p", "concrete"),
+            ("type a\n  relation r: [a#nope]", "unknown relation a#nope"),
+            // The first problem is reported.
+            ("type a\n  relation r: [b] or [c]", "unknown type b"),
+        ];
+        for (src, needle) in cases {
+            let e = Schema::parse(src).unwrap_err().to_string();
+            assert!(e.contains(needle), "{src:?}: {e}");
+        }
+        // The DSL cannot say `[]`, but a deserialized schema can.
+        let mut s = Schema::parse("type a\n  relation r: [a]").unwrap();
+        s.types.get_mut("a").unwrap().relations.insert("r".into(), Rewrite::Direct { allowed: vec![] });
+        assert!(s.validate().unwrap_err().to_string().contains("empty type restriction"));
+    }
+
+    #[test]
+    fn syntax_errors() {
+        for src in ["relation r: [a]", "type a\n  relation r [a]", "type a\n  relation r: [a", "type a\n  relation r: a or", "type or"] {
+            assert!(matches!(Schema::parse(src), Err(SchemaError::Syntax { .. })), "{src}");
+        }
+        let cases = [
+            ("type a\n  relation r: [a] $", "unexpected character '$'"),
+            ("type a\n  relation r: (r", "expected RParen"),
+            ("type a\n  relation r: r but r", "expected 'not' after 'but'"),
+            ("type a\ntype a", "type a defined twice"),
+            ("type a\n  relation and: [a]", "invalid relation name"),
+            ("type a\n  relation r: [a] [a]", "unexpected trailing input"),
+            ("type a\n  relation r: [a]\n  relation r: [a]", "relation a#r defined twice"),
+            ("types a", "expected 'type' or 'relation'"),
         ];
         for (src, needle) in cases {
             let e = Schema::parse(src).unwrap_err().to_string();
@@ -535,9 +563,12 @@ mod tests {
     }
 
     #[test]
-    fn syntax_errors() {
-        for src in ["relation r: [a]", "type a\n  relation r [a]", "type a\n  relation r: [a", "type a\n  relation r: a or", "type or"] {
-            assert!(matches!(Schema::parse(src), Err(SchemaError::Syntax { .. })), "{src}");
-        }
+    fn extends() {
+        let mut s = Schema::parse("type user\ntype doc\n  relation owner: [user]").unwrap();
+        let more = Schema::parse("type user\ntype doc\n  relation editor: [user]\n  relation reader: [user]").unwrap();
+        s.extend(more).unwrap();
+        assert!(s.relation("doc", "editor").is_some() && s.relation("doc", "owner").is_some());
+        let again = Schema::parse("type user\ntype doc\n  relation owner: [user]").unwrap();
+        assert!(s.extend(again).unwrap_err().to_string().contains("doc#owner defined twice"));
     }
 }

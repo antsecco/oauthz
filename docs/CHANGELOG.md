@@ -7,6 +7,8 @@ automatically on start).
 
 ## Unreleased
 
+- The OpenAPI document allows `admin: null` in the response to creating
+  a tenant without `create_admin`.
 - The token endpoint answers a `grant_type` it does not implement with
   `unsupported_grant_type`; it answered `unauthorized_client`.
 - The client certificate (`OAUTHZ_CLIENT_TLS_CERT_FILE`) is presented

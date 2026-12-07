@@ -65,7 +65,7 @@ Unless a section header says otherwise, every requirement in it is
 
 | Id | Requirement | Verification |
 |---|---|---|
-| REQ-GEN-001 | The system shall identify every persistent entity by a zid whose region is the value fixed at process start. | T: `zid::tests::roundtrip`, `kinds_roundtrip` |
+| REQ-GEN-001 | The system shall identify every persistent entity by a zid whose region is the value fixed at process start. | T: `zid::tests::roundtrip`, `kinds_roundtrip`, `zid::tests::accessors_and_debug` |
 | REQ-GEN-002 | The system shall encode each 128-bit id as exactly 26 lowercase Crockford base32 characters, and decoding shall return the original id. | K: `oauthz_zid::proofs::alphabet_bijection` + `digits_roundtrip` (compositional) |
 | REQ-GEN-003 | The system shall accept exactly one textual form per id. Any accepted id text shall equal the encoding of its value, so two distinct strings never denote the same entity. | K: `oauthz_zid::proofs::alphabet_bijection` + `digits_canonical` |
 | REQ-GEN-004 | **If** a region is not 1–16 characters of `[a-z0-9-]`, **then** the system shall refuse to start. | K: `oauthz_zid::proofs::region_validation`; T: `zid::tests::rejects_malformed` |
@@ -98,6 +98,7 @@ Unless a section header says otherwise, every requirement in it is
 | REQ-SYS-003 | The system shall create tenants only for super admins: principals of the default tenant with `system:platform#super_admin`, calling through the default tenant with an unscoped token. | T: `http::management_audit_and_actions` |
 | REQ-SYS-004 | **When** a tenant is created, the system shall record `tenant.created` both in the super admin's tenant and in the new tenant. | R: `store::tenants::create` |
 | REQ-SYS-005 | **If** a tenant slug is not 1–63 characters of `[a-z0-9-]`, or starts or ends with `-`, **then** the system shall reject it. | R: `store::tenants::validate_slug` |
+| REQ-SYS-006 | Deleting a tenant shall need a super admin and `?confirm=<tenant slug>`. | T: `principals::tenants_and_projects_go_away` |
 
 ## 4. Organizations (ORG)
 
@@ -108,9 +109,10 @@ Unless a section header says otherwise, every requirement in it is
 | REQ-ORG-003 | The system shall let ownership and administration of an org flow down to all its descendants. | T: `authz engine::nested_org_inheritance` |
 | REQ-ORG-004 | **When** a root org is read, the system shall list its sign-in URLs: its `{org}.{tenant}.{base}` subdomain and its verified custom domains. | T: `http::management_audit_and_actions` |
 | REQ-ORG-005 | **When** a member is added to an org, the system shall write the membership row and the role tuple in the same audited transaction, and record `member.added`. | T: `http::oauth_authorization_code_flow_end_to_end` |
-| REQ-ORG-006 | **If** a principal being added does not exist in the tenant, **then** the system shall reject the request. | R: `store::members::add` |
-| REQ-ORG-007 | The system shall let only principals with `owner` on the org grant the `owner` role. | R: `api::members::add` |
-| REQ-ORG-008 | **When** a member is removed, the system shall delete the membership row and every role tuple held directly on the org, and record `member.removed`. | R: `store::members::remove` |
+| REQ-ORG-006 | **If** a principal being added does not exist in the tenant, **then** the system shall reject the request. | T: `members::members_and_their_roles`; R: `store::members::add` |
+| REQ-ORG-007 | The system shall let only principals with `owner` on the org grant the `owner` role. | T: `members::members_and_their_roles`; R: `api::members::add` |
+| REQ-ORG-008 | **When** a member is removed, the system shall delete the membership row and every role tuple held directly on the org, and record `member.removed`. | T: `members::members_and_their_roles`; R: `store::members::remove` |
+| REQ-ORG-009 | **When** a member's roles are replaced, the system shall require an existing membership and a non-empty set of known roles, write and delete the role tuples so that exactly those roles remain, and require `owner` to grant `owner`. | T: `members::members_and_their_roles` |
 
 ## 5. Custom domains (DOM)
 
@@ -128,15 +130,16 @@ Unless a section header says otherwise, every requirement in it is
 |---|---|---|
 | REQ-PAT-001 | **When** a PAT is created, the system shall return its plaintext once and store only its SHA-256 hash. | T: `token::tests::generate_parse_verify` |
 | REQ-PAT-002 | The system shall accept as a PAT only strings of the form `oaz_pat_` + 43 base64url characters. | K: `logic::secret::proofs::classification_is_exact` |
-| REQ-PAT-003 | **If** a PAT is unknown, expired or revoked, or its owner is disabled, **then** the system shall respond 401 without saying which. | R: `store::principals::authenticate_pat` |
+| REQ-PAT-003 | **If** a PAT is unknown, expired or revoked, or its owner is disabled, **then** the system shall respond 401 without saying which. | T: `principals::service_accounts_and_tokens`; R: `store::principals::authenticate_pat` |
 | REQ-PAT-004 | **Where** a PAT is org-scoped, the system shall allow access only to objects owned by that org or its descendants (orgs, teams, projects, apps, org-bound SAs). It shall deny tenant- and system-level objects and objects of unknown ownership. | R: `auth::Auth::within_org_scope` |
-| REQ-PAT-005 | **If** an org-scoped token requests a token for an org outside its own subtree, **then** the system shall reject it. | R: `api::principals::create_token` |
+| REQ-PAT-005 | **If** an org-scoped token requests a token for an org outside its own subtree, **then** the system shall reject it. | T: `principals::service_accounts_and_tokens`; R: `api::principals::create_token` |
+| REQ-PAT-006 | A personal access token shall not create tokens; a person's own tokens shall expire within 1–365 days (90 by default) and a service account's within 1–3650 days or never. A service account shall not disable or delete itself. | T: `principals::service_accounts_and_tokens` |
 
 ## 7. Authorization (ReBAC) (AUTHZ)
 
 | Id | Requirement | Verification |
 |---|---|---|
-| REQ-AUTHZ-001 | The system shall evaluate permissions by the Zanzibar-style schema. Operators bind in the order `but not` > `and` > `or`, and the schema supports direct grants, usersets (`team#member`), wildcards (`user:*`) and tuple-to-userset (`x from parent`). | T: `authz engine::*`, `schema::tests::parses` |
+| REQ-AUTHZ-001 | The system shall evaluate permissions by the Zanzibar-style schema. Operators bind in the order `but not` > `and` > `or`, and the schema supports direct grants, usersets (`team#member`), wildcards (`user:*`) and tuple-to-userset (`x from parent`). | T: `authz engine::*`, `schema::tests::parses`, `schema::tests::syntax_errors`, `schema::tests::validation_errors`, `schema::tests::extends` |
 | REQ-AUTHZ-002 | **If** relationships form a cycle, **then** `check` shall terminate (visited set plus depth limit) and return a definite answer. | T: `engine::cycles_terminate` |
 | REQ-AUTHZ-003 | **If** a tuple names an unknown type or relation, or a subject type that the relation does not allow, **then** the system shall reject the write. | T: `engine::rejects_invalid_tuples` |
 | REQ-AUTHZ-004 | **When** a tuple is deleted, the system shall immediately stop granting every permission derived from it. | T: `engine::delete_revokes` |

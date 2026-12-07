@@ -493,6 +493,25 @@ mod tests {
     }
 
     #[test]
+    fn accessors_and_debug() {
+        let z = Zid::from_parts(eu1(), Kind::User, 42);
+        assert_eq!(z.region(), eu1());
+        assert_eq!(z.as_uuid(), uuid::Uuid::from_u128(42));
+        assert_eq!(format!("{z:?}"), z.to_string());
+        let u: UserId = z.typed().unwrap();
+        assert_eq!((u.region(), u.as_uuid()), (eu1(), z.as_uuid()));
+        assert_eq!(format!("{u:?}"), z.to_string());
+        assert_eq!(format!("{:?}", eu1()), "Region(eu1)");
+    }
+
+    #[test]
+    fn digits_out_of_range() {
+        let mut d = [0u8; ID_LEN];
+        d[ID_LEN - 1] = 32;
+        assert_eq!(from_digits(&d), None);
+    }
+
+    #[test]
     fn kinds_roundtrip() {
         for k in Kind::ALL {
             assert_eq!(k.as_str().parse::<Kind>().unwrap(), *k);
