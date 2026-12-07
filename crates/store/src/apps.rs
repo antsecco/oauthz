@@ -411,11 +411,9 @@ pub async fn update(tx: &mut AuditedTx, app_id: AppId, p: AppPatch) -> Result<Ap
 /// tuple naming it is removed.
 pub async fn delete(tx: &mut AuditedTx, app_id: AppId) -> Result<()> {
     let tenant_id = tx.ctx().tenant_id.to_string();
-    let n =
-        sqlx::query("DELETE FROM apps WHERE id = $1 AND tenant_id = $2").bind(app_id.to_string()).bind(&tenant_id).execute(tx.conn()).await?.rows_affected();
-    if n == 0 {
-        return Err(StoreError::NotFound);
-    }
+    // RowNotFound (an unknown app) becomes NotFound.
+    let _: (String,) =
+        sqlx::query_as("DELETE FROM apps WHERE id = $1 AND tenant_id = $2 RETURNING id").bind(app_id.to_string()).bind(&tenant_id).fetch_one(tx.conn()).await?;
     crate::tuples::delete_object(tx.conn(), &tenant_id, &app_id.to_string()).await?;
     tx.record(Event::new(EventType::AppDeleted).resource(app_id));
     Ok(())

@@ -1,0 +1,95 @@
+//! App registration and updates (`store/apps.rs`): grant types and client
+//! authentication that do not suit the client, JWK sets, names and
+//! descriptions, every field an update can change, and secrets of public
+//! clients.
+
+#[path = "support/openapi.rs"]
+mod openapi_check;
+#[macro_use]
+#[path = "support/harness.rs"]
+mod harness;
+use harness::*;
+
+use axum::http::{Method, StatusCode};
+use serde_json::{Value, json};
+
+#[tokio::test]
+async fn registration_and_update_rules() {
+    let Ctx { app, super_token, _guard: _g, .. } = skip_without_db!();
+    let su = |m: Method, path: String, body: Option<Value>| {
+        let (app, tok) = (app.clone(), super_token.clone());
+        async move { call(&app, m, BASE, &path, Some(&tok), body).await }
+    };
+    let (_, o) = su(Method::POST, "/api/v1/orgs".into(), Some(json!({"slug": "alpha", "name": "Alpha"}))).await;
+    let alpha = o["id"].as_str().unwrap().to_owned();
+    let (_, p) = su(Method::POST, "/api/v1/projects".into(), Some(json!({"org_id": alpha, "slug": "p", "name": "P"}))).await;
+    let apps = format!("/api/v1/projects/{}/apps", p["id"].as_str().unwrap());
+    let cb = json!(["https://app.example/cb"]);
+    let key = json!({"kty": "OKP", "crv": "Ed25519", "x": "11qYAYKxCrfVS_7TyWQHOg7hcvPapiMlrwIaaPcHURo", "kid": "k1"});
+
+    // Refused at registration.
+    for (body, why) in [
+        (json!({"name": "x", "app_type": "web", "redirect_uris": cb, "grant_types": ["implicit"]}), "unsupported grant type"),
+        (json!({"name": "x", "app_type": "web", "redirect_uris": cb, "token_endpoint_auth_method": "magic"}), "unsupported token_endpoint_auth_method"),
+        (json!({"name": "x", "app_type": "web", "redirect_uris": cb, "token_endpoint_auth_method": "none"}), "must authenticate"),
+        (json!({"name": "x", "app_type": "spa", "redirect_uris": cb, "token_endpoint_auth_method": "client_secret_basic"}), "cannot authenticate"),
+        (json!({"name": "x", "app_type": "web", "redirect_uris": cb, "token_endpoint_auth_method": "private_key_jwt", "jwks": {"keys": []}}), "1 to 10 keys"),
+        (
+            json!({"name": "x", "app_type": "web", "redirect_uris": cb, "token_endpoint_auth_method": "private_key_jwt", "jwks": {"keys": vec![key.clone(); 11]}}),
+            "1 to 10 keys",
+        ),
+        (
+            json!({"name": "x", "app_type": "web", "redirect_uris": cb, "token_endpoint_auth_method": "private_key_jwt", "jwks": {"keys": [{"kty": "OKP"}]}}),
+            "kty and kid",
+        ),
+        (json!({"name": " ", "app_type": "web", "redirect_uris": cb}), "name must be"),
+        (json!({"name": "x", "app_type": "web"}), "requires at least one redirect URI"),
+    ] {
+        let (s, e) = su(Method::POST, apps.clone(), Some(body.clone())).await;
+        assert_eq!(s, StatusCode::BAD_REQUEST, "{body}: {e}");
+        assert!(e["detail"].as_str().unwrap().contains(why), "{body}: {e}");
+    }
+
+    // An update can change every field, under the same rules.
+    let (s, web) = su(Method::POST, apps.clone(), Some(json!({"name": "Web", "app_type": "web", "redirect_uris": cb}))).await;
+    assert_eq!(s, StatusCode::CREATED, "{web}");
+    let path = format!("/api/v1/apps/{}", web["id"].as_str().unwrap());
+    for (body, why) in [
+        (json!({"name": ""}), "name must be"),
+        (json!({"description": "d".repeat(2001)}), "description is too long"),
+        (json!({"grant_types": ["implicit"]}), "unsupported grant type"),
+        (json!({"redirect_uris": []}), "requires at least one redirect URI"),
+    ] {
+        let (s, e) = su(Method::PATCH, path.clone(), Some(body.clone())).await;
+        assert_eq!(s, StatusCode::BAD_REQUEST, "{body}: {e}");
+        assert!(e["detail"].as_str().unwrap().contains(why), "{body}: {e}");
+    }
+    let (s, a) = su(
+        Method::PATCH,
+        path.clone(),
+        Some(json!({
+            "name": "Web 2",
+            "description": "the web app",
+            "post_logout_redirect_uris": ["https://app.example/bye"],
+            "allowed_orgs": [alpha],
+            "jwks": {"keys": [key]},
+            "token_endpoint_auth_method": "private_key_jwt",
+            "require_par": true,
+            "grant_types": ["authorization_code", "refresh_token", "client_credentials"],
+        })),
+    )
+    .await;
+    assert_eq!(s, StatusCode::OK, "{a}");
+    assert_eq!(
+        (&a["name"], &a["description"], &a["post_logout_redirect_uris"], &a["allowed_orgs"], &a["token_endpoint_auth_method"], &a["require_par"]),
+        (&json!("Web 2"), &json!("the web app"), &json!(["https://app.example/bye"]), &json!([alpha]), &json!("private_key_jwt"), &json!(true)),
+        "{a}"
+    );
+    assert_eq!(a["grant_types"], json!(["authorization_code", "refresh_token", "client_credentials"]));
+
+    // Public clients have no secret to rotate.
+    let (_, spa) = su(Method::POST, apps.clone(), Some(json!({"name": "SPA", "app_type": "spa", "redirect_uris": cb}))).await;
+    let (s, e) = su(Method::POST, format!("/api/v1/apps/{}/secret", spa["id"].as_str().unwrap()), None).await;
+    assert_eq!(s, StatusCode::BAD_REQUEST, "{e}");
+    assert!(e["detail"].as_str().unwrap().contains("not a confidential client"), "{e}");
+}

@@ -268,28 +268,29 @@ Unless a section header says otherwise, every requirement in it is
 | Id | Requirement | Verification |
 |---|---|---|
 | REQ-APP-001 | An app's `client_id` shall be its zid. | T: `http::oauth_authorization_code_flow_end_to_end` |
-| REQ-APP-002 | **When** a confidential app (`web`, `service`) is created, the system shall return its client secret once and store only the secret's hash. Public apps (`spa`, `native`, `device`) shall have no secret. | T: `http::oauth_authorization_code_flow_end_to_end` |
+| REQ-APP-002 | **When** a confidential app (`web`, `service`) is created, the system shall return its client secret once and store only the secret's hash. Public apps (`spa`, `native`, `device`) shall have no secret. | T: `http::oauth_authorization_code_flow_end_to_end`, `apps::registration_and_update_rules` |
 | REQ-APP-003 | **If** a redirect URI is relative, has a fragment or userinfo, or uses plain `http` for a non-loopback host, **then** the system shall reject the registration. Exception: `http://localhost` is accepted while the deployment itself runs on http. Custom schemes shall be reverse-DNS. | T: `oidc::redirect::tests::registration`, `http::oauth_authorization_code_flow_end_to_end` |
-| REQ-APP-004 | **If** a public client is registered for `client_credentials`, or an `authorization_code` client is registered without a redirect URI, **then** the system shall reject it. | R: `store::apps::create` |
+| REQ-APP-004 | **If** a public client is registered for `client_credentials`, or an `authorization_code` client is registered without a redirect URI, **then** the system shall reject it. | T: `apps::registration_and_update_rules`; R: `store::apps::create` |
 | REQ-APP-005 | The system shall let only principals with `can_edit` on the project create apps. Rotating a secret shall require `admin` on the app. | R: `api::projects` |
+| REQ-APP-006 | App names shall be 1–200 characters and descriptions at most 2000; grant types shall be ones the system implements. An update shall re-check every rule of registration on the resulting app. Only confidential apps have a secret to rotate. | T: `apps::registration_and_update_rules` |
 
 ## 16. Authorization endpoint (OAUTH-AUTHZ)
 
 | Id | Requirement | Verification |
 |---|---|---|
-| REQ-OAUTH-AUTHZ-001 | **If** the `client_id` is unknown in the host's tenant, **then** the system shall show an error page and shall not redirect. | R: `oauth::authorize::authorize` |
+| REQ-OAUTH-AUTHZ-001 | **If** the `client_id` is unknown in the host's tenant, **then** the system shall show an error page and shall not redirect. | T: `authorize::authorization_requests`; R: `oauth::authorize::authorize` |
 | REQ-OAUTH-AUTHZ-002 | **If** `redirect_uri` is missing or does not match a registered URI, **then** the system shall show an error page and shall not redirect. | T: `http::oauth_authorization_code_flow_end_to_end` |
 | REQ-OAUTH-AUTHZ-003 | A redirect URI shall match only by exact string comparison, except that for loopback IP URIs (`127.0.0.1`, `[::1]`) only the port may differ (RFC 8252 §7.3). A URI with a fragment shall never match. | K: `logic::redirect::proofs::non_loopback_requires_exact_match`, `logic::redirect::proofs::loopback_only_port_varies`; T: `logic::redirect::tests::exact_and_loopback` |
 | REQ-OAUTH-AUTHZ-004 | **If** PKCE is missing, the method is not `S256`, or the challenge is not 43 base64url characters, **then** the system shall redirect with `invalid_request`. | T: `oidc::pkce::tests::rfc7636_appendix_b`, `http::oauth_authorization_code_flow_end_to_end` |
-| REQ-OAUTH-AUTHZ-005 | **If** `response_type` is not `code`, the client may not use the authorization code grant, or a request object is sent, **then** the system shall redirect with the matching error. | R: `oauth::authorize::authorize` |
-| REQ-OAUTH-AUTHZ-006 | The system shall grant only requested scopes that the client allows. Clients without an allow-list may receive only the standard OIDC scopes. | T: `oidc::scope::tests::parse_grant_subset` |
-| REQ-OAUTH-AUTHZ-007 | The system shall take the org context from the host when the host is an org host, and otherwise from `org_id`. **If** `org_id` names an org outside the tenant, **then** the system shall reject the request. | T: `http::oauth_authorization_code_flow_end_to_end` |
+| REQ-OAUTH-AUTHZ-005 | **If** `response_type` is not `code`, the client may not use the authorization code grant, or a request object is sent, **then** the system shall redirect with the matching error. | T: `authorize::authorization_requests`; R: `oauth::authorize::authorize` |
+| REQ-OAUTH-AUTHZ-006 | The system shall grant only requested scopes that the client allows. Clients without an allow-list may receive only the standard OIDC scopes. | T: `oidc::scope::tests::parse_grant_subset`, `authorize::authorization_requests` |
+| REQ-OAUTH-AUTHZ-007 | The system shall take the org context from the host when the host is an org host, and otherwise from `org_id`. **If** `org_id` names an org outside the tenant, **then** the system shall reject the request. | T: `http::oauth_authorization_code_flow_end_to_end`, `authorize::authorization_requests` |
 | REQ-OAUTH-AUTHZ-008 | **While** a valid session cookie exists and neither `prompt=login` nor `max_age` forces re-authentication, the system shall complete the request without showing a login page (SSO). | T: `http::oauth_authorization_code_flow_end_to_end` |
-| REQ-OAUTH-AUTHZ-009 | **When** `prompt=none` is requested and no usable session exists, the system shall redirect with `login_required`. When re-authentication would be required, it shall redirect with `interaction_required`. | T: `http::oauth_authorization_code_flow_end_to_end` |
-| REQ-OAUTH-AUTHZ-010 | **When** `max_age` has elapsed since the session's last authentication, the system shall require re-authentication. | K: `logic::time_window::proofs::exp_semantics` (the `max_age` check reuses `not_expired`); R: `oauth::authorize::finish` |
+| REQ-OAUTH-AUTHZ-009 | **When** `prompt=none` is requested and no usable session exists, the system shall redirect with `login_required`. When re-authentication would be required, it shall redirect with `interaction_required`. | T: `http::oauth_authorization_code_flow_end_to_end`, `authorize::authorization_requests` |
+| REQ-OAUTH-AUTHZ-010 | **When** `max_age` has elapsed since the session's last authentication, the system shall require re-authentication. | T: `authorize::authorization_requests`; K: `logic::time_window::proofs::exp_semantics` (the `max_age` check reuses `not_expired`); R: `oauth::authorize::finish` |
 | REQ-OAUTH-AUTHZ-011 | Every response redirected to the client shall carry `state` (if sent) and `iss` (RFC 9207). | T: `http::oauth_authorization_code_flow_end_to_end` |
 | REQ-OAUTH-AUTHZ-012 | Authorization codes shall be 256-bit random values, single-use, bound to client, redirect URI, PKCE challenge, session, org, scopes and nonce, stored hashed, and valid for 60 s. | R: `oauth::authorize::finish`; K: `logic::grant::proofs::code_redemption` |
-| REQ-OAUTH-AUTHZ-013 | **If** the user is not active, **then** the system shall redirect with `access_denied`. | R: `oauth::authorize::finish` |
+| REQ-OAUTH-AUTHZ-013 | **If** the user is not active, **then** the system shall redirect with `access_denied`. | T: `authorize::authorization_requests`; R: `oauth::authorize::finish` |
 
 ## 17. Login flow (LOGIN)
 
@@ -495,7 +496,7 @@ All verified by `http::advanced_oauth_protocols` unless stated otherwise.
 | Id | Requirement | Verification |
 |---|---|---|
 | REQ-PKJ-001 | **When** a client authenticates with `private_key_jwt` (RFC 7523), the system shall accept the assertion only if it is signed by a key in the app's registered JWK set, `iss` = `sub` = the client id, `aud` is the token, PAR, introspection, revocation or device endpoint URL (or the issuer), it lives at most 5 minutes, and its `jti` has not been used before. | T; `proof::tests::client_assertions` |
-| REQ-PKJ-002 | App registration shall refuse `private_key_jwt` without a JWK set, JWK sets with private key material, without `kid`/`kty` or with more than 10 keys, and authentication methods that do not suit the client type. | T |
+| REQ-PKJ-002 | App registration shall refuse `private_key_jwt` without a JWK set, JWK sets with private key material, without `kid`/`kty` or with more than 10 keys, and authentication methods that do not suit the client type. | T: `apps::registration_and_update_rules` |
 | REQ-DPOP-001 | **When** a token request carries a valid `DPoP` proof (RFC 9449: `typ` `dpop+jwt`, a supported `alg`, a public `jwk`, `htm`/`htu` of the request, `iat` within 5 minutes, an unused `jti`), the system shall bind the access token to the key (`cnf.jkt`) and answer `token_type` `DPoP`. An invalid proof shall be refused with `invalid_dpop_proof`. | T; `proof::tests::dpop_proofs` |
 | REQ-DPOP-002 | **Where** an app requires DPoP, token requests without a proof shall be refused with `invalid_dpop_proof`. | T |
 | REQ-DPOP-003 | Refresh tokens issued to public clients with a proof shall be bound to its key; **if** a refresh request does not prove the same key, **then** the system shall refuse it before rotating, so a stolen token cannot burn the family. Confidential clients' refresh tokens are not bound (they authenticate). | T |
@@ -511,6 +512,7 @@ All verified by `http::advanced_oauth_protocols` unless stated otherwise.
 | REQ-RES-001 | An app may register one `resource_uri` (an absolute https URI without a fragment, unique in the tenant). **When** a token request (authorization code, refresh, client credentials or token exchange) carries `resource` (RFC 8707), the system shall issue an access token whose `aud` is that URI if it is a registered resource indicator, and refuse it with `invalid_target` otherwise. The authorization endpoint ignores `resource`. | T |
 | REQ-FCL-001 | **When** a browser session that signed in to apps with a front-channel logout URI logs out at `/oauth/logout`, the system shall return a page loading each URI with `iss` and `sid` in a hidden iframe, with a CSP whose `frame-src` lists only those origins and no script, then continue to the post-logout redirect. | T |
 | REQ-FCL-002 | The hosted UI shall sign out with a top-level form POST to `/login/logout`, accepted only from the tenant's own origin (`Sec-Fetch-Site: same-origin`, or a matching `Origin`), and answered with the same front-channel logout page as REQ-FCL-001 continuing to `/ui/`, or a redirect to `/ui/` when no app has a front-channel URI. Fetch calls with the CSRF header still get 204. | T; T (browser): sign-out |
+| REQ-BCL-001 | **When** a session ends by logout, hosted UI sign-out, the end of an impersonation, or an administrator or SCIM revoking it, the system shall POST a logout token (`typ` `logout+jwt`; `iss`, `aud`, `iat`, `exp`, `jti`, `sub`, `sid` and the back-channel logout event, no `nonce`) to the back-channel logout URI of every app the session signed in to, once, without waiting, and only where the outbound policy allows the URI. | T: `logout::apps_get_a_logout_token`, `logout::refused_endpoints_get_nothing`; R: `oauth::backchannel_logout`, `oauth::notify_logouts` |
 
 ### 25.10 SAML 2.0 identity providers (SAML)
 
@@ -658,7 +660,7 @@ Flows: APP (§15), OAUTH-AUTHZ (§16), TEN (§2), ORG (§4).
 
 | Id | Requirement | Verification |
 |---|---|---|
-| REQ-CMB-12-1 | **Where** an app lists `allowed_orgs`, the system shall authorize it only in the context of a listed org or a descendant of one. **If** there is no org context, **then** the system shall reject the request. | R: `oauth::authorize::check_allowed_org` |
+| REQ-CMB-12-1 | **Where** an app lists `allowed_orgs`, the system shall authorize it only in the context of a listed org or a descendant of one. **If** there is no org context, **then** the system shall reject the request. | T: `authorize::authorization_requests`; R: `oauth::authorize::check_allowed_org` |
 | REQ-CMB-12-2 | **When** the request arrives on an org host (subdomain or custom domain), the host's org shall be the context and shall override any `org_id` parameter. A link cannot switch the org a user signs into on that host. | R: `oauth::authorize::authorize` |
 
 ---
@@ -763,9 +765,9 @@ under proof.
 None. Two behaviours that may look like gaps are deliberate:
 
 - Front-channel logout needs the user's browser, so it runs when the browser signs out
-  (RP-initiated logout, hosted UI sign-out, SAML Single Logout). Sessions ended without a
-  browser (by an administrator, the API, idle timeout or expiry) notify apps by back-channel
-  logout (REQ-BCL-*).
+  (RP-initiated logout, hosted UI sign-out, SAML Single Logout). Sessions an administrator,
+  SCIM or the API ends notify apps by back-channel logout (REQ-BCL-001). Sessions that idle
+  out or expire notify no one: apps find out when their refresh token stops working.
 - IdP-initiated SAML sign-in is refused (REQ-SAML-006): an unsolicited assertion cannot be
   bound to a sign-in the browser started, which is what stops login CSRF. IdP portals link
   to the application, which starts an SP-initiated sign-in.
