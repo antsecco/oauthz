@@ -177,10 +177,11 @@ Unless a section header says otherwise, every requirement in it is
 |---|---|---|
 | REQ-USR-001 | The system shall keep usernames unique per tenant (case-insensitive), and keep verified emails unique per tenant. | R: `0001_init.sql` unique indexes |
 | REQ-USR-002 | **If** a user has neither a username nor an email, or a username contains `@` or whitespace, **then** the system shall reject it. | R: `store::users::validate` |
-| REQ-USR-003 | The system shall let only principals with tenant `can_manage` create, list or reset the password of users. A user may read themselves. | T: `http::oauth_authorization_code_flow_end_to_end` |
+| REQ-USR-003 | The system shall let only principals with tenant `can_manage` create, list or reset the password of users. A user may read themselves. | T: `http::oauth_authorization_code_flow_end_to_end`, `users::administering_users`, `users::impersonators_find_users` |
 | REQ-USR-004 | **When** a password credential is set, the system shall store only an Argon2id PHC hash (19 MiB, t=2, p=1) and record `user.credential_added`. | T: `password::tests::hash_and_verify` |
 | REQ-USR-005 | **If** a password is shorter than 8 or longer than 256 characters, **then** the system shall reject it. | T: `password::tests::hash_and_verify`, `http::oauth_authorization_code_flow_end_to_end` |
 | REQ-USR-006 | **When** a login names an email, the system shall match only users whose email is verified. | R: `store::users::find_for_login` |
+| REQ-USR-007 | Tenant administrators shall end a user's sessions (one or all), remove their authenticators, revoke their personal access tokens, deactivate, invite (active users only) and delete them; deleting or deactivating a user shall end their sessions, and a new password shall unless `end_sessions` is false. An administrator shall not deactivate or delete themselves. | T: `users::administering_users` |
 
 ## 11. Authentication building blocks
 
