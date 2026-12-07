@@ -7,6 +7,9 @@ automatically on start).
 
 ## Unreleased
 
+- The client certificate (`OAUTHZ_CLIENT_TLS_CERT_FILE`) is presented
+  to SMTP relays; building the SMTP TLS settings failed with
+  `BadEncoding` whenever one was configured, so no email was sent.
 - Fixed: redeeming an impersonation link after the user was
   deactivated or the impersonator signed out answered 500 instead of
   refusing it; it now ends the impersonation and records why.

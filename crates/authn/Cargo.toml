@@ -26,6 +26,7 @@ argon2 = { version = "0.5", features = ["std"] }
 data-encoding = "2"
 url = "2"
 webauthn-rs = { version = "0.6.2", features = ["danger-allow-state-serialisation", "conditional-ui"] }
+rustls-pki-types = { version = "1.16", features = ["std"] }
 lettre = { version = "0.11.25", default-features = false, features = ["builder", "smtp-transport", "tokio1", "tokio1-rustls-tls", "hostname"] }
 roxmltree = "0.21.2"
 flate2 = "1.1.11"
@@ -35,3 +36,5 @@ base64 = { workspace = true }
 
 [dev-dependencies]
 axum.workspace = true
+rcgen = { version = "0.14", default-features = false, features = ["aws_lc_rs", "pem", "crypto"] }
+tokio-rustls = { version = "0.26", default-features = false, features = ["aws-lc-rs", "tls12"] }
