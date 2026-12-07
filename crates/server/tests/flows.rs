@@ -495,3 +495,66 @@ async fn captcha_guards_the_first_step() {
     let r = step(&app, &flow, &fc, "register", reg("good")).await;
     assert!(r.status.is_success(), "{}", r.json());
 }
+
+/// What a flow shows of the account it identified, and the requests a step
+/// refuses before it looks at the flow: a flow ID that does not parse, a
+/// body that does not.
+#[tokio::test]
+async fn masked_accounts_and_malformed_steps() {
+    let Ctx { app, state, super_token, _guard: _g, .. } = skip_without_db!();
+    let w = World::new(&app, &state, &super_token).await;
+    w.login_settings(json!({"mfa": "off"})).await;
+    let uid = w.user("una", json!({})).await;
+
+    // The flow names the account it identified as little as it can: the
+    // email's first letter and domain, else the username, else nothing.
+    let (flow, fc) = w.authorize(true, "&prompt=consent", None).await;
+    assert_eq!(w.password(&flow, &fc, "una").await.json()["flow"]["stage"], "consent");
+    let display = async |w: &World| w.describe(&flow, &fc).await["user"]["display"].as_str().unwrap().to_owned();
+    assert_eq!(display(&w).await, "u***@example.com");
+    sqlx::query("UPDATE users SET email = NULL WHERE id = $1").bind(&uid).execute(&w.db).await.unwrap();
+    assert_eq!(display(&w).await, "una");
+    sqlx::query("UPDATE users SET username = NULL WHERE id = $1").bind(&uid).execute(&w.db).await.unwrap();
+    assert_eq!(display(&w).await, "your account");
+    // The consent page names the client, or nobody when the request's
+    // client ID no longer parses.
+    let page = |flow: String, fc: String| {
+        let app = app.clone();
+        async move {
+            let r = raw(&app, Method::GET, &format!("/login?flow={flow}"), &[("cookie", fc)], None).await;
+            assert_eq!(r.status, StatusCode::OK);
+            String::from_utf8_lossy(&r.body).into_owned()
+        }
+    };
+    assert!(page(flow.clone(), fc.clone()).await.contains("<b>Web</b>"));
+    sqlx::query("UPDATE login_flows SET request = jsonb_set(request, '{client_id}', '\"garbage\"') WHERE id = $1").bind(&flow).execute(&w.db).await.unwrap();
+    let html = page(flow.clone(), fc.clone()).await;
+    assert!(html.contains("<b></b> would like to access"), "{html}");
+
+    // A flow ID that is not one.
+    let (_, fc) = local_flow(&app, &[]).await;
+    let r = step(&app, "not-a-flow-id", &fc, "password", json!({"username": "una", "password": "x"})).await;
+    assert_eq!(r.status, StatusCode::NOT_FOUND);
+
+    // Bodies that do not parse, as JSON or as a form.
+    w.user("vic", json!({})).await;
+    let (flow, fc) = local_flow(&app, &[]).await;
+    let uri = format!("/login/flows/{flow}/password");
+    let r = raw(&app, Method::POST, &uri, &[("content-type", "application/json".into()), ("cookie", fc.clone())], Some("{".into())).await;
+    assert_eq!(r.status, StatusCode::BAD_REQUEST, "{}", String::from_utf8_lossy(&r.body));
+    let r = raw(&app, Method::POST, &uri, &[("content-type", "application/json".into()), ("cookie", fc.clone())], None).await;
+    assert_eq!(r.status, StatusCode::BAD_REQUEST, "an empty body has no username: {}", String::from_utf8_lossy(&r.body));
+    let r = form_post(&app, &flow, &fc, "password", &[("username", "vic")]).await;
+    assert!(login_error(&r).is_some_and(|e| e.contains("password")), "{:?}", r.headers);
+
+    // A local flow whose return address is no longer safe goes to the
+    // account page instead.
+    sqlx::query("UPDATE login_flows SET request = jsonb_set(request, '{return_to}', '\"https://evil.example/\"') WHERE id = $1")
+        .bind(&flow)
+        .execute(&w.db)
+        .await
+        .unwrap();
+    let r = w.password(&flow, &fc, "vic").await;
+    assert!(r.status.is_success(), "{}", String::from_utf8_lossy(&r.body));
+    assert!(r.json()["redirect_to"].as_str().unwrap().ends_with("/ui/account"), "{}", r.json());
+}

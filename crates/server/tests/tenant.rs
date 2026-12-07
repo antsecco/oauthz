@@ -161,3 +161,25 @@ async fn providers_that_cannot_send() {
         assert_eq!(test("email").await.0, StatusCode::INTERNAL_SERVER_ERROR);
     }
 }
+
+/// Resolving the tenant: a request without a Host header is the default
+/// tenant's; a custom domain whose stored org ID is corrupt is a server
+/// error, not another tenant's or org's data.
+#[tokio::test]
+async fn tenancy_resolution_edges() {
+    use tower::ServiceExt as _;
+    let Some(Ctx { app, state, _guard: _g, .. }) = setup().await else { return };
+    let req = axum::http::Request::get("/.well-known/openid-configuration").body(axum::body::Body::empty()).unwrap();
+    let res = app.clone().oneshot(req).await.unwrap();
+    assert_eq!(res.status(), StatusCode::OK);
+
+    let tenant: String = sqlx::query_scalar("SELECT id FROM tenants WHERE is_default").fetch_one(&state.db).await.unwrap();
+    sqlx::query("ALTER TABLE domains DROP CONSTRAINT domains_org_id_fkey").execute(&state.db).await.unwrap();
+    sqlx::query("INSERT INTO domains (id, tenant_id, org_id, hostname, status, verification_token) VALUES ('dom_x', $1, 'not-an-org', 'corrupt.example', 'verified', 't')")
+        .bind(tenant)
+        .execute(&state.db)
+        .await
+        .unwrap();
+    let r = hraw(&app, Method::GET, "corrupt.example", "/.well-known/openid-configuration", &[], None).await;
+    assert_eq!(r.status, StatusCode::INTERNAL_SERVER_ERROR, "{}", String::from_utf8_lossy(&r.body));
+}

@@ -4453,6 +4453,8 @@ async fn ldap_sign_in() {
     // Settings are validated.
     for (cfg, want) in [
         (json!({"ldap_url": "http://x", "ldap_base_dn": "dc=example,dc=com"}), "ldap_url"),
+        (json!({"ldap_base_dn": "dc=example,dc=com"}), "need ldap_url"),
+        (json!({"ldap_url": "not a url", "ldap_base_dn": "dc=example,dc=com"}), "not a URL"),
         (json!({"ldap_url": dir.url}), "ldap_base_dn"),
         (json!({"ldap_url": dir.url, "ldap_user_dn_template": "uid=x,dc=example,dc=com"}), "{login}"),
         (json!({"ldap_url": dir.url, "ldap_base_dn": "dc=example,dc=com", "ldap_user_filter": "uid=x"}), "ldap_user_filter"),
@@ -4539,6 +4541,45 @@ async fn ldap_sign_in() {
     .await;
     assert_eq!(r.status, StatusCode::UNAUTHORIZED);
     assert!(dir.binds.lock().unwrap().iter().any(|(d, _)| d.starts_with("uid=lee\\,ou\\=people,")), "{:?}", dir.binds.lock().unwrap());
+}
+
+/// LDAP sign-in with outbound client TLS configured, an ID attribute the
+/// entry lacks (the DN identifies the account), and a stored URL that no
+/// longer parses (that directory signs nobody in).
+#[tokio::test]
+async fn ldap_sign_in_edges() {
+    let ca = std::env::temp_dir().join(format!("oauthz-ldap-ca-{}.crt", std::process::id()));
+    let mut p = rcgen::CertificateParams::new(Vec::<String>::new()).unwrap();
+    p.is_ca = rcgen::IsCa::Ca(rcgen::BasicConstraints::Unconstrained);
+    std::fs::write(&ca, p.self_signed(&rcgen::KeyPair::generate().unwrap()).unwrap().pem()).unwrap();
+    let ca_file = ca.clone();
+    let Some(Ctx { app, state, super_token, _guard: _g, .. }) =
+        setup_with(move |c| c.client_tls = oauthz_server::config::ClientTlsFiles { ca_file: Some(ca_file), cert_file: None, key_file: None }).await
+    else {
+        return;
+    };
+    let _ = std::fs::remove_file(&ca);
+    assert!(state.client_tls.is_configured());
+    let dir = mock_ldap().await;
+    let config = json!({
+        "ldap_url": dir.url, "ldap_user_dn_template": "uid={login},ou=people,dc=example,dc=com", "ldap_id_attribute": "employeeNumber",
+        "jit_users": true, "trust_email": true,
+    });
+    let (s, b) = call(&app, Method::POST, BASE, "/api/v1/idps", Some(&super_token), Some(json!({"kind": "ldap", "name": "Corp", "config": config}))).await;
+    assert_eq!(s, StatusCode::CREATED, "{b}");
+    let lee = browser_sign_in(&app, BASE, "lee", "lee's directory pw").await;
+    let r = ui_call(&app, BASE, Method::GET, "/api/v1/me", &lee, None).await;
+    assert_eq!(r.status, StatusCode::OK);
+    let subject: String = sqlx::query_scalar("SELECT external_sub FROM user_identities").fetch_one(&state.db).await.unwrap();
+    assert_eq!(subject, "uid=lee,ou=people,dc=example,dc=com", "without the ID attribute, the entry's DN is its identity");
+
+    sqlx::query("UPDATE identity_providers SET config = jsonb_set(config, '{ldap_url}', '\"not a url\"')").execute(&state.db).await.unwrap();
+    let r = hraw(&app, Method::GET, BASE, "/login/start?return_to=%2Fui%2F", &[], None).await;
+    let flow = query(&r.location(), "flow").unwrap();
+    let fc = r.cookies().into_iter().find(|c| c.starts_with("__Secure-oauthz_flow_")).unwrap();
+    let r =
+        hraw(&app, Method::POST, BASE, &format!("/login/flows/{flow}/password"), &[("cookie", fc)], Some(json!({"username": "lee", "password": "x"}))).await;
+    assert_eq!(r.status, StatusCode::UNAUTHORIZED, "a directory that cannot be reached signs nobody in: {}", String::from_utf8_lossy(&r.body));
 }
 
 // --- Built-in TLS -------------------------------------------------------------

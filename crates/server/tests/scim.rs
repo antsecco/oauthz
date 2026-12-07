@@ -390,3 +390,44 @@ async fn scim_groups_and_org_bound_tokens() {
 fn urlencoding(s: &str) -> String {
     url::form_urlencoded::byte_serialize(s.as_bytes()).collect()
 }
+
+/// Requests the SCIM endpoints take as they come: an unknown host, a
+/// lower-case bearer scheme, a PATCH that changes one name part or the
+/// locale alone, and an account with neither username nor email.
+#[tokio::test]
+async fn scim_requests_at_the_edges() {
+    let Ctx { app, state, super_token, _guard: _g, .. } = skip_without_db!();
+    let token = scim_token(&app, &super_token, None).await;
+    let c = Scim { app: &app, token: token.clone() };
+
+    let auth = |scheme: &str| vec![("authorization", format!("{scheme} {token}"))];
+    // A host that resolves to no tenant (here: there is no default one).
+    let default: String = sqlx::query_scalar("SELECT id FROM tenants WHERE is_default").fetch_one(&state.db).await.unwrap();
+    sqlx::query("UPDATE tenants SET is_default = false").execute(&state.db).await.unwrap();
+    assert_eq!(hraw(&app, Method::GET, "nowhere.example", "/scim/v2/Users", &auth("Bearer"), None).await.status, StatusCode::NOT_FOUND);
+    sqlx::query("UPDATE tenants SET is_default = true WHERE id = $1").bind(default).execute(&state.db).await.unwrap();
+    assert_eq!(hraw(&app, Method::GET, BASE, "/scim/v2/Users", &auth("bearer"), None).await.status, StatusCode::OK);
+
+    let (s, u) = c
+        .req(
+            Method::POST,
+            "/Users",
+            Some(json!({"schemas": ["urn:ietf:params:scim:schemas:core:2.0:User"], "userName": "zed", "name": {"givenName": "Zed", "familyName": "Old"}})),
+        )
+        .await;
+    assert_eq!(s, StatusCode::CREATED, "{u}");
+    let p = format!("/Users/{}", u["id"].as_str().unwrap());
+    let (s, u) = c.patch(&p, json!([{"op": "replace", "path": "name.familyName", "value": "New"}])).await;
+    assert_eq!(s, StatusCode::OK, "{u}");
+    assert_eq!(u["name"], json!({"givenName": "Zed", "familyName": "New"}));
+    let (s, u) = c.patch(&p, json!([{"op": "replace", "path": "locale", "value": "de"}])).await;
+    assert_eq!(s, StatusCode::OK, "{u}");
+    assert_eq!((u["locale"].as_str(), u["name"]["familyName"].as_str()), (Some("de"), Some("New")));
+
+    // The user name falls back to the email, then to the ID.
+    sqlx::query("UPDATE users SET username = NULL, email = 'zed@example.com' WHERE username = 'zed'").execute(&state.db).await.unwrap();
+    assert_eq!(c.get(&p).await.1["userName"], "zed@example.com");
+    sqlx::query("UPDATE users SET email = NULL WHERE email = 'zed@example.com'").execute(&state.db).await.unwrap();
+    let (_, u) = c.get(&p).await;
+    assert_eq!(u["userName"], u["id"]);
+}

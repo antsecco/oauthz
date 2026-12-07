@@ -20,7 +20,7 @@ use ldap3::{LdapConnAsync, LdapConnSettings, Scope, SearchEntry};
 use serde_json::{Value, json};
 
 use super::federation::{External, Idp, IdpConfig};
-use crate::error::ApiError;
+use crate::error::{ApiError, Internal as _};
 use crate::state::AppState;
 
 const TIMEOUT: Duration = Duration::from_secs(10);
@@ -120,7 +120,8 @@ pub async fn authenticate(s: &AppState, idp: &Idp, service_password: Option<&str
     let mut settings = LdapConnSettings::new().set_conn_timeout(TIMEOUT).set_starttls(cfg.ldap_start_tls && url.starts_with("ldap://"));
     // Without OAUTHZ_CLIENT_TLS_* ldap3 keeps the system trust store.
     if s.client_tls.is_configured() {
-        settings = settings.set_config(std::sync::Arc::new(s.client_tls.config(None).map_err(|e| ApiError::internal(format!("{e:#}")))?));
+        // Loading the material already built this configuration once.
+        settings = settings.set_config(std::sync::Arc::new(s.client_tls.config(None).internal()?));
     }
     let (conn, mut ldap) = LdapConnAsync::with_settings(settings, &url).await.map_err(unavailable)?;
     ldap3::drive!(conn);

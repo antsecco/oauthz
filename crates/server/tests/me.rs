@@ -376,4 +376,39 @@ async fn access_tokens_carry_their_sign_in_time() {
     assert_eq!(r.status, StatusCode::OK);
     assert_eq!(call(&app, Method::GET, BASE, "/api/v1/me", Some(&at), None).await.0, StatusCode::UNAUTHORIZED);
     assert_eq!(me.status(Method::GET, "", None).await, StatusCode::OK, "the session itself stays signed in");
+
+    // A token issued for a session whose sign-in is old carries that sign-in
+    // time, and is no recent sign-in.
+    let old = (time::OffsetDateTime::now_utc() - time::Duration::hours(2)).format(&time::format_description::well_known::Rfc3339).unwrap();
+    sqlx::query("UPDATE sessions SET auth_events = $1").bind(json!([{"method": "password", "idp_id": null, "at": old}])).execute(&state.db).await.unwrap();
+    let at = token_for(me.cookie.clone()).await;
+    let (s, b) = call(&app, Method::PUT, BASE, "/api/v1/me/password", Some(&at), Some(json!({"new_password": "fi's newest long password"}))).await;
+    assert_eq!(s, StatusCode::UNAUTHORIZED, "{b}");
+    assert!(b["type"].as_str().unwrap_or_default().ends_with("reauthentication_required"), "{b}");
+}
+
+/// Credential enrolment refuses a wrong code, and registers a passkey for an
+/// account with neither email nor username under its ID, but not for one
+/// whose display name is empty.
+#[tokio::test]
+async fn credential_enrolment_refusals() {
+    let Ctx { app, state, super_token, _guard: _g, .. } = skip_without_db!();
+    let uid = user(&app, Some(&super_token), "gil", json!({})).await;
+    let me = Me::sign_in(&app, "gil", "gil's long password").await;
+
+    let enroll = me.ok(Method::POST, "/totp", Some(json!({}))).await;
+    let r = me.req(Method::POST, &format!("/totp/{}/confirm", enroll["id"].as_str().unwrap()), Some(json!({"code": "not a code"}))).await;
+    assert_eq!(r.status, StatusCode::BAD_REQUEST);
+    assert!(r.json()["type"].as_str().unwrap_or_default().ends_with("bad_code"), "{}", r.json());
+
+    let set = |q: &'static str| {
+        let (db, uid) = (state.db.clone(), uid.clone());
+        async move { sqlx::query(q).bind(uid).execute(&db).await.unwrap() }
+    };
+    set("UPDATE users SET display_name = '' WHERE id = $1").await;
+    assert_eq!(me.status(Method::POST, "/passkeys", None).await, StatusCode::BAD_REQUEST);
+    set("UPDATE users SET display_name = NULL, email = NULL, username = NULL WHERE id = $1").await;
+    let start = me.ok(Method::POST, "/passkeys", None).await;
+    assert_eq!(start["options"]["publicKey"]["user"]["name"], uid.as_str(), "{start}");
+    assert_eq!(start["options"]["publicKey"]["user"]["displayName"], uid.as_str(), "{start}");
 }
