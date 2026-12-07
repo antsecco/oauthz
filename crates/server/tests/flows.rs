@@ -305,3 +305,123 @@ async fn attempt_budget_and_lock() {
     };
     assert_eq!(step(&app, &flow, &fc, "otp/verify", json!({"code": code})).await.status, StatusCode::UNAUTHORIZED);
 }
+
+#[tokio::test]
+async fn flow_failures_and_races() {
+    let Ctx { app, state, super_token, _guard: _g, .. } = skip_without_db!();
+    let w = World::new(&app, &state, &super_token).await;
+    w.login_settings(json!({"mfa": "off"})).await;
+    w.user("eli", json!({})).await;
+    w.user("fay", json!({})).await;
+    let db = state.db.clone();
+    let sql = |q: &'static str| {
+        let db = db.clone();
+        async move {
+            sqlx::query(q).execute(&db).await.unwrap_or_else(|e| panic!("{q}: {e}"));
+        }
+    };
+    let tamper = |flow: String, key: &'static str| {
+        let db = db.clone();
+        async move {
+            sqlx::query("UPDATE login_flows SET request = jsonb_set(request, $2, '\"garbage\"') WHERE id = $1")
+                .bind(flow)
+                .bind(vec![key])
+                .execute(&db)
+                .await
+                .unwrap();
+        }
+    };
+    let status = |r: &Raw| (r.status, String::from_utf8_lossy(&r.body).into_owned());
+
+    // A flow that can't be stored is a server error.
+    sql("ALTER TABLE login_flows RENAME TO login_flows_gone").await;
+    let url = format!(
+        "/oauth/authorize?response_type=code&client_id={}&redirect_uri=https%3A%2F%2Fapp.example%2Fcb&scope=openid&state=xyz\
+         &code_challenge={CHALLENGE}&code_challenge_method=S256",
+        w.client
+    );
+    assert_eq!(raw(&app, Method::GET, &url, &[], None).await.status, StatusCode::INTERNAL_SERVER_ERROR);
+    sql("ALTER TABLE login_flows_gone RENAME TO login_flows").await;
+
+    // Continuing a flow that does not exist.
+    let (_, fc) = w.authorize(true, "", None).await;
+    assert_eq!(step(&app, "flw_unknown", &fc, "continue", json!({})).await.status, StatusCode::NOT_FOUND);
+
+    // A client ID that names no app: the flow describes no client.
+    let (flow, fc) = w.authorize(true, "", None).await;
+    tamper(flow.clone(), "client_id").await;
+    assert!(w.describe(&flow, &fc).await["client"].is_null());
+
+    // Finishing re-checks the request: an org that doesn't parse is refused.
+    let (flow, fc) = w.authorize(false, "", None).await;
+    tamper(flow.clone(), "org_id").await;
+    let r = w.password(&flow, &fc, "eli").await;
+    assert_eq!(redirect_error(&r).as_deref(), Some("bad org"), "{:?}", status(&r));
+    // A code that can't be stored is a server error.
+    let (flow, fc) = w.authorize(true, "", None).await;
+    sql("ALTER TABLE authorization_codes RENAME TO authorization_codes_gone").await;
+    assert_eq!(w.password(&flow, &fc, "eli").await.status, StatusCode::INTERNAL_SERVER_ERROR);
+    sql("ALTER TABLE authorization_codes_gone RENAME TO authorization_codes").await;
+
+    // A flow completed by a concurrent request is spent.
+    sql("CREATE FUNCTION keep_open() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN RETURN NULL; END $$").await;
+    sql("CREATE TRIGGER keep_open BEFORE UPDATE ON login_flows FOR EACH ROW WHEN (NEW.completed_at IS NOT NULL) EXECUTE FUNCTION keep_open()").await;
+    let (flow, fc) = w.authorize(true, "", None).await;
+    let r = w.password(&flow, &fc, "eli").await;
+    assert_eq!(r.status, StatusCode::GONE, "{:?}", status(&r));
+    sql("DROP TRIGGER keep_open ON login_flows").await;
+
+    // A failed attempt that can't be audited is a server error.
+    let (flow, fc) = w.authorize(true, "", None).await;
+    sql("ALTER TABLE audit_events RENAME TO audit_events_gone").await;
+    let r = step(&app, &flow, &fc, "password", json!({"username": "eli", "password": "not it at all"})).await;
+    assert_eq!(r.status, StatusCode::INTERNAL_SERVER_ERROR, "{:?}", status(&r));
+    sql("ALTER TABLE audit_events_gone RENAME TO audit_events").await;
+
+    // Policy that can't be assessed is a server error.
+    let (_, idp) =
+        call(&app, Method::POST, BASE, "/api/v1/idps", Some(&super_token), Some(json!({"kind": "github", "name": "GitHub", "config": {"client_id": "c"}})))
+            .await;
+    w.policy(json!({"sso_required": true, "sso_idps": [idp["id"]]})).await;
+    let (flow, fc) = w.authorize(true, "", None).await;
+    sql("ALTER TABLE identity_providers RENAME TO identity_providers_gone").await;
+    let r = w.password(&flow, &fc, "eli").await;
+    assert_eq!(r.status, StatusCode::INTERNAL_SERVER_ERROR, "{:?}", status(&r));
+    sql("ALTER TABLE identity_providers_gone RENAME TO identity_providers").await;
+    w.policy(json!({})).await;
+
+    // Re-verifying a session (max_age): only its own user can sign in, and
+    // only while the session lasts.
+    let cookie = browser_sign_in(&app, BASE, "eli", "eli's long password").await;
+    let old = (time::OffsetDateTime::now_utc() - time::Duration::hours(2)).format(&time::format_description::well_known::Rfc3339).unwrap();
+    w.session_events(json!([{"method": "password", "idp_id": null, "at": old}])).await;
+    let (flow, fc) = w.authorize(true, "&max_age=60", Some(&cookie)).await;
+    let r = w.password(&flow, &fc, "fay").await;
+    assert_eq!(r.status, StatusCode::UNAUTHORIZED, "another user's password does not re-verify this session: {:?}", status(&r));
+    // A re-verified session that comes back without sign-in events must
+    // authenticate again.
+    sql("CREATE FUNCTION no_events() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN NEW.auth_events := '[]'; RETURN NEW; END $$").await;
+    sql("CREATE TRIGGER no_events BEFORE UPDATE ON sessions FOR EACH ROW EXECUTE FUNCTION no_events()").await;
+    let (again, afc) = w.authorize(true, "&max_age=60", Some(&cookie)).await;
+    let r = w.password(&again, &afc, "eli").await;
+    assert_eq!(redirect_error(&r).as_deref(), Some("authentication does not satisfy requirements"), "{:?}", status(&r));
+    sql("DROP TRIGGER no_events ON sessions").await;
+    w.session_events(json!([{"method": "password", "idp_id": null, "at": old}])).await;
+    // A session that ends while the flow runs.
+    sql("CREATE FUNCTION frozen() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN RETURN NULL; END $$").await;
+    sql("CREATE TRIGGER frozen BEFORE UPDATE ON sessions FOR EACH ROW EXECUTE FUNCTION frozen()").await;
+    let r = w.password(&flow, &fc, "eli").await;
+    assert_eq!(r.status, StatusCode::GONE, "the session ended while the flow ran: {:?}", status(&r));
+    sql("DROP TRIGGER frozen ON sessions").await;
+    let (flow, fc) = w.authorize(true, "&max_age=60", Some(&cookie)).await;
+    sql("UPDATE sessions SET revoked_at = now()").await;
+    let r = raw(&app, Method::GET, &format!("/login/flows/{flow}"), &[("cookie", fc)], None).await;
+    assert_eq!(r.status, StatusCode::GONE, "{:?}", status(&r));
+
+    // Signing out when the session can't be ended is a server error.
+    let cookie = browser_sign_in(&app, BASE, "eli", "eli's long password").await;
+    sql("ALTER TABLE session_clients RENAME TO session_clients_gone").await;
+    let r = raw(&app, Method::POST, "/login/logout", &[("cookie", cookie), ("x-oauthz-csrf", "1".into())], None).await;
+    assert_eq!(r.status, StatusCode::INTERNAL_SERVER_ERROR, "{:?}", status(&r));
+    sql("ALTER TABLE session_clients_gone RENAME TO session_clients").await;
+}

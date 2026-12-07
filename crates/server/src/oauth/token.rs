@@ -39,14 +39,14 @@ impl IntoResponse for OAuthReply {
     }
 }
 
-fn db_error(e: impl std::fmt::Display) -> OAuthError {
+pub(super) fn db_error(e: impl std::fmt::Display) -> OAuthError {
     tracing::error!(error = %e, "token endpoint storage error");
     OAuthError::server_error("internal error")
 }
 
 /// An unknown client fails authentication; a client that could not be read
 /// is the server's fault, not the client's.
-fn client_lookup(e: oauthz_store::StoreError, unknown: OAuthError) -> OAuthError {
+pub(super) fn client_lookup(e: oauthz_store::StoreError, unknown: OAuthError) -> OAuthError {
     match e {
         oauthz_store::StoreError::NotFound => unknown,
         e => db_error(e),

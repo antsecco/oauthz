@@ -356,7 +356,18 @@ async fn tickets_restore_and_expiry() {
         );
         async move { raw(&app, Method::GET, &path, &[("cookie", cookie)], None).await }
     };
-    // `oauthz:api` always asks for consent, which only the user can give.
+    // `oauthz:api` always asks for consent, which only the user can give:
+    // not while impersonating them …
+    let start = w.start(&sup, &alice, json!({"reason": "ticket 5"})).await.json();
+    let imp = named_cookie(&w.redeem(BASE, &start, None).await, "__Host-oauthz_session").unwrap();
+    let r = authorize(imp.clone()).await;
+    let flow = query(&r.location(), "flow").expect("consent flow");
+    let fc = r.cookies().into_iter().find(|c| c.starts_with("__Secure-oauthz_flow_")).unwrap();
+    let r = step(&app, &flow, &format!("{fc}; {imp}"), "consent", json!({"approve": true})).await;
+    assert_eq!(r.status, StatusCode::FORBIDDEN, "{}", String::from_utf8_lossy(&r.body));
+    assert!(r.json()["type"].as_str().unwrap().ends_with("impersonation_restricted"), "{}", r.json());
+    assert!(w.ui(&imp, Method::DELETE, "/api/v1/me/impersonation", None).await.status.is_success());
+    // … but by the user.
     let al = w.sign_in("alice").await;
     let r = authorize(al.clone()).await;
     let flow = query(&r.location(), "flow").expect("consent flow");
