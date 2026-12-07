@@ -93,7 +93,7 @@ Unless a section header says otherwise, every requirement in it is
 
 | Id | Requirement | Verification |
 |---|---|---|
-| REQ-SYS-001 | **When** the system starts with an empty database, it shall create the default tenant and one super-admin service account. It shall write that account's PAT to `OAUTHZ_BOOTSTRAP_PAT_FILE` with mode 0600. | T: `http::*` (setup) |
+| REQ-SYS-001 | **When** the system starts with an empty database, it shall create the default tenant and one super-admin service account. It shall write that account's PAT to `OAUTHZ_BOOTSTRAP_PAT_FILE` with mode 0600. The default tenant and its `tenant.created` event shall be committed together, so that a failed start leaves no unaudited tenant. | T: `http::*` (setup), `tenant::default_tenant_is_created_with_its_event_or_not_at_all` |
 | REQ-SYS-002 | **If** several instances start at once, **then** the system shall bootstrap exactly once (advisory lock). | R: `bootstrap::ensure_super_admin` |
 | REQ-SYS-003 | The system shall create tenants only for super admins: principals of the default tenant with `system:platform#super_admin`, calling through the default tenant with an unscoped token. | T: `http::management_audit_and_actions` |
 | REQ-SYS-004 | **When** a tenant is created, the system shall record `tenant.created` both in the super admin's tenant and in the new tenant. | R: `store::tenants::create` |

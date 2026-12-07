@@ -7,6 +7,9 @@ automatically on start).
 
 ## Unreleased
 
+- Fixed: on first start, if the default tenant's creation event could not
+  be recorded, the tenant stayed without it and later starts never
+  recorded it; the tenant and its event are now committed together.
 - Security: serde_json is updated to 1.0.157 (RUSTSEC-2026-0649,
   RUSTSEC-2026-0650: unchecked `RawValue` input and stack overflow on
   deeply nested JSON).

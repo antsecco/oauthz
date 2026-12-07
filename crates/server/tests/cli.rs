@@ -127,6 +127,17 @@ async fn rekey_reports_what_it_resealed() {
 /// its own port, the plain port redirecting to it, a clean exit on SIGTERM.
 #[tokio::test]
 async fn serve_with_builtin_tls() {
+    serve_tls(true).await;
+}
+
+/// With `OAUTHZ_HTTP_REDIRECT=false` (allowed without mutual TLS) the plain
+/// port serves the application too, for a proxy that terminates TLS itself.
+#[tokio::test]
+async fn serve_with_builtin_tls_and_no_redirect() {
+    serve_tls(false).await;
+}
+
+async fn serve_tls(redirect: bool) {
     use std::io::{Read, Write};
     let Ok(admin_url) = std::env::var("OAUTHZ_TEST_DATABASE_URL") else {
         eprintln!("OAUTHZ_TEST_DATABASE_URL not set; skipping");
@@ -164,6 +175,7 @@ async fn serve_with_builtin_tls() {
         .env("OAUTHZ_TLS_CERT_FILE", dir.join("tls.pem"))
         .env("OAUTHZ_TLS_KEY_FILE", dir.join("tls-key.pem"))
         .env("OAUTHZ_MTLS", "disabled")
+        .env("OAUTHZ_HTTP_REDIRECT", redirect.to_string())
         .env("OAUTHZ_PUBLIC_URL", format!("https://localhost:{https}"))
         .env("OAUTHZ_BOOTSTRAP_PAT_FILE", dir.join("bootstrap.pat"))
         .env("OAUTHZ_UI_DIR", dir.join("no-ui"))
@@ -199,8 +211,13 @@ async fn serve_with_builtin_tls() {
         tokio::time::sleep(std::time::Duration::from_millis(200)).await;
     }
     let r = get("/.well-known/openid-configuration").unwrap();
-    assert!(r.starts_with("HTTP/1.1 308"), "{r}");
-    assert!(r.contains(&format!("location: https://localhost:{https}/.well-known/openid-configuration")), "{r}");
+    if redirect {
+        assert!(r.starts_with("HTTP/1.1 308"), "{r}");
+        assert!(r.contains(&format!("location: https://localhost:{https}/.well-known/openid-configuration")), "{r}");
+    } else {
+        assert!(r.starts_with("HTTP/1.1 200"), "{r}");
+        assert!(r.contains(&format!("\"issuer\":\"https://localhost:{https}\"")), "the public URL stays https: {r}");
+    }
     assert!(Command::new("kill").args(["-TERM", &child.0.id().to_string()]).status().unwrap().success());
     let exit = tokio::time::timeout(std::time::Duration::from_secs(30), async {
         loop {

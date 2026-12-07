@@ -253,3 +253,29 @@ async fn bootstrap_on_restart_and_failure() {
     assert!(e.contains("commit refused"), "{e}");
     assert!(!cfg.bootstrap_pat_file.exists(), "the token of a failed commit is removed");
 }
+
+/// The default tenant and its creation event commit together: when the
+/// event cannot be recorded no tenant is left behind, and the next start
+/// creates it, audited.
+#[tokio::test]
+async fn default_tenant_is_created_with_its_event_or_not_at_all() {
+    use oauthz_server::bootstrap::ensure_default_tenant;
+    let Ctx { state, _guard: _g, .. } = skip_without_db!();
+    let cfg = (*state.config).clone();
+    let db = &state.db;
+    // Retire the harness's default tenant so that a start has to create one.
+    sqlx::query("UPDATE tenants SET is_default = FALSE, slug = 'retired' WHERE is_default").execute(db).await.unwrap();
+    sqlx::query("ALTER TABLE audit_events RENAME TO audit_events_gone").execute(db).await.unwrap();
+    ensure_default_tenant(db, &cfg).await.unwrap_err();
+    sqlx::query("ALTER TABLE audit_events_gone RENAME TO audit_events").execute(db).await.unwrap();
+    let defaults: (i64,) = sqlx::query_as("SELECT count(*) FROM tenants WHERE is_default").fetch_one(db).await.unwrap();
+    assert_eq!(defaults.0, 0, "no unaudited tenant is left behind");
+
+    let tenant = ensure_default_tenant(db, &cfg).await.unwrap();
+    let created: (i64,) = sqlx::query_as("SELECT count(*) FROM audit_events WHERE event_type = 'tenant.created' AND tenant_id = $1")
+        .bind(tenant.to_string())
+        .fetch_one(db)
+        .await
+        .unwrap();
+    assert_eq!(created.0, 1, "the tenant is created with its event");
+}
