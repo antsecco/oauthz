@@ -279,3 +279,43 @@ async fn default_tenant_is_created_with_its_event_or_not_at_all() {
         .unwrap();
     assert_eq!(created.0, 1, "the tenant is created with its event");
 }
+
+/// Two first starts at once: the one that loses the race to insert the
+/// default tenant records nothing and adopts the winner's tenant.
+#[tokio::test]
+async fn a_concurrent_first_start_adopts_the_default_tenant() {
+    use oauthz_server::bootstrap::ensure_default_tenant;
+    let Ctx { state, _guard: _g, .. } = skip_without_db!();
+    let cfg = (*state.config).clone();
+    let db = state.db.clone();
+    sqlx::query("UPDATE tenants SET is_default = FALSE, slug = 'retired' WHERE is_default").execute(&db).await.unwrap();
+    // The other start: its tenant is inserted but not yet committed, so this
+    // one finds no default tenant and then waits on the unique index.
+    let mut other = db.begin().await.unwrap();
+    let winner = oauthz_zid::TenantId::generate().to_string();
+    sqlx::query("INSERT INTO tenants (id, slug, name, is_default) VALUES ($1, 'winner', 'Winner', TRUE)").bind(&winner).execute(&mut *other).await.unwrap();
+    let loser = tokio::spawn({
+        let db = db.clone();
+        async move { ensure_default_tenant(&db, &cfg).await }
+    });
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+    loop {
+        let waiting: (i64,) = sqlx::query_as("SELECT count(*) FROM pg_stat_activity WHERE datname = current_database() AND wait_event_type = 'Lock'")
+            .fetch_one(&db)
+            .await
+            .unwrap();
+        if waiting.0 > 0 {
+            break;
+        }
+        assert!(std::time::Instant::now() < deadline, "the second start never waited for the first");
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    }
+    other.commit().await.unwrap();
+    let adopted = loser.await.unwrap().unwrap();
+    assert_eq!(adopted.to_string(), winner, "the second start adopts the first one's tenant");
+    let defaults: (i64,) = sqlx::query_as("SELECT count(*) FROM tenants WHERE is_default").fetch_one(&db).await.unwrap();
+    assert_eq!(defaults.0, 1);
+    let created: (i64,) =
+        sqlx::query_as("SELECT count(*) FROM audit_events WHERE event_type = 'tenant.created' AND tenant_id = $1").bind(&winner).fetch_one(&db).await.unwrap();
+    assert_eq!(created.0, 0, "the loser records no creation (the winner's own start records it)");
+}

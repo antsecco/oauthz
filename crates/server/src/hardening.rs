@@ -487,9 +487,11 @@ mod tests {
         let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let url = format!("redis://{}", l.local_addr().unwrap());
         tokio::spawn(async move {
-            while let Ok((mut c, _)) = l.accept().await {
+            loop {
+                let (mut c, _) = l.accept().await.unwrap();
                 tokio::spawn(async move {
                     let (mut buf, mut chunk) = (Vec::new(), [0u8; 4096]);
+                    // Until the client hangs up (a read of 0 bytes or an error).
                     while let Ok(n @ 1..) = c.read(&mut chunk).await {
                         buf.extend_from_slice(&chunk[..n]);
                         let mut replies = Vec::new();
@@ -497,9 +499,7 @@ mod tests {
                             buf.drain(..used);
                             replies.extend_from_slice(b"-ERR fake\r\n");
                         }
-                        if c.write_all(&replies).await.is_err() {
-                            break;
-                        }
+                        let _ = c.write_all(&replies).await;
                     }
                 });
             }
