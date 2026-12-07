@@ -7,6 +7,9 @@ automatically on start).
 
 ## Unreleased
 
+- Fixed: the OpenAPI document described an impersonation's `actor_email`
+  as always a string; it is `null` when the impersonator has no email
+  address.
 - Changing your password now sends a back-channel logout to the apps of
   the other sessions it ends.
 - Fixed: token, introspection and revocation requests answered

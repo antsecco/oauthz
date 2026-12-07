@@ -24,7 +24,6 @@ pub enum Purpose {
     VerifyEmail,
     VerifyPhone,
     Recovery,
-    MfaSetup,
 }
 
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]

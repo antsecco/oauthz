@@ -19,12 +19,10 @@ async fn team_members_come_and_go() {
         let (app, tok) = (app.clone(), super_token.clone());
         async move { call(&app, m, BASE, &path, Some(&tok), body).await }
     };
-    let user = |name: &'static str| {
-        async move {
-            let (s, u) = su(Method::POST, "/api/v1/users".into(), Some(json!({"username": name, "password": format!("{name}'s long password")}))).await;
-            assert_eq!(s, StatusCode::CREATED, "{u}");
-            u["id"].as_str().unwrap().to_owned()
-        }
+    let user = |name: &'static str| async move {
+        let (s, u) = su(Method::POST, "/api/v1/users".into(), Some(json!({"username": name, "password": format!("{name}'s long password")}))).await;
+        assert_eq!(s, StatusCode::CREATED, "{u}");
+        u["id"].as_str().unwrap().to_owned()
     };
     let (_, org) = su(Method::POST, "/api/v1/orgs".into(), Some(json!({"slug": "o", "name": "O"}))).await;
     let org = org["id"].as_str().unwrap().to_owned();

@@ -18,7 +18,7 @@
 
 use oauthz_domain::UserState;
 use oauthz_oidc::{OAuthError, OAuthErrorCode, scope};
-use oauthz_store::apps::{self, AppRecord, is_confidential};
+use oauthz_store::apps::{self, AppRecord};
 use oauthz_store::{AuditCtx, AuditedTx};
 use oauthz_zid::{AppId, UserId};
 use serde_json::{Value, json};
@@ -42,9 +42,8 @@ pub struct Request<'a> {
 }
 
 pub async fn exchange(s: &AppState, t: &Tenancy, ctx: AuditCtx, app: &AppRecord, r: &Request<'_>, dpop: Option<&str>) -> Result<Value, OAuthError> {
-    if !is_confidential(app.app.app_type) {
-        return Err(OAuthError::new(OAuthErrorCode::UnauthorizedClient, "token exchange requires a confidential client"));
-    }
+    // Public clients never get here: `apps::may_use_grant` keeps token
+    // exchange to confidential clients.
     if r.actor_token.is_some() != r.actor_token_type.is_some() {
         return Err(OAuthError::invalid_request("actor_token and actor_token_type go together"));
     }

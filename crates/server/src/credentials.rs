@@ -169,7 +169,6 @@ fn purpose_str(p: Purpose) -> &'static str {
         Purpose::VerifyEmail => "verify_email",
         Purpose::VerifyPhone => "verify_phone",
         Purpose::Recovery => "recovery",
-        Purpose::MfaSetup => "mfa_setup",
     }
 }
 
@@ -238,7 +237,7 @@ pub async fn send_code(
     }
     let brand = crate::routes::effective_branding(s, t).await.ok().and_then(|b| b.display_name).unwrap_or_else(|| "oauthz".into());
     let what = match purpose {
-        Purpose::Login | Purpose::MfaSetup => "sign-in",
+        Purpose::Login => "sign-in",
         Purpose::VerifyEmail | Purpose::VerifyPhone => "verification",
         Purpose::Recovery => "account recovery",
     };

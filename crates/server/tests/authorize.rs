@@ -115,3 +115,60 @@ async fn authorization_requests() {
     sqlx::query("UPDATE users SET state = 'locked' WHERE id = $1").bind(&alice).execute(&state.db).await.unwrap();
     assert_eq!(error(at(&web, String::new()).await), "access_denied");
 }
+
+#[tokio::test]
+async fn pushed_request_refusals() {
+    let Ctx { app, state, super_token, _guard: _g, .. } = skip_without_db!();
+    let su = Some(super_token.as_str());
+    let (_, o) = call(&app, Method::POST, BASE, "/api/v1/orgs", su, Some(json!({"slug": "alpha", "name": "Alpha"}))).await;
+    let (_, p) = call(&app, Method::POST, BASE, "/api/v1/projects", su, Some(json!({"org_id": o["id"], "slug": "p", "name": "P"}))).await;
+    let (_, web) = call(
+        &app,
+        Method::POST,
+        BASE,
+        &format!("/api/v1/projects/{}/apps", p["id"].as_str().unwrap()),
+        su,
+        Some(json!({"name": "Web", "app_type": "web", "redirect_uris": ["https://app.example/cb"]})),
+    )
+    .await;
+    let (cid, secret) = (web["client_id"].as_str().unwrap().to_owned(), web["client_secret"].as_str().unwrap().to_owned());
+    let push = |extra: &[(&str, &str)]| {
+        let mut pairs = vec![
+            ("response_type", "code"),
+            ("redirect_uri", "https://app.example/cb"),
+            ("code_challenge", CHALLENGE),
+            ("code_challenge_method", "S256"),
+            ("state", "s"),
+        ];
+        pairs.extend_from_slice(extra);
+        let (app, body, auth) = (app.clone(), enc(&pairs), basic(&cid, &secret));
+        async move { raw(&app, Method::POST, "/oauth/par", &[("content-type", FORM.into()), auth], Some(body)).await }
+    };
+    let err =
+        |r: &Raw| (r.status, r.json()["error"].as_str().unwrap_or_default().to_owned(), r.json()["error_description"].as_str().unwrap_or_default().to_owned());
+
+    // A parameter given twice, a request_uri or request object inside the
+    // pushed request, and a response type other than code.
+    let r = push(&[("state", "again")]).await;
+    assert_eq!(err(&r), (StatusCode::BAD_REQUEST, "invalid_request".into(), "parameter state is repeated".into()));
+    let r = push(&[("request_uri", "urn:x")]).await;
+    assert_eq!(err(&r).2, "request_uri cannot be pushed");
+    let r = push(&[("request", "eyJ.e30.")]).await;
+    assert_eq!(err(&r).2, "request objects are not supported");
+    let mut pairs = vec![("response_type", "token"), ("redirect_uri", "https://app.example/cb")];
+    pairs.push(("scope", "openid"));
+    let r = raw(&app, Method::POST, "/oauth/par", &[("content-type", FORM.into()), basic(&cid, &secret)], Some(enc(&pairs))).await;
+    assert_eq!(err(&r).1, "unsupported_response_type");
+
+    // A pushed request that can't be stored is a server error.
+    sqlx::query("ALTER TABLE par_requests RENAME TO par_requests_gone").execute(&state.db).await.unwrap();
+    assert_eq!(err(&push(&[]).await).1, "server_error");
+    sqlx::query("ALTER TABLE par_requests_gone RENAME TO par_requests").execute(&state.db).await.unwrap();
+
+    // Only request URIs this server issued are taken.
+    let r = raw(&app, Method::GET, &format!("/oauth/authorize?client_id={cid}&request_uri=https%3A%2F%2Felsewhere.example%2Fr"), &[], None).await;
+    assert_eq!(r.status, StatusCode::BAD_REQUEST);
+    assert!(String::from_utf8_lossy(&r.body).contains("request_uri is invalid"));
+    let ok = push(&[]).await;
+    assert_eq!(ok.status, StatusCode::CREATED, "{}", ok.json());
+}

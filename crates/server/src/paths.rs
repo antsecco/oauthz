@@ -19,7 +19,6 @@
 use std::collections::BTreeMap;
 
 use anyhow::bail;
-use serde::Serialize;
 
 /// Whether a route is one path or a subtree.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -79,15 +78,6 @@ fn under(path: &str, base: &str, kind: Kind) -> Option<usize> {
 pub struct Routes {
     /// Only the routes whose public path differs from the internal one.
     overrides: BTreeMap<&'static str, String>,
-}
-
-#[derive(Serialize)]
-pub struct Described {
-    pub name: &'static str,
-    pub path: String,
-    pub internal: &'static str,
-    pub prefix: bool,
-    pub description: &'static str,
 }
 
 impl Routes {
@@ -203,20 +193,6 @@ impl Routes {
     pub fn is_under(&self, path: &str, name: &str) -> bool {
         let r = route(name).expect("known route");
         under(path, r.internal, r.kind).is_some() || under(path, self.get(name), r.kind).is_some()
-    }
-
-    /// Every route with its public path.
-    pub fn describe(&self) -> Vec<Described> {
-        ROUTES
-            .iter()
-            .map(|r| Described {
-                name: r.name,
-                path: self.get(r.name).to_owned(),
-                internal: r.internal,
-                prefix: r.kind == Kind::Prefix,
-                description: r.description,
-            })
-            .collect()
     }
 
     /// The public paths the hosted UI needs, as JSON.

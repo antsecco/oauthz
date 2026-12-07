@@ -25,15 +25,10 @@ async fn breached(s: &AppState, password: &str) -> bool {
         tracing::warn!(error = %e.detail, "breached-password check skipped");
         return false;
     }
-    let res = s.http.get(&url).header("Add-Padding", "true").timeout(std::time::Duration::from_secs(5)).send().await.and_then(|r| r.error_for_status());
-    match res {
-        Ok(r) => match r.text().await {
-            Ok(body) => oauthz_authn::password::breach_listed(&body, &suffix),
-            Err(e) => {
-                tracing::warn!(error = %e, "breached-password check failed");
-                false
-            }
-        },
+    let body =
+        async { s.http.get(&url).header("Add-Padding", "true").timeout(std::time::Duration::from_secs(5)).send().await?.error_for_status()?.text().await };
+    match body.await {
+        Ok(body) => oauthz_authn::password::breach_listed(&body, &suffix),
         Err(e) => {
             tracing::warn!(error = %e, "breached-password check failed");
             false

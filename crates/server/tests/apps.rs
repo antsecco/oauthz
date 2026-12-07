@@ -59,6 +59,9 @@ async fn registration_and_update_rules() {
         (json!({"description": "d".repeat(2001)}), "description is too long"),
         (json!({"grant_types": ["implicit"]}), "unsupported grant type"),
         (json!({"redirect_uris": []}), "requires at least one redirect URI"),
+        (json!({"frontchannel_logout_uri": "http://app.example/fc"}), "frontchannel_logout_uri must be an https URL"),
+        (json!({"resource_uri": format!("https://api.example/{}", "r".repeat(2000))}), "resource_uri is too long"),
+        (json!({"resource_uri": "https://api.example/#frag"}), "resource_uri must be an https URL without a fragment"),
     ] {
         let (s, e) = su(Method::PATCH, path.clone(), Some(body.clone())).await;
         assert_eq!(s, StatusCode::BAD_REQUEST, "{body}: {e}");
