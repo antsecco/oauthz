@@ -519,6 +519,9 @@ mod tests {
             r#"[{"name":"a","type":"tcp","address":"vector:9000","tls":"yes"}]"#,
             r#"[{"name":"a","type":"tcp","address":":9000"}]"#,
             r#"[{"name":"a","type":"tcp","address":"vector:http"}]"#,
+            r#"[{"name":"a","type":"stdout","event_types":[7]}]"#,
+            r#"[{"name":"a","type":"http","url":"https://x","headers":{"X-Token":7}}]"#,
+            r#"[{"name":"a","type":"http","url":"https://x","headers":{"X-Token":"a\nb"}}]"#,
         ] {
             assert!(parse(bad).is_err(), "{bad}");
         }

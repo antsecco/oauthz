@@ -84,7 +84,9 @@ async fn workers_ship_and_retry() {
         {"name": "nowhere", "type": "file", "path": dir.join("missing/dir/audit.jsonl")},
         {"name": "out", "type": "stdout", "event_types": ["org.*"]},
         {"name": "hangup", "type": "tcp", "address": hangup.to_string(), "batch_size": 1, "poll_interval_ms": 50},
-        {"name": "broken", "type": "tcp", "address": "localhost:1", "tls": true, "ca_file": dir.join("no-such-ca.pem")}
+        {"name": "broken", "type": "tcp", "address": "localhost:1", "tls": true, "ca_file": dir.join("no-such-ca.pem")},
+        // TLS without server_name: the address's host (an IPv6 literal) is the name.
+        {"name": "literal", "type": "tcp", "address": "[::1]:1", "tls": true, "ca_file": ca, "poll_interval_ms": 50}
     ]);
     let parsed = oauthz_server::audit_stream::parse(&sinks.to_string()).unwrap();
     let Some(Ctx { app, state, super_token, _guard: _g, .. }) = setup_with(move |c| c.audit_sinks = parsed).await else {
@@ -111,7 +113,7 @@ async fn workers_ship_and_retry() {
         assert!(std::time::Instant::now() < deadline, "stdout sink did not drain");
         tokio::time::sleep(std::time::Duration::from_millis(50)).await;
     }
-    for sink in ["siem", "nowhere"] {
+    for sink in ["siem", "nowhere", "literal"] {
         assert!(oauthz_store::audit::stream::backlog(&state.db, sink).await.unwrap() > 0, "{sink}");
     }
     // Failures are counted once a delivery attempt returns: the refusing

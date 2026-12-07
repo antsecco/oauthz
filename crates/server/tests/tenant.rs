@@ -112,3 +112,52 @@ async fn public_deployments_refuse_the_log_provider() {
         assert_eq!(s, StatusCode::SERVICE_UNAVAILABLE, "{e}");
     }
 }
+
+/// Without a deployment default, a kind with no provider cannot send; a
+/// provider that cannot deliver, or whose stored configuration cannot be
+/// opened, is an error, not a silent success.
+#[tokio::test]
+async fn providers_that_cannot_send() {
+    let Some(Ctx { app, state, super_token, _guard: _g, .. }) = setup_with(|c| {
+        c.email_provider = None;
+        c.sms_provider = None;
+    })
+    .await
+    else {
+        return;
+    };
+    let su = |m: Method, path: &'static str, body: Option<Value>| {
+        let (app, tok) = (app.clone(), super_token.clone());
+        async move { call(&app, m, BASE, path, Some(&tok), body).await }
+    };
+    let test = |kind: &'static str| {
+        let to = if kind == "email" { "ops@example.com" } else { "+15555550100" };
+        let path = if kind == "email" { "/api/v1/tenant/providers/email/test" } else { "/api/v1/tenant/providers/sms/test" };
+        su(Method::POST, path, Some(json!({"to": to})))
+    };
+
+    for kind in ["email", "sms"] {
+        let (s, e) = test(kind).await;
+        assert_eq!(s, StatusCode::BAD_REQUEST, "{kind}: {e}");
+        assert!(e["detail"].as_str().unwrap_or_default().contains("provider is configured"), "{kind}: {e}");
+    }
+
+    // An endpoint that refuses connections.
+    let dead = json!({"provider": "http", "endpoint": "http://127.0.0.1:1/x", "signing_key": "k".repeat(32)});
+    for (kind, path) in [("email", "/api/v1/tenant/providers/email"), ("sms", "/api/v1/tenant/providers/sms")] {
+        let (s, b) = su(Method::PUT, path, Some(dead.clone())).await;
+        assert_eq!(s, StatusCode::OK, "{b}");
+        let (s, e) = test(kind).await;
+        assert_eq!(s, StatusCode::BAD_GATEWAY, "{kind}: {e}");
+        assert!(e["type"].as_str().unwrap_or_default().ends_with("delivery_failed"), "{kind}: {e}");
+    }
+
+    // A stored configuration that does not open, or opens to something
+    // that is not a configuration.
+    let tenant: String = sqlx::query_scalar("SELECT tenant_id FROM tenant_providers WHERE kind = 'email'").fetch_one(&state.db).await.unwrap();
+    let context = oauthz_store::providers::seal_context(tenant.parse().unwrap(), "email");
+    for sealed in [b"\x00garbage".to_vec(), state.sealer.seal(&context, b"not json")] {
+        sqlx::query("UPDATE tenant_providers SET config_sealed = $1 WHERE kind = 'email'").bind(sealed).execute(&state.db).await.unwrap();
+        assert_eq!(test("email").await.0, StatusCode::INTERNAL_SERVER_ERROR);
+    }
+}
