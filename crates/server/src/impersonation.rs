@@ -199,12 +199,15 @@ async fn check_actor(s: &AppState, auth: &Auth) -> Result<(), ApiError> {
     crate::api::me::require_recent_auth(s, auth).await
 }
 
-/// Decides whether the caller may impersonate `target` (a user of the
-/// caller's tenant) and how they hold the permission.
-pub async fn authorize(s: &AppState, auth: &Auth, target: &User) -> Result<Via, ApiError> {
-    if target.tenant_id != auth.tenancy.tenant_id {
-        return Err(ApiError::not_found("user not found"));
-    }
+/// Looks up the user `id` in the caller's tenant only: the one place
+/// impersonation targets come from.
+async fn target_user(s: &AppState, auth: &Auth, id: UserId) -> Result<User, ApiError> {
+    Ok(oauthz_store::users::get(&s.db, auth.tenancy.tenant_id, id).await?)
+}
+
+/// Decides whether the caller may impersonate `target` (from `target_user`)
+/// and how they hold the permission.
+async fn authorize(s: &AppState, auth: &Auth, target: &User) -> Result<Via, ApiError> {
     let actor = auth.user_id()?;
     if actor == target.id {
         return Err(denied("you cannot impersonate yourself"));
@@ -328,7 +331,7 @@ async fn issue_ticket(
 /// Starts impersonating a user of this tenant.
 async fn start(State(s): State<AppState>, auth: Auth, Path(id): Path<UserId>, Json(req): Json<StartReq>) -> Result<(StatusCode, Json<Value>), ApiError> {
     check_actor(&s, &auth).await?;
-    let target = oauthz_store::users::get(&s.db, auth.tenancy.tenant_id, id).await?;
+    let target = target_user(&s, &auth, id).await?;
     let via = authorize(&s, &auth, &target).await?;
     let actor = actor_user(&s, &auth).await?;
     let return_path = safe_return_path(&s.config.routes, req.return_to.as_deref(), &format!("/ui/console/users/{id}"));
@@ -441,7 +444,7 @@ async fn revoke_platform(State(s): State<AppState>, auth: Auth, Path(principal):
 
 /// Whether the caller may impersonate this user (for the console button).
 async fn check(State(s): State<AppState>, auth: Auth, Path(id): Path<UserId>) -> Result<Json<Value>, ApiError> {
-    let target = oauthz_store::users::get(&s.db, auth.tenancy.tenant_id, id).await?;
+    let target = target_user(&s, &auth, id).await?;
     if auth.impersonation.is_some() {
         return Ok(Json(json!({"allowed": false, "reason": "you are already impersonating someone"})));
     }
@@ -478,35 +481,30 @@ async fn revoke(State(s): State<AppState>, auth: Auth, Path(id): Path<Impersonat
     if !own && !(i.tenant_id == auth.tenancy.tenant_id && auth.can_tenant(&s, "can_manage").await?) {
         return Err(ApiError::forbidden("only tenant administrators or the impersonator can end an impersonation"));
     }
-    if !i.is_active() {
-        return Ok(StatusCode::NO_CONTENT);
-    }
     end(&s, &i, "revoked", &auth.audit).await?;
     Ok(StatusCode::NO_CONTENT)
 }
 
-/// Ends an impersonation and its session (audited in both tenants).
+/// Ends an impersonation and its session (audited in both tenants). One that
+/// has already ended is left as it is.
 async fn end(s: &AppState, i: &Impersonation, reason: &str, ctx: &AuditCtx) -> Result<(), ApiError> {
     let mut tx = AuditedTx::begin(&s.db, ctx.clone()).await?;
-    let mut targets = Vec::new();
-    if store::end(tx.conn(), i.id, reason).await? {
-        if let Some(sid) = i.session_id {
-            targets = oauth_store::backchannel_targets(tx.conn(), sid).await?;
-            oauth_store::revoke_session(tx.conn(), i.tenant_id, sid).await?;
-        }
-        store::record(&mut tx, i, EventType::ImpersonationEnded, json!({"end_reason": reason}));
+    if !store::end(tx.conn(), i.id, reason).await? {
+        return Ok(());
     }
+    store::record(&mut tx, i, EventType::ImpersonationEnded, json!({"end_reason": reason}));
+    // A ticket that was never redeemed has no session to end.
+    let Some(sid) = i.session_id else {
+        tx.commit().await?;
+        return Ok(());
+    };
+    let targets = oauth_store::backchannel_targets(tx.conn(), sid).await?;
+    oauth_store::revoke_session(tx.conn(), i.tenant_id, sid).await?;
     tx.commit().await?;
-    if let Some(sid) = i.session_id {
-        let tenant = oauthz_store::tenants::get(&s.db, i.tenant_id).await?;
-        let t = Tenancy {
-            tenant_id: tenant.id,
-            tenant_slug: tenant.slug.clone(),
-            org_id: None,
-            issuer: tenant_base_url(&s.config, &tenant.slug, tenant.is_default),
-        };
-        crate::oauth::backchannel_logout(s, &t, i.target_user_id, sid, targets).await;
-    }
+    let tenant = oauthz_store::tenants::get(&s.db, i.tenant_id).await?;
+    let t =
+        Tenancy { tenant_id: tenant.id, tenant_slug: tenant.slug.clone(), org_id: None, issuer: tenant_base_url(&s.config, &tenant.slug, tenant.is_default) };
+    crate::oauth::backchannel_logout(s, &t, i.target_user_id, sid, targets).await;
     Ok(())
 }
 
@@ -605,9 +603,7 @@ async fn redeem_inner(s: &AppState, t: &Tenancy, meta: &RequestMeta, headers: &H
         meta: meta.clone(),
     };
     if target.state != UserState::Active {
-        let mut tx = AuditedTx::begin(&s.db, ctx).await?;
-        store::end(tx.conn(), i.id, "target_inactive").await?;
-        tx.commit().await?;
+        abandon(s, ctx, &i, "target_inactive").await?;
         return Err(denied("the user is no longer active"));
     }
     // The impersonator must still be signed in; their sign-in events carry over.
@@ -617,9 +613,7 @@ async fn redeem_inner(s: &AppState, t: &Tenancy, meta: &RequestMeta, headers: &H
             .fetch_optional(&s.db)
             .await?;
     let Some((events,)) = events else {
-        let mut tx = AuditedTx::begin(&s.db, ctx).await?;
-        store::end(tx.conn(), i.id, "actor_signed_out").await?;
-        tx.commit().await?;
+        abandon(s, ctx, &i, "actor_signed_out").await?;
         return Err(gone());
     };
     let token = random_token();
@@ -656,6 +650,16 @@ async fn redeem_inner(s: &AppState, t: &Tenancy, meta: &RequestMeta, headers: &H
     Ok(cookies)
 }
 
+/// Ends an impersonation whose ticket can no longer be redeemed, recording
+/// why (the audited transaction refuses a write without an event).
+async fn abandon(s: &AppState, ctx: AuditCtx, i: &Impersonation, reason: &str) -> Result<(), ApiError> {
+    let mut tx = AuditedTx::begin(&s.db, ctx).await?;
+    store::end(tx.conn(), i.id, reason).await?;
+    store::record(&mut tx, i, EventType::ImpersonationEnded, json!({"end_reason": reason}));
+    tx.commit().await?;
+    Ok(())
+}
+
 /// Ends impersonations that ran out of time and records it (housekeeping).
 pub async fn expire(s: &AppState) -> Result<u64, ApiError> {
     let rows: Vec<(String,)> = sqlx::query_as(
@@ -667,13 +671,11 @@ pub async fn expire(s: &AppState) -> Result<u64, ApiError> {
     for (id,) in &rows {
         let Ok(iid) = id.parse::<ImpersonationId>() else { continue };
         let Ok(i) = store::get(&s.db, iid).await else { continue };
+        // A ticket that was never redeemed started nothing: nothing to end.
+        let Some(sid) = i.session_id else { continue };
         let mut tx = AuditedTx::begin(&s.db, AuditCtx { tenant_id: i.tenant_id, actor: Actor::system(), meta: RequestMeta::default() }).await?;
-        if let Some(sid) = i.session_id {
-            oauth_store::revoke_session(tx.conn(), i.tenant_id, sid).await?;
-        }
-        if i.started_at.is_some() {
-            store::record(&mut tx, &i, EventType::ImpersonationEnded, json!({"end_reason": "expired"}));
-        }
+        oauth_store::revoke_session(tx.conn(), i.tenant_id, sid).await?;
+        store::record(&mut tx, &i, EventType::ImpersonationEnded, json!({"end_reason": "expired"}));
         tx.commit().await?;
     }
     Ok(rows.len() as u64)
@@ -718,5 +720,8 @@ mod act_tests {
         let delegated = json!({"sub": "svc", "client_id": "svc", "act": imp.clone()});
         assert_eq!(impersonation_act(&delegated), Some(&imp));
         assert_eq!(impersonation_act(&json!({"sub": "svc", "client_id": "svc"})), None);
+        // Nesting is followed only so deep.
+        let deep = (0..9).fold(imp.clone(), |inner, _| json!({"sub": "svc", "act": inner}));
+        assert_eq!(impersonation_act(&deep), None);
     }
 }

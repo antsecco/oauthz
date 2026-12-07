@@ -1257,7 +1257,10 @@
         "type": "string"
        },
        "session_id": {
-        "type": "string"
+        "type": [
+         "string",
+         "null"
+        ]
        },
        "started_at": {
         "type": [

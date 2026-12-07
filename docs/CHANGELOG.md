@@ -7,6 +7,11 @@ automatically on start).
 
 ## Unreleased
 
+- Fixed: redeeming an impersonation link after the user was
+  deactivated or the impersonator signed out answered 500 instead of
+  refusing it; it now ends the impersonation and records why.
+- Fixed: impersonation housekeeping failed, and stopped expiring
+  impersonations, when an expired link had never been redeemed.
 - GitHub providers accept their endpoints, for GitHub Enterprise Server, and
   Microsoft providers accept `issuer`, for national clouds.
 - SCIM filters on the work email (`emails[type eq "work"].value eq "…"`)
