@@ -29,6 +29,7 @@ use super::FlowCtx;
 use super::federation::{Idp, get_idp, saml_err, saml_sp};
 use crate::auth::Meta;
 use crate::error::ApiError;
+use crate::error::Internal as _;
 use crate::oauth::{SESSION_COOKIE, hash, now, random_token, set_cookie};
 use crate::state::AppState;
 use crate::tenancy::Tenancy;
@@ -77,8 +78,8 @@ pub async fn sp_key(s: &AppState, t: &Tenancy, idp: IdpId) -> Result<saml::SpKey
             }
         }
     };
-    let pkcs8 = s.sealer.open(&sp_key_context(idp), &sealed).map_err(|e| ApiError::internal(e.to_string()))?;
-    let cert = STANDARD.decode(cert).map_err(|_| ApiError::internal("stored SP certificate is not base64"))?;
+    let pkcs8 = s.sealer.open(&sp_key_context(idp), &sealed).internal()?;
+    let cert = STANDARD.decode(cert).or_internal("stored SP certificate is not base64")?;
     saml::SpKey::from_parts(&pkcs8, cert).map_err(saml_err)
 }
 
@@ -123,7 +124,7 @@ pub async fn logout_start(s: &AppState, t: &Tenancy, session_id: SessionId, next
     .flatten();
     let (idp_id, name_id, format, index) = row?;
     let r = async {
-        let idp = get_idp(s, t.tenant_id, idp_id.parse().map_err(|_| ApiError::internal("bad idp id"))?).await?;
+        let idp = get_idp(s, t.tenant_id, idp_id.parse().or_internal("bad idp id")?).await?;
         let Some(dest) = idp.config.saml_slo_url.clone().filter(|_| idp.enabled && idp.kind == "saml") else { return Ok(None) };
         let key = sp_key(s, t, idp.id).await?;
         let relay = random_token();

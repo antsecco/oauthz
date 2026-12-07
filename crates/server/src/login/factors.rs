@@ -19,6 +19,7 @@ use super::{FlowCtx, Reply, StageName, advance, assess, begin_attempt, fail_step
 use crate::auth::Meta;
 use crate::credentials as creds;
 use crate::error::ApiError;
+use crate::error::Internal as _;
 use crate::state::AppState;
 use crate::tenancy::Tenancy;
 
@@ -449,7 +450,7 @@ pub async fn passkey_options(State(s): State<AppState>, t: Tenancy, Meta(meta): 
     let mut state = ctx.flow.state.clone();
     let options = match &ctx.user {
         None => {
-            let (opts, st) = tri!(s, reply, id, svc.start_discoverable().map_err(|e| ApiError::internal(e.to_string())));
+            let (opts, st) = tri!(s, reply, id, svc.start_discoverable().internal());
             state["passkey_discoverable"] = serde_json::to_value(&st).unwrap_or_default();
             opts
         }

@@ -26,6 +26,7 @@ use serde_json::{Value, json};
 use crate::auth::Auth;
 use crate::credentials as creds;
 use crate::error::ApiError;
+use crate::error::Internal as _;
 use crate::state::AppState;
 
 /// Sensitive changes need a sign-in step younger than this (session auth).
@@ -313,8 +314,7 @@ async fn passkey_finish(State(s): State<AppState>, auth: Auth, Path(id): Path<Cr
     if c.user_id != uid || c.kind != Kind::Passkey || c.confirmed {
         return Err(ApiError::not_found("no pending passkey registration"));
     }
-    let state: PasskeyRegistration =
-        serde_json::from_value(c.data.get("registration").cloned().unwrap_or_default()).map_err(|e| ApiError::internal(format!("registration state: {e}")))?;
+    let state: PasskeyRegistration = serde_json::from_value(c.data.get("registration").cloned().unwrap_or_default()).internal_ctx("registration state")?;
     let svc = creds::passkey_service(&s, &auth.tenancy).await?;
     let pk = svc.finish_registration(&req.credential, &state).map_err(|e| ApiError::bad_request(e.to_string()))?;
     let lookup = creds::passkey_lookup(pk.cred_id());

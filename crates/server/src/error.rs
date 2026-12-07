@@ -37,6 +37,38 @@ impl ApiError {
     }
 }
 
+/// Turns any failure into a 500, for errors that mean corrupt stored data
+/// or a broken invariant rather than a bad request.
+pub trait Internal<T> {
+    /// The error's own message.
+    fn internal(self) -> Result<T, ApiError>;
+    /// A fixed message in place of the error's.
+    fn or_internal(self, msg: &str) -> Result<T, ApiError>;
+    /// `"{ctx}: {error}"`.
+    fn internal_ctx(self, ctx: &str) -> Result<T, ApiError>;
+}
+
+impl<T, E: std::fmt::Display> Internal<T> for Result<T, E> {
+    fn internal(self) -> Result<T, ApiError> {
+        match self {
+            Ok(v) => Ok(v),
+            Err(e) => Err(ApiError::internal(e.to_string())),
+        }
+    }
+    fn or_internal(self, msg: &str) -> Result<T, ApiError> {
+        match self {
+            Ok(v) => Ok(v),
+            Err(_) => Err(ApiError::internal(msg)),
+        }
+    }
+    fn internal_ctx(self, ctx: &str) -> Result<T, ApiError> {
+        match self {
+            Ok(v) => Ok(v),
+            Err(e) => Err(ApiError::internal(format!("{ctx}: {e}"))),
+        }
+    }
+}
+
 impl ApiError {
     pub fn unauthorized(detail: impl Into<String>) -> Self {
         Self::new(StatusCode::UNAUTHORIZED, "unauthorized", detail)
@@ -94,5 +126,22 @@ impl IntoResponse for ApiError {
             r.headers_mut().insert(header::WWW_AUTHENTICATE, header::HeaderValue::from_static("DPoP error=\"use_dpop_nonce\""));
         }
         r
+    }
+}
+
+#[cfg(test)]
+mod internal_tests {
+    use super::*;
+
+    #[test]
+    fn failures_become_internal_errors() {
+        let bad = || "x".parse::<u8>();
+        let e = bad().internal().unwrap_err();
+        assert_eq!((e.status, e.detail.as_str()), (StatusCode::INTERNAL_SERVER_ERROR, "invalid digit found in string"));
+        assert_eq!(bad().or_internal("bad number").unwrap_err().detail, "bad number");
+        assert_eq!(bad().internal_ctx("count").unwrap_err().detail, "count: invalid digit found in string");
+        assert_eq!("7".parse::<u8>().internal().unwrap(), 7);
+        assert_eq!("7".parse::<u8>().or_internal("x").unwrap(), 7);
+        assert_eq!("7".parse::<u8>().internal_ctx("x").unwrap(), 7);
     }
 }

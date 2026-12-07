@@ -45,6 +45,7 @@ use serde_json::{Value, json};
 
 use crate::auth::Meta;
 use crate::error::ApiError;
+use crate::error::Internal as _;
 use crate::oauth::authorize::{Finish, error_redirect, finish};
 use crate::oauth::{AuthRequest, FLOW_TTL_SECS, MAX_FLOW_ATTEMPTS, SESSION_COOKIE, cookie, hash, now, random_token, set_cookie};
 use crate::state::AppState;
@@ -204,7 +205,7 @@ pub async fn load(s: &AppState, t: &Tenancy, headers: &HeaderMap, id: &str) -> R
         let rt = flow.request.get("return_to").and_then(Value::as_str).and_then(safe_return_to).unwrap_or_else(|| s.config.routes.public("/ui/account"));
         Target::Local { return_to: rt }
     } else {
-        Target::Authorize(Box::new(serde_json::from_value(flow.request.clone()).map_err(|e| ApiError::internal(e.to_string()))?))
+        Target::Authorize(Box::new(serde_json::from_value(flow.request.clone()).internal()?))
     };
     let settings = oauthz_store::tenants::settings(&s.db, t.tenant_id).await?;
     let user = match flow.user_id {

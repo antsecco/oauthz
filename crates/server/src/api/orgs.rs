@@ -11,6 +11,7 @@ use serde_json::{Value, json};
 
 use crate::auth::Auth;
 use crate::error::ApiError;
+use crate::error::Internal as _;
 use crate::state::AppState;
 
 pub fn router() -> Router<AppState> {
@@ -42,7 +43,7 @@ async fn render(s: &AppState, auth: &Auth, org: &Org) -> Result<Value, ApiError>
             urls.push(format!("https://{}", d.hostname));
         }
     }
-    let mut v = serde_json::to_value(org).map_err(|e| ApiError::internal(e.to_string()))?;
+    let mut v = serde_json::to_value(org).internal()?;
     v["urls"] = json!(urls);
     Ok(v)
 }

@@ -22,6 +22,7 @@ use oauthz_store::{Actor, ActorKind, AuditCtx, AuditedTx, RequestMeta};
 use oauthz_zid::{OrgId, Zid};
 
 use crate::error::ApiError;
+use crate::error::Internal as _;
 use crate::state::AppState;
 use crate::tenancy::Tenancy;
 
@@ -242,7 +243,7 @@ impl Auth {
         }
         let session_events = |sid: Option<oauthz_zid::SessionId>| async move {
             let Some(sid) = sid else { return Ok::<_, ApiError>(Vec::new()) };
-            let mut conn = state.db.acquire().await.map_err(|e| ApiError::internal(e.to_string()))?;
+            let mut conn = state.db.acquire().await.internal()?;
             Ok(oauthz_store::oauth::live_session(&mut conn, self.tenancy.tenant_id, sid).await?.map(|s| s.auth_events).unwrap_or_default())
         };
         let (events, step_up_exempt) = match &self.cred {

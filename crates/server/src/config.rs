@@ -178,7 +178,13 @@ impl Config {
     }
 
     pub fn from_env() -> anyhow::Result<Self> {
-        let var = |k: &str| std::env::var(k).ok().filter(|v| !v.is_empty());
+        Self::from_vars(|k: &str| std::env::var(k).ok())
+    }
+
+    /// The configuration from `var` (the environment, in production). Empty
+    /// values count as unset.
+    pub fn from_vars(get: impl Fn(&str) -> Option<String>) -> anyhow::Result<Self> {
+        let var = |k: &str| get(k).filter(|v| !v.is_empty());
         // Secrets may also come from a file (`<NAME>_FILE`), e.g. a mounted
         // container secret, so they stay out of the process environment.
         let secret = |k: &str| -> anyhow::Result<Option<String>> {
@@ -354,5 +360,101 @@ mod tls_tests {
         assert!(ClientTlsFiles::from_env(&only_cert).is_err());
         let both = |k: &str| matches!(k, "OAUTHZ_CLIENT_TLS_CERT_FILE" | "OAUTHZ_CLIENT_TLS_KEY_FILE").then(|| "/f".to_owned());
         assert!(ClientTlsFiles::from_env(&both).unwrap().cert_file.is_some());
+    }
+}
+
+#[cfg(test)]
+mod env_tests {
+    use super::*;
+
+    fn load(vars: &[(&str, &str)]) -> anyhow::Result<Config> {
+        let map: std::collections::HashMap<String, String> = vars.iter().map(|(k, v)| ((*k).to_owned(), (*v).to_owned())).collect();
+        Config::from_vars(|k| map.get(k).cloned())
+    }
+
+    const REQUIRED: &[(&str, &str)] =
+        &[("OAUTHZ_REGION", "eu1"), ("DATABASE_URL", "postgres://db/oauthz"), ("OAUTHZ_MASTER_KEY", "a2V5"), ("OAUTHZ_MTLS", "disabled")];
+
+    fn err(vars: &[(&str, &str)]) -> String {
+        format!("{:#}", load(&[REQUIRED, vars].concat()).unwrap_err())
+    }
+
+    #[test]
+    fn defaults_and_every_setting() {
+        let c = load(REQUIRED).unwrap();
+        assert_eq!(c.public_url.as_str(), "http://localhost:8080/");
+        assert_eq!((c.listen.port(), c.trusted_proxy_hops, c.cache_ttl_secs, c.rate_limit_per_minute), (8080, 1, 10, 300));
+        assert!(c.run_workers && c.metrics && c.http_redirect && !c.trust_proxy_headers && c.tls.is_none());
+        assert!(c.audit_sinks.is_empty() && c.email_provider.is_none() && c.redis_url.is_none());
+
+        let dir = std::env::temp_dir().join(format!("oauthz-config-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let file = |name: &str, v: &str| {
+            let p = dir.join(name);
+            std::fs::write(&p, v).unwrap();
+            p.to_string_lossy().into_owned()
+        };
+        let (db, key, sinks) = (file("db", "postgres://file/db\n"), file("key", "  \n"), file("sinks", r#"[{"name": "out", "type": "stdout"}]"#));
+        let c = load(&[
+            ("OAUTHZ_REGION", "us1"),
+            ("DATABASE_URL_FILE", &db),
+            ("OAUTHZ_MASTER_KEY_FILE", &key),
+            ("OAUTHZ_MASTER_KEYS", "a2V5"),
+            ("REDIS_URL", "redis://cache"),
+            ("OAUTHZ_PUBLIC_URL", "https://auth.example.com"),
+            ("OAUTHZ_LISTEN", "127.0.0.1:9000"),
+            ("OAUTHZ_DEFAULT_TENANT_SLUG", "main"),
+            ("OAUTHZ_BOOTSTRAP_PAT_FILE", "/run/pat"),
+            ("OAUTHZ_TRUST_PROXY_HEADERS", "1"),
+            ("OAUTHZ_TRUSTED_PROXY_HOPS", "2"),
+            ("OAUTHZ_ALLOW_LOG_PROVIDER", "true"),
+            ("OAUTHZ_BREACH_RANGE_URL", "https://breach.test/range/"),
+            ("OAUTHZ_RUN_WORKERS", "false"),
+            ("OAUTHZ_EMAIL_PROVIDER", r#"{"provider": "log"}"#),
+            ("OAUTHZ_SMS_PROVIDER", r#"{"provider": "log"}"#),
+            ("OAUTHZ_CAPTCHA_VERIFY_URL", "https://captcha.test/verify"),
+            ("OAUTHZ_UI_DIR", "/srv/ui"),
+            ("OAUTHZ_LOG_FORMAT", "json"),
+            ("OAUTHZ_DPOP_NONCE", "true"),
+            ("OAUTHZ_ALLOW_PRIVATE_OUTBOUND", "1"),
+            ("OAUTHZ_METRICS", "false"),
+            ("OAUTHZ_METRICS_TOKEN", "scrape"),
+            ("OAUTHZ_AUDIT_SINKS_FILE", &sinks),
+            ("OAUTHZ_MTLS", "disabled"),
+            ("OAUTHZ_TLS_LISTEN", "0.0.0.0:8443"),
+            ("OAUTHZ_ACME_EMAIL", "ops@example.com"),
+            ("OAUTHZ_ACME_CA_FILE", "/acme/ca.pem"),
+            ("OAUTHZ_HTTP_REDIRECT", "true"),
+        ])
+        .unwrap();
+        assert_eq!(c.database_url, "postgres://file/db", "a _FILE secret is read and trimmed");
+        assert_eq!(c.master_key, "a2V5", "an empty secret file counts as unset");
+        assert_eq!((c.region.as_str(), c.default_tenant_slug.as_str(), c.listen.port(), c.trusted_proxy_hops), ("us1", "main", 9000, 2));
+        assert!(c.trust_proxy_headers && c.allow_log_provider && !c.run_workers && c.log_json && c.dpop_nonce && !c.metrics);
+        assert!(c.email_provider.is_some() && c.sms_provider.is_some() && c.ui_dir.is_some() && c.metrics_token.is_some());
+        assert_eq!(c.audit_sinks.len(), 1);
+        match c.tls.unwrap().source {
+            crate::tls::CertSource::Acme { directory, contact, ca_file } => {
+                assert_eq!(directory, crate::tls::LETS_ENCRYPT);
+                assert_eq!(contact.as_deref(), Some("ops@example.com"));
+                assert!(ca_file.is_some());
+            }
+            other => panic!("{other:?}"),
+        }
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn refusals() {
+        assert!(format!("{:#}", load(&REQUIRED[1..]).unwrap_err()).contains("OAUTHZ_REGION"));
+        assert!(err(&[("DATABASE_URL_FILE", "/nonexistent/db")]).contains("DATABASE_URL_FILE: cannot read"));
+        assert!(err(&[("OAUTHZ_PUBLIC_URL", "ftp://auth.example.com")]).contains("must be http(s)"));
+        assert!(err(&[("OAUTHZ_PUBLIC_URL", "https://auth.example.com/login")]).contains("origin without path"));
+        assert!(err(&[("OAUTHZ_TRUSTED_PROXY_HOPS", "two")]).contains("must be a number"));
+        assert!(err(&[("OAUTHZ_EMAIL_PROVIDER", "smtp")]).contains("provider JSON object"));
+        assert!(err(&[("OAUTHZ_AUDIT_SINKS", "{")]).contains("OAUTHZ_AUDIT_SINKS"), "{}", err(&[("OAUTHZ_AUDIT_SINKS", "{")]));
+        assert!(err(&[("OAUTHZ_TLS_LISTEN", "0.0.0.0:8443")]).contains("needs an https OAUTHZ_PUBLIC_URL"));
+        let half = [("OAUTHZ_PUBLIC_URL", "https://auth.example.com"), ("OAUTHZ_TLS_LISTEN", "0.0.0.0:8443"), ("OAUTHZ_TLS_CERT_FILE", "/tls.crt")];
+        assert!(err(&half).contains("or neither (ACME)"));
     }
 }

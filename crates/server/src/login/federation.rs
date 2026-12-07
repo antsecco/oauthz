@@ -27,6 +27,7 @@ use serde_json::{Value, json};
 use super::{FlowCtx, Reply, advance, load, step_done};
 use crate::auth::Meta;
 use crate::error::ApiError;
+use crate::error::Internal as _;
 use crate::oauth::{hash, now, random_token};
 use crate::state::AppState;
 use crate::tenancy::Tenancy;
@@ -174,12 +175,12 @@ pub const IDP_COLS: &str = "id, tenant_id, org_id, kind, name, config, email_dom
 
 pub fn idp_from_row(r: IdpRow) -> Result<Idp, ApiError> {
     Ok(Idp {
-        id: r.0.parse().map_err(|_| ApiError::internal("bad idp id"))?,
-        tenant_id: r.1.parse().map_err(|_| ApiError::internal("bad tenant id"))?,
-        org_id: r.2.as_deref().map(str::parse).transpose().map_err(|_| ApiError::internal("bad org id"))?,
+        id: r.0.parse().or_internal("bad idp id")?,
+        tenant_id: r.1.parse().or_internal("bad tenant id")?,
+        org_id: r.2.as_deref().map(str::parse).transpose().or_internal("bad org id")?,
         kind: r.3,
         name: r.4,
-        config: serde_json::from_value(r.5).map_err(|e| ApiError::internal(format!("idp config: {e}")))?,
+        config: serde_json::from_value(r.5).internal_ctx("idp config")?,
         email_domains: r.6,
         enabled: r.7,
         client_secret_sealed: r.8,
@@ -248,10 +249,7 @@ pub async fn directories(s: &AppState, t: &Tenancy, org: Option<OrgId>) -> Resul
 /// The provider's client secret, opened.
 pub fn client_secret(s: &AppState, idp: &Idp) -> Result<Option<String>, ApiError> {
     match &idp.client_secret_sealed {
-        Some(sealed) => Ok(Some(
-            String::from_utf8(s.sealer.open(&secret_context(idp.id), sealed).map_err(|e| ApiError::internal(e.to_string()))?)
-                .map_err(|e| ApiError::internal(e.to_string()))?,
-        )),
+        Some(sealed) => Ok(Some(String::from_utf8(s.sealer.open(&secret_context(idp.id), sealed).internal()?).internal()?)),
         None => Ok(None),
     }
 }
@@ -538,7 +536,7 @@ fn apple_client_secret(idp: &Idp, p8: &str, audience: &str) -> Result<String, Ap
     key.kid = idp.config.apple_key_id.clone().unwrap_or_default();
     let iat = now().unix_timestamp();
     let claims = json!({"iss": idp.config.apple_team_id, "iat": iat, "exp": iat + 300, "aud": audience, "sub": idp.config.client_id});
-    oauthz_oidc::jwt::encode(&key, "JWT", &claims).map_err(|e| ApiError::internal(e.to_string()))
+    oauthz_oidc::jwt::encode(&key, "JWT", &claims).internal()
 }
 
 /// Checks that an Apple provider's client secret is a usable `.p8` key.
@@ -755,7 +753,7 @@ async fn resolve_user(
         .fetch_optional(&s.db)
         .await?;
     if let Some((uid,)) = linked {
-        let user = oauthz_store::users::get(&s.db, t.tenant_id, uid.parse().map_err(|_| ApiError::internal("bad user id"))?).await?;
+        let user = oauthz_store::users::get(&s.db, t.tenant_id, uid.parse().or_internal("bad user id")?).await?;
         if flow_user.is_some_and(|f| f.id != user.id) {
             return Err(ApiError::forbidden("this external account is linked to a different user"));
         }
@@ -943,7 +941,7 @@ pub async fn callback(State(s): State<AppState>, t: Tenancy, Meta(meta): Meta, h
             ));
         }
         let code = q.code.as_deref().ok_or_else(|| ApiError::bad_request("missing code"))?;
-        let idp = get_idp(&s, t.tenant_id, idp_id.parse().map_err(|_| ApiError::internal("bad idp id"))?).await?;
+        let idp = get_idp(&s, t.tenant_id, idp_id.parse().or_internal("bad idp id")?).await?;
         if !idp.enabled {
             return Err(ApiError::forbidden("identity provider is disabled"));
         }
@@ -1102,7 +1100,7 @@ pub async fn saml_acs(State(s): State<AppState>, t: Tenancy, Form(f): Form<AcsFo
         Err(e) => return e.into_response(),
     };
     let r = async {
-        let idp = get_idp(&s, t.tenant_id, idp_id.parse().map_err(|_| ApiError::internal("bad idp id"))?).await?;
+        let idp = get_idp(&s, t.tenant_id, idp_id.parse().or_internal("bad idp id")?).await?;
         if idp.kind != "saml" {
             return Err(ApiError::bad_request("this sign-in was not started with a SAML identity provider"));
         }
@@ -1132,7 +1130,7 @@ pub async fn saml_acs(State(s): State<AppState>, t: Tenancy, Form(f): Form<AcsFo
         let token = random_token();
         sqlx::query("UPDATE federation_states SET saml_result = $2, continue_hash = $3 WHERE state_hash = $1")
             .bind(hash(relay).as_slice())
-            .bind(serde_json::to_value(&ext).map_err(|e| ApiError::internal(e.to_string()))?)
+            .bind(serde_json::to_value(&ext).internal()?)
             .bind(hash(&token).as_slice())
             .execute(&s.db)
             .await?;
@@ -1176,11 +1174,11 @@ pub async fn saml_continue(State(s): State<AppState>, t: Tenancy, Meta(meta): Me
     let reply = Reply::Form;
     let r = async {
         let ctx = load(&s, &t, &headers, &flow_id).await?;
-        let idp = get_idp(&s, t.tenant_id, idp_id.parse().map_err(|_| ApiError::internal("bad idp id"))?).await?;
+        let idp = get_idp(&s, t.tenant_id, idp_id.parse().or_internal("bad idp id")?).await?;
         if !idp.enabled {
             return Err(ApiError::forbidden("identity provider is disabled"));
         }
-        let ext: External = serde_json::from_value(result).map_err(|e| ApiError::internal(e.to_string()))?;
+        let ext: External = serde_json::from_value(result).internal()?;
         finish(&s, &t, &meta, &ctx, &idp, &ext).await?;
         super::saml_sp::remember_idp_session(&s, &t, &ctx, &idp, &ext.raw).await?;
         Ok::<_, ApiError>(())

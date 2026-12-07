@@ -14,6 +14,7 @@ use serde_json::{Value, json};
 
 use crate::auth::Auth;
 use crate::error::ApiError;
+use crate::error::Internal as _;
 use crate::login::federation::{self, Idp, IdpConfig};
 use crate::state::AppState;
 use crate::tenancy::Tenancy;
@@ -99,7 +100,7 @@ async fn create(State(s): State<AppState>, auth: Auth, Json(mut req): Json<Creat
     .bind(req.org_id.map(|o| o.to_string()))
     .bind(&req.kind)
     .bind(&req.name)
-    .bind(serde_json::to_value(&req.config).map_err(|e| ApiError::internal(e.to_string()))?)
+    .bind(serde_json::to_value(&req.config).internal()?)
     .bind(&domains)
     .bind(req.enabled)
     .bind(&sealed)
@@ -199,7 +200,7 @@ async fn update(State(s): State<AppState>, auth: Auth, Path(id): Path<IdpId>, Js
     .bind(id.to_string())
     .bind(auth.tenancy.tenant_id.to_string())
     .bind(&i.name)
-    .bind(serde_json::to_value(&i.config).map_err(|e| ApiError::internal(e.to_string()))?)
+    .bind(serde_json::to_value(&i.config).internal()?)
     .bind(&i.email_domains)
     .bind(i.enabled)
     .bind(&i.client_secret_sealed)
