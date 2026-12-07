@@ -9,7 +9,13 @@ use sqlx::Connection;
 
 /// Runs the binary with only `env` (and the coverage profile path).
 fn oauthz(args: &[&str], env: &[(&str, String)]) -> Output {
+    oauthz_in(&std::env::current_dir().unwrap(), args, env)
+}
+
+/// Runs the binary with `dir` as its working directory.
+fn oauthz_in(dir: &std::path::Path, args: &[&str], env: &[(&str, String)]) -> Output {
     let mut cmd = Command::new(env!("CARGO_BIN_EXE_oauthz"));
+    cmd.current_dir(dir);
     cmd.env_clear().env("PATH", std::env::var("PATH").unwrap_or_default());
     if let Ok(profile) = std::env::var("LLVM_PROFILE_FILE") {
         cmd.env("LLVM_PROFILE_FILE", profile);
@@ -65,8 +71,12 @@ fn bootstrap_token_is_printed_once_written() {
     let o = oauthz(&["bootstrap-token"], &env);
     assert!(o.status.success(), "{}", out(&o));
     assert_eq!(String::from_utf8_lossy(&o.stdout), "oat_example\n");
-    // Without the variable: the default path in the working directory.
-    let o = oauthz(&["bootstrap-token"], &[]);
+    // Without the variable: the default path in the working directory (an
+    // empty one, so no real token is ever read and printed here).
+    let empty = dir.join("empty");
+    std::fs::create_dir_all(&empty).unwrap();
+    let o = oauthz_in(&empty, &["bootstrap-token"], &[]);
+    assert!(!o.status.success());
     assert!(out(&o).contains("./bootstrap-admin.pat"), "{}", out(&o));
     let _ = std::fs::remove_dir_all(dir);
 }
@@ -133,8 +143,10 @@ async fn serve_with_builtin_tls() {
     let cert = rcgen::CertificateParams::new(vec!["localhost".to_owned()]).unwrap().self_signed(&key).unwrap();
     std::fs::write(dir.join("tls.pem"), cert.pem()).unwrap();
     std::fs::write(dir.join("tls-key.pem"), key.serialize_pem()).unwrap();
-    let free = || std::net::TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port();
-    let (http, https) = (free(), free());
+    // Both held while their ports are read, so they cannot be the same.
+    let (l1, l2) = (std::net::TcpListener::bind("127.0.0.1:0").unwrap(), std::net::TcpListener::bind("127.0.0.1:0").unwrap());
+    let (http, https) = (l1.local_addr().unwrap().port(), l2.local_addr().unwrap().port());
+    drop((l1, l2));
     let log_path = dir.join("server.log");
     let log = std::fs::File::create(&log_path).unwrap();
 
@@ -161,6 +173,17 @@ async fn serve_with_builtin_tls() {
         .stderr(log)
         .spawn()
         .unwrap();
+    // Stops the server if an assertion below fails before SIGTERM does.
+    struct Reap<'a>(&'a mut std::process::Child);
+    impl Drop for Reap<'_> {
+        fn drop(&mut self) {
+            if self.0.try_wait().ok().flatten().is_none() {
+                let _ = self.0.kill();
+                let _ = self.0.wait();
+            }
+        }
+    }
+    let child = Reap(&mut child);
     let get = |path: &str| -> Option<String> {
         let mut s = std::net::TcpStream::connect(("127.0.0.1", http)).ok()?;
         s.set_read_timeout(Some(std::time::Duration::from_secs(5))).ok()?;
@@ -171,17 +194,17 @@ async fn serve_with_builtin_tls() {
     };
     let started = std::time::Instant::now();
     while !get("/readyz").is_some_and(|r| r.starts_with("HTTP/1.1 200")) {
-        assert!(child.try_wait().unwrap().is_none(), "server exited early: {}", std::fs::read_to_string(&log_path).unwrap_or_default());
+        assert!(child.0.try_wait().unwrap().is_none(), "server exited early: {}", std::fs::read_to_string(&log_path).unwrap_or_default());
         assert!(started.elapsed() < std::time::Duration::from_secs(60), "server did not become ready");
         tokio::time::sleep(std::time::Duration::from_millis(200)).await;
     }
     let r = get("/.well-known/openid-configuration").unwrap();
     assert!(r.starts_with("HTTP/1.1 308"), "{r}");
     assert!(r.contains(&format!("location: https://localhost:{https}/.well-known/openid-configuration")), "{r}");
-    assert!(Command::new("kill").args(["-TERM", &child.id().to_string()]).status().unwrap().success());
+    assert!(Command::new("kill").args(["-TERM", &child.0.id().to_string()]).status().unwrap().success());
     let exit = tokio::time::timeout(std::time::Duration::from_secs(30), async {
         loop {
-            if let Some(s) = child.try_wait().unwrap() {
+            if let Some(s) = child.0.try_wait().unwrap() {
                 break s;
             }
             tokio::time::sleep(std::time::Duration::from_millis(100)).await;

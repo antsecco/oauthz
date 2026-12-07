@@ -128,6 +128,14 @@ async fn deliveries_targets_and_calls() {
     su(Method::PUT, "/api/v1/actions/executions", Some(json!({"condition": "request:orgs.create", "target_ids": [strict]}))).await;
     let err = oauthz_server::actions_runtime::invoke_sync(&state, tenant, &candidates, json!({"org": "a"})).await.unwrap_err();
     assert!(err.to_string().contains("HTTP 500"), "{err}");
+
+    // A chain runs in the order given, a target listed twice twice.
+    let (a, b) = (ids[1].clone(), ids[2].clone());
+    let (s, e) = su(Method::PUT, "/api/v1/actions/executions", Some(json!({"condition": "request:orgs.create", "target_ids": [b, a, b]}))).await;
+    assert_eq!(s, StatusCode::NO_CONTENT, "{e}");
+    let chain = oauthz_store::actions::resolve_sync(&state.db, &state.sealer, tenant, &candidates).await.unwrap();
+    let names: Vec<_> = chain.iter().map(|t| t.target.name.as_str()).collect();
+    assert_eq!(names, ["error", "bad-json", "error"]);
 }
 
 #[tokio::test]

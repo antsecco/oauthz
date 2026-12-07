@@ -296,7 +296,9 @@ async fn totp_steps() {
         r["credentials"].as_array().unwrap().iter().find(|c| c["kind"] == "totp").unwrap()["id"].as_str().unwrap().to_owned()
     };
     // The previous window's code (within skew), so the current one is still
-    // unspent for the step-up below.
+    // unspent for the step-up below; not right before a window turns, or it
+    // would fall out of the skew before the server sees it.
+    away_from_window_edge().await;
     let code = totp_code_at(&secret, -30);
     let r = ui_call(&app, BASE, Method::POST, &format!("/api/v1/me/totp/{cid}/confirm"), &cookie, Some(json!({"code": code}))).await;
     assert!(r.status.is_success(), "{}", String::from_utf8_lossy(&r.body));
@@ -305,9 +307,23 @@ async fn totp_steps() {
     // The enrolled authenticator as second factor: a wrong code, then the right one.
     let (flow, fc, f) = password().await;
     assert_eq!(f["stage"], "step_up", "{f}");
-    assert_eq!(step(&app, &flow, &fc, "totp", json!({"code": "000000"})).await.status, StatusCode::UNAUTHORIZED);
+    assert_eq!(step(&app, &flow, &fc, "totp", json!({"code": wrong_code(&secret)})).await.status, StatusCode::UNAUTHORIZED);
     let r = step(&app, &flow, &fc, "totp", json!({"code": totp_code(&secret)})).await;
     assert!(r.status.is_success(), "{}", String::from_utf8_lossy(&r.body));
+}
+
+/// Waits out the last seconds of a 30-second TOTP window.
+async fn away_from_window_edge() {
+    let into = time::OffsetDateTime::now_utc().unix_timestamp() % 30;
+    if into >= 25 {
+        tokio::time::sleep(std::time::Duration::from_secs((31 - into) as u64)).await;
+    }
+}
+
+/// A six-digit code that no window within reach of the server's skew accepts.
+fn wrong_code(secret_b32: &str) -> String {
+    let near: Vec<String> = (-3..=3).map(|w| totp_code_at(secret_b32, w * 30)).collect();
+    (0..1_000_000).map(|n| format!("{n:06}")).find(|c| !near.contains(c)).unwrap()
 }
 
 fn totp_code(secret_b32: &str) -> String {

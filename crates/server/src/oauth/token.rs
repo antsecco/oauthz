@@ -44,6 +44,15 @@ fn db_error(e: impl std::fmt::Display) -> OAuthError {
     OAuthError::server_error("internal error")
 }
 
+/// An unknown client fails authentication; a client that could not be read
+/// is the server's fault, not the client's.
+fn client_lookup(e: oauthz_store::StoreError, unknown: OAuthError) -> OAuthError {
+    match e {
+        oauthz_store::StoreError::NotFound => unknown,
+        e => db_error(e),
+    }
+}
+
 #[derive(Debug, Default, Deserialize)]
 pub struct TokenForm {
     pub(super) grant_type: Option<String>,
@@ -109,7 +118,7 @@ pub async fn authenticate_client(s: &AppState, t: &Tenancy, headers: &HeaderMap,
             return Err(OAuthError::invalid_client("client_id mismatch"));
         }
         let app_id: AppId = claimed.parse().map_err(|_| unknown())?;
-        let app = apps::get(&s.db, t.tenant_id, app_id).await.map_err(|_| unknown())?;
+        let app = apps::get(&s.db, t.tenant_id, app_id).await.map_err(|e| client_lookup(e, unknown()))?;
         if app.app.token_endpoint_auth_method.as_deref() != Some("private_key_jwt") {
             return Err(unknown());
         }
@@ -141,7 +150,7 @@ pub async fn authenticate_client(s: &AppState, t: &Tenancy, headers: &HeaderMap,
         None => (f.client_id.clone().ok_or_else(|| OAuthError::invalid_client("client authentication required"))?, f.client_secret.clone(), false),
     };
     let app_id: AppId = client_id.parse().map_err(|_| unknown())?;
-    let app = apps::get(&s.db, t.tenant_id, app_id).await.map_err(|_| unknown())?;
+    let app = apps::get(&s.db, t.tenant_id, app_id).await.map_err(|e| client_lookup(e, unknown()))?;
     let method_ok = match app.app.token_endpoint_auth_method.as_deref() {
         None => true,
         Some("client_secret_basic") => via_basic,
@@ -563,8 +572,11 @@ pub async fn revoke(State(s): State<AppState>, t: Tenancy, Meta(meta): Meta, hea
                 })));
                 tx.commit().await.map_err(db_error)?;
             }
-        } else if let Ok(claims) = crate::signing::verify_access_token(&s, t.tenant_id, &t.issuer, token).await
-            && claims.get("client_id").and_then(Value::as_str) == Some(app.app.id.to_string().as_str())
+        } else if let Ok(claims) = crate::signing::verify_access_token(&s, t.tenant_id, &t.issuer, token).await.map(Ok).or_else(|e| match e {
+            // Unknown to us, it cannot be revoked; unreadable, it might be ours.
+            oauthz_oidc::jwt::JwtError::KeysUnavailable => Err(db_error(e)),
+            e => Ok(Err(e)),
+        })? && claims.get("client_id").and_then(Value::as_str) == Some(app.app.id.to_string().as_str())
             && let (Some(jti), Some(exp)) = (claims.get("jti").and_then(Value::as_str), claims.get("exp").and_then(Value::as_i64))
         {
             let exp = time::OffsetDateTime::from_unix_timestamp(exp).map_err(db_error)?;

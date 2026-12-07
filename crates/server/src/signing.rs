@@ -46,7 +46,7 @@ pub async fn rotate(state: &AppState, tx: &mut AuditedTx, alg: Alg) -> Result<ke
 
 /// Verifies an access token (RFC 9068 `at+jwt`) issued for this tenant.
 async fn fresh_jwks(state: &AppState, tenant_id: TenantId) -> Result<Vec<Value>, JwtError> {
-    let jwks = keys::published_jwks(&state.db, tenant_id).await.map_err(|_| JwtError::UnknownKey)?;
+    let jwks = keys::published_jwks(&state.db, tenant_id).await.map_err(|_| JwtError::KeysUnavailable)?;
     state.caches.jwks.insert(tenant_id, jwks.clone());
     Ok(jwks)
 }

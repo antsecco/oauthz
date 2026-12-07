@@ -7,6 +7,17 @@ automatically on start).
 
 ## Unreleased
 
+- Fixed: token, introspection and revocation requests answered
+  `invalid_client` when the client could not be looked up for a storage
+  fault, and revoking an access token answered 200 without revoking it
+  when the signing keys could not be loaded; both now answer 500
+  `server_error`.
+- Fixed: a `function:` execution that lists a target more than once
+  calls it once per listing; the repeats were dropped.
+- Fixed: impersonations whose session had already been purged were not
+  expired; they now expire and record their end once.
+- Fixed: an instance waiting for another's ACME order could overrun its
+  time budget by up to two seconds.
 - The OpenAPI document allows `admin: null` in the response to creating
   a tenant without `create_admin`.
 - The token endpoint answers a `grant_type` it does not implement with

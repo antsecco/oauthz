@@ -381,18 +381,26 @@ async fn tickets_restore_and_expiry() {
     let r = w.redeem(BASE, &running, None).await;
     let imp = named_cookie(&r, "__Host-oauthz_session").unwrap();
     let unused = w.start(&sup, &alice, json!({"reason": "ticket 5"})).await.json();
-    for s in [&running, &unused] {
+    // Started, but its session was purged before housekeeping ran.
+    let purged = w.start(&sup, &alice, json!({"reason": "ticket 7"})).await.json();
+    w.redeem(BASE, &purged, None).await;
+    sqlx::query("DELETE FROM sessions WHERE id = (SELECT session_id FROM impersonations WHERE id = $1)")
+        .bind(purged["impersonation"]["id"].as_str().unwrap())
+        .execute(&state.db)
+        .await
+        .unwrap();
+    for s in [&running, &unused, &purged] {
         sqlx::query("UPDATE impersonations SET expires_at = now() - interval '1 second' WHERE id = $1")
             .bind(s["impersonation"]["id"].as_str().unwrap())
             .execute(&state.db)
             .await
             .unwrap();
     }
-    assert_eq!(oauthz_server::impersonation::expire(&state).await.unwrap(), 2);
+    assert_eq!(oauthz_server::impersonation::expire(&state).await.unwrap(), 3);
     assert_eq!(oauthz_server::impersonation::expire(&state).await.unwrap(), 0);
     let r = w.ui(&imp, Method::GET, "/api/v1/me", None).await;
     assert_eq!(r.status, StatusCode::UNAUTHORIZED);
     let (_, audit) = w.su(Method::GET, &format!("/api/v1/audit?event_type=impersonation.ended&resource_id={alice}"), None).await;
     let expired = audit["events"].as_array().unwrap().iter().filter(|e| e["data"]["end_reason"] == "expired").count();
-    assert_eq!(expired, 1, "only the one that started is recorded as ended: {audit}");
+    assert_eq!(expired, 2, "only the ones that started are recorded as ended: {audit}");
 }

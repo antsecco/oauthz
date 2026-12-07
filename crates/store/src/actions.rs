@@ -283,9 +283,11 @@ pub async fn resolve_sync(pool: &PgPool, sealer: &Sealer, tenant_id: TenantId, c
             .fetch_optional(pool)
             .await?;
         let Some((ids,)) = row else { continue };
-        // In the execution's order; a target deleted meanwhile is skipped.
+        // In the execution's order, repeats included; a target deleted
+        // meanwhile is skipped.
         let rows: Vec<SealedTargetRow> = sqlx::query_as(sqlx::AssertSqlSafe(format!(
-            "SELECT {TCOLS}, signing_key_sealed FROM action_targets WHERE tenant_id = $1 AND id = ANY($2) ORDER BY array_position($2, id)"
+            "SELECT {TCOLS}, signing_key_sealed FROM unnest($2::text[]) WITH ORDINALITY AS e(tid, pos)
+               JOIN action_targets t ON t.id = e.tid AND t.tenant_id = $1 ORDER BY e.pos"
         )))
         .bind(tenant_id.to_string())
         .bind(&ids)

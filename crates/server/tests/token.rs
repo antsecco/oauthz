@@ -228,3 +228,45 @@ async fn codes_and_refresh_tokens_outlive_nothing() {
     assert_eq!(r["active"], false);
     sqlx::query("ALTER TABLE refresh_tokens_gone RENAME TO refresh_tokens").execute(&state.db).await.unwrap();
 }
+
+#[tokio::test]
+async fn storage_failures_are_server_errors() {
+    use base64::Engine as _;
+    let Ctx { app, state, super_token, _guard: _g, .. } = skip_without_db!();
+    let w = World::new(&app, &super_token).await;
+    let r = w.token(&w.web, &[("grant_type", "client_credentials"), ("scope", "orders:read")]).await;
+    let access = r.json()["access_token"].as_str().unwrap_or_else(|| panic!("{}", r.json())).to_owned();
+
+    // A client that can't be looked up is a server error, not a bad client.
+    sqlx::query("ALTER TABLE apps RENAME TO apps_gone").execute(&state.db).await.unwrap();
+    for path in ["/oauth/token", "/oauth/introspect", "/oauth/revoke"] {
+        let r = w.post(path, &[basic(&w.web.0, &w.web.1)], &[("grant_type", "client_credentials"), ("token", &access)]).await;
+        assert_eq!(oauth_error(&r), (StatusCode::INTERNAL_SERVER_ERROR, "server_error".into()), "{path}");
+    }
+    let r = w
+        .post(
+            "/oauth/token",
+            &[],
+            &[
+                ("grant_type", "client_credentials"),
+                ("client_assertion_type", "urn:ietf:params:oauth:client-assertion-type:jwt-bearer"),
+                ("client_assertion", &assertion(&w.web.0)),
+            ],
+        )
+        .await;
+    assert_eq!(oauth_error(&r), (StatusCode::INTERNAL_SERVER_ERROR, "server_error".into()), "assertion");
+    sqlx::query("ALTER TABLE apps_gone RENAME TO apps").execute(&state.db).await.unwrap();
+
+    // Revoking an access token whose keys can't be loaded fails, and leaves
+    // nothing revoked, rather than answering 200 for a token it never checked. A kid
+    // no cached key has forces a fresh load.
+    let b64 = base64::engine::general_purpose::URL_SAFE_NO_PAD;
+    let (head, rest) = access.split_once('.').unwrap();
+    let mut header: Value = serde_json::from_slice(&b64.decode(head).unwrap()).unwrap();
+    header["kid"] = json!("not-a-key");
+    let unknown_kid = format!("{}.{rest}", b64.encode(header.to_string()));
+    sqlx::query("ALTER TABLE signing_keys RENAME TO signing_keys_gone").execute(&state.db).await.unwrap();
+    let r = w.post("/oauth/revoke", &[basic(&w.web.0, &w.web.1)], &[("token", &unknown_kid)]).await;
+    assert_eq!(oauth_error(&r), (StatusCode::INTERNAL_SERVER_ERROR, "server_error".into()));
+    sqlx::query("ALTER TABLE signing_keys_gone RENAME TO signing_keys").execute(&state.db).await.unwrap();
+}

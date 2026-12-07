@@ -654,9 +654,11 @@ async fn redeem_inner(s: &AppState, t: &Tenancy, meta: &RequestMeta, headers: &H
 /// why (the audited transaction refuses a write without an event).
 async fn abandon(s: &AppState, ctx: AuditCtx, i: &Impersonation, reason: &str) -> Result<(), ApiError> {
     let mut tx = AuditedTx::begin(&s.db, ctx).await?;
-    store::end(tx.conn(), i.id, reason).await?;
-    store::record(&mut tx, i, EventType::ImpersonationEnded, json!({"end_reason": reason}));
-    tx.commit().await?;
+    // Ended meanwhile (revoked, say): that end was recorded already.
+    if store::end(tx.conn(), i.id, reason).await? {
+        store::record(&mut tx, i, EventType::ImpersonationEnded, json!({"end_reason": reason}));
+        tx.commit().await?;
+    }
     Ok(())
 }
 
@@ -672,9 +674,14 @@ pub async fn expire(s: &AppState) -> Result<u64, ApiError> {
         let Ok(iid) = id.parse::<ImpersonationId>() else { continue };
         let Ok(i) = store::get(&s.db, iid).await else { continue };
         // A ticket that was never redeemed started nothing: nothing to end.
-        let Some(sid) = i.session_id else { continue };
+        // A started one is recorded even if its session was purged already.
+        if i.started_at.is_none() {
+            continue;
+        }
         let mut tx = AuditedTx::begin(&s.db, AuditCtx { tenant_id: i.tenant_id, actor: Actor::system(), meta: RequestMeta::default() }).await?;
-        oauth_store::revoke_session(tx.conn(), i.tenant_id, sid).await?;
+        if let Some(sid) = i.session_id {
+            oauth_store::revoke_session(tx.conn(), i.tenant_id, sid).await?;
+        }
         store::record(&mut tx, &i, EventType::ImpersonationEnded, json!({"end_reason": "expired"}));
         tx.commit().await?;
     }

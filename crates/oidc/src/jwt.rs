@@ -33,6 +33,10 @@ pub enum JwtError {
     NotYetValid,
     #[error("wrong issuer")]
     Issuer,
+    /// The verification keys could not be loaded: says nothing about the
+    /// token itself.
+    #[error("verification keys unavailable")]
+    KeysUnavailable,
 }
 
 pub struct Validation<'a> {

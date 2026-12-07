@@ -285,7 +285,8 @@ impl Tls {
         let wait = self.issue_wait();
         let deadline = Instant::now() + wait;
         loop {
-            match tokio::time::timeout(wait, self.issue(&host)).await {
+            let left = deadline.saturating_duration_since(Instant::now());
+            match tokio::time::timeout(left, self.issue(&host)).await {
                 Ok(Ok(true)) => {}
                 Ok(Ok(false)) => {
                     // Held elsewhere: a running order, or backing off after a failure.
@@ -304,10 +305,12 @@ impl Tls {
             if let Some(c) = self.load(&host).await? {
                 return Ok(c.key);
             }
-            if Instant::now() > deadline {
-                return Err(TlsError::Acme(format!("no certificate for {host} yet")));
+            let left = deadline.saturating_duration_since(Instant::now());
+            tokio::time::sleep(left.min(Duration::from_secs(2))).await;
+            // Budget spent: a last look rather than an order with no time left.
+            if Instant::now() >= deadline {
+                return self.load(&host).await?.map(|c| c.key).ok_or_else(|| TlsError::Acme(format!("no certificate for {host} yet")));
             }
-            tokio::time::sleep(Duration::from_secs(2)).await;
         }
     }
 

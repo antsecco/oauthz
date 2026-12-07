@@ -114,18 +114,17 @@ async fn workers_ship_and_retry() {
     for sink in ["siem", "nowhere"] {
         assert!(oauthz_store::audit::stream::backlog(&state.db, sink).await.unwrap() > 0, "{sink}");
     }
-    let m = raw(&app, Method::GET, "/metrics", &[], None).await;
-    let text = String::from_utf8_lossy(&m.body).into_owned();
-    assert!(text.contains(r#"oauthz_audit_sink_failures_total{sink="siem"}"#), "{text}");
-    // A peer that hangs up fails a write sooner or later; the sink
-    // reconnects and keeps the batch.
+    // Failures are counted once a delivery attempt returns: the refusing
+    // HTTP sink's, and those of a peer that hangs up, which fails a write
+    // sooner or later (the sink reconnects and keeps the batch).
     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
     loop {
         let m = raw(&app, Method::GET, "/metrics", &[], None).await;
-        if String::from_utf8_lossy(&m.body).contains(r#"oauthz_audit_sink_failures_total{sink="hangup"}"#) {
+        let text = String::from_utf8_lossy(&m.body).into_owned();
+        if ["siem", "hangup"].iter().all(|k| text.contains(&format!(r#"oauthz_audit_sink_failures_total{{sink="{k}"}}"#))) {
             break;
         }
-        assert!(std::time::Instant::now() < deadline, "writes to a closed connection never failed");
+        assert!(std::time::Instant::now() < deadline, "sink failures were not counted: {text}");
         call(&app, Method::POST, BASE, "/api/v1/orgs", Some(&super_token), Some(json!({"slug": format!("o{}", rand::random::<u32>()), "name": "More"}))).await;
         tokio::time::sleep(std::time::Duration::from_millis(100)).await;
     }
