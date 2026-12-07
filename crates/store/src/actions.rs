@@ -95,6 +95,14 @@ struct TargetRow {
     created_at: OffsetDateTime,
 }
 
+/// A target with its sealed signing key.
+#[derive(sqlx::FromRow)]
+struct SealedTargetRow {
+    #[sqlx(flatten)]
+    row: TargetRow,
+    signing_key_sealed: Vec<u8>,
+}
+
 impl TryFrom<TargetRow> for Target {
     type Error = StoreError;
     fn try_from(r: TargetRow) -> Result<Self> {
@@ -275,23 +283,19 @@ pub async fn resolve_sync(pool: &PgPool, sealer: &Sealer, tenant_id: TenantId, c
             .fetch_optional(pool)
             .await?;
         let Some((ids,)) = row else { continue };
-        let mut out = Vec::with_capacity(ids.len());
-        for tid in ids {
-            let r: Option<(TargetRow, Vec<u8>)> = sqlx::query_as::<_, (String, String, String, String, String, i32, bool, OffsetDateTime, Vec<u8>)>(
-                sqlx::AssertSqlSafe(format!("SELECT {TCOLS}, signing_key_sealed FROM action_targets WHERE id = $1 AND tenant_id = $2")),
-            )
-            .bind(&tid)
-            .bind(tenant_id.to_string())
-            .fetch_optional(pool)
-            .await?
-            .map(|(id, tenant_id, name, target_type, endpoint, timeout_ms, interrupt_on_error, created_at, k)| {
-                (TargetRow { id, tenant_id, name, target_type, endpoint, timeout_ms, interrupt_on_error, created_at }, k)
-            });
-            if let Some((row, sealed)) = r {
-                let target = Target::try_from(row)?;
-                let signing_key = open_key(sealer, target.id, &sealed).await?;
-                out.push(ResolvedTarget { target, signing_key });
-            }
+        // In the execution's order; a target deleted meanwhile is skipped.
+        let rows: Vec<SealedTargetRow> = sqlx::query_as(sqlx::AssertSqlSafe(format!(
+            "SELECT {TCOLS}, signing_key_sealed FROM action_targets WHERE tenant_id = $1 AND id = ANY($2) ORDER BY array_position($2, id)"
+        )))
+        .bind(tenant_id.to_string())
+        .bind(&ids)
+        .fetch_all(pool)
+        .await?;
+        let mut out = Vec::with_capacity(rows.len());
+        for r in rows {
+            let target = Target::try_from(r.row)?;
+            let signing_key = open_key(sealer, target.id, &r.signing_key_sealed).await?;
+            out.push(ResolvedTarget { target, signing_key });
         }
         return Ok(out);
     }
@@ -407,6 +411,14 @@ pub async fn list_deliveries(pool: &PgPool, tenant_id: TenantId, target_id: Targ
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn target_types_round_trip() {
+        for t in [super::TargetType::Webhook, super::TargetType::Call, super::TargetType::Async] {
+            assert_eq!(super::TargetType::parse(t.as_str()).unwrap(), t);
+        }
+        assert!(matches!(super::TargetType::parse("ftp"), Err(super::StoreError::Corrupt(_))));
+    }
+
     use super::*;
 
     #[test]

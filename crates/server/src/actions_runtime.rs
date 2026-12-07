@@ -51,9 +51,7 @@ async fn deliver(state: &AppState, d: Delivery) {
         }
         Err((status, e)) => actions::fail_delivery(&state.db, &d, status, &e).await,
     };
-    if let Err(e) = outcome {
-        tracing::error!(delivery = d.id, error = %e, "failed to record delivery outcome");
-    }
+    let _ = outcome.inspect_err(|e| tracing::error!(delivery = d.id, error = %e, "failed to record delivery outcome"));
 }
 
 /// Runs one round: claims due deliveries and sends them concurrently.
@@ -76,19 +74,14 @@ pub async fn run_once(state: &AppState) -> anyhow::Result<usize> {
 /// finishes first, so no claimed delivery is abandoned mid-send.
 pub fn spawn_worker(state: AppState, mut shutdown: tokio::sync::watch::Receiver<bool>) -> tokio::task::JoinHandle<()> {
     tokio::spawn(async move {
-        let mut listener = match PgListener::connect_with(&state.db).await {
-            Ok(mut l) => match l.listen(DELIVERY_CHANNEL).await {
-                Ok(()) => Some(l),
-                Err(e) => {
-                    tracing::warn!(error = %e, "LISTEN failed; falling back to polling");
-                    None
-                }
-            },
-            Err(e) => {
-                tracing::warn!(error = %e, "LISTEN connection failed; falling back to polling");
-                None
-            }
-        };
+        let mut listener = async {
+            let mut l = PgListener::connect_with(&state.db).await?;
+            l.listen(DELIVERY_CHANNEL).await?;
+            Ok::<_, sqlx::Error>(l)
+        }
+        .await
+        .inspect_err(|e| tracing::warn!(error = %e, "LISTEN failed; falling back to polling"))
+        .ok();
         while !*shutdown.borrow() {
             match run_once(&state).await {
                 Ok(n) if n > 0 => continue, // drain backlog

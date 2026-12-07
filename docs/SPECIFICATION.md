@@ -161,15 +161,15 @@ Unless a section header says otherwise, every requirement in it is
 
 | Id | Requirement | Verification |
 |---|---|---|
-| REQ-ACT-001 | The system shall support targets of type `webhook` (asynchronous, retried), `call` (synchronous, the response may replace the payload) and `async` (synchronous fire-and-forget). | T: `http::management_audit_and_actions` |
+| REQ-ACT-001 | The system shall support targets of type `webhook` (asynchronous, retried), `call` (synchronous, the response may replace the payload) and `async` (synchronous fire-and-forget). | T: `http::management_audit_and_actions`, `actions::deliveries_targets_and_calls` |
 | REQ-ACT-002 | The system shall sign every delivery with `Oauthz-Signature: t=<unix>,v1=hex(HMAC-SHA256(key, "<t>.<body>"))`. | T: `webhook::tests::roundtrip`, `http::management_audit_and_actions` |
 | REQ-ACT-003 | The system shall seal each target's signing key with the master key, and return the key only when the target is created. | R: `store::actions` |
-| REQ-ACT-004 | The system shall accept execution conditions only of the forms `event:*`, `event:<group>.*`, `event:<type>`, `function:{pre_userinfo,pre_access_token,pre_id_token,pre_saml_response}` and `request:`/`response:` patterns. | T: `actions::tests::conditions` |
-| REQ-ACT-010 | **When** an AuditedTx commits, the system shall enqueue one delivery for each matching webhook execution in the same transaction (transactional outbox), then notify `oauthz_deliveries`. | T: `http::management_audit_and_actions` |
+| REQ-ACT-004 | The system shall accept execution conditions only of the forms `event:*`, `event:<group>.*`, `event:<type>`, `function:{pre_userinfo,pre_access_token,pre_id_token,pre_saml_response}` and `request:`/`response:` patterns. | T: `actions::tests::conditions`, `actions::deliveries_targets_and_calls` |
+| REQ-ACT-010 | **When** an AuditedTx commits, the system shall enqueue one delivery for each matching webhook execution in the same transaction (transactional outbox), then notify `oauthz_deliveries`. | T: `http::management_audit_and_actions`, `actions::worker_delivers_on_notify` |
 | REQ-ACT-011 | Delivery workers shall claim due deliveries with `FOR UPDATE SKIP LOCKED` under a lease, so that no delivery is processed by two workers at once. | R: `store::actions::claim_due` |
-| REQ-ACT-012 | **If** a delivery fails, **then** the system shall retry it after `min(5·2^(n−1), 3600)` seconds. The delay shall always lie in [5 s, 1 h], shall not decrease as attempts grow, and shall at most double per step. After 10 attempts the delivery shall be dead-lettered. | K: `logic::backoff::proofs::bounded_and_monotone`; T: `logic::backoff::tests::schedule` |
+| REQ-ACT-012 | **If** a delivery fails, **then** the system shall retry it after `min(5·2^(n−1), 3600)` seconds. The delay shall always lie in [5 s, 1 h], shall not decrease as attempts grow, and shall at most double per step. After 10 attempts the delivery shall be dead-lettered. | K: `logic::backoff::proofs::bounded_and_monotone`; T: `logic::backoff::tests::schedule`, `actions::deliveries_targets_and_calls` |
 | REQ-ACT-020 | **Where** a `function:<name>` execution exists, the system shall call its targets in order. Each target receives the current payload and may return a replacement. | T: `http::management_audit_and_actions` |
-| REQ-ACT-021 | **Where** an execution has `interrupt_on_error`, **if** one of its targets fails, **then** the system shall abort the operation. Otherwise it shall skip the failed target. | R: `actions_runtime::invoke_sync` |
+| REQ-ACT-021 | **Where** an execution has `interrupt_on_error`, **if** one of its targets fails, **then** the system shall abort the operation. Otherwise it shall skip the failed target. | T: `actions::deliveries_targets_and_calls`; R: `actions_runtime::invoke_sync` |
 
 ## 10. Users and credentials (USR)
 
