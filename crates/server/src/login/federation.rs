@@ -262,7 +262,7 @@ fn preset(kind: &str, cfg: &IdpConfig) -> Result<(Option<String>, Vec<String>), 
         "microsoft" => {
             // `issuer` points at a national cloud (login.microsoftonline.us, …).
             let tenant = cfg.microsoft_tenant.clone().unwrap_or_else(|| "common".into());
-            let base = cfg.issuer.clone().unwrap_or_else(|| "https://login.microsoftonline.com".into());
+            let base = cfg.issuer.as_deref().unwrap_or("https://login.microsoftonline.com");
             (Some(format!("{}/{tenant}/v2.0", base.trim_end_matches('/'))), std())
         }
         "oidc" => (Some(cfg.issuer.clone().ok_or_else(|| ApiError::bad_request("oidc providers need an issuer"))?), std()),
@@ -606,8 +606,9 @@ async fn exchange(s: &AppState, idp: &Idp, ep: &Endpoints, code: &str, verifier:
     ];
     if idp.kind == "apple" {
         let p8 = secret.as_deref().ok_or_else(|| ApiError::bad_request("the Apple provider has no key (client secret)"))?;
-        let aud = ep.issuer.clone().unwrap_or_else(|| APPLE_ISSUER.into());
-        form.push(("client_secret", apple_client_secret(idp, p8, &aud)?));
+        // Discovery always sets the issuer of an OpenID Connect provider.
+        let aud = ep.issuer.as_deref().unwrap_or(APPLE_ISSUER);
+        form.push(("client_secret", apple_client_secret(idp, p8, aud)?));
     } else if let Some(sec) = &secret {
         form.push(("client_secret", sec.clone()));
     }
@@ -684,8 +685,10 @@ async fn exchange(s: &AppState, idp: &Idp, ep: &Endpoints, code: &str, verifier:
         ext
     } else {
         let at = access.ok_or_else(|| gateway("no access_token in response".into()))?;
-        let ui = ep.userinfo.clone().ok_or_else(|| gateway("no userinfo endpoint".into()))?;
-        let v = get_with_token(s, &ui, &at).await?;
+        // `endpoints` always gives OAuth 2.0 providers a userinfo endpoint;
+        // were it missing, the empty URL would be refused as invalid.
+        let ui = ep.userinfo.as_deref().unwrap_or_default();
+        let v = get_with_token(s, ui, &at).await?;
         if idp.kind == "github" {
             let mut ext = External {
                 sub: claim_str(&v, "id").unwrap_or_default(),
@@ -695,7 +698,7 @@ async fn exchange(s: &AppState, idp: &Idp, ep: &Endpoints, code: &str, verifier:
                 raw: v.clone(),
                 ..Default::default()
             };
-            if let Some(emails_url) = child_url(&ui, "emails")
+            if let Some(emails_url) = child_url(ui, "emails")
                 && let Ok(Value::Array(emails)) = get_with_token(s, emails_url.as_str(), &at).await
                 && let Some(e) = emails.iter().find(|e| e.get("primary").and_then(Value::as_bool) == Some(true))
             {

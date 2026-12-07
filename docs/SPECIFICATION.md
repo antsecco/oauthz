@@ -315,7 +315,7 @@ Unless a section header says otherwise, every requirement in it is
 
 | Id | Requirement | Verification |
 |---|---|---|
-| REQ-OAUTH-CLIENT-001 | The system shall authenticate confidential clients with `client_secret_basic`, `client_secret_post` or `private_key_jwt` (§25.9). It shall accept public clients with `none` (client_id only). **Where** an app registers a `token_endpoint_auth_method`, only that method shall be accepted. | T: `http::oauth_authorization_code_flow_end_to_end`, `http::advanced_oauth_protocols` |
+| REQ-OAUTH-CLIENT-001 | The system shall authenticate confidential clients with `client_secret_basic`, `client_secret_post` or `private_key_jwt` (§25.9). It shall accept public clients with `none` (client_id only). **Where** an app registers a `token_endpoint_auth_method`, only that method shall be accepted. A `private_key_jwt` assertion shall live at most 5 minutes, measured from its `iat` and from now. | T: `http::oauth_authorization_code_flow_end_to_end`, `http::advanced_oauth_protocols`, `proof::tests::client_assertions` |
 | REQ-OAUTH-CLIENT-002 | **If** a request uses more than one authentication method, a confidential client sends no secret, or a public client sends one, **then** the system shall reject it. | T: `http::advanced_oauth_protocols`; R: `oauth::token::authenticate_client` |
 | REQ-OAUTH-CLIENT-003 | **If** client authentication fails, **then** the system shall respond 401 `invalid_client` with `WWW-Authenticate`. | T: `http::oauth_authorization_code_flow_end_to_end`, `token::client_authentication_and_grants` |
 | REQ-OAUTH-CLIENT-004 | **When** decoding Basic credentials, the system shall split at the last colon, because client ids (zids) contain colons. | T: `http::oauth_authorization_code_flow_end_to_end` |

@@ -134,7 +134,8 @@ pub async fn authenticate_client(s: &AppState, t: &Tenancy, headers: &HeaderMap,
             tracing::debug!(error = %e, "client assertion refused");
             unknown()
         })?;
-        let exp = time::OffsetDateTime::from_unix_timestamp(verified.exp).map_err(|_| unknown())?;
+        // `exp` is within minutes of now (verify_client_assertion).
+        let exp = time::OffsetDateTime::from_unix_timestamp(verified.exp).ok().ok_or_else(unknown)?;
         if !store::use_jti(&s.db, &hash(&format!("client_assertion:{claimed}:{}", verified.jti)), exp).await.map_err(db_error)? {
             return Err(OAuthError::invalid_client("client assertion already used"));
         }

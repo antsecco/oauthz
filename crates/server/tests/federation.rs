@@ -60,8 +60,9 @@ async fn mock() -> Mock {
     let m = Mock { base: base.clone(), st: st.clone() };
     let (s1, s2, s3, s4, s5) = (st.clone(), st.clone(), st.clone(), st.clone(), st.clone());
     let b = base.clone();
-    // Discovery under any issuer path; `/broken` fails, `/bare` names no
-    // endpoints and `/nojwks` no JWKS.
+    // Discovery under any issuer path; `/broken` fails, `/garbage` is not
+    // JSON, `/bare` names no endpoints, `/nojwks` no JWKS and `/badurl` an
+    // authorization endpoint that is not a URL.
     let discovery = move |uri: Uri| {
         let (st, base) = (s1.clone(), b.clone());
         async move {
@@ -73,12 +74,18 @@ async fn mock() -> Mock {
             if p.contains("/bare") {
                 return axum::Json(json!({"issuer": issuer})).into_response();
             }
+            if p.contains("/garbage") {
+                return "not json".into_response();
+            }
             let mut d = json!({
                 "issuer": issuer, "authorization_endpoint": format!("{base}/authorize"), "token_endpoint": format!("{base}/token"),
                 "userinfo_endpoint": format!("{base}/userinfo"), "jwks_uri": format!("{base}/jwks"),
             });
             if p.contains("/nojwks") {
                 d.as_object_mut().unwrap().remove("jwks_uri");
+            }
+            if p.contains("/badurl") {
+                d["authorization_endpoint"] = json!("not a url");
             }
             axum::Json(d).into_response()
         }
@@ -114,7 +121,14 @@ async fn mock() -> Mock {
             "/userinfo",
             axum::routing::get(move || {
                 let v = s4.lock().unwrap().userinfo.clone();
-                async move { if v.is_null() { StatusCode::INTERNAL_SERVER_ERROR.into_response() } else { axum::Json(v).into_response() } }
+                // A string is sent as is: a reply that is not JSON.
+                async move {
+                    match v.as_str() {
+                        _ if v.is_null() => StatusCode::INTERNAL_SERVER_ERROR.into_response(),
+                        Some(text) => text.to_owned().into_response(),
+                        None => axum::Json(v).into_response(),
+                    }
+                }
             }),
         )
         .route(
@@ -261,7 +275,7 @@ async fn oidc_id_token_checks() {
 
 #[tokio::test]
 async fn github_and_oauth2_profiles() {
-    let Ctx { app, super_token, _guard: _g, .. } = skip_without_db!();
+    let Ctx { app, state, super_token, _guard: _g, .. } = skip_without_db!();
     let su = Some(super_token.as_str());
     let m = mock().await;
     let b = &m.base;
@@ -329,6 +343,29 @@ async fn github_and_oauth2_profiles() {
     let (fc, to) = begin(&app, &o2).await;
     m.set(|s| s.token_extra = json!({"access_token": null}));
     err_has(login_error(&back(&app, &fc, &to).await), "access_token");
+    // Userinfo answers something that is not JSON.
+    let (fc, to) = begin(&app, &o2).await;
+    m.set(|s| {
+        s.token_extra = json!({});
+        s.userinfo = json!("not json");
+    });
+    err_has(login_error(&back(&app, &fc, &to).await), "decoding");
+    // A stored configuration that has lost an endpoint is refused at the
+    // start, naming it.
+    for key in ["authorization_endpoint", "token_endpoint", "userinfo_endpoint"] {
+        let config = |q: &'static str| sqlx::query(q).bind(&o2).bind(key);
+        config("UPDATE identity_providers SET config = config - $2 WHERE id = $1").execute(&state.db).await.unwrap();
+        let (flow, fc) = local_flow(&app, &[]).await;
+        err_has(login_error(&begin_in(&app, &flow, &fc, &o2).await), key);
+        let url = format!("{b}/{}", key.trim_end_matches("_endpoint").replace("authorization", "authorize"));
+        config("UPDATE identity_providers SET config = jsonb_set(config, ARRAY[$2], to_jsonb($3::text)) WHERE id = $1")
+            .bind(url)
+            .execute(&state.db)
+            .await
+            .unwrap();
+    }
+    let (_, to) = begin(&app, &o2).await;
+    assert_eq!(to.path(), "/authorize", "restored");
 
     // The token endpoint cannot be reached.
     let gone = create_idp(
@@ -497,6 +534,8 @@ async fn start_and_callback_errors() {
         (c(format!("{}/broken", m.base), json!({})), "404"),
         (c(format!("{}/bare", m.base), json!({})), "authorization endpoint"),
         (c(format!("{}/bare", m.base), json!({"authorization_endpoint": format!("{}/authorize", m.base)})), "token endpoint"),
+        (c(format!("{}/garbage", m.base), json!({})), "decoding"),
+        (c(format!("{}/badurl", m.base), json!({})), "relative URL"),
     ] {
         let id = create_idp(&app, su, body).await;
         let (flow, fc) = local_flow(&app, &[]).await;

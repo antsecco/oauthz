@@ -191,6 +191,14 @@ async fn codes_and_refresh_tokens_outlive_nothing() {
     let r = w.redeem(&code).await;
     assert!(r.json()["error_description"].as_str().unwrap().contains("no longer a member"), "{}", r.json());
 
+    // A code whose user was disabled behind the session's back.
+    let (code, _) = w.code("alice").await;
+    sqlx::query("UPDATE users SET state = 'disabled' WHERE id = $1").bind(&alice).execute(&state.db).await.unwrap();
+    let r = w.redeem(&code).await;
+    sqlx::query("UPDATE users SET state = 'active' WHERE id = $1").bind(&alice).execute(&state.db).await.unwrap();
+    assert_eq!(oauth_error(&r), (StatusCode::BAD_REQUEST, "invalid_grant".into()));
+    assert!(r.json()["error_description"].as_str().unwrap().contains("no longer active"), "{}", r.json());
+
     // Refresh tokens: introspected only by their client, unknown ones are
     // nothing, and refreshing without `scope` keeps the grant.
     let (code, _) = w.code("alice").await;

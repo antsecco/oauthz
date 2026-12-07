@@ -13,6 +13,10 @@ automatically on start).
 - Fixed: the OpenAPI document described an impersonation's `actor_email`
   as always a string; it is `null` when the impersonator has no email
   address.
+- Fixed: a DPoP proof or `private_key_jwt` client assertion with an
+  extreme `iat` overflowed the freshness check: debug builds panicked,
+  and release builds let such a DPoP proof through to a later check
+  that happened to refuse it. Both checks now refuse it.
 - Fixed: a SAML Single Logout request that could not end the browser's
   session answered PartialLogout but still cleared its session cookie;
   the cookie now stays until the session has really ended.

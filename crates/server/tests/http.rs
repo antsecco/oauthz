@@ -475,6 +475,23 @@ async fn oauth_authorization_code_flow_end_to_end() {
     .await;
     assert_eq!(bad.status, StatusCode::UNAUTHORIZED);
     assert_eq!(bad.json()["error"], "invalid_client");
+    // Malformed requests: each refused before the code is spent.
+    let lower = {
+        let (k, v) = basic(&client_id, &secret);
+        (k, v.replacen("Basic ", "basic ", 1))
+    };
+    let code_grant = [("grant_type", "authorization_code"), ("redirect_uri", "https://app.example/cb"), ("code_verifier", VERIFIER)];
+    for (why, auth, form, error, detail) in [
+        ("the scheme is case-insensitive; no grant_type", lower, vec![("code", code.as_str())], "invalid_request", "grant_type"),
+        ("credentials that are not base64", ("authorization", "Basic !!!".to_owned()), code_grant.to_vec(), "invalid_client", "malformed Basic"),
+        ("no client at all", ("x-none", String::new()), code_grant.to_vec(), "invalid_client", "client authentication required"),
+        ("no code", basic(&client_id, &secret), code_grant.to_vec(), "invalid_request", "code is required"),
+        ("no refresh token", basic(&client_id, &secret), vec![("grant_type", "refresh_token")], "invalid_request", "refresh_token is required"),
+    ] {
+        let r = token_req(&app, auth, &form).await;
+        assert_eq!(r.json()["error"], error, "{why}: {}", r.json());
+        assert!(r.json()["error_description"].as_str().unwrap_or_default().contains(detail), "{why}: {}", r.json());
+    }
 
     let t1 = token_req(
         &app,
@@ -1800,7 +1817,7 @@ impl MockIdp {
 #[tokio::test]
 async fn apple_sign_in() {
     use base64::Engine as _;
-    let Ctx { app, super_token, _guard: _g, .. } = skip_without_db!();
+    let Ctx { app, state, super_token, _guard: _g, .. } = skip_without_db!();
     let su = Some(super_token.as_str());
     let idp = mock_idp().await;
     let apple_key = oauthz_oidc::SigningKey::generate(oauthz_oidc::Alg::ES256).unwrap();
@@ -1809,7 +1826,11 @@ async fn apple_sign_in() {
     // The team and key IDs and a usable key are required.
     let mut no_team = config.clone();
     no_team["apple_team_id"] = Value::Null;
-    for (cfg, secret, want) in [(no_team, p8.as_str(), "apple_team_id"), (config.clone(), "not a key", "Apple key")] {
+    let ed25519 = oauthz_oidc::SigningKey::generate(oauthz_oidc::Alg::EdDSA).unwrap();
+    let ed25519 = format!("-----BEGIN PRIVATE KEY-----\n{}\n-----END PRIVATE KEY-----\n", base64::engine::general_purpose::STANDARD.encode(ed25519.pkcs8()));
+    for (cfg, secret, want) in
+        [(no_team, p8.as_str(), "apple_team_id"), (config.clone(), "not a key", "Apple key"), (config.clone(), ed25519.as_str(), "not a P-256 key")]
+    {
         let (s, b) =
             call(&app, Method::POST, BASE, "/api/v1/idps", su, Some(json!({"kind": "apple", "name": "Apple", "config": cfg, "client_secret": secret}))).await;
         assert_eq!(s, StatusCode::BAD_REQUEST, "{b}");
@@ -1857,6 +1878,15 @@ async fn apple_sign_in() {
     assert_eq!(claims["aud"], idp.issuer.as_str());
     let sig = base64::engine::general_purpose::URL_SAFE_NO_PAD.decode(parts[2]).unwrap();
     assert!(oauthz_oidc::keys::verify_with_jwk(apple_key.public_jwk(), oauthz_oidc::Alg::ES256, format!("{}.{}", parts[0], parts[1]).as_bytes(), &sig));
+
+    // A provider whose stored key has gone cannot finish a sign-in.
+    sqlx::query("UPDATE identity_providers SET client_secret_sealed = NULL WHERE id = $1").bind(&idp_id).execute(&state.db).await.unwrap();
+    let r = hraw(&app, Method::GET, BASE, "/login/start?return_to=%2Fui%2F", &[], None).await;
+    let flow = query(&r.location(), "flow").unwrap();
+    let fc = r.cookies().into_iter().find(|c| c.starts_with("__Secure-oauthz_flow_")).unwrap();
+    let to = raw(&app, Method::GET, &format!("/login/flows/{flow}/idp/{idp_id}"), &[("cookie", fc.clone())], None).await.location();
+    let r = raw(&app, Method::GET, &format!("/login/callback?state={}&code=c", query(&to, "state").unwrap()), &[("cookie", fc)], None).await;
+    assert!(login_error(&r).is_some_and(|e| e.contains("has no key")), "{:?}", login_error(&r));
 }
 
 /// Starts an authorization request for `client_id` in `org`; returns (flow, flow cookie).
@@ -2668,6 +2698,16 @@ async fn federation_jit_membership() {
     let r = idp.sign_in(&app, &flow, &fc, b["id"].as_str().unwrap(), "jit-3", "third@jit.example").await;
     assert_eq!(login_error(&r).as_deref(), Some("access_denied"), "not a member of the org");
     assert_eq!(members().await.len(), 1, "not listed in sso_idps");
+    // Listing another provider is not enough; listing this one is.
+    let tenant_idp = b["id"].as_str().unwrap().to_owned();
+    for (listed, want) in [(idp_id.clone(), 1), (tenant_idp.clone(), 2)] {
+        let policy = json!({"policy": {"jit_provisioning": true, "sso_idps": [listed]}});
+        let (s, b) = call(&app, Method::PATCH, BASE, &format!("/api/v1/orgs/{org}"), su, Some(policy)).await;
+        assert_eq!(s, StatusCode::OK, "{b}");
+        let (flow, fc) = authorize_flow(&app, &client, &org).await;
+        idp.sign_in(&app, &flow, &fc, &tenant_idp, "jit-3", "third@jit.example").await;
+        assert_eq!(members().await.len(), want, "sso_idps = [{listed}]");
+    }
 }
 
 /// With Redis, replicas share one rate-limit budget per client.
@@ -2922,6 +2962,8 @@ async fn advanced_oauth_protocols() {
     let stranger = SigningKey::generate(Alg::ES256).unwrap();
     let r = cc(assertion(&stranger, &pkj_id, &token_url), vec![]).await;
     assert_eq!(r.json()["error"], "invalid_client", "unregistered key");
+    let r = cc(assertion(&client_key, "not-a-client-id", &token_url), vec![]).await;
+    assert_eq!(r.json()["error"], "invalid_client", "a subject that is no client id");
     let r = token_req(&app, basic(&pkj_id, &pkj_secret), &[("grant_type", "client_credentials")]).await;
     assert_eq!(r.json()["error"], "invalid_client", "the registered method is enforced");
     let r = cc(assertion(&client_key, &pkj_id, &token_url), vec![basic(&pkj_id, &pkj_secret)]).await;
@@ -3450,7 +3492,7 @@ async fn saml_post(app: &axum::Router, relay: &str, response: &str) -> Raw {
 
 #[tokio::test]
 async fn saml_sign_in() {
-    let Ctx { app, super_token, _guard: _g, .. } = skip_without_db!();
+    let Ctx { app, state, super_token, _guard: _g, .. } = skip_without_db!();
     let su = Some(super_token.as_str());
     let (_, o) = call(&app, Method::POST, BASE, "/api/v1/orgs", su, Some(json!({"slug": "samlco", "name": "SAML Co"}))).await;
     let org = o["id"].as_str().unwrap().to_owned();
@@ -3598,6 +3640,13 @@ async fn saml_sign_in() {
     enable(false).await;
     let r = raw(&app, Method::GET, &format!("{}?{}", cont.path(), cont.query().unwrap()), &[("cookie", fc)], None).await;
     assert_eq!(login_error(&r).as_deref(), Some("identity provider is disabled"));
+    enable(true).await;
+
+    // A stored provider that has lost its SSO URL cannot be started.
+    sqlx::query("UPDATE identity_providers SET config = config - 'saml_sso_url' WHERE id = $1").bind(&idp_id).execute(&state.db).await.unwrap();
+    let (flow, fc) = authorize_flow(&app, &client, &org).await;
+    let r = raw(&app, Method::GET, &format!("/login/flows/{flow}/idp/{idp_id}"), &[("cookie", fc)], None).await;
+    assert!(login_error(&r).is_some_and(|e| e.contains("saml_sso_url")), "{:?}", login_error(&r));
 }
 
 /// Wraps the assertion of a SAML response in an `EncryptedAssertion` for
