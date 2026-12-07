@@ -34,10 +34,29 @@ impl From<sqlx::Error> for StoreError {
 
 pub type Result<T, E = StoreError> = std::result::Result<T, E>;
 
+/// Converts a database error, putting a unique violation in the caller's words.
+pub(crate) fn conflict_as(msg: impl FnOnce() -> String) -> impl FnOnce(sqlx::Error) -> StoreError {
+    move |e| match StoreError::from(e) {
+        StoreError::Conflict(_) => StoreError::Conflict(msg()),
+        other => other,
+    }
+}
+
 /// Parses an id read from the database.
 pub(crate) fn id<T: std::str::FromStr>(s: &str) -> Result<T>
 where
     T::Err: std::fmt::Display,
 {
     s.parse().map_err(|e: T::Err| StoreError::Corrupt(format!("{s:?}: {e}")))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn conflict_as_keeps_other_errors() {
+        assert!(matches!(conflict_as(|| "taken".into())(sqlx::Error::RowNotFound), StoreError::NotFound));
+        assert!(matches!(conflict_as(|| "taken".into())(sqlx::Error::PoolTimedOut), StoreError::Db(_)));
+    }
 }

@@ -384,10 +384,7 @@ pub async fn update(tx: &mut AuditedTx, app_id: AppId, p: AppPatch) -> Result<Ap
     .bind(&app.resource_uri)
     .execute(tx.conn())
     .await
-    .map_err(|e| match e {
-        sqlx::Error::Database(d) if d.is_unique_violation() => StoreError::Conflict("another app already uses this resource_uri".into()),
-        e => e.into(),
-    })?;
+    .map_err(crate::error::conflict_as(|| "another app already uses this resource_uri".into()))?;
     tx.record(Event::new(EventType::AppUpdated).resource(app_id).data(json!({
         "name": app.name, "redirect_uris": app.redirect_uris, "grant_types": app.grant_types,
         "allowed_scopes": app.allowed_scopes, "allowed_orgs": app.allowed_orgs,
