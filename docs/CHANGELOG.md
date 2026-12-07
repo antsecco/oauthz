@@ -7,6 +7,9 @@ automatically on start).
 
 ## Unreleased
 
+- Security: serde_json is updated to 1.0.157 (RUSTSEC-2026-0649,
+  RUSTSEC-2026-0650: unchecked `RawValue` input and stack overflow on
+  deeply nested JSON).
 - Fixed: the OpenAPI document described an impersonation's `actor_email`
   as always a string; it is `null` when the impersonator has no email
   address.
