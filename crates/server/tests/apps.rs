@@ -60,6 +60,7 @@ async fn registration_and_update_rules() {
         (json!({"grant_types": ["implicit"]}), "unsupported grant type"),
         (json!({"redirect_uris": []}), "requires at least one redirect URI"),
         (json!({"frontchannel_logout_uri": "http://app.example/fc"}), "frontchannel_logout_uri must be an https URL"),
+        (json!({"backchannel_logout_uri": "not a url"}), "backchannel_logout_uri must be an absolute URL"),
         (json!({"resource_uri": format!("https://api.example/{}", "r".repeat(2000))}), "resource_uri is too long"),
         (json!({"resource_uri": "https://api.example/#frag"}), "resource_uri must be an https URL without a fragment"),
     ] {
@@ -95,4 +96,24 @@ async fn registration_and_update_rules() {
     let (s, e) = su(Method::POST, format!("/api/v1/apps/{}/secret", spa["id"].as_str().unwrap()), None).await;
     assert_eq!(s, StatusCode::BAD_REQUEST, "{e}");
     assert!(e["detail"].as_str().unwrap().contains("not a confidential client"), "{e}");
+
+    // An app that already may ask for `oauthz:api` keeps it through an
+    // update that lists it again.
+    let api = json!({"allowed_scopes": ["openid", "oauthz:api"]});
+    for _ in 0..2 {
+        let (s, a) = su(Method::PATCH, path.clone(), Some(api.clone())).await;
+        assert_eq!((s, &a["allowed_scopes"]), (StatusCode::OK, &api["allowed_scopes"]), "{a}");
+    }
+
+    // Listing pages through the apps; a limit must be a number.
+    let (s, first) = su(Method::GET, format!("{apps}?limit=1"), None).await;
+    assert_eq!(s, StatusCode::OK, "{first}");
+    assert_eq!(first["apps"].as_array().map(Vec::len), Some(1));
+    let after = first["next"].as_str().expect("a next page").to_owned();
+    let (_, rest) = su(Method::GET, format!("{apps}?limit=10&after={after}"), None).await;
+    assert_eq!(rest["apps"].as_array().map(Vec::len), Some(1), "{rest}");
+    assert!(rest["next"].is_null());
+    assert_ne!(rest["apps"][0]["id"], first["apps"][0]["id"]);
+    let (s, e) = su(Method::GET, format!("{apps}?limit=lots"), None).await;
+    assert_eq!(s, StatusCode::BAD_REQUEST, "{e}");
 }

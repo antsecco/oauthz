@@ -400,6 +400,10 @@ async fn credential_enrolment_refusals() {
     let r = me.req(Method::POST, &format!("/totp/{}/confirm", enroll["id"].as_str().unwrap()), Some(json!({"code": "not a code"}))).await;
     assert_eq!(r.status, StatusCode::BAD_REQUEST);
     assert!(r.json()["type"].as_str().unwrap_or_default().ends_with("bad_code"), "{}", r.json());
+    // A stored authenticator without its seed is a server error.
+    sqlx::query("UPDATE credentials SET data = data - 'sealed' WHERE id = $1").bind(enroll["id"].as_str().unwrap()).execute(&state.db).await.unwrap();
+    let r = me.req(Method::POST, &format!("/totp/{}/confirm", enroll["id"].as_str().unwrap()), Some(json!({"code": "123456"}))).await;
+    assert_eq!(r.status, StatusCode::INTERNAL_SERVER_ERROR);
 
     let set = |q: &'static str| {
         let (db, uid) = (state.db.clone(), uid.clone());

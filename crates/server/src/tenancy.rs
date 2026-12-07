@@ -163,7 +163,7 @@ pub fn tenant_base_url(cfg: &crate::config::Config, slug: &str, is_default: bool
 }
 
 /// `:port` when the public URL names one, else nothing.
-fn port_suffix(url: &url::Url) -> String {
+pub(crate) fn port_suffix(url: &url::Url) -> String {
     url.port().map(|p| format!(":{p}")).unwrap_or_default()
 }
 

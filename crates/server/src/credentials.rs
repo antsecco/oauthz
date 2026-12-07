@@ -96,7 +96,7 @@ pub fn new_recovery_codes(s: &AppState, user_id: UserId) -> (Vec<String>, Value)
 pub async fn passkey_service(s: &AppState, t: &Tenancy) -> Result<PasskeyService, ApiError> {
     let origin = url::Url::parse(&t.issuer).internal()?;
     let host = origin.host_str().unwrap_or_default().to_owned();
-    let name = oauthz_store::tenants::get(&s.db, t.tenant_id).await.map(|t| t.name).unwrap_or_else(|_| "oauthz".into());
+    let name = oauthz_store::tenants::get(&s.db, t.tenant_id).await?.name;
     let shared = oauthz_store::tenants::settings(&s.db, t.tenant_id).await?.passkey_rp_id;
     match shared {
         // One RP ID across the tenant's hosts (related origins).
@@ -110,7 +110,7 @@ pub async fn passkey_service(s: &AppState, t: &Tenancy) -> Result<PasskeyService
 /// and its verified custom domains, as `(host, origin)`.
 pub async fn tenant_origins(s: &AppState, tenant_id: TenantId, tenant_slug: &str) -> Result<Vec<(String, String)>, ApiError> {
     let u = &s.config.public_url;
-    let port = u.port().map(|p| format!(":{p}")).unwrap_or_default();
+    let port = crate::tenancy::port_suffix(u);
     let base = s.config.base_domain();
     let host = format!("{tenant_slug}.{base}");
     let mut out = vec![(host.clone(), format!("{}://{host}{port}", u.scheme()))];
