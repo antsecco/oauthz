@@ -7,6 +7,45 @@ automatically on start).
 
 ## Unreleased
 
+- Changing your password now sends a back-channel logout to the apps of
+  the other sessions it ends.
+- Fixed: token, introspection and revocation requests answered
+  `invalid_client` when the client could not be looked up for a storage
+  fault (and `invalid_grant` when the user could not be), and revoking an access token answered 200 without revoking it
+  when the signing keys could not be loaded; both now answer 500
+  `server_error`.
+- Fixed: starting a one-minute impersonation reported a 120-second ticket
+  (`ticket_expires_in`); the ticket lasts only as long as the
+  impersonation, and the response now says 60.
+- Fixed: a `function:` execution that lists a target more than once
+  calls it once per listing; the repeats were dropped.
+- Fixed: impersonations whose session had already been purged were not
+  expired; they now expire and record their end once.
+- Fixed: an instance waiting for another's ACME order could overrun its
+  time budget by up to two seconds.
+- The OpenAPI document allows `admin: null` in the response to creating
+  a tenant without `create_admin`.
+- The token endpoint answers a `grant_type` it does not implement with
+  `unsupported_grant_type`; it answered `unauthorized_client`.
+- The client certificate (`OAUTHZ_CLIENT_TLS_CERT_FILE`) is presented
+  to SMTP relays; building the SMTP TLS settings failed with
+  `BadEncoding` whenever one was configured, so no email was sent.
+- Fixed: redeeming an impersonation link after the user was
+  deactivated or the impersonator signed out answered 500 instead of
+  refusing it; it now ends the impersonation and records why.
+- Fixed: impersonation housekeeping failed, and stopped expiring
+  impersonations, when an expired link had never been redeemed.
+- GitHub providers accept their endpoints, for GitHub Enterprise Server, and
+  Microsoft providers accept `issuer`, for national clouds.
+- SCIM filters on the work email (`emails[type eq "work"].value eq "…"`)
+  are accepted; they were rejected as malformed. Other email selectors
+  are refused with `invalidFilter`.
+- GitHub providers find the `/emails` endpoint after the userinfo path
+  when its URL has a query string.
+- Approving consent asked for by `prompt=consent` completes the
+  authorization; it ended in `access_denied`.
+- A locked account can no longer sign in with an emailed code as its first
+  step: the code is answered like a wrong one, as for a password.
 - **New look for the hosted UI.** The default theme uses the new oauthz mark
   and colours (near-black and orange); where a tenant or org sets no logo,
   the sign-in pages and console show the mark. The dark-mode logo

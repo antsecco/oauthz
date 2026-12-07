@@ -127,7 +127,9 @@ CAPTCHA, SMS and email APIs, SMTP, LDAP and the audit sinks (a sink's own
 instead of the system store. Postgres takes its own in `DATABASE_URL`
 (`sslmode=verify-full&sslrootcert=…&sslcert=…&sslkey=…`); the ACME directory
 has `OAUTHZ_ACME_CA_FILE`. A certificate and key that do not match stop the
-server at start-up. The chart mounts them from `clients.ca`, `.cert` and
+server at start-up. SMTP relays are shown only the end-entity certificate, not
+the rest of the chain (a limit of the SMTP library), so a relay must trust the
+certificate's issuer directly. The chart mounts them from `clients.ca`, `.cert` and
 `.key` at `/etc/oauthz/tls/client/{ca.crt,tls.crt,tls.key}`.
 
 ## Routes

@@ -311,18 +311,13 @@ impl Transport {
                     c.write_all(&body).await?;
                     c.flush().await
                 })
-                .await;
-                match wrote {
-                    Ok(Ok(())) => Ok(()),
-                    Ok(Err(e)) => {
-                        *conn = None;
-                        Err(e.into())
-                    }
-                    Err(_) => {
-                        *conn = None;
-                        bail!("write timed out")
-                    }
+                .await
+                .unwrap_or_else(|_| Err(std::io::Error::new(std::io::ErrorKind::TimedOut, "write timed out")));
+                // A broken or stalled connection is dropped; the next batch reconnects.
+                if wrote.is_err() {
+                    *conn = None;
                 }
+                Ok(wrote?)
             }
             Transport::File { path } => {
                 let path = path.clone();
@@ -518,9 +513,17 @@ mod tests {
             r#"[{"name":"a","type":"stdout","event_types":["nope.*"]}]"#,
             r#"[{"name":"a","type":"stdout","batch_size":0}]"#,
             r#"[{"name":"a","type":"http","url":"https://x","headers":{"bad name":"v"}}]"#,
+            r#"[{"name":"a","type":"http","url":"https://x","headers":["x"]}]"#,
+            r#"[{"name":7,"type":"stdout"}]"#,
+            r#"[{"name":"a","type":"stdout","tenants":"t1"}]"#,
+            r#"[{"name":"a","type":"tcp","address":"vector:9000","tls":"yes"}]"#,
+            r#"[{"name":"a","type":"tcp","address":":9000"}]"#,
+            r#"[{"name":"a","type":"tcp","address":"vector:http"}]"#,
         ] {
             assert!(parse(bad).is_err(), "{bad}");
         }
+        let kinds: Vec<&str> = sinks.iter().map(|s| s.target.kind()).collect();
+        assert_eq!(kinds, ["http", "tcp", "file", "stdout"]);
     }
 
     #[test]

@@ -98,13 +98,21 @@ pub const TOKEN_EXCHANGE: &str = "urn:ietf:params:oauth:grant-type:token-exchang
 pub const GRANT_TYPES: [&str; 5] = ["authorization_code", "refresh_token", "client_credentials", DEVICE_CODE, TOKEN_EXCHANGE];
 pub const AUTH_METHODS: [&str; 4] = ["client_secret_basic", "client_secret_post", "private_key_jwt", "none"];
 
+/// Grant types only confidential clients may use.
+const CONFIDENTIAL_GRANTS: [&str; 2] = ["client_credentials", TOKEN_EXCHANGE];
+
+/// May `app` use `grant`: registered for it, and fit for its kind.
+pub fn may_use_grant(app: &App, grant: &str) -> bool {
+    app.grant_types.iter().any(|g| g == grant) && (is_confidential(app.app_type) || !CONFIDENTIAL_GRANTS.contains(&grant))
+}
+
 /// Grant types an app of this kind may use.
 fn check_grant_types(confidential: bool, grant_types: &[String]) -> Result<()> {
     for g in grant_types {
         if !GRANT_TYPES.contains(&g.as_str()) {
             return Err(StoreError::Invalid(format!("unsupported grant type {g:?}")));
         }
-        if (g == "client_credentials" || g == TOKEN_EXCHANGE) && !confidential {
+        if CONFIDENTIAL_GRANTS.contains(&g.as_str()) && !confidential {
             return Err(StoreError::Invalid(format!("{g} requires a confidential client")));
         }
     }
@@ -384,10 +392,7 @@ pub async fn update(tx: &mut AuditedTx, app_id: AppId, p: AppPatch) -> Result<Ap
     .bind(&app.resource_uri)
     .execute(tx.conn())
     .await
-    .map_err(|e| match e {
-        sqlx::Error::Database(d) if d.is_unique_violation() => StoreError::Conflict("another app already uses this resource_uri".into()),
-        e => e.into(),
-    })?;
+    .map_err(crate::error::conflict_as(|| "another app already uses this resource_uri".into()))?;
     tx.record(Event::new(EventType::AppUpdated).resource(app_id).data(json!({
         "name": app.name, "redirect_uris": app.redirect_uris, "grant_types": app.grant_types,
         "allowed_scopes": app.allowed_scopes, "allowed_orgs": app.allowed_orgs,
@@ -406,11 +411,9 @@ pub async fn update(tx: &mut AuditedTx, app_id: AppId, p: AppPatch) -> Result<Ap
 /// tuple naming it is removed.
 pub async fn delete(tx: &mut AuditedTx, app_id: AppId) -> Result<()> {
     let tenant_id = tx.ctx().tenant_id.to_string();
-    let n =
-        sqlx::query("DELETE FROM apps WHERE id = $1 AND tenant_id = $2").bind(app_id.to_string()).bind(&tenant_id).execute(tx.conn()).await?.rows_affected();
-    if n == 0 {
-        return Err(StoreError::NotFound);
-    }
+    // RowNotFound (an unknown app) becomes NotFound.
+    let _: (String,) =
+        sqlx::query_as("DELETE FROM apps WHERE id = $1 AND tenant_id = $2 RETURNING id").bind(app_id.to_string()).bind(&tenant_id).fetch_one(tx.conn()).await?;
     crate::tuples::delete_object(tx.conn(), &tenant_id, &app_id.to_string()).await?;
     tx.record(Event::new(EventType::AppDeleted).resource(app_id));
     Ok(())

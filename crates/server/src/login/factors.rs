@@ -15,7 +15,7 @@ use oauthz_zid::OtpId;
 use serde::Deserialize;
 use serde_json::{Value, json};
 
-use super::{FlowCtx, Reply, StageName, advance, assess, begin_attempt, fail_step, load, step_done};
+use super::{FlowCtx, Reply, StageName, advance, assess, begin_attempt, fail_step, load, refuse_if_locked, step_done};
 use crate::auth::Meta;
 use crate::credentials as creds;
 use crate::error::ApiError;
@@ -281,6 +281,10 @@ async fn verify_otp(
     if user.state != UserState::Active || ctx.user.as_ref().is_some_and(|u| u.id != user.id) {
         let e = fail_step(&s, &t, &ctx, meta, Some(&user), "otp", "inactive_or_mismatch").await;
         return reply.error(&s, &id, e);
+    }
+    // A first step learns the account from the code: the lock applies now.
+    if ctx.user.is_none() {
+        tri!(s, reply, id, refuse_if_locked(&s, &t, &ctx, meta, &user, "email_otp").await);
     }
     if purpose == "verify_email" {
         let audit = AuditCtx {

@@ -45,27 +45,69 @@ pub async fn page(State(s): State<AppState>, t: Tenancy, Meta(meta): Meta, heade
     if s.config.ui_dir.is_some() && q.error.is_none() {
         return Redirect::to(&login_page_url(&s, &flow)).into_response();
     }
-    let ctx = match load(&s, &t, &headers, &flow).await {
-        Ok(c) => c,
+    let r = async {
+        let ctx = load(&s, &t, &headers, &flow).await?;
+        let a = assess(&s, &t, &ctx, &meta).await?;
+        Ok::<_, crate::error::ApiError>((ctx, a))
+    }
+    .await;
+    let (ctx, a) = match r {
+        Ok(v) => v,
         Err(e) => return shell("Sign in", &format!("<h1>Sign in</h1><p class=err>{}</p>", html_escape(&e.detail))).into_response(),
     };
-    let a = match assess(&s, &t, &ctx, &meta).await {
-        Ok(a) => a,
-        Err(e) => return e.into_response(),
+    let (hint, client, scopes) = match &ctx.target {
+        super::Target::Authorize(r) => {
+            let client = match a.stage {
+                StageName::Consent => oauthz_store::apps::get(&s.db, t.tenant_id, r.client_id.parse().unwrap_or_else(|_| oauthz_zid::AppId::generate()))
+                    .await
+                    .map(|a| a.app.name)
+                    .unwrap_or_default(),
+                _ => String::new(),
+            };
+            (r.login_hint.clone().unwrap_or_default(), client, r.scopes.clone())
+        }
+        _ => (String::new(), String::new(), vec![]),
     };
-    let base = html_escape(&s.config.routes.public(&format!("/login/flows/{}", url::form_urlencoded::byte_serialize(flow.as_bytes()).collect::<String>())));
+    let view = View {
+        base: s.config.routes.public(&format!("/login/flows/{}", url::form_urlencoded::byte_serialize(flow.as_bytes()).collect::<String>())),
+        error: q.error.as_deref(),
+        otp_sent: q.otp.as_deref() == Some("sent") || ctx.flow.state.get("otp").is_some(),
+        user: ctx.user.as_ref().map(super::mask_user),
+        hint: &hint,
+        client: &client,
+        scopes: &scopes,
+        a: &a,
+    };
+    shell("Sign in", &render(&view)).into_response()
+}
+
+/// Everything the page shows, gathered by `page`.
+struct View<'a> {
+    /// The flow's step URL prefix (not yet escaped).
+    base: String,
+    error: Option<&'a str>,
+    otp_sent: bool,
+    /// The identified user, masked.
+    user: Option<String>,
+    /// The client's `login_hint`.
+    hint: &'a str,
+    /// The client's name and requested scopes (consent).
+    client: &'a str,
+    scopes: &'a [String],
+    a: &'a super::Assessment,
+}
+
+fn render(v: &View) -> String {
+    let a = v.a;
+    let base = html_escape(&v.base);
     let mut body = String::from("<h1>Sign in</h1>");
-    if let Some(e) = &q.error {
+    if let Some(e) = v.error {
         body.push_str(&format!("<p role=alert class=err>{}</p>", html_escape(e)));
     }
     if let Some(m) = &a.message {
         body.push_str(&format!("<p>{}</p>", html_escape(m)));
     }
-    let hint = match &ctx.target {
-        super::Target::Authorize(r) => r.login_hint.clone().unwrap_or_default(),
-        _ => String::new(),
-    };
-    let otp_sent = q.otp.as_deref() == Some("sent") || ctx.flow.state.get("otp").is_some();
+    let otp_sent = v.otp_sent;
     let code_field = "<label>Code<br><input name=code inputmode=numeric autocomplete=one-time-code required autofocus></label>";
     match a.stage {
         StageName::Identify => {
@@ -75,7 +117,7 @@ pub async fn page(State(s): State<AppState>, t: Tenancy, Meta(meta): Meta, heade
                     &format!(
                         "<label>Username or email<br><input name=username autocomplete=username required value=\"{}\"></label>\
                          <label>Password<br><input name=password type=password autocomplete=current-password required></label>",
-                        html_escape(&hint)
+                        html_escape(v.hint)
                     ),
                     "Continue",
                 ));
@@ -98,8 +140,8 @@ pub async fn page(State(s): State<AppState>, t: Tenancy, Meta(meta): Meta, heade
             }
         }
         StageName::StepUp | StageName::VerifyEmail => {
-            if let Some(u) = &ctx.user {
-                body.push_str(&format!("<p>Signing in as <b>{}</b></p>", html_escape(&super::mask_user(u))));
+            if let Some(u) = &v.user {
+                body.push_str(&format!("<p>Signing in as <b>{}</b></p>", html_escape(u)));
             }
             if a.methods.contains(&Method::Totp) {
                 body.push_str(&form(&format!("{base}/totp"), code_field, "Verify authenticator code"));
@@ -138,20 +180,8 @@ pub async fn page(State(s): State<AppState>, t: Tenancy, Meta(meta): Meta, heade
             body.push_str(&form(&format!("{base}/cancel"), "", "Back to the application"));
         }
         StageName::Consent => {
-            let client = match &ctx.target {
-                super::Target::Authorize(r) => {
-                    oauthz_store::apps::get(&s.db, t.tenant_id, r.client_id.parse().unwrap_or_else(|_| oauthz_zid::AppId::generate()))
-                        .await
-                        .map(|a| a.app.name)
-                        .unwrap_or_default()
-                }
-                _ => String::new(),
-            };
-            let scopes = match &ctx.target {
-                super::Target::Authorize(r) => r.scopes.iter().map(|x| format!("<li>{}</li>", html_escape(x))).collect::<String>(),
-                _ => String::new(),
-            };
-            body.push_str(&format!("<p><b>{}</b> would like to access:</p><ul>{scopes}</ul>", html_escape(&client)));
+            let scopes = v.scopes.iter().map(|x| format!("<li>{}</li>", html_escape(x))).collect::<String>();
+            body.push_str(&format!("<p><b>{}</b> would like to access:</p><ul>{scopes}</ul>", html_escape(v.client)));
             body.push_str(&form(&format!("{base}/consent"), "<input type=hidden name=approve value=true>", "Allow"));
             body.push_str(&form(&format!("{base}/consent"), "<input type=hidden name=approve value=false>", "Deny"));
         }
@@ -162,5 +192,65 @@ pub async fn page(State(s): State<AppState>, t: Tenancy, Meta(meta): Meta, heade
     if !matches!(a.stage, StageName::Denied) {
         body.push_str(&format!("<form method=post action=\"{base}/cancel\"><button class=alt type=submit>Cancel</button></form>"));
     }
-    shell("Sign in", &body).into_response()
+    body
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::login::Assessment;
+    use crate::login::federation::IdpInfo;
+
+    fn show(stage: StageName, methods: &[Method], otp_sent: bool) -> String {
+        oauthz_zid::init_region("test1").unwrap();
+        let idp = IdpInfo {
+            id: oauthz_zid::IdpId::generate(),
+            kind: "oidc".into(),
+            name: "Corp".into(),
+            label: "Continue with <Corp>".into(),
+            org_id: None,
+            email_domains: vec![],
+        };
+        let a = Assessment { stage, methods: methods.to_vec(), idps: vec![idp], reasons: vec![], message: Some("note & more".into()) };
+        let scopes = ["openid".to_owned(), "email".to_owned()];
+        render(&View {
+            base: "/login/flows/f\"1".into(),
+            error: Some("<bad>"),
+            otp_sent,
+            user: Some("a***@example.com".into()),
+            hint: "ann@example.com",
+            client: "Portal & Co",
+            scopes: &scopes,
+            a: &a,
+        })
+    }
+
+    #[test]
+    fn every_stage_renders_its_forms() {
+        use Method::*;
+        let all = [Password, Passkey, EmailOtp, SmsOtp, Totp, RecoveryCode];
+        let id = show(StageName::Identify, &all, false);
+        for want in
+            ["&lt;bad&gt;", "note &amp; more", "value=\"ann@example.com\"", "Email me a code", "Continue with &lt;Corp&gt;", "/login/flows/f&quot;1/cancel"]
+        {
+            assert!(id.contains(want), "{want}: {id}");
+        }
+        assert!(show(StageName::Identify, &all, true).contains("we sent it a code"));
+        let up = show(StageName::StepUp, &all, false);
+        for want in
+            ["a***@example.com", "authenticator code", "Text me a code", "Confirm password", "Use recovery code", "need the full sign-in page", "Continue with"]
+        {
+            assert!(up.contains(want), "{want}: {up}");
+        }
+        assert!(!show(StageName::StepUp, &[Totp], false).contains("/otp/"));
+        assert_eq!(show(StageName::VerifyEmail, &[EmailOtp, SmsOtp], true).matches("Verify code").count(), 2);
+        assert!(show(StageName::EnrollTotp, &[], false).contains("authenticator app"));
+        let denied = show(StageName::Denied, &[], false);
+        assert!(denied.contains("Back to the application") && !denied.contains("class=alt"));
+        let consent = show(StageName::Consent, &[], false);
+        assert!(consent.contains("<b>Portal &amp; Co</b>") && consent.contains("<li>email</li>") && consent.contains("value=false"), "{consent}");
+        assert!(show(StageName::Complete, &[], false).contains("/continue"));
+        // Nothing offered: only the cancel button.
+        assert!(!show(StageName::Identify, &[], false).contains("/password"));
+    }
 }

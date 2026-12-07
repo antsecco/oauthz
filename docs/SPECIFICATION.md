@@ -65,7 +65,7 @@ Unless a section header says otherwise, every requirement in it is
 
 | Id | Requirement | Verification |
 |---|---|---|
-| REQ-GEN-001 | The system shall identify every persistent entity by a zid whose region is the value fixed at process start. | T: `zid::tests::roundtrip`, `kinds_roundtrip` |
+| REQ-GEN-001 | The system shall identify every persistent entity by a zid whose region is the value fixed at process start. | T: `zid::tests::roundtrip`, `kinds_roundtrip`, `zid::tests::accessors_and_debug` |
 | REQ-GEN-002 | The system shall encode each 128-bit id as exactly 26 lowercase Crockford base32 characters, and decoding shall return the original id. | K: `oauthz_zid::proofs::alphabet_bijection` + `digits_roundtrip` (compositional) |
 | REQ-GEN-003 | The system shall accept exactly one textual form per id. Any accepted id text shall equal the encoding of its value, so two distinct strings never denote the same entity. | K: `oauthz_zid::proofs::alphabet_bijection` + `digits_canonical` |
 | REQ-GEN-004 | **If** a region is not 1–16 characters of `[a-z0-9-]`, **then** the system shall refuse to start. | K: `oauthz_zid::proofs::region_validation`; T: `zid::tests::rejects_malformed` |
@@ -87,6 +87,7 @@ Unless a section header says otherwise, every requirement in it is
 | REQ-TEN-005 | The system shall derive the issuer only from the matched host. **If** the host matches nothing, **then** the system shall use the canonical public URL as issuer and never a value built from the request header. | T: `http::host_routing_discovery_and_branding` |
 | REQ-TEN-006 | **If** a credential (PAT, session, code, refresh token or access token) belonging to one tenant is presented on another tenant's host, **then** the system shall reject it. | T: `http::management_audit_and_actions`, `http::oauth_authorization_code_flow_end_to_end`; R: tenant-scoped queries in `store::oauth` |
 | REQ-TEN-007 | **When** a host resolves to an org, the system shall serve that org's effective branding: defaults, then tenant, then each org from root to leaf. | T: `http::host_routing_discovery_and_branding`, `branding::tests::layering` |
+| REQ-TEN-008 | A tenant's email, SMS and CAPTCHA provider configurations shall be stored sealed and shown with every secret replaced by `"***"`; a secret sent back as `"***"` shall keep its stored value. Email and SMS providers shall accept a test message, and removing a provider that is not configured shall answer 404. | T: `tenant::providers_keep_secrets_send_and_go` |
 
 ## 3. Super-admin tenant provisioning (SYS)
 
@@ -97,6 +98,7 @@ Unless a section header says otherwise, every requirement in it is
 | REQ-SYS-003 | The system shall create tenants only for super admins: principals of the default tenant with `system:platform#super_admin`, calling through the default tenant with an unscoped token. | T: `http::management_audit_and_actions` |
 | REQ-SYS-004 | **When** a tenant is created, the system shall record `tenant.created` both in the super admin's tenant and in the new tenant. | R: `store::tenants::create` |
 | REQ-SYS-005 | **If** a tenant slug is not 1–63 characters of `[a-z0-9-]`, or starts or ends with `-`, **then** the system shall reject it. | R: `store::tenants::validate_slug` |
+| REQ-SYS-006 | Deleting a tenant shall need a super admin and `?confirm=<tenant slug>`. | T: `principals::tenants_and_projects_go_away` |
 
 ## 4. Organizations (ORG)
 
@@ -107,9 +109,10 @@ Unless a section header says otherwise, every requirement in it is
 | REQ-ORG-003 | The system shall let ownership and administration of an org flow down to all its descendants. | T: `authz engine::nested_org_inheritance` |
 | REQ-ORG-004 | **When** a root org is read, the system shall list its sign-in URLs: its `{org}.{tenant}.{base}` subdomain and its verified custom domains. | T: `http::management_audit_and_actions` |
 | REQ-ORG-005 | **When** a member is added to an org, the system shall write the membership row and the role tuple in the same audited transaction, and record `member.added`. | T: `http::oauth_authorization_code_flow_end_to_end` |
-| REQ-ORG-006 | **If** a principal being added does not exist in the tenant, **then** the system shall reject the request. | R: `store::members::add` |
-| REQ-ORG-007 | The system shall let only principals with `owner` on the org grant the `owner` role. | R: `api::members::add` |
-| REQ-ORG-008 | **When** a member is removed, the system shall delete the membership row and every role tuple held directly on the org, and record `member.removed`. | R: `store::members::remove` |
+| REQ-ORG-006 | **If** a principal being added does not exist in the tenant, **then** the system shall reject the request. | T: `members::members_and_their_roles`; R: `store::members::add` |
+| REQ-ORG-007 | The system shall let only principals with `owner` on the org grant the `owner` role. | T: `members::members_and_their_roles`; R: `api::members::add` |
+| REQ-ORG-008 | **When** a member is removed, the system shall delete the membership row and every role tuple held directly on the org, and record `member.removed`. | T: `members::members_and_their_roles`; R: `store::members::remove` |
+| REQ-ORG-009 | **When** a member's roles are replaced, the system shall require an existing membership and a non-empty set of known roles, write and delete the role tuples so that exactly those roles remain, and require `owner` to grant `owner`. | T: `members::members_and_their_roles` |
 
 ## 5. Custom domains (DOM)
 
@@ -127,15 +130,16 @@ Unless a section header says otherwise, every requirement in it is
 |---|---|---|
 | REQ-PAT-001 | **When** a PAT is created, the system shall return its plaintext once and store only its SHA-256 hash. | T: `token::tests::generate_parse_verify` |
 | REQ-PAT-002 | The system shall accept as a PAT only strings of the form `oaz_pat_` + 43 base64url characters. | K: `logic::secret::proofs::classification_is_exact` |
-| REQ-PAT-003 | **If** a PAT is unknown, expired or revoked, or its owner is disabled, **then** the system shall respond 401 without saying which. | R: `store::principals::authenticate_pat` |
+| REQ-PAT-003 | **If** a PAT is unknown, expired or revoked, or its owner is disabled, **then** the system shall respond 401 without saying which. | T: `principals::service_accounts_and_tokens`; R: `store::principals::authenticate_pat` |
 | REQ-PAT-004 | **Where** a PAT is org-scoped, the system shall allow access only to objects owned by that org or its descendants (orgs, teams, projects, apps, org-bound SAs). It shall deny tenant- and system-level objects and objects of unknown ownership. | R: `auth::Auth::within_org_scope` |
-| REQ-PAT-005 | **If** an org-scoped token requests a token for an org outside its own subtree, **then** the system shall reject it. | R: `api::principals::create_token` |
+| REQ-PAT-005 | **If** an org-scoped token requests a token for an org outside its own subtree, **then** the system shall reject it. | T: `principals::service_accounts_and_tokens`; R: `api::principals::create_token` |
+| REQ-PAT-006 | A personal access token shall not create a person's own tokens (`/me/tokens`); a service account's tokens may be created with any credential that may manage the service account. A person's own tokens shall expire within 1–365 days (90 by default) and a service account's within 1–3650 days or never. A service account shall not disable or delete itself. | T: `principals::service_accounts_and_tokens` |
 
 ## 7. Authorization (ReBAC) (AUTHZ)
 
 | Id | Requirement | Verification |
 |---|---|---|
-| REQ-AUTHZ-001 | The system shall evaluate permissions by the Zanzibar-style schema. Operators bind in the order `but not` > `and` > `or`, and the schema supports direct grants, usersets (`team#member`), wildcards (`user:*`) and tuple-to-userset (`x from parent`). | T: `authz engine::*`, `schema::tests::parses` |
+| REQ-AUTHZ-001 | The system shall evaluate permissions by the Zanzibar-style schema. Operators bind in the order `but not` > `and` > `or`, and the schema supports direct grants, usersets (`team#member`), wildcards (`user:*`) and tuple-to-userset (`x from parent`). | T: `authz engine::*`, `schema::tests::parses`, `schema::tests::syntax_errors`, `schema::tests::validation_errors`, `schema::tests::extends` |
 | REQ-AUTHZ-002 | **If** relationships form a cycle, **then** `check` shall terminate (visited set plus depth limit) and return a definite answer. | T: `engine::cycles_terminate` |
 | REQ-AUTHZ-003 | **If** a tuple names an unknown type or relation, or a subject type that the relation does not allow, **then** the system shall reject the write. | T: `engine::rejects_invalid_tuples` |
 | REQ-AUTHZ-004 | **When** a tuple is deleted, the system shall immediately stop granting every permission derived from it. | T: `engine::delete_revokes` |
@@ -155,21 +159,21 @@ Unless a section header says otherwise, every requirement in it is
 | REQ-AUD-006 | **When** a security-relevant non-mutation occurs (e.g. a failed login), the system shall record it as a standalone event. | T: `http::oauth_authorization_code_flow_end_to_end` |
 | REQ-AUD-007 | The system shall let tenant admins query all of their tenant's events, and org admins only their org's events. | T: `http::management_audit_and_actions` |
 | REQ-AUD-008 | Every event type shall have a stable name and a description in one catalog, exposed at `/api/v1/actions/events`. | T: `audit::tests::catalog_is_consistent` |
-| REQ-AUD-009 | **Where** audit sinks are configured (`OAUTHZ_AUDIT_SINKS`: HTTP, TCP, file or stdout, each with event type, tenant and field filters), the system shall queue every committed audit event for each sink in the transaction that records it, and deliver it to the sink as one JSON line (`"kind": "oauthz.audit"`, the export fields) until the sink accepts it. A failing sink shall keep its backlog without delaying requests or other sinks; delivered events shall not be sent again, and delivery and failures shall be counted in the metrics. An invalid sink configuration shall stop the server at start. | T: `http::audit_events_stream_to_jsonl_sinks`, unit `audit_stream::tests` |
+| REQ-AUD-009 | **Where** audit sinks are configured (`OAUTHZ_AUDIT_SINKS`: HTTP, TCP, file or stdout, each with event type, tenant and field filters), the system shall queue every committed audit event for each sink in the transaction that records it, and deliver it to the sink as one JSON line (`"kind": "oauthz.audit"`, the export fields) until the sink accepts it. A failing sink shall keep its backlog without delaying requests or other sinks; delivered events shall not be sent again, and delivery and failures shall be counted in the metrics. An invalid sink configuration shall stop the server at start. | T: `http::audit_events_stream_to_jsonl_sinks`, `audit_stream::workers_ship_and_retry`, unit `audit_stream::tests` |
 
 ## 9. Actions v2: webhooks and function hooks (ACT)
 
 | Id | Requirement | Verification |
 |---|---|---|
-| REQ-ACT-001 | The system shall support targets of type `webhook` (asynchronous, retried), `call` (synchronous, the response may replace the payload) and `async` (synchronous fire-and-forget). | T: `http::management_audit_and_actions` |
+| REQ-ACT-001 | The system shall support targets of type `webhook` (asynchronous, retried), `call` (synchronous, the response may replace the payload) and `async` (synchronous fire-and-forget). | T: `http::management_audit_and_actions`, `actions::deliveries_targets_and_calls` |
 | REQ-ACT-002 | The system shall sign every delivery with `Oauthz-Signature: t=<unix>,v1=hex(HMAC-SHA256(key, "<t>.<body>"))`. | T: `webhook::tests::roundtrip`, `http::management_audit_and_actions` |
 | REQ-ACT-003 | The system shall seal each target's signing key with the master key, and return the key only when the target is created. | R: `store::actions` |
-| REQ-ACT-004 | The system shall accept execution conditions only of the forms `event:*`, `event:<group>.*`, `event:<type>`, `function:{pre_userinfo,pre_access_token,pre_id_token,pre_saml_response}` and `request:`/`response:` patterns. | T: `actions::tests::conditions` |
-| REQ-ACT-010 | **When** an AuditedTx commits, the system shall enqueue one delivery for each matching webhook execution in the same transaction (transactional outbox), then notify `oauthz_deliveries`. | T: `http::management_audit_and_actions` |
+| REQ-ACT-004 | The system shall accept execution conditions only of the forms `event:*`, `event:<group>.*`, `event:<type>`, `function:{pre_userinfo,pre_access_token,pre_id_token,pre_saml_response}` and `request:`/`response:` patterns. | T: `actions::tests::conditions`, `actions::deliveries_targets_and_calls` |
+| REQ-ACT-010 | **When** an AuditedTx commits, the system shall enqueue one delivery for each matching webhook execution in the same transaction (transactional outbox), then notify `oauthz_deliveries`. | T: `http::management_audit_and_actions`, `actions::worker_delivers_on_notify` |
 | REQ-ACT-011 | Delivery workers shall claim due deliveries with `FOR UPDATE SKIP LOCKED` under a lease, so that no delivery is processed by two workers at once. | R: `store::actions::claim_due` |
-| REQ-ACT-012 | **If** a delivery fails, **then** the system shall retry it after `min(5·2^(n−1), 3600)` seconds. The delay shall always lie in [5 s, 1 h], shall not decrease as attempts grow, and shall at most double per step. After 10 attempts the delivery shall be dead-lettered. | K: `logic::backoff::proofs::bounded_and_monotone`; T: `logic::backoff::tests::schedule` |
+| REQ-ACT-012 | **If** a delivery fails, **then** the system shall retry it after `min(5·2^(n−1), 3600)` seconds. The delay shall always lie in [5 s, 1 h], shall not decrease as attempts grow, and shall at most double per step. After 10 attempts the delivery shall be dead-lettered. | K: `logic::backoff::proofs::bounded_and_monotone`; T: `logic::backoff::tests::schedule`, `actions::deliveries_targets_and_calls` |
 | REQ-ACT-020 | **Where** a `function:<name>` execution exists, the system shall call its targets in order. Each target receives the current payload and may return a replacement. | T: `http::management_audit_and_actions` |
-| REQ-ACT-021 | **Where** an execution has `interrupt_on_error`, **if** one of its targets fails, **then** the system shall abort the operation. Otherwise it shall skip the failed target. | R: `actions_runtime::invoke_sync` |
+| REQ-ACT-021 | **Where** an execution has `interrupt_on_error`, **if** one of its targets fails, **then** the system shall abort the operation. Otherwise it shall skip the failed target. A target listed more than once shall be called once per listing, in order. | T: `actions::deliveries_targets_and_calls`; R: `actions_runtime::invoke_sync` |
 
 ## 10. Users and credentials (USR)
 
@@ -177,10 +181,11 @@ Unless a section header says otherwise, every requirement in it is
 |---|---|---|
 | REQ-USR-001 | The system shall keep usernames unique per tenant (case-insensitive), and keep verified emails unique per tenant. | R: `0001_init.sql` unique indexes |
 | REQ-USR-002 | **If** a user has neither a username nor an email, or a username contains `@` or whitespace, **then** the system shall reject it. | R: `store::users::validate` |
-| REQ-USR-003 | The system shall let only principals with tenant `can_manage` create, list or reset the password of users. A user may read themselves. | T: `http::oauth_authorization_code_flow_end_to_end` |
+| REQ-USR-003 | The system shall let only principals with tenant `can_manage` create, list or reset the password of users, except that principals with tenant `can_impersonate` may also list and read them, to find whom to impersonate. A user may read themselves. | T: `http::oauth_authorization_code_flow_end_to_end`, `users::administering_users`, `users::impersonators_find_users` |
 | REQ-USR-004 | **When** a password credential is set, the system shall store only an Argon2id PHC hash (19 MiB, t=2, p=1) and record `user.credential_added`. | T: `password::tests::hash_and_verify` |
 | REQ-USR-005 | **If** a password is shorter than 8 or longer than 256 characters, **then** the system shall reject it. | T: `password::tests::hash_and_verify`, `http::oauth_authorization_code_flow_end_to_end` |
 | REQ-USR-006 | **When** a login names an email, the system shall match only users whose email is verified. | R: `store::users::find_for_login` |
+| REQ-USR-007 | Tenant administrators shall end a user's sessions (one or all), remove their authenticators, revoke their personal access tokens, deactivate, invite (active users only) and delete them; deleting or deactivating a user shall end their sessions, and a new password shall unless `end_sessions` is false. An administrator shall not deactivate or delete themselves. | T: `users::administering_users` |
 
 ## 11. Authentication building blocks
 
@@ -223,7 +228,7 @@ Unless a section header says otherwise, every requirement in it is
 
 | Id | Requirement | Verification |
 |---|---|---|
-| REQ-PK-001 | The system shall register and authenticate WebAuthn passkeys, including discoverable credentials, with the relying-party id bound to the origin. | T: `passkey::tests::*` |
+| REQ-PK-001 | The system shall register and authenticate WebAuthn passkeys, including discoverable credentials, with the relying-party id bound to the origin. | T: `passkey::tests::*`, `factors::usernameless_passkey_sign_in`, `factors::passkey_as_second_factor` |
 | REQ-PK-002 | **If** the relying-party id does not match the origin, **then** the system shall refuse to configure the passkey service. | T: `passkey::tests::rp_must_match_origin` |
 
 ## 12. Membership policy (POL)
@@ -263,28 +268,29 @@ Unless a section header says otherwise, every requirement in it is
 | Id | Requirement | Verification |
 |---|---|---|
 | REQ-APP-001 | An app's `client_id` shall be its zid. | T: `http::oauth_authorization_code_flow_end_to_end` |
-| REQ-APP-002 | **When** a confidential app (`web`, `service`) is created, the system shall return its client secret once and store only the secret's hash. Public apps (`spa`, `native`, `device`) shall have no secret. | T: `http::oauth_authorization_code_flow_end_to_end` |
+| REQ-APP-002 | **When** a confidential app (`web`, `service`) is created, the system shall return its client secret once and store only the secret's hash. Public apps (`spa`, `native`, `device`) shall have no secret. | T: `http::oauth_authorization_code_flow_end_to_end`, `apps::registration_and_update_rules` |
 | REQ-APP-003 | **If** a redirect URI is relative, has a fragment or userinfo, or uses plain `http` for a non-loopback host, **then** the system shall reject the registration. Exception: `http://localhost` is accepted while the deployment itself runs on http. Custom schemes shall be reverse-DNS. | T: `oidc::redirect::tests::registration`, `http::oauth_authorization_code_flow_end_to_end` |
-| REQ-APP-004 | **If** a public client is registered for `client_credentials`, or an `authorization_code` client is registered without a redirect URI, **then** the system shall reject it. | R: `store::apps::create` |
+| REQ-APP-004 | **If** a public client is registered for `client_credentials`, or an `authorization_code` client is registered without a redirect URI, **then** the system shall reject it. | T: `apps::registration_and_update_rules`; R: `store::apps::create` |
 | REQ-APP-005 | The system shall let only principals with `can_edit` on the project create apps. Rotating a secret shall require `admin` on the app. | R: `api::projects` |
+| REQ-APP-006 | App names shall be 1–200 characters and descriptions at most 2000; grant types shall be ones the system implements. An update shall re-check every rule of registration on the resulting app. Only confidential apps have a secret to rotate. | T: `apps::registration_and_update_rules` |
 
 ## 16. Authorization endpoint (OAUTH-AUTHZ)
 
 | Id | Requirement | Verification |
 |---|---|---|
-| REQ-OAUTH-AUTHZ-001 | **If** the `client_id` is unknown in the host's tenant, **then** the system shall show an error page and shall not redirect. | R: `oauth::authorize::authorize` |
+| REQ-OAUTH-AUTHZ-001 | **If** the `client_id` is unknown in the host's tenant, **then** the system shall show an error page and shall not redirect. | T: `authorize::authorization_requests`; R: `oauth::authorize::authorize` |
 | REQ-OAUTH-AUTHZ-002 | **If** `redirect_uri` is missing or does not match a registered URI, **then** the system shall show an error page and shall not redirect. | T: `http::oauth_authorization_code_flow_end_to_end` |
 | REQ-OAUTH-AUTHZ-003 | A redirect URI shall match only by exact string comparison, except that for loopback IP URIs (`127.0.0.1`, `[::1]`) only the port may differ (RFC 8252 §7.3). A URI with a fragment shall never match. | K: `logic::redirect::proofs::non_loopback_requires_exact_match`, `logic::redirect::proofs::loopback_only_port_varies`; T: `logic::redirect::tests::exact_and_loopback` |
 | REQ-OAUTH-AUTHZ-004 | **If** PKCE is missing, the method is not `S256`, or the challenge is not 43 base64url characters, **then** the system shall redirect with `invalid_request`. | T: `oidc::pkce::tests::rfc7636_appendix_b`, `http::oauth_authorization_code_flow_end_to_end` |
-| REQ-OAUTH-AUTHZ-005 | **If** `response_type` is not `code`, the client may not use the authorization code grant, or a request object is sent, **then** the system shall redirect with the matching error. | R: `oauth::authorize::authorize` |
-| REQ-OAUTH-AUTHZ-006 | The system shall grant only requested scopes that the client allows. Clients without an allow-list may receive only the standard OIDC scopes. | T: `oidc::scope::tests::parse_grant_subset` |
-| REQ-OAUTH-AUTHZ-007 | The system shall take the org context from the host when the host is an org host, and otherwise from `org_id`. **If** `org_id` names an org outside the tenant, **then** the system shall reject the request. | T: `http::oauth_authorization_code_flow_end_to_end` |
+| REQ-OAUTH-AUTHZ-005 | **If** `response_type` is not `code`, the client may not use the authorization code grant, or a request object is sent, **then** the system shall redirect with the matching error. | T: `authorize::authorization_requests`; R: `oauth::authorize::authorize` |
+| REQ-OAUTH-AUTHZ-006 | The system shall grant only requested scopes that the client allows. Clients without an allow-list may receive only the standard OIDC scopes. | T: `oidc::scope::tests::parse_grant_subset`, `authorize::authorization_requests` |
+| REQ-OAUTH-AUTHZ-007 | The system shall take the org context from the host when the host is an org host, and otherwise from `org_id`. **If** `org_id` names an org outside the tenant, **then** the system shall reject the request. | T: `http::oauth_authorization_code_flow_end_to_end`, `authorize::authorization_requests` |
 | REQ-OAUTH-AUTHZ-008 | **While** a valid session cookie exists and neither `prompt=login` nor `max_age` forces re-authentication, the system shall complete the request without showing a login page (SSO). | T: `http::oauth_authorization_code_flow_end_to_end` |
-| REQ-OAUTH-AUTHZ-009 | **When** `prompt=none` is requested and no usable session exists, the system shall redirect with `login_required`. When re-authentication would be required, it shall redirect with `interaction_required`. | T: `http::oauth_authorization_code_flow_end_to_end` |
-| REQ-OAUTH-AUTHZ-010 | **When** `max_age` has elapsed since the session's last authentication, the system shall require re-authentication. | K: `logic::time_window::proofs::exp_semantics` (the `max_age` check reuses `not_expired`); R: `oauth::authorize::finish` |
+| REQ-OAUTH-AUTHZ-009 | **When** `prompt=none` is requested and no usable session exists, the system shall redirect with `login_required`. When re-authentication would be required, it shall redirect with `interaction_required`. | T: `http::oauth_authorization_code_flow_end_to_end`, `authorize::authorization_requests` |
+| REQ-OAUTH-AUTHZ-010 | **When** `max_age` has elapsed since the session's last authentication, the system shall require re-authentication. | T: `authorize::authorization_requests`; K: `logic::time_window::proofs::exp_semantics` (the `max_age` check reuses `not_expired`); R: `oauth::authorize::finish` |
 | REQ-OAUTH-AUTHZ-011 | Every response redirected to the client shall carry `state` (if sent) and `iss` (RFC 9207). | T: `http::oauth_authorization_code_flow_end_to_end` |
 | REQ-OAUTH-AUTHZ-012 | Authorization codes shall be 256-bit random values, single-use, bound to client, redirect URI, PKCE challenge, session, org, scopes and nonce, stored hashed, and valid for 60 s. | R: `oauth::authorize::finish`; K: `logic::grant::proofs::code_redemption` |
-| REQ-OAUTH-AUTHZ-013 | **If** the user is not active, **then** the system shall redirect with `access_denied`. | R: `oauth::authorize::finish` |
+| REQ-OAUTH-AUTHZ-013 | **If** the user is not active, **then** the system shall redirect with `access_denied`. | T: `authorize::authorization_requests`; R: `oauth::authorize::finish` |
 
 ## 17. Login flow (LOGIN)
 
@@ -292,12 +298,12 @@ Unless a section header says otherwise, every requirement in it is
 |---|---|---|
 | REQ-LOGIN-001 | **When** interaction is needed, the system shall freeze the validated authorization request into a flow that expires after 30 minutes. It shall bind the flow to the browser with a random cookie (`HttpOnly`, `SameSite=Lax`, `Path=/login`, `Secure` on https), storing only the cookie's hash. | T: `http::oauth_authorization_code_flow_end_to_end` |
 | REQ-LOGIN-002 | **If** a flow request arrives without the matching binding cookie, **then** the system shall reject it with 403. This protects against flow theft and login CSRF. | T: `http::oauth_authorization_code_flow_end_to_end` |
-| REQ-LOGIN-003 | **If** a flow is completed or expired, **then** the system shall reject further steps with 410. | R: `oauth::login::load_bound_flow` |
+| REQ-LOGIN-003 | **If** a flow is completed or expired, **then** the system shall reject further steps with 410. | T: `flows::flow_lifecycle` |
 | REQ-LOGIN-004 | The system shall allow at most 5 credential attempts per flow. | R: `oauth::login::password` |
-| REQ-LOGIN-005 | **If** the credentials are wrong, the account is unknown or the account is inactive, **then** the system shall answer with one generic message and record `session.login_failed` with the reason. | T: `http::oauth_authorization_code_flow_end_to_end` |
+| REQ-LOGIN-005 | **If** the credentials are wrong, the account is unknown or the account is inactive, **then** the system shall answer with one generic message and record `session.login_failed` with the reason. | T: `http::oauth_authorization_code_flow_end_to_end`, `factors::password_and_code_refusals`, `factors::usernameless_passkey_sign_in` |
 | REQ-LOGIN-006 | **When** the password step succeeds, the system shall do three things in one audited transaction: create a session that records the authentication event, mark the flow completed (single use), and record `session.login_succeeded`. It shall then set the session cookie. | T: `http::oauth_authorization_code_flow_end_to_end` |
 | REQ-LOGIN-007 | **When** the login completes, the system shall continue the frozen authorization request: membership, policy, code issuance (§16). | T: `http::oauth_authorization_code_flow_end_to_end` |
-| REQ-LOGIN-008 | The system shall serve a built-in HTML login page, and JSON endpoints that a hosted UI can drive with the same guarantees. | T: `http::oauth_authorization_code_flow_end_to_end` |
+| REQ-LOGIN-008 | The system shall serve a built-in HTML login page, and JSON endpoints that a hosted UI can drive with the same guarantees. | T: `http::oauth_authorization_code_flow_end_to_end`, `login_page::fallback_page`, `login_page::hosted_ui_takes_over`, unit `login::page::tests::every_stage_renders_its_forms` |
 
 ## 18. Token endpoint — client authentication (OAUTH-CLIENT)
 
@@ -305,10 +311,11 @@ Unless a section header says otherwise, every requirement in it is
 |---|---|---|
 | REQ-OAUTH-CLIENT-001 | The system shall authenticate confidential clients with `client_secret_basic`, `client_secret_post` or `private_key_jwt` (§25.9). It shall accept public clients with `none` (client_id only). **Where** an app registers a `token_endpoint_auth_method`, only that method shall be accepted. | T: `http::oauth_authorization_code_flow_end_to_end`, `http::advanced_oauth_protocols` |
 | REQ-OAUTH-CLIENT-002 | **If** a request uses more than one authentication method, a confidential client sends no secret, or a public client sends one, **then** the system shall reject it. | T: `http::advanced_oauth_protocols`; R: `oauth::token::authenticate_client` |
-| REQ-OAUTH-CLIENT-003 | **If** client authentication fails, **then** the system shall respond 401 `invalid_client` with `WWW-Authenticate`. | T: `http::oauth_authorization_code_flow_end_to_end` |
+| REQ-OAUTH-CLIENT-003 | **If** client authentication fails, **then** the system shall respond 401 `invalid_client` with `WWW-Authenticate`. | T: `http::oauth_authorization_code_flow_end_to_end`, `token::client_authentication_and_grants` |
 | REQ-OAUTH-CLIENT-004 | **When** decoding Basic credentials, the system shall split at the last colon, because client ids (zids) contain colons. | T: `http::oauth_authorization_code_flow_end_to_end` |
 | REQ-OAUTH-CLIENT-005 | Every token endpoint response shall carry `Cache-Control: no-store`. | T: `http::oauth_authorization_code_flow_end_to_end` |
-| REQ-OAUTH-CLIENT-006 | **If** a client uses a grant type it is not registered for, **then** the system shall respond `unauthorized_client`. | R: `oauth::token::token_inner` |
+| REQ-OAUTH-CLIENT-006 | **If** the `grant_type` is not one the system implements, **then** the system shall respond `unsupported_grant_type`; **if** a client uses a grant type it is not registered for, or `client_credentials` or token exchange without being confidential, **then** `unauthorized_client`. | T: `token::client_authentication_and_grants`; R: `oauth::token::token_inner` |
+| REQ-OAUTH-CLIENT-007 | **If** storage fails while a token, introspection or revocation request is handled, **then** the system shall respond 500 `server_error` (introspection: inactive) and issue or change nothing. This includes failing to look up the authenticating client or the token's user and, for revocation of an access token, failing to load the keys to verify it. | T: `token::codes_and_refresh_tokens_outlive_nothing`, `token::storage_failures_are_server_errors` |
 
 ## 19. Token endpoint — authorization code grant (OAUTH-CODE)
 
@@ -319,7 +326,7 @@ Unless a section header says otherwise, every requirement in it is
 | REQ-OAUTH-CODE-003 | A consumed code shall never yield tokens again. | K: `logic::grant::proofs::code_redemption`; T: `http::oauth_authorization_code_flow_end_to_end` |
 | REQ-OAUTH-CODE-004 | **If** the owning client presents an already-consumed code, **then** the system shall respond `invalid_grant`, revoke the refresh family and the access token issued from it, and record `token.code_replay_detected`. Other clients shall get `invalid_grant` only. | K: `logic::grant::proofs::code_redemption`; T: `http::oauth_authorization_code_flow_end_to_end` |
 | REQ-OAUTH-CODE-005 | The PKCE verifier shall be 43–128 unreserved characters, and `BASE64URL(SHA256(verifier))` shall equal the challenge, compared in constant time. | K: `logic::pkce::proofs::verifier_syntax`, `logic::pkce::proofs::ct_eq_is_equality`; T: `oidc::pkce::tests::rfc7636_appendix_b` |
-| REQ-OAUTH-CODE-006 | **If**, at redemption, the user is inactive, the session has ended, or the user is no longer a member of the code's org, **then** the system shall respond `invalid_grant`. | T: `http::oauth_authorization_code_flow_end_to_end` (session); R: `oauth::token::code_grant` |
+| REQ-OAUTH-CODE-006 | **If**, at redemption, the user is inactive, the session has ended, or the user is no longer a member of the code's org, **then** the system shall respond `invalid_grant`. | T: `http::oauth_authorization_code_flow_end_to_end` (session), `token::codes_and_refresh_tokens_outlive_nothing`; R: `oauth::token::code_grant` |
 | REQ-OAUTH-CODE-007 | **When** tokens are issued, the system shall return an RFC 9068 access token (`typ: at+jwt`, 15 min). With `openid`, it shall add an ID token (1 h) carrying `nonce`, `at_hash`, `auth_time`, `amr`, `sid`, `azp` and `org_id`. It shall add a refresh token (30 d) when the client may refresh. | T: `http::oauth_authorization_code_flow_end_to_end` |
 | REQ-OAUTH-CODE-008 | **When** tokens are issued, the system shall record `token.issued` with the client, grant type, subject, scopes, jti and refresh family. | T: `http::oauth_authorization_code_flow_end_to_end` |
 
@@ -331,7 +338,7 @@ Unless a section header says otherwise, every requirement in it is
 | REQ-OAUTH-RT-002 | **If** the owning client presents a used token of an unrevoked family, **then** the system shall revoke the whole family, record `token.refresh_reuse_detected`, and respond `invalid_grant`. | K: `logic::grant::proofs::refresh_rotation`; T: `http::oauth_authorization_code_flow_end_to_end` |
 | REQ-OAUTH-RT-003 | A used or revoked refresh token shall never be rotated. | K: `logic::grant::proofs::refresh_rotation` |
 | REQ-OAUTH-RT-004 | **If** the requested scope exceeds the original grant, **then** the system shall respond `invalid_scope`. | K: `logic::allow_list::proofs::subset_sound`; T: `http::oauth_authorization_code_flow_end_to_end` |
-| REQ-OAUTH-RT-005 | "Subject active" shall mean: the user is active, the bound session (if any) is live, and the user is still a member of the bound org (if any). | R: `oauth::token::refresh_grant` |
+| REQ-OAUTH-RT-005 | "Subject active" shall mean: the user is active, the bound session (if any) is live, and the user is still a member of the bound org (if any). | T: `token::codes_and_refresh_tokens_outlive_nothing`; R: `oauth::token::refresh_grant` |
 
 ## 21. Token endpoint — client credentials grant (OAUTH-CC)
 
@@ -344,14 +351,14 @@ Unless a section header says otherwise, every requirement in it is
 
 | Id | Requirement | Verification |
 |---|---|---|
-| REQ-OAUTH-UI-001 | UserInfo shall require a valid, unrevoked access token with `openid` whose session (if any) is live. It shall return only the claims the token's scopes allow. | T: `http::oauth_authorization_code_flow_end_to_end` |
-| REQ-OAUTH-UI-002 | **If** the bearer token is missing or invalid, **then** the system shall respond 401 with a `WWW-Authenticate: Bearer` challenge. | T: `http::oauth_authorization_code_flow_end_to_end` |
-| REQ-OAUTH-INT-001 | Introspection shall require client authentication. For a token that is invalid, expired, revoked, or bound to an ended session, it shall return `{"active": false}`. | T: `http::oauth_authorization_code_flow_end_to_end` |
-| REQ-OAUTH-INT-002 | Introspection shall report a refresh token as active only to the client it was issued to. | R: `oauth::token::introspect` |
+| REQ-OAUTH-UI-001 | UserInfo shall require a valid, unrevoked access token with `openid` whose session (if any) is live. It shall return only the claims the token's scopes allow. | T: `http::oauth_authorization_code_flow_end_to_end`, `userinfo::userinfo_and_logout_edges` |
+| REQ-OAUTH-UI-002 | **If** the bearer token is missing or invalid, **then** the system shall respond 401 with a `WWW-Authenticate: Bearer` challenge. | T: `http::oauth_authorization_code_flow_end_to_end`, `userinfo::userinfo_and_logout_edges` |
+| REQ-OAUTH-INT-001 | Introspection shall require client authentication. For a token that is invalid, expired, revoked, or bound to an ended session, it shall return `{"active": false}`. | T: `http::oauth_authorization_code_flow_end_to_end`, `token::client_authentication_and_grants` |
+| REQ-OAUTH-INT-002 | Introspection shall report a refresh token as active only to the client it was issued to. | T: `token::codes_and_refresh_tokens_outlive_nothing`; R: `oauth::token::introspect` |
 | REQ-OAUTH-REV-001 | **When** a client revokes one of its refresh tokens, the system shall revoke the whole family. When it revokes one of its access tokens, the system shall deny-list the token's jti until it expires. Either way it shall record `token.revoked`. | T: `http::oauth_authorization_code_flow_end_to_end` |
-| REQ-OAUTH-REV-002 | **If** the token is unknown, malformed or belongs to another client, **then** revocation shall still answer 200 (RFC 7009 §2.2) and change nothing. | T: `http::oauth_authorization_code_flow_end_to_end` |
+| REQ-OAUTH-REV-002 | **If** the token is unknown, malformed or belongs to another client, **then** revocation shall still answer 200 (RFC 7009 §2.2) and change nothing. | T: `http::oauth_authorization_code_flow_end_to_end`, `token::client_authentication_and_grants`, `token::codes_and_refresh_tokens_outlive_nothing` |
 | REQ-OAUTH-LOGOUT-001 | **When** logout is requested, the system shall end the browser session, revoke its refresh tokens, clear the cookie, and record `session.logged_out`. | T: `http::oauth_authorization_code_flow_end_to_end` |
-| REQ-OAUTH-LOGOUT-002 | **If** `post_logout_redirect_uri` is not registered for the client identified by `client_id` or a valid `id_token_hint`, **then** the system shall not redirect. | T: `http::oauth_authorization_code_flow_end_to_end` |
+| REQ-OAUTH-LOGOUT-002 | **If** `post_logout_redirect_uri` is not registered for the client identified by `client_id` or a valid `id_token_hint`, **then** the system shall not redirect. | T: `http::oauth_authorization_code_flow_end_to_end`, `userinfo::userinfo_and_logout_edges` |
 
 ## 23. Discovery (OIDC-DISC)
 
@@ -374,24 +381,26 @@ Unless a section header says otherwise, every requirement in it is
 | REQ-SCIM-001 | The system shall expose SCIM 2.0 `/scim/v2/Users`, `/Groups`, `/ServiceProviderConfig`, `/ResourceTypes` and `/Schemas` (RFC 7643/7644), authenticated with a bearer SCIM token (`oaz_scim_…`) that is tenant-wide or bound to one org. | T: `http::management_crud_teams_and_scim` |
 | REQ-SCIM-002 | **When** a SCIM client creates, updates or deactivates a user or group, the system shall apply the change in an AuditedTx. Groups shall map to teams of the token's org, and group membership to `team#member` tuples. | T: `http::management_crud_teams_and_scim` |
 | REQ-SCIM-003 | **If** an org-bound token addresses a user who is not a member of its org, **then** the system shall respond 404. **When** an org-bound token deletes a user, the system shall remove the membership only. | T: `http::management_crud_teams_and_scim` |
-| REQ-SCIM-004 | The system shall support `eq`, `co`, `sw` and `pr` filters on `userName`, `externalId`, `emails.value` and `displayName`, and pagination with `startIndex` / `count`. | T: `scim::tests::eq_filters`, `scim::tests::user_attrs_from_resource` |
+| REQ-SCIM-004 | The system shall support `eq`, `co`, `sw` and `pr` filters on `userName`, `externalId`, `emails.value` and `displayName`, and pagination with `startIndex` / `count`. | T: `scim::tests::eq_filters`, `scim::tests::user_attrs_from_resource`, `scim::tests::filters_allow_bracketed_paths`, `scim::scim_discovery_and_tenant_wide_users` |
 
 ### 25.2 Federation (FED)
 
 | Id | Requirement | Verification |
 |---|---|---|
-| REQ-FED-001 | **Where** an identity provider (OIDC, OAuth 2.0, or a Google / Microsoft / GitHub / GitLab / Apple preset) is enabled for the tenant or the flow's org, the login flow shall offer it and record `AuthMethod::Federated` with the IdP id. | R |
+| REQ-FED-001 | **Where** an identity provider (OIDC, OAuth 2.0, or a Google / Microsoft / GitHub / GitLab / Apple preset) is enabled for the tenant or the flow's org, the login flow shall offer it and record `AuthMethod::Federated` with the IdP id. | T: `federation::github_and_oauth2_profiles`, `federation::microsoft_multi_tenant_issuer` |
 | REQ-FED-002 | **Where** an org policy has `jit_provisioning`, **when** a federated user without membership signs in, the system shall add the membership with source `jit`. | T: `http::federation_jit_membership` |
-| REQ-FED-003 | **Where** an IdP has `link_by_email`, the system shall link a federated identity to an existing user only when the IdP asserts the email is verified. | R |
+| REQ-FED-003 | **Where** an IdP has `link_by_email`, the system shall link a federated identity to an existing user only when the IdP asserts the email is verified. | T: `federation::linking_policy` |
 | REQ-FED-004 | The system shall store IdP client secrets sealed with the master key (context `idp_secret:<id>`) and never return them from the API. | T: `http::management_crud_teams_and_scim` |
 | REQ-FED-005 | A Sign in with Apple provider shall be configured with its Services ID (client ID), team ID, key ID and `.p8` private key (stored as the client secret; refused unless it is a P-256 key). Sign-in shall request `openid email name` with `response_mode=form_post`; the cross-site POST to `/login/callback` shall be passed on as a top-level GET so the flow cookie binds it. The token request shall carry a client secret JWT (ES256, `kid` the key ID, `iss` the team ID, `sub` the client ID, `aud` Apple's issuer, valid five minutes). The name Apple sends once in the `user` field shall fill only the profile name. | T: `http::apple_sign_in` |
 | REQ-FED-006 | An LDAP provider (`kind` `ldap`) shall be configured with an `ldap://` or `ldaps://` URL and either a search base DN (with an optional parenthesized filter containing `{login}`, default `(\|(uid={login})(mail={login}))`, and an optional service account whose password is stored sealed as the client secret) or a user DN template containing `{login}`; other settings shall be refused. It shall not be offered as a button. **When** a password step does not match an active local account, the system shall try each enabled LDAP provider of the tenant or the flow's org with the same login name and password; a successful bind as the user's entry shall be a federated sign-in through that provider (same linking, JIT and org rules as other IdPs), with the subject taken from `ldap_id_attribute` (default `entryUUID`, else the DN). The login name shall be escaped for filters (RFC 4515) and DNs (RFC 4514); exactly one entry shall match a search; an empty password shall never be sent; **unless** private outbound targets are allowed, connections shall use LDAPS or StartTLS and public addresses only; every directory operation shall time out after 10 seconds, and an unavailable directory shall be logged and skipped. | T: `http::ldap_sign_in`, unit `login::ldap::tests::escapes` |
+| REQ-FED-007 | **When** an OpenID Connect provider returns an ID token, the system shall verify its signature against the provider's JWKS (reloading a cached JWKS once when the key ID is unknown), `iss` (with `{tenantid}` replaced by the token's `tid` for Microsoft multi-tenant issuers), `exp`, `nonce` and `aud` (a list of several audiences requires `azp` to be the client ID), and shall refuse a token without a subject. An email missing from the ID token shall be taken from userinfo only when its `sub` matches. | T: `federation::oidc_id_token_checks`, `federation::microsoft_multi_tenant_issuer` |
+| REQ-FED-008 | A GitHub provider shall use its configured authorization, token and userinfo endpoints (GitHub Enterprise Server), else github.com's, and take the email from the primary address, verified only when GitHub marks it verified. A Microsoft provider's `issuer` shall name the login host (national clouds), default `https://login.microsoftonline.com`. **When** JIT creates a user with neither a free username nor an email, the username shall be `<kind>_<subject>`; **if** the email belongs to any account, **then** JIT shall refuse with `account_exists`. | T: `federation::github_and_oauth2_profiles`, `federation::linking_policy` |
 
 ### 25.3 Step-up (STEP)
 
 | Id | Requirement | Verification |
 |---|---|---|
-| REQ-STEP-001 | **When** a policy's unmet requirements are all step-up kinds, the login flow shall ask for the missing factor (TOTP, email/SMS OTP, passkey, recovery code or re-authentication) instead of denying access. | T: `http::mfa_otp_recovery_lockout_and_session_api`, `http::org_restrictions_key_rotation_and_membership_revocation` |
+| REQ-STEP-001 | **When** a policy's unmet requirements are all step-up kinds, the login flow shall ask for the missing factor (TOTP, email/SMS OTP, passkey, recovery code or re-authentication) instead of denying access. | T: `http::mfa_otp_recovery_lockout_and_session_api`, `http::org_restrictions_key_rotation_and_membership_revocation`, `factors::passkey_as_second_factor`, `factors::totp_steps`, `flows::org_policy_stages` |
 | REQ-STEP-002 | **Where** the tenant MFA mode is `required`, **when** a user without a second factor signs in, the login flow shall enroll TOTP (or use a verified email code when email OTP is enabled) before completing. | T: `http::mfa_otp_recovery_lockout_and_session_api` |
 
 ### 25.4 Hosted UI (UI)
@@ -414,30 +423,33 @@ Unless a section header says otherwise, every requirement in it is
 | REQ-OPS-003 | **Where** metrics are enabled, the system shall expose Prometheus metrics at `/metrics`, protected by `OAUTHZ_METRICS_TOKEN` when set. | T: `http::hardening_headers_cors_rate_limit_and_metrics` |
 | REQ-OPS-004 | **When** the process receives SIGTERM or SIGINT, it shall stop accepting connections, finish in-flight requests, stop the background workers after their current round, close the database pool and exit, each step bounded by a timeout. | T: `shutdown::sigterm_drains_in_flight_requests_and_exits` |
 | REQ-OPS-005 | `GET /tls/ask?domain=<host>` shall answer 200 only for the canonical host, existing tenant / root-org subdomains and verified custom domains, and 404 otherwise. | T: `http::hosted_ui_is_served_with_spa_fallback` (404 case) |
-| REQ-OPS-006 | The system shall refuse outbound requests (webhooks, IdPs, back-channel logout) to private, loopback and link-local addresses unless `OAUTHZ_ALLOW_PRIVATE_OUTBOUND` is set. | T: `outbound` unit tests |
+| REQ-OPS-006 | The system shall refuse outbound requests (webhooks, IdPs, back-channel logout) to private, loopback and link-local addresses unless `OAUTHZ_ALLOW_PRIVATE_OUTBOUND` is set. | T: `outbound` unit tests, `outbound::tests::resolver_drops_private_addresses` |
 | REQ-OPS-007 | The system shall purge expired flows, codes, OTPs, sessions, tokens, used JWT ids, pushed requests, device codes and invitations, and apply per-tenant audit retention periodically. | T: `http::housekeeping_purges_and_applies_retention` |
 | REQ-OPS-008 | The system shall serve an OpenAPI 3.1 document of the management API at `/api/v1/openapi.json`, generated from the router (`scripts/gen-openapi.py`); every routed operation shall be documented, with its response body schema, and every documented operation routed. Every successful response the test suite sees shall match its documented schema. | T: `routes::tests::openapi_documents_every_route_and_nothing_else`, every `http::*` test (response check), `http::api_tour`; CI `gen-openapi.py --check` |
 | REQ-OPS-009 | **Where** `OTEL_EXPORTER_OTLP_ENDPOINT` (or `…_TRACES_ENDPOINT`) is set, the system shall export request spans over OTLP/HTTP, continue an incoming W3C `traceparent`, and send `traceparent` on outgoing Actions calls. Span names and attributes shall carry the method and path only, never the query string. | T: `telemetry::traces_are_exported_and_propagated` |
-| REQ-OPS-010 | **Where** built-in HTTPS is on (`OAUTHZ_TLS_LISTEN`) with ACME, **when** a TLS connection names a host the server serves (the canonical host, an existing tenant or root-org subdomain, a verified custom domain) and no valid certificate is stored, the system shall order one (TLS-ALPN-01 on the HTTPS listener) and serve it on that connection; it shall not contact the CA for a host it does not serve, nor answer a TLS-ALPN-01 connection without a pending order. Certificates, the account key and challenge certificates shall be stored in Postgres, keys sealed (and re-sealed by `oauthz rekey`); one order per host shall run at a time across instances, and a failed order shall back off (1 minute doubling to 6 hours). Certificates shall be renewed 30 days before expiry and dropped once their host is no longer served. | T: `http::builtin_tls_serving_and_refusals`, `http::builtin_tls_acme_issuance_with_pebble` (with `OAUTHZ_TEST_PEBBLE`), `http::master_key_rotation_reseals_secrets`, unit `tls::tests::challenge_certificate_carries_the_acme_identifier` |
-| REQ-OPS-011 | **Where** built-in HTTPS is on, the system shall offer HTTP/2 and HTTP/1.1 by ALPN, answer 421 to a request whose `Host` differs from the TLS server name, and (unless `OAUTHZ_HTTP_REDIRECT=false`) redirect plain-HTTP requests to HTTPS with 308, except `/healthz`, `/readyz` and `/metrics`. **Where** `OAUTHZ_TLS_CERT_FILE` and `OAUTHZ_TLS_KEY_FILE` are set, that certificate shall be served for every host instead of ACME. | T: `http::builtin_tls_serving_and_refusals` |
+| REQ-OPS-010 | **Where** built-in HTTPS is on (`OAUTHZ_TLS_LISTEN`) with ACME, **when** a TLS connection names a host the server serves (the canonical host, an existing tenant or root-org subdomain, a verified custom domain) and no valid certificate is stored, the system shall order one (TLS-ALPN-01 on the HTTPS listener) and serve it on that connection; it shall not contact the CA for a host it does not serve, nor answer a TLS-ALPN-01 connection without a pending order. Certificates, the account key and challenge certificates shall be stored in Postgres, keys sealed (and re-sealed by `oauthz rekey`); one order per host shall run at a time across instances, and a failed order shall back off (1 minute doubling to 6 hours). An instance waiting for another's order shall give up within its time budget. Certificates shall be renewed 30 days before expiry and dropped once their host is no longer served. | T: `http::builtin_tls_serving_and_refusals`, `acme::acme_issuance_reuse_and_renewal` (in-process ACME CA), `http::builtin_tls_acme_issuance_with_pebble` (with `OAUTHZ_TEST_PEBBLE`), `http::master_key_rotation_reseals_secrets`, unit `tls::tests::challenge_certificate_carries_the_acme_identifier`, `tls::tests::refusals_of_files_and_bounds` |
+| REQ-OPS-011 | **Where** built-in HTTPS is on, the system shall offer HTTP/2 and HTTP/1.1 by ALPN, answer 421 to a request whose `Host` differs from the TLS server name, and (unless `OAUTHZ_HTTP_REDIRECT=false`) redirect plain-HTTP requests to HTTPS with 308, except `/healthz`, `/readyz` and `/metrics`. **Where** `OAUTHZ_TLS_CERT_FILE` and `OAUTHZ_TLS_KEY_FILE` are set, that certificate shall be served for every host instead of ACME. | T: `http::builtin_tls_serving_and_refusals`, `acme::redirect_needs_a_host` |
 | REQ-OPS-012 | **Where** an operator maps a well-known route name to a public path (`OAUTHZ_ROUTE_<NAME>`, `OAUTHZ_ROUTES`), the system shall serve that route at the public path as well as its internal path, and shall use the public path in every URL it generates (discovery, redirects, cookie paths, links, SAML metadata, the hosted UI). It shall refuse to start with an unknown route name or a path that is malformed or overlaps another route. | T: `http::remapped_routes_are_served_and_advertised`, unit `paths::tests` |
 | REQ-OPS-013 | Mutual TLS shall be required unless `OAUTHZ_MTLS=disabled`: **if** `OAUTHZ_MTLS` is unset or `required` and the TLS listener, a server certificate source or `OAUTHZ_TLS_CA_FILE` is missing, or `OAUTHZ_HTTP_REDIRECT=false`, **then** the server shall refuse to start, naming the missing settings and `OAUTHZ_MTLS=disabled`; any other `OAUTHZ_MTLS` value shall be refused. With `disabled` no client certificate shall be requested. | T: unit `config::tls_tests::mtls_is_required_unless_disabled`, `config::tls_tests::mtls_can_be_disabled_explicitly` |
 | REQ-OPS-014 | **Where** mutual TLS is on, the TLS listener shall complete a handshake only with a client presenting a certificate that chains to `OAUTHZ_TLS_CA_FILE` and allows client authentication; a client without one, or with one from another CA, shall get no HTTP answer. The TLS-ALPN-01 challenge handshake shall be the only exception. | T: `http::mtls_requires_a_client_certificate_from_the_ca` |
-| REQ-OPS-015 | **Where** `OAUTHZ_CLIENT_TLS_CA_FILE` is set, outbound TLS (the shared HTTP client, SMTP, LDAP, audit sinks) shall trust its CAs next to the public roots; **where** `OAUTHZ_CLIENT_TLS_CERT_FILE` and `_KEY_FILE` are set, it shall present that certificate when a server asks. Only one of them, or a certificate and key that do not match, shall stop the server at start-up. | T: `http::mtls_requires_a_client_certificate_from_the_ca`, unit `config::tls_tests::client_tls_needs_cert_and_key_together` |
+| REQ-OPS-015 | **Where** `OAUTHZ_CLIENT_TLS_CA_FILE` is set, outbound TLS (the shared HTTP client, SMTP, LDAP, audit sinks) shall trust its CAs next to the public roots; **where** `OAUTHZ_CLIENT_TLS_CERT_FILE` and `_KEY_FILE` are set, it shall present that certificate when a server asks. Only one of them, or a certificate and key that do not match, shall stop the server at start-up. | T: `http::mtls_requires_a_client_certificate_from_the_ca`, unit `config::tls_tests::client_tls_needs_cert_and_key_together`, `sender::tests::smtp_client_certificate` |
+| REQ-OPS-016 | The `oauthz` binary shall offer, besides `serve` (the default): `version`; `bootstrap-token`, printing the first-start token file (`OAUTHZ_BOOTSTRAP_PAT_FILE`) or failing when there is none; `healthcheck`, exiting 0 only when the local listener's `/readyz` answers 200 (an unspecified listen address meaning this host); and `rekey`. Any other command shall fail. | T: `cli::version_and_unknown_commands`, `cli::bootstrap_token_is_printed_once_written`, `cli::healthcheck_asks_the_local_listener`, `cli::rekey_reports_what_it_resealed`, `cli::serve_with_builtin_tls` |
 
 ### 25.6 Custom roles (ROLE) and impersonation (IMP)
 
 | Id | Requirement | Verification |
 |---|---|---|
-| REQ-ROLE-001 | A custom role shall belong to the tenant or one org, and shall import a set of built-in permissions of its scope (tenant: `admin`, `member`, `auditor`, `impersonator`; org: `owner`, `admin`, `member`, `impersonator`). It shall be assignable to users, service accounts and teams, and its grants shall take effect through ReBAC usersets (`<scope>#<perm>@role:<id>#assignee`). | T: `engine::custom_roles_import_impersonation_and_admin`, `http::custom_roles_and_impersonation` |
-| REQ-ROLE-002 | **If** a caller puts a permission into a role, or assigns a role, without holding every permission it grants on its scope (tenant administrators excepted), **then** the system shall respond 403. Role tuples shall be written only through the roles API. | T: `http::custom_roles_and_impersonation` |
+| REQ-ROLE-001 | A custom role shall belong to the tenant or one org, and shall import a set of built-in permissions of its scope (tenant: `admin`, `member`, `auditor`, `impersonator`; org: `owner`, `admin`, `member`, `impersonator`). It shall be assignable to users, service accounts and teams, and its grants shall take effect through ReBAC usersets (`<scope>#<perm>@role:<id>#assignee`). | T: `engine::custom_roles_import_impersonation_and_admin`, `http::custom_roles_and_impersonation`, `roles::role_lifecycle_and_assignees` |
+| REQ-ROLE-002 | **If** a caller puts a permission into a role, or assigns a role, without holding every permission it grants on its scope (tenant administrators excepted), **then** the system shall respond 403. Role tuples shall be written only through the roles API. | T: `http::custom_roles_and_impersonation`, `roles::role_lifecycle_and_assignees`, `roles::impersonators_cannot_hand_out_impersonation` |
 | REQ-IMP-001 | `impersonator` shall be a permission separate from `admin` on the platform, tenants and orgs: super admins shall always hold it on the platform; tenant and org administrators shall not hold it implicitly. Org-level impersonation shall apply to the org's descendants, tenant-level to every org of the tenant. | T: `engine::custom_roles_import_impersonation_and_admin` |
-| REQ-IMP-002 | **When** an impersonator with a recently authenticated browser session starts an impersonation with a reason (3–500 characters) and a duration (≤ 240 minutes), the system shall issue a single-use ticket valid for 120 s on the target tenant's host, and redeeming it shall create a session for the target linked to the impersonation and keep the impersonator's own session for restoring. | T: `http::custom_roles_and_impersonation` |
-| REQ-IMP-003 | **If** the target is a super admin, the impersonator themself, inactive, or holds rights the impersonator does not (a tenant admin for a non-tenant-admin; a tenant-level impersonator or org admin for an org-level impersonator), or the caller is already impersonating, **then** the system shall refuse. | T: `http::custom_roles_and_impersonation` |
+| REQ-IMP-002 | **When** an impersonator with a recently authenticated browser session starts an impersonation with a reason (3–500 characters) and a duration (≤ 240 minutes), the system shall issue a single-use ticket valid for 120 s on the target tenant's host, redeemable only while the impersonation itself is unexpired (so with a 1-minute duration it lasts 60 s, as the response's `ticket_expires_in` says), and redeeming it shall create a session for the target linked to the impersonation and keep the impersonator's own session for restoring. | T: `http::custom_roles_and_impersonation`, `impersonation::who_may_impersonate_whom` |
+| REQ-IMP-003 | **If** the target is a super admin, the impersonator themself, inactive, or holds rights the impersonator does not (a tenant admin for a non-tenant-admin; a tenant-level impersonator or org admin for an org-level impersonator), or the caller is already impersonating, **then** the system shall refuse. | T: `http::custom_roles_and_impersonation`, `impersonation::who_may_impersonate_whom` |
 | REQ-IMP-004 | While impersonating, the system shall refuse (403 `impersonation_restricted`) changes to credentials, MFA, passkeys, recovery codes, profile, consents, linked identities, other sessions, and the creation of tokens, secrets and tenants. | T: `http::custom_roles_and_impersonation` |
-| REQ-IMP-005 | Tokens issued in an impersonation session shall carry an RFC 8693 `act` claim naming the impersonator and the impersonation id, and shall stop working when it ends. Every audit event recorded during it shall carry `impersonator_id`, and `impersonation.requested/started/ended` shall be recorded in both the target's and the impersonator's tenant. | T: `http::custom_roles_and_impersonation` |
-| REQ-IMP-006 | **When** the impersonator stops, signs out, the session is revoked, a tenant administrator ends it, or it expires, the system shall end it, revoke its session and tokens, and restore the impersonator's own session where it still exists. | T: `http::custom_roles_and_impersonation` |
+| REQ-IMP-005 | Tokens issued in an impersonation session shall carry an RFC 8693 `act` claim naming the impersonator and the impersonation id, and shall stop working when it ends. Every audit event recorded during it shall carry `impersonator_id`, and `impersonation.requested/started/ended` shall be recorded in both the target's and the impersonator's tenant, except that an expired ticket that was never redeemed records no `impersonation.ended` event (REQ-IMP-008). | T: `http::custom_roles_and_impersonation`, `impersonation::tickets_restore_and_expiry` |
+| REQ-IMP-006 | **When** the impersonator stops, signs out, the session is revoked, a tenant administrator ends it, or it expires, the system shall end it, revoke its session and tokens, and restore the impersonator's own session where it still exists. An impersonation whose session was already purged shall still expire and record its end, and one ended concurrently (revoked while being stopped) shall record a single end. | T: `http::custom_roles_and_impersonation`, `impersonation::tickets_restore_and_expiry` |
 | REQ-IMP-007 | The hosted UI shall show, on every page while impersonating, a banner that cannot be dismissed and a full-screen watermark naming the impersonator and the user, with the reason, the time left and a "Stop impersonating" action. | T (browser): `ui/e2e/admin.spec.ts` (impersonation banner) |
+| REQ-IMP-008 | **If** a ticket is redeemed after the target became inactive or the impersonator's session ended, **then** the system shall refuse it and end the impersonation, recording `impersonation.ended` with the reason; an expired ticket that was never redeemed shall end without one. Stopping an impersonation shall be refused to a token issued through it (the browser session stops it and gets the impersonator's session back). | T: `impersonation::tickets_restore_and_expiry` |
+| REQ-IMP-009 | Everyone shall be able to list the impersonations they performed or underwent; listing a tenant's impersonations shall require `can_view_audit`. Only the impersonator, or an administrator of the target's tenant, shall end an impersonation, and an impersonation of another tenant shall be not found. Platform impersonators shall be principals (users or service accounts) of the default tenant. | T: `impersonation::who_may_impersonate_whom` |
 
 ### 25.7 Privilege boundaries and abuse limits (PRIV)
 
@@ -452,16 +464,16 @@ Unless a section header says otherwise, every requirement in it is
 | REQ-PRIV-007 | The system shall send at most one code per destination per 30 s, 5 per 10 minutes per tenant and 20 per hour across tenants, serialized per destination. | T: `http::pat_scopes_and_code_send_throttling` |
 | REQ-PRIV-008 | **Where** proxy headers are trusted, the client IP shall be the `X-Forwarded-For` entry `OAUTHZ_TRUSTED_PROXY_HOPS` places from the right. | T: `auth::tests::xff_takes_the_entry_written_by_the_trusted_proxy` |
 | REQ-PRIV-009 | Custom CSS shall contain no markup, script, `url()`, `@import`, `image-set()` or backslash escapes (checked on save and on serve), and the hosted UI shall not apply it while impersonating. | T: `branding::tests::layering` |
-| REQ-PRIV-010 | **If** an account is locked, **then** a credential step shall answer exactly like a wrong credential (after the same hashing work) and shall not extend the lock. Passkey steps shall be neither blocked by nor counted towards the lock. The flow attempt budget shall be counted atomically. | T: `http::mfa_otp_recovery_lockout_and_session_api` |
+| REQ-PRIV-010 | **If** an account is locked, **then** a credential step shall answer exactly like a wrong credential (after the same hashing work) and shall not extend the lock; a code sent to a login name shall be checked against the lock once it names the account. Passkey steps shall be neither blocked by nor counted towards the lock. The flow attempt budget shall be counted atomically. | T: `http::mfa_otp_recovery_lockout_and_session_api`, `flows::attempt_budget_and_lock` |
 | REQ-PRIV-011 | Only confidential clients shall introspect tokens, and introspection shall not return profile claims. | T: `http::oauth_authorization_code_flow_end_to_end` |
 | REQ-PRIV-012 | **Where** a tenant sets `session_idle_timeout_secs`, a session unused for that long shall end. Access, ID and refresh token lifetimes shall follow the tenant's settings within fixed bounds. | T: `http::session_idle_timeout_and_token_lifetimes` |
 | REQ-PRIV-013 | Every audit event shall carry `prev_hash` and `hash` chaining it to the previous event of its tenant. `GET /api/v1/audit/verify` shall report events whose content or link no longer matches, and `GET /api/v1/audit/export` shall stream the events with their hashes. | T: `http::audit_chain_detects_tampering_and_exports` |
 | REQ-PRIV-014 | **When** a user's management-API request reaches an object owned by an org, the system shall require that org's effective membership policy to be met by the credential (session events for sessions and access tokens; hard requirements only for org-scoped PATs; nothing for unscoped PATs), unless the user administers the tenant. Otherwise it shall respond 403 `org_policy_unmet`. | T: `http::org_policy_applies_to_management_api` |
 | REQ-PRIV-015 | The client IP shall be read from all `X-Forwarded-For` lines joined in order. | T: `http::org_policy_applies_to_management_api` |
 | REQ-PRIV-016 | On https deployments, session cookies shall use the `__Host-` prefix and flow cookies the `__Secure-` prefix, and only the prefixed names shall be read. | T: every `http::` test (cookie names) |
-| REQ-PRIV-017 | **Unless** private outbound targets are allowed, outbound calls (webhooks, IdPs, HTTP email/SMS, back-channel logout) shall use https. | R: `outbound::check_url` |
-| REQ-PRIV-018 | On https deployments, the `log` email/SMS provider shall be refused at start-up, when configured for a tenant, and at delivery, unless `OAUTHZ_ALLOW_LOG_PROVIDER` is set. | R: `init`, `api::tenant::put_provider`, `providers` |
-| REQ-PRIV-019 | **When** an authorization request has `prompt=consent`, the system shall ask for consent even if the scopes were granted before, and approving it shall complete the flow. | T: `http::consent_and_self_registration` |
+| REQ-PRIV-017 | **Unless** private outbound targets are allowed, outbound calls (webhooks, IdPs, HTTP email/SMS, back-channel logout) shall use https. | T: `outbound::tests::urls_and_hosts`; R: `outbound::check_url` |
+| REQ-PRIV-018 | On https deployments, the `log` email/SMS provider shall be refused at start-up, when configured for a tenant, and at delivery, unless `OAUTHZ_ALLOW_LOG_PROVIDER` is set. | T: `tenant::public_deployments_refuse_the_log_provider`; R: `init`, `api::tenant::put_provider`, `providers` |
+| REQ-PRIV-019 | **When** an authorization request has `prompt=consent`, the system shall ask for consent even if the scopes were granted before, and approving it shall complete the flow with an authorization code. | T: `http::consent_and_self_registration`, `flows::consent_decisions` |
 | REQ-PRIV-020 | **Where** a tenant sets `passkey_rp_id` (its own host or a verified domain), passkeys shall bind to it on all of the tenant's hosts, and `https://{rp_id}/.well-known/webauthn` shall list the tenant's origins. | T: `http::shared_passkey_rp_id_publishes_related_origins` |
 
 ### 25.8 Account lifecycle, secrets and lists (ACCT)
@@ -471,10 +483,11 @@ Unless a section header says otherwise, every requirement in it is
 | REQ-ACCT-001 | **When** a user asks to reset a forgotten password, the system shall email a recovery code to the account's verified address (and send nothing, with the same answer, for unknown accounts); a valid code and a password meeting the policy shall set the password, end every session and refresh token, and clear the lock. A code shall work once. | T: `http::password_policy_reset_and_invitations`, `ui/e2e/console.spec.ts` |
 | REQ-ACCT-002 | **When** an administrator invites an active user with an email address, the system shall email a single-use link valid for 7 days (revoking earlier invitations); accepting it with a password meeting the policy shall set the password and verify the email. A refused password shall not use up the invitation. | T: `http::password_policy_reset_and_invitations`, `ui/e2e/console.spec.ts` |
 | REQ-ACCT-003 | New passwords (admin, self-service, registration, reset, invitation) shall meet the tenant's minimum length and, **where** `password_check_breached` is set, shall not appear in the breached-password range API (k-anonymity: only a 5-character hash prefix is sent; padded responses; failing open when the API is unreachable). | T: `http::password_policy_reset_and_invitations`, `password` unit tests |
-| REQ-ACCT-004 | The master key shall be a keyring (`OAUTHZ_MASTER_KEYS`, newest first): the first key seals, every key opens what it sealed, and `oauthz rekey` shall re-seal every secret at rest under the first key in one transaction. Keys derived for OTP and recovery-code hashing shall come from a secret stored sealed in the database, so they survive rotation. | T: `http::master_key_rotation_reseals_secrets`, `crypto::tests::rotation` |
+| REQ-ACCT-004 | The master key shall be a keyring (`OAUTHZ_MASTER_KEYS`, newest first): the first key seals, every key opens what it sealed, and `oauthz rekey` shall re-seal every secret at rest under the first key in one transaction. Keys derived for OTP and recovery-code hashing shall come from a secret stored sealed in the database, so they survive rotation. | T: `http::master_key_rotation_reseals_secrets`, `crypto::tests::rotation`, `http::master_key_rotation_reseals_secrets` |
 | REQ-ACCT-005 | Secret settings (`DATABASE_URL`, `REDIS_URL`, master keys, provider JSON, metrics token) shall also be readable from `<NAME>_FILE`. | R: `Config::from_env` |
 | REQ-ACCT-006 | List endpoints for orgs, projects, apps, members, teams, service accounts and tenants shall return at most `limit` rows (default 100, at most 500) after the `after` cursor in id order, with `next` set only when another page exists; permission-filtered lists shall page over the rows the caller may see. | T: `http::list_endpoints_paginate_with_cursors` |
 | REQ-ACCT-007 | Open redirects through `return_to`, flow steps without the flow's binding cookie, codes redeemed by another client, forged or re-signed tokens and injection through query parameters shall all fail. | T: `http::attacks_are_refused` |
+| REQ-ACCT-008 | Self-service credential changes (password, TOTP, passkeys, recovery codes, removing a credential, unlinking a provider) shall need a recent sign-in (15 minutes): from the session's newest authentication step, or an access token's `auth_time`; personal access tokens shall be refused (403). Changing the password shall need the current one, when there is one, and end the user's other sessions. Recovery codes shall be issued with the first second factor and removed with the last. The last passkey, or the last linked provider, of an account without a password, another passkey, another provider or a verified email shall not be removable. | T: `me::password_and_recent_sign_in`, `me::credentials_and_passkeys`, `me::sessions_consents_and_identities`, `me::access_tokens_carry_their_sign_in_time` |
 
 ### 25.9 Advanced OAuth protocols (PKJ, DPOP, PAR, DEV, TX, FCL)
 
@@ -483,7 +496,7 @@ All verified by `http::advanced_oauth_protocols` unless stated otherwise.
 | Id | Requirement | Verification |
 |---|---|---|
 | REQ-PKJ-001 | **When** a client authenticates with `private_key_jwt` (RFC 7523), the system shall accept the assertion only if it is signed by a key in the app's registered JWK set, `iss` = `sub` = the client id, `aud` is the token, PAR, introspection, revocation or device endpoint URL (or the issuer), it lives at most 5 minutes, and its `jti` has not been used before. | T; `proof::tests::client_assertions` |
-| REQ-PKJ-002 | App registration shall refuse `private_key_jwt` without a JWK set, JWK sets with private key material, without `kid`/`kty` or with more than 10 keys, and authentication methods that do not suit the client type. | T |
+| REQ-PKJ-002 | App registration shall refuse `private_key_jwt` without a JWK set, JWK sets with private key material, without `kid`/`kty` or with more than 10 keys, and authentication methods that do not suit the client type. | T: `apps::registration_and_update_rules` |
 | REQ-DPOP-001 | **When** a token request carries a valid `DPoP` proof (RFC 9449: `typ` `dpop+jwt`, a supported `alg`, a public `jwk`, `htm`/`htu` of the request, `iat` within 5 minutes, an unused `jti`), the system shall bind the access token to the key (`cnf.jkt`) and answer `token_type` `DPoP`. An invalid proof shall be refused with `invalid_dpop_proof`. | T; `proof::tests::dpop_proofs` |
 | REQ-DPOP-002 | **Where** an app requires DPoP, token requests without a proof shall be refused with `invalid_dpop_proof`. | T |
 | REQ-DPOP-003 | Refresh tokens issued to public clients with a proof shall be bound to its key; **if** a refresh request does not prove the same key, **then** the system shall refuse it before rotating, so a stolen token cannot burn the family. Confidential clients' refresh tokens are not bound (they authenticate). | T |
@@ -499,6 +512,7 @@ All verified by `http::advanced_oauth_protocols` unless stated otherwise.
 | REQ-RES-001 | An app may register one `resource_uri` (an absolute https URI without a fragment, unique in the tenant). **When** a token request (authorization code, refresh, client credentials or token exchange) carries `resource` (RFC 8707), the system shall issue an access token whose `aud` is that URI if it is a registered resource indicator, and refuse it with `invalid_target` otherwise. The authorization endpoint ignores `resource`. | T |
 | REQ-FCL-001 | **When** a browser session that signed in to apps with a front-channel logout URI logs out at `/oauth/logout`, the system shall return a page loading each URI with `iss` and `sid` in a hidden iframe, with a CSP whose `frame-src` lists only those origins and no script, then continue to the post-logout redirect. | T |
 | REQ-FCL-002 | The hosted UI shall sign out with a top-level form POST to `/login/logout`, accepted only from the tenant's own origin (`Sec-Fetch-Site: same-origin`, or a matching `Origin`), and answered with the same front-channel logout page as REQ-FCL-001 continuing to `/ui/`, or a redirect to `/ui/` when no app has a front-channel URI. Fetch calls with the CSRF header still get 204. | T; T (browser): sign-out |
+| REQ-BCL-001 | **When** a session ends by logout, hosted UI sign-out, the end of an impersonation other than its expiry, a password change (the user's other sessions), or an administrator or SCIM revoking it, the system shall POST a logout token (`typ` `logout+jwt`; `iss`, `aud`, `iat`, `exp`, `jti`, `sub`, `sid` and the back-channel logout event, no `nonce`) to the back-channel logout URI of every app the session signed in to, once, without waiting, and only where the outbound policy allows the URI. | T: `logout::apps_get_a_logout_token`, `logout::refused_endpoints_get_nothing`, `logout::a_password_change_logs_out_the_other_sessions`; R: `oauth::backchannel_logout`, `oauth::notify_logouts` |
 
 ### 25.10 SAML 2.0 identity providers (SAML)
 
@@ -579,7 +593,7 @@ Flows: OAUTH-CODE/RT/CC (§19–21), ACT function hooks (§9).
 | REQ-CMB-05-1 | **Where** `function:pre_access_token` or `function:pre_id_token` executions exist, the system shall call them while issuing tokens. Each call carries the draft claims and a context (client, grant type, tenant, org, user). | R: `oauth::issue::run_hook` |
 | REQ-CMB-05-2 | A hook may add, change or remove non-protected claims. **If** it tries to change or remove a protected claim (`iss`, `sub`, `aud`, `exp`, `iat`, `nbf`, `jti`, `client_id`, `scope`, `tenant_id`, `org_id`, `sid`, `auth_time`, `amr`, `acr`, `azp`, `nonce`, `at_hash`, `c_hash`, `cnf`), **then** the system shall keep the original value. | R: `oauth::issue::PROTECTED_CLAIMS` |
 | REQ-CMB-05-3 | **If** a hook execution with `interrupt_on_error` fails, **then** the token request shall fail with `server_error`, and no tokens, refresh records or audit events shall be committed. | R: `oauth::issue` (inside the AuditedTx) |
-| REQ-CMB-05-4 | **Where** `function:pre_userinfo` exists, the system shall apply the same claim protection to UserInfo responses. | R: `oauth::userinfo::userinfo` |
+| REQ-CMB-05-4 | **Where** `function:pre_userinfo` exists, the system shall apply the same claim protection to UserInfo responses. | T: `userinfo::userinfo_and_logout_edges`; R: `oauth::userinfo::userinfo` |
 | REQ-CMB-05-5 | `at_hash` shall be computed over the final access token, after hooks run, so the ID token always binds the token actually returned. | R: `oauth::issue::issue` |
 
 ## 26.6 CMB-06 Refresh rotation × revocation × logout × audit
@@ -646,7 +660,7 @@ Flows: APP (§15), OAUTH-AUTHZ (§16), TEN (§2), ORG (§4).
 
 | Id | Requirement | Verification |
 |---|---|---|
-| REQ-CMB-12-1 | **Where** an app lists `allowed_orgs`, the system shall authorize it only in the context of a listed org or a descendant of one. **If** there is no org context, **then** the system shall reject the request. | R: `oauth::authorize::check_allowed_org` |
+| REQ-CMB-12-1 | **Where** an app lists `allowed_orgs`, the system shall authorize it only in the context of a listed org or a descendant of one. **If** there is no org context, **then** the system shall reject the request. | T: `authorize::authorization_requests`; R: `oauth::authorize::check_allowed_org` |
 | REQ-CMB-12-2 | **When** the request arrives on an org host (subdomain or custom domain), the host's org shall be the context and shall override any `org_id` parameter. A link cannot switch the org a user signs into on that host. | R: `oauth::authorize::authorize` |
 
 ---
@@ -733,6 +747,45 @@ under proof.
 | `telemetry::traces_are_exported_and_propagated` | OPS-009 |
 | `http::saml_sign_in`, `saml::tests` (authn) | SAML-001 … SAML-006 |
 | `http::saml_encryption_and_single_logout`, `saml::tests`, `saml::sp::tests` (authn) | SAML-003, SAML-007 … SAML-010 |
+| `scim::scim_discovery_and_tenant_wide_users`, `scim::scim_groups_and_org_bound_tokens` | SCIM-001 … SCIM-004 |
+| `federation::*` (mock OpenID provider) | FED-001, FED-003, FED-007, FED-008 |
+| `login_page::fallback_page`, `login_page::hosted_ui_takes_over` | LOGIN-008 |
+| `me::*` (software passkey authenticator) | ACCT-008, contact verification, sessions, consents |
+| `factors::*` (software passkey authenticator) | LOGIN-005, STEP-001, PK-001 |
+| `acme::*` (in-process ACME CA) | OPS-010, OPS-011 |
+| `flows::*` | LOGIN-003, PRIV-010, PRIV-019, STEP-001 |
+| `audit_stream::workers_ship_and_retry` | AUD-009 (workers, TLS and stdout sinks, retries) |
+| `cli::*` (the real binary) | OPS-016, OPS-011 (`serve` with built-in TLS) |
+| `actions::deliveries_targets_and_calls` | ACT-001, ACT-004, ACT-012, ACT-021 |
+| `actions::worker_delivers_on_notify` | ACT-010 |
+| `apps::registration_and_update_rules` | APP-002, APP-004, APP-006, PKJ-002 |
+| `authorize::authorization_requests` | OAUTH-AUTHZ-001, OAUTH-AUTHZ-005, OAUTH-AUTHZ-006, OAUTH-AUTHZ-007, OAUTH-AUTHZ-009, OAUTH-AUTHZ-010, OAUTH-AUTHZ-013, CMB-12-1 |
+| `http::api_tour` | OPS-008 |
+| `http::apple_sign_in` | FED-005 |
+| `http::audit_events_stream_to_jsonl_sinks` | AUD-009 |
+| `http::builtin_tls_acme_issuance_with_pebble` | OPS-010 |
+| `http::builtin_tls_serving_and_refusals` | OPS-010, OPS-011 |
+| `http::ldap_sign_in` | FED-006 |
+| `http::mtls_requires_a_client_certificate_from_the_ca` | OPS-014, OPS-015 |
+| `http::remapped_routes_are_served_and_advertised` | OPS-012 |
+| `impersonation::tickets_restore_and_expiry` | IMP-005, IMP-006, IMP-008 |
+| `impersonation::who_may_impersonate_whom` | IMP-002, IMP-003, IMP-009 |
+| `logout::a_password_change_logs_out_the_other_sessions` | BCL-001 |
+| `logout::apps_get_a_logout_token` | BCL-001 |
+| `logout::refused_endpoints_get_nothing` | BCL-001 |
+| `members::members_and_their_roles` | ORG-006, ORG-007, ORG-008, ORG-009 |
+| `principals::service_accounts_and_tokens` | PAT-003, PAT-005, PAT-006 |
+| `principals::tenants_and_projects_go_away` | SYS-006 |
+| `roles::impersonators_cannot_hand_out_impersonation` | ROLE-002 |
+| `roles::role_lifecycle_and_assignees` | ROLE-001, ROLE-002 |
+| `tenant::providers_keep_secrets_send_and_go` | TEN-008 |
+| `tenant::public_deployments_refuse_the_log_provider` | PRIV-018 |
+| `token::client_authentication_and_grants` | OAUTH-CLIENT-003, OAUTH-CLIENT-006, OAUTH-INT-001, OAUTH-REV-002 |
+| `token::codes_and_refresh_tokens_outlive_nothing` | OAUTH-CLIENT-007, OAUTH-CODE-006, OAUTH-RT-005, OAUTH-INT-002, OAUTH-REV-002 |
+| `token::storage_failures_are_server_errors` | OAUTH-CLIENT-007 |
+| `userinfo::userinfo_and_logout_edges` | OAUTH-UI-001, OAUTH-UI-002, OAUTH-LOGOUT-002, CMB-05-4 |
+| `users::administering_users` | USR-003, USR-007 |
+| `users::impersonators_find_users` | USR-003 |
 | `ui/e2e/console.spec.ts` (Playwright, `scripts/e2e.sh`) | UI-003 (password, refusal, reset), ACCT-001, ACCT-002, OPS-001, DEV-001, DEV-002 (hosted device page), FCL-002 |
 | `ui/e2e/stages.spec.ts` | UI-003 (TOTP enrollment and step-up, recovery code, email code, passkey with a virtual authenticator, consent) |
 | `ui/e2e/admin.spec.ts` | UI-002, UI-005, IMP-007, UI-003 (external OIDC IdP) |
@@ -742,9 +795,9 @@ under proof.
 None. Two behaviours that may look like gaps are deliberate:
 
 - Front-channel logout needs the user's browser, so it runs when the browser signs out
-  (RP-initiated logout, hosted UI sign-out, SAML Single Logout). Sessions ended without a
-  browser (by an administrator, the API, idle timeout or expiry) notify apps by back-channel
-  logout (REQ-BCL-*).
+  (RP-initiated logout, hosted UI sign-out, SAML Single Logout). Sessions an administrator,
+  SCIM, a password change or the API ends notify apps by back-channel logout (REQ-BCL-001).
+  Sessions that idle out or expire, impersonation sessions among them, notify no one: apps find out when their refresh token stops working.
 - IdP-initiated SAML sign-in is refused (REQ-SAML-006): an unsolicited assertion cannot be
   bound to a sign-in the browser started, which is what stops login CSRF. IdP portals link
   to the application, which starts an SP-initiated sign-in.

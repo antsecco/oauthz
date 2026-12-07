@@ -102,6 +102,17 @@ pub async fn live_session(conn: &mut PgConnection, tenant_id: TenantId, sid: Ses
     r.map(session).transpose()
 }
 
+/// Is the session with this id (as stored, unparsed) live? An id that names
+/// no session, or no live one, is not.
+pub async fn session_live<'e>(ex: impl sqlx::PgExecutor<'e>, tenant_id: TenantId, sid: &str) -> Result<bool> {
+    let r: Option<(i32,)> = sqlx::query_as(sqlx::AssertSqlSafe(format!("SELECT 1 FROM sessions WHERE id = $1 AND tenant_id = $2 AND {SESSION_LIVE}")))
+        .bind(sid)
+        .bind(tenant_id.to_string())
+        .fetch_optional(ex)
+        .await?;
+    Ok(r.is_some())
+}
+
 /// Step-up: appends authentication events to a live session.
 pub async fn add_session_events(conn: &mut PgConnection, sid: SessionId, events: &[AuthEvent]) -> Result<Option<Session>> {
     let r: Option<SessionRow> = sqlx::query_as(sqlx::AssertSqlSafe(format!(

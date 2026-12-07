@@ -61,10 +61,8 @@ pub fn html_escape(s: &str) -> String {
 /// Builds the redirect back to the client with `params` plus `state` and
 /// `iss` (RFC 9207 mix-up protection).
 pub fn client_redirect(redirect_uri: &str, params: &[(&str, &str)], state: Option<&str>, issuer: &str) -> String {
-    let mut u = match url::Url::parse(redirect_uri) {
-        Ok(u) => u,
-        Err(_) => return redirect_uri.to_owned(), // validated at registration
-    };
+    // Registered redirect URIs were validated as URLs.
+    let Ok(mut u) = url::Url::parse(redirect_uri) else { return redirect_uri.to_owned() };
     {
         let mut q = u.query_pairs_mut();
         for (k, v) in params {

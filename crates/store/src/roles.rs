@@ -140,18 +140,13 @@ pub async fn create(tx: &mut AuditedTx, n: NewRole<'_>) -> Result<Role> {
     check_name(n.name)?;
     let perms = normalize_permissions(n.org_id, n.permissions)?;
     let tenant_id = tx.ctx().tenant_id;
-    if let Some(o) = n.org_id {
-        let ok: Option<(i32,)> = sqlx::query_as("SELECT 1 FROM orgs WHERE id = $1 AND tenant_id = $2")
-            .bind(o.to_string())
-            .bind(tenant_id.to_string())
-            .fetch_optional(tx.conn())
-            .await?;
-        if ok.is_none() {
-            return Err(StoreError::NotFound);
-        }
-    }
+    // An org role's org must be one of this tenant's: otherwise nothing is
+    // inserted and the role's org is not found.
     let r: Row = sqlx::query_as(sqlx::AssertSqlSafe(format!(
-        "INSERT INTO roles (id, tenant_id, org_id, key, name, description, permissions) VALUES ($1, $2, $3, $4, $5, $6, $7) RETURNING {COLS}"
+        "INSERT INTO roles (id, tenant_id, org_id, key, name, description, permissions)
+         SELECT $1, $2, $3, $4, $5, $6, $7
+          WHERE $3::text IS NULL OR EXISTS (SELECT 1 FROM orgs WHERE id = $3 AND tenant_id = $2)
+         RETURNING {COLS}"
     )))
     .bind(RoleId::generate().to_string())
     .bind(tenant_id.to_string())
@@ -160,12 +155,10 @@ pub async fn create(tx: &mut AuditedTx, n: NewRole<'_>) -> Result<Role> {
     .bind(n.name)
     .bind(n.description)
     .bind(&perms)
-    .fetch_one(tx.conn())
+    .fetch_optional(tx.conn())
     .await
-    .map_err(|e| match &e {
-        sqlx::Error::Database(d) if d.is_unique_violation() => StoreError::Conflict(format!("a role with key {:?} already exists here", n.key)),
-        _ => e.into(),
-    })?;
+    .map_err(crate::error::conflict_as(|| format!("a role with key {:?} already exists here", n.key)))?
+    .ok_or(StoreError::NotFound)?;
     let role = role(r)?;
     let link = match role.org_id {
         Some(o) => Tuple::new(ObjectRef::from_zid(role.id), "org", ObjectRef::from_zid(o).subject()),
@@ -250,10 +243,9 @@ pub async fn update(tx: &mut AuditedTx, current: &Role, p: &RolePatch) -> Result
 
 pub async fn delete(tx: &mut AuditedTx, r: &Role) -> Result<()> {
     let tenant_id = tx.ctx().tenant_id.to_string();
-    let n = sqlx::query("DELETE FROM roles WHERE id = $1 AND tenant_id = $2").bind(r.id.to_string()).bind(&tenant_id).execute(tx.conn()).await?.rows_affected();
-    if n == 0 {
-        return Err(StoreError::NotFound);
-    }
+    // No row (deleted meanwhile) is RowNotFound, which is NotFound.
+    let _: (String,) =
+        sqlx::query_as("DELETE FROM roles WHERE id = $1 AND tenant_id = $2 RETURNING id").bind(r.id.to_string()).bind(&tenant_id).fetch_one(tx.conn()).await?;
     // Removes the grants (subject role#assignee) and the assignments (object role).
     crate::tuples::delete_object(tx.conn(), &tenant_id, &r.id.to_string()).await?;
     tx.record(Event::new(EventType::RoleDeleted).resource(r.id).org_opt(r.org_id).data(json!({"key": r.key})));

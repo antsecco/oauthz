@@ -356,7 +356,22 @@ struct ListQuery {
 fn parse_eq(filter: &str) -> Result<(String, String), ScimError> {
     let f = filter.trim();
     let invalid = || ScimError::bad("invalidFilter", "only filters of the form `attribute eq \"value\"` are supported");
-    let (attr, rest) = f.split_once(char::is_whitespace).ok_or_else(invalid)?;
+    // The attribute path may carry a bracketed value filter with spaces of
+    // its own (`emails[type eq "work"].value`).
+    let mut depth = 0i32;
+    let split = f
+        .char_indices()
+        .find(|&(_, c)| {
+            match c {
+                '[' => depth += 1,
+                ']' => depth -= 1,
+                _ => {}
+            }
+            depth == 0 && c.is_whitespace()
+        })
+        .map(|(i, _)| i)
+        .ok_or_else(invalid)?;
+    let (attr, rest) = f.split_at(split);
     let rest = rest.trim_start();
     let (op, value) = rest.split_once(char::is_whitespace).ok_or_else(invalid)?;
     if !op.eq_ignore_ascii_case("eq") {
@@ -468,8 +483,9 @@ async fn list_users(State(s): State<AppState>, a: ScimAuth, Query(q): Query<List
             let attr = match attr.as_str() {
                 "username" => ScimAttr::UserName,
                 "externalid" => ScimAttr::ExternalId,
-                "emails.value" | "emails" => ScimAttr::Email,
-                p if p.starts_with("emails[") => ScimAttr::Email,
+                // One email is kept, the work address: other selectors
+                // would match it wrongly.
+                "emails.value" | "emails" | "emails[type eq \"work\"].value" => ScimAttr::Email,
                 _ => return Err(ScimError::bad("invalidFilter", format!("cannot filter users by {attr}"))),
             };
             Some((attr, value))
@@ -509,16 +525,10 @@ async fn create_user(State(s): State<AppState>, a: ScimAuth, Json(body): Json<Va
         metadata: None,
     };
     let mut tx = a.begin(&s).await?;
-    let user = users::create(&mut tx, &new, None).await.map_err(|e| match e {
-        StoreError::Conflict(_) => ScimError::new(StatusCode::CONFLICT, Some("uniqueness"), "a user with this userName or email already exists"),
-        e => e.into(),
-    })?;
+    let user = users::create(&mut tx, &new, None).await.map_err(uniqueness("a user with this userName or email already exists"))?;
     let ext = attrs.external_id.clone().flatten();
     if let Some(e) = &ext {
-        scim::set_user_external_id(tx.conn(), user.id, Some(e)).await.map_err(|e| match e {
-            StoreError::Conflict(_) => ScimError::new(StatusCode::CONFLICT, Some("uniqueness"), "externalId is already in use"),
-            e => e.into(),
-        })?;
+        scim::set_user_external_id(tx.conn(), user.id, Some(e)).await.map_err(uniqueness("externalId is already in use"))?;
     }
     if attrs.active == Some(false) {
         users::set_state(&mut tx, user.id, UserState::Disabled).await?;
@@ -533,6 +543,14 @@ async fn create_user(State(s): State<AppState>, a: ScimAuth, Json(body): Json<Va
         r.headers_mut().insert(header::LOCATION, loc);
     }
     Ok(r)
+}
+
+/// Maps a uniqueness conflict to SCIM's `uniqueness` error with `detail`.
+fn uniqueness(detail: &'static str) -> impl Fn(StoreError) -> ScimError {
+    move |e| match e {
+        StoreError::Conflict(_) => ScimError::new(StatusCode::CONFLICT, Some("uniqueness"), detail),
+        e => e.into(),
+    }
 }
 
 /// Writes `attrs` onto an existing user. `replace` (PUT) clears attributes
@@ -731,13 +749,8 @@ async fn team_slug(s: &AppState, a: &ScimAuth, org: OrgId, name: &str) -> Result
     if !existing.contains(&base) {
         return Ok(base);
     }
-    for i in 2..1000 {
-        let cand = format!("{base}-{i}");
-        if !existing.contains(&cand) {
-            return Ok(cand);
-        }
-    }
-    Err(ScimError::new(StatusCode::CONFLICT, Some("uniqueness"), "could not allocate a team slug"))
+    // The org has finitely many teams, so a free suffix always exists.
+    Ok((2..).map(|i| format!("{base}-{i}")).find(|c| !existing.contains(c)).unwrap_or(base))
 }
 
 /// Resolves group member references to users the token can see.
@@ -897,6 +910,25 @@ async fn delete_group(State(s): State<AppState>, a: ScimAuth, Path(id): Path<Str
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn errors_map_to_scim_errors() {
+        let e = ScimError::from(StoreError::Conflict("taken".into()));
+        assert_eq!((e.status, e.scim_type, e.detail.as_str()), (StatusCode::CONFLICT, Some("uniqueness"), "taken"));
+        // Internal failures do not leak their cause.
+        let e = ScimError::from(sqlx::Error::PoolTimedOut);
+        assert_eq!((e.status, e.detail.as_str()), (StatusCode::INTERNAL_SERVER_ERROR, "internal error"));
+        let e = ScimError::from(crate::error::ApiError::internal("db exploded"));
+        assert_eq!((e.status, e.detail.as_str()), (StatusCode::INTERNAL_SERVER_ERROR, "internal error"));
+        let e = ScimError::from(crate::error::ApiError::forbidden("no"));
+        assert_eq!((e.status, e.detail.as_str()), (StatusCode::FORBIDDEN, "no"));
+    }
+
+    #[test]
+    fn filters_allow_bracketed_paths() {
+        assert_eq!(parse_eq(r#"emails[type eq "work"].value eq "a@b.c""#).unwrap(), (r#"emails[type eq "work"].value"#.into(), "a@b.c".into()));
+        assert!(parse_eq(r#"emails[type eq "work"]"#).is_err());
+    }
 
     #[test]
     fn eq_filters() {

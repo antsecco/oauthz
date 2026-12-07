@@ -11,137 +11,15 @@ use std::sync::{Arc, Mutex};
 
 #[path = "support/openapi.rs"]
 mod openapi_check;
+#[macro_use]
+#[path = "support/harness.rs"]
+mod harness;
+use harness::*;
 
-use axum::body::Body;
-use axum::http::{Method, Request, StatusCode};
-use http_body_util::BodyExt;
+use axum::http::{Method, StatusCode};
 use oauthz_server::dns::StaticResolver;
 use oauthz_zid::{OrgId, TenantId};
 use serde_json::{Value, json};
-use sqlx::{Connection, PgConnection};
-use tower::ServiceExt;
-
-const BASE: &str = "auth.example.com";
-
-struct TestDb {
-    admin_url: String,
-    name: String,
-    dir: std::path::PathBuf,
-}
-
-impl Drop for TestDb {
-    fn drop(&mut self) {
-        let (url, name) = (self.admin_url.clone(), self.name.clone());
-        let _ = std::fs::remove_dir_all(&self.dir);
-        // Best-effort cleanup on a fresh runtime (we may be inside tokio's).
-        let _ = std::thread::spawn(move || {
-            tokio::runtime::Runtime::new().unwrap().block_on(async {
-                if let Ok(mut c) = PgConnection::connect(&url).await {
-                    let _ = sqlx::query(sqlx::AssertSqlSafe(format!("DROP DATABASE IF EXISTS {name} WITH (FORCE)"))).execute(&mut c).await;
-                }
-            })
-        })
-        .join();
-    }
-}
-
-struct Ctx {
-    app: axum::Router,
-    state: oauthz_server::AppState,
-    dns: Arc<StaticResolver>,
-    super_token: String,
-    _guard: TestDb,
-}
-
-async fn setup() -> Option<Ctx> {
-    setup_with(|_| {}).await
-}
-
-async fn setup_with(tweak: impl FnOnce(&mut oauthz_server::Config)) -> Option<Ctx> {
-    let admin_url = std::env::var("OAUTHZ_TEST_DATABASE_URL").ok()?;
-    let name = format!("oauthz_test_{}", rand::random::<u32>());
-    let mut c = PgConnection::connect(&admin_url).await.expect("connect admin db");
-    sqlx::query(sqlx::AssertSqlSafe(format!("CREATE DATABASE {name}"))).execute(&mut c).await.unwrap();
-    let mut db_url: url::Url = admin_url.parse().unwrap();
-    db_url.set_path(&name);
-    let dir = std::env::temp_dir().join(&name);
-    std::fs::create_dir_all(&dir).unwrap();
-
-    let mut config = oauthz_server::Config::for_tests(db_url.as_str(), &oauthz_domain::crypto::Sealer::generate_key(), &format!("https://{BASE}"));
-    config.region = "test1".into();
-    config.bootstrap_pat_file = dir.join("bootstrap.pat");
-    config.trust_proxy_headers = true;
-    config.email_provider = Some(oauthz_authn::sender::EmailProvider::Log);
-    config.sms_provider = Some(oauthz_authn::sender::SmsProvider::Log);
-    // CI also runs the suite with in-process caches on.
-    if let Some(ttl) = std::env::var("OAUTHZ_TEST_CACHE_TTL_SECS").ok().and_then(|v| v.parse().ok()) {
-        config.cache_ttl_secs = ttl;
-    }
-    tweak(&mut config);
-    let pat_file = config.bootstrap_pat_file.clone();
-    let dns = Arc::new(StaticResolver::default());
-    let state = oauthz_server::init(config, Some(dns.clone())).await.unwrap();
-    let super_token = std::fs::read_to_string(pat_file).unwrap().trim().to_owned();
-    Some(Ctx { app: oauthz_server::app(state.clone()), state, dns, super_token, _guard: TestDb { admin_url, name, dir } })
-}
-
-async fn call(app: &axum::Router, method: Method, host: &str, path: &str, token: Option<&str>, body: Option<Value>) -> (StatusCode, Value) {
-    let method_name = method.clone();
-    let mut req = Request::builder().method(method).uri(path).header("host", host).header("x-forwarded-for", "203.0.113.7");
-    if let Some(t) = token {
-        req = req.header("authorization", format!("Bearer {t}"));
-    }
-    let req = match body {
-        Some(b) => req.header("content-type", "application/json").body(Body::from(b.to_string())).unwrap(),
-        None => req.body(Body::empty()).unwrap(),
-    };
-    let res = app.clone().oneshot(req).await.unwrap();
-    let status = res.status();
-    let bytes = res.into_body().collect().await.unwrap().to_bytes();
-    openapi_check::observe(method_name.as_str(), path, status.as_u16(), &bytes);
-    (status, serde_json::from_slice(&bytes).unwrap_or(Value::Null))
-}
-
-async fn get(app: &axum::Router, host: &str, path: &str) -> (StatusCode, Value) {
-    call(app, Method::GET, host, path, None, None).await
-}
-
-macro_rules! skip_without_db {
-    () => {
-        match setup().await {
-            Some(c) => c,
-            None => {
-                eprintln!("OAUTHZ_TEST_DATABASE_URL not set; skipping");
-                return;
-            }
-        }
-    };
-}
-
-/// A local HTTP server recording requests; replies with `reply`.
-async fn receiver(reply: Value) -> (String, Arc<Mutex<Vec<(axum::http::HeaderMap, Value)>>>) {
-    let seen = Arc::new(Mutex::new(Vec::new()));
-    let s2 = seen.clone();
-    let app = axum::Router::new().route(
-        "/hook",
-        axum::routing::post(move |headers: axum::http::HeaderMap, body: axum::body::Bytes| {
-            let seen = s2.clone();
-            let reply = reply.clone();
-            async move {
-                // Verify against the raw body, as receivers must.
-                let v: Value = serde_json::from_slice(&body).unwrap();
-                let mut h = headers.clone();
-                h.insert("x-raw-body", axum::http::HeaderValue::from_bytes(&body).unwrap());
-                seen.lock().unwrap().push((h, v));
-                axum::Json(reply)
-            }
-        }),
-    );
-    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let addr = listener.local_addr().unwrap();
-    tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
-    (format!("http://{addr}/hook"), seen)
-}
 
 #[tokio::test]
 async fn host_routing_discovery_and_branding() {
@@ -417,58 +295,6 @@ async fn mutations_without_audit_events_are_refused() {
 // ---------------------------------------------------------------------------
 // OAuth 2.1 / OIDC end to end
 // ---------------------------------------------------------------------------
-
-struct Raw {
-    status: StatusCode,
-    headers: axum::http::HeaderMap,
-    body: Vec<u8>,
-}
-
-impl Raw {
-    fn json(&self) -> Value {
-        serde_json::from_slice(&self.body).unwrap_or(Value::Null)
-    }
-    fn location(&self) -> url::Url {
-        let l = self.headers.get("location").expect("location header").to_str().unwrap();
-        url::Url::parse(l).unwrap_or_else(|_| url::Url::parse(&format!("https://{BASE}{l}")).unwrap())
-    }
-    /// `name=value` pairs from Set-Cookie headers.
-    fn cookies(&self) -> Vec<String> {
-        self.headers.get_all("set-cookie").iter().map(|v| v.to_str().unwrap().split(';').next().unwrap().to_owned()).collect()
-    }
-}
-
-async fn raw(app: &axum::Router, method: Method, path: &str, headers: &[(&str, String)], body: Option<String>) -> Raw {
-    let method_name = method.clone();
-    let mut req = Request::builder().method(method).uri(path).header("host", BASE);
-    if !headers.iter().any(|(k, _)| k.eq_ignore_ascii_case("x-forwarded-for")) {
-        req = req.header("x-forwarded-for", "203.0.113.7");
-    }
-    for (k, v) in headers {
-        req = req.header(*k, v);
-    }
-    let res = app.clone().oneshot(req.body(body.map(Body::from).unwrap_or_else(Body::empty)).unwrap()).await.unwrap();
-    let status = res.status();
-    let headers = res.headers().clone();
-    let body = res.into_body().collect().await.unwrap().to_bytes().to_vec();
-    openapi_check::observe(method_name.as_str(), path, status.as_u16(), &body);
-    Raw { status, headers, body }
-}
-
-fn query(u: &url::Url, k: &str) -> Option<String> {
-    u.query_pairs().find(|(a, _)| a == k).map(|(_, v)| v.into_owned())
-}
-
-fn basic(id: &str, secret: &str) -> (&'static str, String) {
-    use base64::Engine as _;
-    ("authorization", format!("Basic {}", base64::engine::general_purpose::STANDARD.encode(format!("{id}:{secret}"))))
-}
-
-const FORM: &str = "application/x-www-form-urlencoded";
-
-fn enc(pairs: &[(&str, &str)]) -> String {
-    url::form_urlencoded::Serializer::new(String::new()).extend_pairs(pairs).finish()
-}
 
 async fn token_req(app: &axum::Router, auth: (&'static str, String), pairs: &[(&str, &str)]) -> Raw {
     raw(app, Method::POST, "/oauth/token", &[("content-type", FORM.into()), auth], Some(enc(pairs))).await
@@ -811,30 +637,6 @@ async fn oauth_authorization_code_flow_end_to_end() {
 // Multi-step login, self-service and management CRUD
 // ---------------------------------------------------------------------------
 
-/// Starts a local (non-OAuth) sign-in: returns (flow id, flow cookie).
-async fn local_flow(app: &axum::Router, extra: &[(&str, String)]) -> (String, String) {
-    let r = raw(app, Method::GET, "/login/start?return_to=%2Fui%2Faccount", extra, None).await;
-    assert_eq!(r.status, StatusCode::SEE_OTHER, "{}", String::from_utf8_lossy(&r.body));
-    let flow = query(&r.location(), "flow").expect("flow id");
-    let cookie = r.cookies().into_iter().find(|c| c.starts_with("__Secure-oauthz_flow_")).expect("flow cookie");
-    (flow, cookie)
-}
-
-async fn step(app: &axum::Router, flow: &str, cookie: &str, path: &str, body: Value) -> Raw {
-    raw(
-        app,
-        Method::POST,
-        &format!("/login/flows/{flow}/{path}"),
-        &[("content-type", "application/json".into()), ("cookie", cookie.to_owned())],
-        Some(body.to_string()),
-    )
-    .await
-}
-
-fn session_cookie(r: &Raw) -> String {
-    r.cookies().into_iter().find(|c| c.starts_with("__Host-oauthz_session=") && c.len() > "__Host-oauthz_session=".len()).expect("session cookie")
-}
-
 /// The newest 6-digit code sent to `to` through the log provider.
 fn last_code(state: &oauthz_server::AppState, to: &str) -> String {
     let outbox = state.outbox.lock().unwrap();
@@ -1153,6 +955,7 @@ async fn consent_and_self_registration() {
     assert_eq!(f["stage"], "consent", "{f}");
     let r = step(&app, &flow, &fc, "consent", json!({"approve": true})).await;
     assert_eq!(r.json()["status"], "complete", "{}", r.json());
+    let _ = code_from(&r);
     // Revoking consent brings it back; prompt=none then fails with consent_required.
     let consents = raw(&app, Method::GET, "/api/v1/me/consents", &[("cookie", session.clone()), ("x-oauthz-csrf", "1".into())], None).await.json();
     assert_eq!(consents["consents"].as_array().map(Vec::len), Some(1), "{consents}");
@@ -1557,58 +1360,6 @@ async fn hosted_ui_is_served_with_spa_fallback() {
 // ---------------------------------------------------------------------------
 // Custom roles and impersonation
 // ---------------------------------------------------------------------------
-
-async fn hraw(app: &axum::Router, method: Method, host: &str, path: &str, headers: &[(&str, String)], body: Option<Value>) -> Raw {
-    let method_name = method.clone();
-    let mut req = Request::builder().method(method).uri(path).header("host", host).header("x-forwarded-for", "203.0.113.9");
-    for (k, v) in headers {
-        req = req.header(*k, v);
-    }
-    let req = match body {
-        Some(b) => req.header("content-type", "application/json").body(Body::from(b.to_string())).unwrap(),
-        None => req.body(Body::empty()).unwrap(),
-    };
-    let res = app.clone().oneshot(req).await.unwrap();
-    let status = res.status();
-    let headers = res.headers().clone();
-    let body = res.into_body().collect().await.unwrap().to_bytes().to_vec();
-    openapi_check::observe(method_name.as_str(), path, status.as_u16(), &body);
-    Raw { status, headers, body }
-}
-
-fn named_cookie(r: &Raw, name: &str) -> Option<String> {
-    r.cookies().into_iter().find(|c| c.starts_with(&format!("{name}=")))
-}
-
-/// Signs `user` in on `host` through a local flow; returns the session cookie.
-async fn browser_sign_in(app: &axum::Router, host: &str, user: &str, password: &str) -> String {
-    let r = hraw(app, Method::GET, host, "/login/start?return_to=%2Fui%2F", &[], None).await;
-    assert_eq!(r.status, StatusCode::SEE_OTHER, "{}", String::from_utf8_lossy(&r.body));
-    let flow = query(&r.location(), "flow").unwrap();
-    let flow_cookie = r.cookies().into_iter().find(|c| c.starts_with("__Secure-oauthz_flow_")).unwrap();
-    let res = hraw(
-        app,
-        Method::POST,
-        host,
-        &format!("/login/flows/{flow}/password"),
-        &[("cookie", flow_cookie)],
-        Some(json!({"username": user, "password": password})),
-    )
-    .await;
-    assert!(res.status.is_success() || res.status.is_redirection(), "{}", String::from_utf8_lossy(&res.body));
-    session_cookie(&res)
-}
-
-/// A cookie-authenticated API call (the hosted UI's way).
-async fn ui_call(app: &axum::Router, host: &str, method: Method, path: &str, cookie: &str, body: Option<Value>) -> Raw {
-    hraw(app, method, host, path, &[("cookie", cookie.to_owned()), ("x-oauthz-csrf", "1".into())], body).await
-}
-
-fn jwt_claims(token: &str) -> Value {
-    use base64::Engine as _;
-    let p = token.split('.').nth(1).unwrap();
-    serde_json::from_slice(&base64::engine::general_purpose::URL_SAFE_NO_PAD.decode(p).unwrap()).unwrap()
-}
 
 #[tokio::test]
 async fn custom_roles_and_impersonation() {
@@ -2093,10 +1844,6 @@ async fn authorize_flow(app: &axum::Router, client_id: &str, org: &str) -> (Stri
     let flow = query(&r.location(), "flow").unwrap();
     let cookie = r.cookies().into_iter().find(|c| c.starts_with("__Secure-oauthz_flow_")).unwrap();
     (flow, cookie)
-}
-
-fn login_error(r: &Raw) -> Option<String> {
-    r.headers.get("location").and_then(|_| query(&r.location(), "error"))
 }
 
 #[tokio::test]
@@ -2650,12 +2397,64 @@ async fn master_key_rotation_reseals_secrets() {
         .await
         .unwrap();
 
+    // An action target's signing key, an IdP's client secret and SAML SP
+    // key, an ACME account and a TOTP secret.
+    let (s, b) = call(&app, Method::POST, BASE, "/api/v1/actions/targets", su, Some(json!({"name": "t", "target_type": "webhook", "endpoint": url}))).await;
+    assert_eq!(s, StatusCode::CREATED, "{b}");
+    let (s, idp) = call(
+        &app,
+        Method::POST,
+        BASE,
+        "/api/v1/idps",
+        su,
+        Some(json!({"kind": "oidc", "name": "Rot", "config": {"client_id": "c", "issuer": "https://idp.example"}, "client_secret": "s3cret"})),
+    )
+    .await;
+    assert_eq!(s, StatusCode::CREATED, "{idp}");
+    let idp_id = idp["id"].as_str().unwrap();
+    sqlx::query("UPDATE identity_providers SET sp_key_sealed = $2 WHERE id = $1")
+        .bind(idp_id)
+        .bind(state.sealer.seal(&format!("idp_sp_key:{idp_id}"), b"sp key"))
+        .execute(&state.db)
+        .await
+        .unwrap();
+    let acme = "https://acme.example/directory";
+    sqlx::query("INSERT INTO acme_accounts (directory, credentials_sealed) VALUES ($1, $2)")
+        .bind(acme)
+        .bind(state.sealer.seal(&format!("acme_account:{acme}"), b"account"))
+        .execute(&state.db)
+        .await
+        .unwrap();
+    let (_, u) = call(&app, Method::POST, BASE, "/api/v1/users", su, Some(json!({"username": "totp-user"}))).await;
+    let (uid, tenant) = (u["id"].as_str().unwrap().to_owned(), u["tenant_id"].as_str().unwrap().to_owned());
+    let totp = |sealed: Option<Vec<u8>>| {
+        use base64::Engine as _;
+        let data = sealed.map_or(json!({}), |b| json!({"sealed": base64::engine::general_purpose::STANDARD.encode(b)}));
+        sqlx::query("INSERT INTO credentials (id, tenant_id, user_id, kind, data) VALUES ($1, $2, $3, 'totp', $4)")
+            .bind(uuid::Uuid::new_v4().to_string())
+            .bind(tenant.clone())
+            .bind(uid.clone())
+            .bind(data)
+            .execute(&state.db)
+    };
+    totp(Some(state.sealer.seal(&format!("totp:{uid}"), b"totp secret"))).await.unwrap();
+
     // Rotate: new key first, re-seal, then run with the new key alone.
     let new_key = oauthz_domain::crypto::Sealer::generate_key();
     let mut config = (*state.config).clone();
     config.master_key = format!("{new_key},{}", state.config.master_key);
     let report = oauthz_server::rekey(&config).await.unwrap();
-    for kind in ["signing_keys", "tenant_providers", "deployment_secrets", "tls_certificates"] {
+    for kind in [
+        "signing_keys",
+        "tenant_providers",
+        "deployment_secrets",
+        "tls_certificates",
+        "action_targets",
+        "identity_providers",
+        "saml_sp_keys",
+        "acme_accounts",
+        "totp",
+    ] {
         assert!(report.resealed.get(kind).copied().unwrap_or(0) >= 1, "{kind}: {report:?}");
     }
     let again = oauthz_server::rekey(&config).await.unwrap();
@@ -2663,7 +2462,7 @@ async fn master_key_rotation_reseals_secrets() {
 
     let new_key_copy = new_key.clone();
     config.master_key = new_key;
-    let rotated = oauthz_server::init(config, Some(Arc::new(StaticResolver::default()))).await.unwrap();
+    let rotated = oauthz_server::init(config.clone(), Some(Arc::new(StaticResolver::default()))).await.unwrap();
     assert_eq!(rotated.sealer.derive_key("otp-codes"), derived, "OTP and recovery-code hashes stay valid");
     let app2 = oauthz_server::app(rotated);
     assert_eq!(token(app2.clone()).await, StatusCode::OK, "the re-sealed signing key opens with the new key");
@@ -2673,6 +2472,9 @@ async fn master_key_rotation_reseals_secrets() {
     let sealed: Vec<u8> = sqlx::query_scalar("SELECT key_sealed FROM tls_certificates").fetch_one(&state.db).await.unwrap();
     let new_sealer = oauthz_domain::crypto::Sealer::from_base64(&new_key_copy).unwrap();
     assert_eq!(new_sealer.open(&format!("tls_key:{BASE}"), &sealed).unwrap(), b"pkcs8");
+    // A TOTP credential without its sealed secret stops the run.
+    totp(None).await.unwrap();
+    assert!(oauthz_server::rekey(&config).await.is_err());
 }
 
 /// Follows `next` cursors; every row of a paginated list.
@@ -2794,6 +2596,20 @@ async fn federation_jit_membership() {
     let (flow, fc) = authorize_flow(&app, &client, &org).await;
     idp.sign_in(&app, &flow, &fc, &idp_id, "jit-2", "second@jit.example").await;
     assert_eq!(members().await.len(), 1);
+    // A tenant-wide IdP adds members only when the org's policy lists it.
+    let (_, b) = call(
+        &app,
+        Method::POST,
+        BASE,
+        "/api/v1/idps",
+        su,
+        Some(json!({"kind": "oidc", "name": "Tenant SSO", "config": {"client_id": "mock-client", "issuer": idp.issuer, "jit_users": true}})),
+    )
+    .await;
+    let (flow, fc) = authorize_flow(&app, &client, &org).await;
+    let r = idp.sign_in(&app, &flow, &fc, b["id"].as_str().unwrap(), "jit-3", "third@jit.example").await;
+    assert_eq!(login_error(&r).as_deref(), Some("access_denied"), "not a member of the org");
+    assert_eq!(members().await.len(), 1, "not listed in sso_idps");
 }
 
 /// With Redis, replicas share one rate-limit budget per client.
@@ -3588,6 +3404,11 @@ async fn saml_sign_in() {
     // Bad configurations are refused.
     for (config, want) in [
         (json!({"saml_sso_url": "https://idp.saml.test/sso", "saml_certificates": [cert]}), "saml_entity_id"),
+        (
+            json!({"saml_entity_id": SAML_IDP, "saml_sso_url": "https://idp.saml.test/sso", "saml_slo_url": "http://idp.saml.test/slo", "saml_certificates": [cert]}),
+            "saml_slo_url",
+        ),
+        (json!({"saml_entity_id": SAML_IDP, "saml_sso_url": "https://idp.saml.test/sso", "saml_certificates": []}), "1-5"),
         (json!({"saml_entity_id": SAML_IDP, "saml_sso_url": "http://idp.saml.test/sso", "saml_certificates": [cert]}), "https"),
         (json!({"saml_entity_id": SAML_IDP, "saml_sso_url": "https://idp.saml.test/sso", "saml_certificates": ["bm9wZQ=="]}), "X.509"),
         (json!({"saml_metadata": "<!DOCTYPE x [<!ENTITY a 'b'>]><x>&a;</x>"}), "metadata"),
@@ -3702,6 +3523,23 @@ async fn saml_sign_in() {
     // IdP-initiated sign-in (no RelayState) is refused.
     let r = saml_post(&app, "", &resp).await;
     assert_eq!(r.status, StatusCode::BAD_REQUEST);
+    assert_eq!(raw(&app, Method::GET, "/login/saml/continue", &[], None).await.status, StatusCode::BAD_REQUEST);
+
+    // A provider disabled before the ACS, or before the continue step.
+    let idp_path = format!("/api/v1/idps/{idp_id}");
+    let enable = |on: bool| call(&app, Method::PATCH, BASE, &idp_path, su, Some(json!({"enabled": on})));
+    let (flow, fc) = authorize_flow(&app, &client, &org).await;
+    let (relay, req_id) = saml_redirect(&app, &flow, &fc, &idp_id).await;
+    enable(false).await;
+    let r = saml_post(&app, &relay, &saml_response(&key, &sp, &acs, &req_id, "_a7", "u7")).await;
+    assert_eq!(login_error(&r).as_deref(), Some("identity provider is disabled"));
+    enable(true).await;
+    let (flow, fc) = authorize_flow(&app, &client, &org).await;
+    let (relay, req_id) = saml_redirect(&app, &flow, &fc, &idp_id).await;
+    let cont = saml_post(&app, &relay, &saml_response(&key, &sp, &acs, &req_id, "_a8", "u8")).await.location();
+    enable(false).await;
+    let r = raw(&app, Method::GET, &format!("{}?{}", cont.path(), cont.query().unwrap()), &[("cookie", fc)], None).await;
+    assert_eq!(login_error(&r).as_deref(), Some("identity provider is disabled"));
 }
 
 /// Wraps the assertion of a SAML response in an `EncryptedAssertion` for

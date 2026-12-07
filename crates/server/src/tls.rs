@@ -54,6 +54,8 @@ const RENEW_BEFORE: time::Duration = time::Duration::days(30);
 const RECHECK: Duration = Duration::from_secs(600);
 /// How long "this host is not served" is remembered.
 const NEGATIVE_TTL: Duration = Duration::from_secs(60);
+/// At most this many hosts are remembered as not served.
+const NOT_SERVED_MAX: usize = 10_000;
 const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
 /// How long the first connection to a new host waits for its certificate.
 const ISSUE_WAIT: Duration = Duration::from_secs(90);
@@ -87,6 +89,14 @@ pub enum CertSource {
     Files { cert: PathBuf, key: PathBuf },
 }
 
+/// ACME settings, borrowed from `CertSource::Acme`.
+#[derive(Clone, Copy)]
+struct Acme<'a> {
+    directory: &'a str,
+    contact: Option<&'a str>,
+    ca_file: Option<&'a std::path::Path>,
+}
+
 #[derive(Clone)]
 struct Cached {
     key: Arc<CertifiedKey>,
@@ -105,6 +115,8 @@ pub struct Tls {
     account: tokio::sync::Mutex<Option<Account>>,
     /// Limits concurrent orders from this instance.
     orders: tokio::sync::Semaphore,
+    /// How long a connection waits for a new certificate, in milliseconds.
+    issue_wait_ms: std::sync::atomic::AtomicU64,
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -219,11 +231,27 @@ impl Tls {
             not_served: RwLock::default(),
             account: tokio::sync::Mutex::new(None),
             orders: tokio::sync::Semaphore::new(2),
+            issue_wait_ms: std::sync::atomic::AtomicU64::new(ISSUE_WAIT.as_millis() as u64),
         }))
     }
 
-    fn is_acme(&self) -> bool {
-        matches!(self.settings.source, CertSource::Acme { .. })
+    /// Changes how long the first connection to a new host waits for its
+    /// certificate (90 seconds by default).
+    #[doc(hidden)]
+    pub fn set_issue_wait(&self, wait: Duration) {
+        self.issue_wait_ms.store(wait.as_millis() as u64, std::sync::atomic::Ordering::Relaxed);
+    }
+
+    fn issue_wait(&self) -> Duration {
+        Duration::from_millis(self.issue_wait_ms.load(std::sync::atomic::Ordering::Relaxed))
+    }
+
+    /// The ACME settings; `None` with a fixed certificate.
+    fn acme(&self) -> Option<Acme<'_>> {
+        match &self.settings.source {
+            CertSource::Acme { directory, contact, ca_file } => Some(Acme { directory, contact: contact.as_deref(), ca_file: ca_file.as_deref() }),
+            CertSource::Files { .. } => None,
+        }
     }
 
     /// The certificate for `host` (the canonical host without SNI),
@@ -250,17 +278,15 @@ impl Tls {
         }
         let served = crate::tenancy::serves_host(&self.state, &host).await.map_err(|e| TlsError::Refused(e.detail))?;
         if !served {
-            let mut ns = self.not_served.write().expect("lock");
-            if ns.len() > 10_000 {
-                ns.clear();
-            }
-            ns.insert(host.clone(), Instant::now());
+            remember(&mut self.not_served.write().expect("lock"), &host, NOT_SERVED_MAX);
             return Err(TlsError::Refused(format!("{host} is not served here")));
         }
         // Order now; if another instance holds the lease, wait for its result.
-        let deadline = Instant::now() + ISSUE_WAIT;
+        let wait = self.issue_wait();
+        let deadline = Instant::now() + wait;
         loop {
-            match tokio::time::timeout(ISSUE_WAIT, self.issue(&host)).await {
+            let left = deadline.saturating_duration_since(Instant::now());
+            match tokio::time::timeout(left, self.issue(&host)).await {
                 Ok(Ok(true)) => {}
                 Ok(Ok(false)) => {
                     // Held elsewhere: a running order, or backing off after a failure.
@@ -279,10 +305,12 @@ impl Tls {
             if let Some(c) = self.load(&host).await? {
                 return Ok(c.key);
             }
-            if Instant::now() > deadline {
-                return Err(TlsError::Acme(format!("no certificate for {host} yet")));
+            let left = deadline.saturating_duration_since(Instant::now());
+            tokio::time::sleep(left.min(Duration::from_secs(2))).await;
+            // Budget spent: a last look rather than an order with no time left.
+            if Instant::now() >= deadline {
+                return self.load(&host).await?.map(|c| c.key).ok_or_else(|| TlsError::Acme(format!("no certificate for {host} yet")));
             }
-            tokio::time::sleep(Duration::from_secs(2)).await;
         }
     }
 
@@ -314,10 +342,8 @@ impl Tls {
         certified_key(vec![CertificateDer::from(der)], PrivateKeyDer::Pkcs8(key.into()))
     }
 
-    async fn account(&self) -> Result<Account, TlsError> {
-        let CertSource::Acme { directory, contact, ca_file } = &self.settings.source else {
-            return Err(TlsError::Acme("not configured".into()));
-        };
+    async fn account(&self, acme: Acme<'_>) -> Result<Account, TlsError> {
+        let Acme { directory, contact, ca_file } = acme;
         let mut slot = self.account.lock().await;
         if let Some(a) = slot.as_ref() {
             return Ok(a.clone());
@@ -336,10 +362,10 @@ impl Tls {
                 builder()?.from_credentials(creds).await.map_err(acme_err)?
             }
             None => {
-                let mailto = contact.as_ref().map(|c| format!("mailto:{c}"));
+                let mailto = contact.map(|c| format!("mailto:{c}"));
                 let contacts: Vec<&str> = mailto.iter().map(String::as_str).collect();
                 let (account, creds) = builder()?
-                    .create(&NewAccount { contact: &contacts, terms_of_service_agreed: true, only_return_existing: false }, directory.clone(), None)
+                    .create(&NewAccount { contact: &contacts, terms_of_service_agreed: true, only_return_existing: false }, directory.to_owned(), None)
                     .await
                     .map_err(acme_err)?;
                 let sealed = self.state.sealer.seal(&ctx, &serde_json::to_vec(&creds).map_err(acme_err)?);
@@ -355,7 +381,7 @@ impl Tls {
                     account
                 } else {
                     drop(slot);
-                    return Box::pin(self.account()).await;
+                    return Box::pin(self.account(acme)).await;
                 }
             }
         };
@@ -366,9 +392,9 @@ impl Tls {
     /// Orders a certificate for `host` under its lease. `Ok(false)`: the
     /// lease is held elsewhere (another order is running, or backing off).
     pub async fn issue(&self, host: &str) -> Result<bool, TlsError> {
-        if !self.is_acme() {
+        let Some(acme) = self.acme() else {
             return Ok(false);
-        }
+        };
         let _permit = self.orders.acquire().await.map_err(acme_err)?;
         let now = OffsetDateTime::now_utc();
         let leased = sqlx::query(
@@ -390,7 +416,7 @@ impl Tls {
             .bind(now + RENEW_BEFORE)
             .fetch_optional(&self.state.db)
             .await?;
-        let result = if fresh.is_some() { Ok(()) } else { self.order(host).await };
+        let result = if fresh.is_some() { Ok(()) } else { self.order(host, acme).await };
         let _ = sqlx::query("DELETE FROM acme_challenges WHERE host = $1").bind(host).execute(&self.state.db).await;
         match &result {
             Ok(()) => {
@@ -413,8 +439,8 @@ impl Tls {
         result.map(|()| true)
     }
 
-    async fn order(&self, host: &str) -> Result<(), TlsError> {
-        let account = self.account().await?;
+    async fn order(&self, host: &str, acme: Acme<'_>) -> Result<(), TlsError> {
+        let account = self.account(acme).await?;
         let ids = [Identifier::Dns(host.to_owned())];
         let mut order = account.new_order(&NewOrder::new(&ids)).await.map_err(acme_err)?;
         let mut authzs = order.authorizations();
@@ -476,7 +502,7 @@ impl Tls {
     /// Renews certificates that expire within 30 days, and drops those of
     /// hosts no longer served. Returns (renewed, dropped).
     pub async fn renew_due(&self) -> Result<(usize, usize), TlsError> {
-        if !self.is_acme() {
+        if self.acme().is_none() {
             return Ok((0, 0));
         }
         let rows: Vec<(String,)> = sqlx::query_as("SELECT host FROM tls_certificates WHERE not_after < $1 ORDER BY not_after")
@@ -485,18 +511,22 @@ impl Tls {
             .await?;
         let (mut renewed, mut dropped) = (0, 0);
         for (host,) in rows {
-            match crate::tenancy::serves_host(&self.state, &host).await {
-                Ok(false) => {
-                    sqlx::query("DELETE FROM tls_certificates WHERE host = $1").bind(&host).execute(&self.state.db).await?;
-                    self.certs.write().expect("lock").remove(&host);
-                    dropped += 1;
-                }
-                Ok(true) => match self.issue(&host).await {
-                    Ok(true) => renewed += 1,
-                    Ok(false) => {}
-                    Err(e) => tracing::warn!(%host, error = %e, "renewal failed"),
-                },
-                Err(e) => tracing::warn!(%host, error = %e.detail, "renewal check failed"),
+            let served = crate::tenancy::serves_host(&self.state, &host).await.map_err(|e| TlsError::Refused(e.detail));
+            if let Ok(false) = served {
+                sqlx::query("DELETE FROM tls_certificates WHERE host = $1").bind(&host).execute(&self.state.db).await?;
+                self.certs.write().expect("lock").remove(&host);
+                dropped += 1;
+                continue;
+            }
+            // A failed check skips the host like a failed order.
+            let r = async {
+                served?;
+                self.issue(&host).await
+            };
+            match r.await {
+                Ok(true) => renewed += 1,
+                Ok(false) => {}
+                Err(e) => tracing::warn!(%host, error = %e, "renewal failed"),
             }
         }
         Ok((renewed, dropped))
@@ -582,10 +612,11 @@ impl Tls {
     }
 }
 
-/// Renews certificates twice a day until shutdown.
-pub fn spawn_renewals(tls: Arc<Tls>, mut shutdown: tokio::sync::watch::Receiver<bool>) -> tokio::task::JoinHandle<()> {
+/// Renews certificates `first` after start, then twice a day, until
+/// shutdown.
+pub fn spawn_renewals(tls: Arc<Tls>, mut shutdown: tokio::sync::watch::Receiver<bool>, first: Duration) -> tokio::task::JoinHandle<()> {
     tokio::spawn(async move {
-        let mut delay = Duration::from_secs(30 + rand::random::<u64>() % 300);
+        let mut delay = first;
         loop {
             tokio::select! {
                 () = tokio::time::sleep(delay) => {}
@@ -594,14 +625,27 @@ pub fn spawn_renewals(tls: Arc<Tls>, mut shutdown: tokio::sync::watch::Receiver<
             if *shutdown.borrow() {
                 break;
             }
-            match tls.renew_due().await {
-                Ok((0, 0)) => {}
-                Ok((renewed, dropped)) => tracing::info!(renewed, dropped, "certificates renewed"),
-                Err(e) => tracing::warn!(error = %e, "certificate renewal failed"),
-            }
+            log_renewals(tls.renew_due().await);
             delay = Duration::from_secs(12 * 3600);
         }
     })
+}
+
+fn log_renewals(r: Result<(usize, usize), TlsError>) {
+    match r {
+        Ok((0, 0)) => {}
+        Ok((renewed, dropped)) => tracing::info!(renewed, dropped, "certificates renewed"),
+        Err(e) => tracing::warn!(error = %e, "certificate renewal failed"),
+    }
+}
+
+/// Remembers that `host` is not served, forgetting everything once `max`
+/// hosts are remembered (a flood of names must not grow it without bound).
+fn remember(not_served: &mut HashMap<String, Instant>, host: &str, max: usize) {
+    if not_served.len() >= max {
+        not_served.clear();
+    }
+    not_served.insert(host.to_owned(), Instant::now());
 }
 
 /// The plain-HTTP listener's answer when built-in TLS is on: health and
@@ -651,5 +695,23 @@ mod tests {
         assert!(ext.critical);
         assert_eq!(&ext.value[2..], &[7u8; 32]);
         assert!(certified_key(vec![cert.der().clone()], PrivateKeyDer::Pkcs8(key.serialize_der().into())).is_ok());
+    }
+
+    #[test]
+    fn refusals_of_files_and_bounds() {
+        assert!(parse_chain("").unwrap_err().to_string().contains("no certificate"));
+        let empty = std::env::temp_dir().join(format!("oauthz-empty-ca-{}.pem", std::process::id()));
+        std::fs::write(&empty, "").unwrap();
+        assert!(client_verifier(&empty).err().unwrap().to_string().contains("no CA certificate"));
+        std::fs::remove_file(&empty).unwrap();
+        // The not-served memory is bounded.
+        let mut ns = HashMap::new();
+        remember(&mut ns, "a.example", 2);
+        remember(&mut ns, "b.example", 2);
+        remember(&mut ns, "c.example", 2);
+        assert_eq!(ns.keys().collect::<Vec<_>>(), vec!["c.example"]);
+        log_renewals(Ok((0, 0)));
+        log_renewals(Ok((1, 2)));
+        log_renewals(Err(TlsError::Acme("down".into())));
     }
 }

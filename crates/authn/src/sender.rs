@@ -24,6 +24,10 @@ pub struct SmtpTls {
 impl SmtpTls {
     fn parameters(&self, host: &str) -> Result<Option<lettre::transport::smtp::client::TlsParameters>, SendError> {
         use lettre::transport::smtp::client::{Certificate, Identity, TlsParameters};
+        use rustls_pki_types::{
+            CertificateDer,
+            pem::{self, PemObject},
+        };
         if self.roots_pem.is_none() && self.identity.is_none() {
             return Ok(None);
         }
@@ -33,7 +37,11 @@ impl SmtpTls {
             b = b.add_root_certificate(Certificate::from_pem(pem).map_err(tls)?);
         }
         if let Some((cert, key)) = &self.identity {
-            b = b.identify_with(Identity::from_pem(cert, key).map_err(tls)?);
+            // lettre's rustls backend takes the certificate as DER, whatever
+            // the name says: hand it the end-entity certificate of the chain.
+            let leaf = CertificateDer::pem_slice_iter(cert).next().unwrap_or(Err(pem::Error::NoItemsFound));
+            let leaf = leaf.map_err(|e| SendError::Provider(format!("SMTP TLS: client certificate: {e}")))?;
+            b = b.identify_with(Identity::from_pem(&leaf, key).map_err(tls)?);
         }
         b.build_rustls().map(Some).map_err(tls)
     }
@@ -242,5 +250,172 @@ mod tests {
         let sig = h.get("oauthz-signature").unwrap().to_str().unwrap();
         let now = time::OffsetDateTime::now_utc().unix_timestamp();
         oauthz_domain::webhook::verify(sig, "k", body.as_bytes(), now, 60).unwrap();
+    }
+
+    type Mails = Arc<Mutex<Vec<String>>>;
+
+    /// Speaks just enough SMTP on `sock`: answers every command, records
+    /// each message.
+    async fn smtp_session<S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin>(sock: S, seen: Mails) {
+        use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+        let (r, mut w) = tokio::io::split(sock);
+        let mut r = BufReader::new(r);
+        let _ = w.write_all(b"220 mock ESMTP\r\n").await;
+        let mut line = String::new();
+        let (mut data, mut body) = (false, String::new());
+        while r.read_line(&mut line).await.unwrap_or(0) > 0 {
+            let reply: &[u8] = if data {
+                if line == ".\r\n" {
+                    data = false;
+                    seen.lock().unwrap().push(std::mem::take(&mut body));
+                    b"250 queued\r\n"
+                } else {
+                    body.push_str(&line);
+                    b""
+                }
+            } else {
+                match line.get(..4).unwrap_or("").to_ascii_uppercase().as_str() {
+                    "EHLO" => b"250-mock\r\n250 AUTH PLAIN LOGIN\r\n",
+                    "AUTH" => b"235 ok\r\n",
+                    "DATA" => {
+                        data = true;
+                        b"354 go on\r\n"
+                    }
+                    "QUIT" => b"221 bye\r\n",
+                    _ => b"250 ok\r\n",
+                }
+            };
+            let _ = w.write_all(reply).await;
+            let _ = w.flush().await;
+            line.clear();
+        }
+    }
+
+    /// A plaintext SMTP server, or an implicit-TLS one when given a config.
+    async fn smtp_mock(tls: Option<Arc<tokio_rustls::rustls::ServerConfig>>) -> (u16, Mails) {
+        let seen: Mails = Arc::default();
+        let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = l.local_addr().unwrap().port();
+        let s = seen.clone();
+        tokio::spawn(async move {
+            loop {
+                let (sock, _) = l.accept().await.unwrap();
+                let (s, tls) = (s.clone(), tls.clone());
+                tokio::spawn(async move {
+                    match tls {
+                        Some(cfg) => {
+                            if let Ok(t) = tokio_rustls::TlsAcceptor::from(cfg).accept(sock).await {
+                                smtp_session(t, s).await
+                            }
+                        }
+                        None => smtp_session(sock, s).await,
+                    }
+                });
+            }
+        });
+        (port, seen)
+    }
+
+    #[tokio::test]
+    async fn smtp_and_log_providers() {
+        let (port, seen) = smtp_mock(None).await;
+        let http = reqwest::Client::new();
+        let smtp = |security, from: &str| EmailProvider::Smtp {
+            host: "127.0.0.1".into(),
+            port,
+            security,
+            username: Some("mailer".into()),
+            password: Some("secret".into()),
+            from: from.into(),
+        };
+        let msg = |to: &str, html: Option<&str>| EmailMessage { to: to.into(), subject: "Code".into(), text: "123456".into(), html: html.map(Into::into) };
+        let none = SmtpTls::default();
+
+        // Plaintext relay (development): plain and HTML messages go out.
+        let plain = smtp(SmtpSecurity::None, "oauthz <no-reply@example.com>");
+        plain.send(&http, &none, &msg("a@example.com", None)).await.unwrap();
+        plain.send(&http, &none, &msg("b@example.com", Some("<b>123456</b>"))).await.unwrap();
+        {
+            let seen = seen.lock().unwrap();
+            assert_eq!(seen.len(), 2);
+            assert!(seen[0].contains("To: a@example.com") && seen[0].contains("123456"), "{}", seen[0]);
+            assert!(seen[1].contains("multipart/alternative") && seen[1].contains("<b>123456</b>"), "{}", seen[1]);
+        }
+        assert!(matches!(smtp(SmtpSecurity::None, "not an address").send(&http, &none, &msg("a@example.com", None)).await, Err(SendError::Invalid(_))));
+        assert!(matches!(plain.send(&http, &none, &msg("nobody", None)).await, Err(SendError::Invalid(_))));
+
+        // TLS modes, with the deployment's extra roots and client certificate:
+        // the mock speaks neither, so the handshake fails as a provider error.
+        let ca = rcgen::generate_simple_self_signed(vec!["localhost".into()]).unwrap();
+        let tls =
+            SmtpTls { roots_pem: Some(ca.cert.pem().into_bytes()), identity: Some((ca.cert.pem().into_bytes(), ca.signing_key.serialize_pem().into_bytes())) };
+        for security in [SmtpSecurity::Tls, SmtpSecurity::StartTls, SmtpSecurity::None] {
+            let r = smtp(security, "no-reply@example.com").send(&http, &tls, &msg("a@example.com", None)).await;
+            match security {
+                SmtpSecurity::None => r.unwrap(),
+                _ => assert!(matches!(r, Err(SendError::Provider(_))), "{security:?}: {r:?}"),
+            }
+        }
+        let bad = SmtpTls { roots_pem: Some(b"not a certificate".to_vec()), identity: None };
+        assert!(matches!(plain.send(&http, &bad, &msg("a@example.com", None)).await, Err(SendError::Provider(_))));
+        for identity in [(b"x".to_vec(), b"y".to_vec()), (ca.cert.pem().into_bytes(), b"no key".to_vec())] {
+            let bad = SmtpTls { roots_pem: None, identity: Some(identity) };
+            assert!(matches!(plain.send(&http, &bad, &msg("a@example.com", None)).await, Err(SendError::Provider(_))));
+        }
+
+        // The log providers and the signed HTTP provider for SMS.
+        EmailProvider::Log.send(&http, &none, &msg("a@example.com", None)).await.unwrap();
+        let sms = SmsMessage { to: "+14155550123".into(), text: "Your code is 123456".into() };
+        SmsProvider::Log.send(&http, &sms).await.unwrap();
+        let (base, hooks) = mock().await;
+        SmsProvider::Http { endpoint: format!("{base}/sms"), signing_key: "k".into() }.send(&http, &sms).await.unwrap();
+        let hooks = hooks.lock().unwrap();
+        assert_eq!(hooks[0].1.get("oauthz-kind").unwrap(), "sms");
+        assert!(hooks[0].2.contains("Your code is 123456"));
+    }
+
+    /// The deployment's client certificate is presented to a relay that
+    /// requires one (lettre's rustls backend wants it as DER).
+    #[tokio::test]
+    async fn smtp_client_certificate() {
+        use tokio_rustls::rustls::{self, pki_types::PrivateKeyDer, server::WebPkiClientVerifier};
+        let mut ca = rcgen::CertificateParams::new(Vec::<String>::new()).unwrap();
+        ca.is_ca = rcgen::IsCa::Ca(rcgen::BasicConstraints::Unconstrained);
+        let ca = rcgen::CertifiedIssuer::self_signed(ca, rcgen::KeyPair::generate().unwrap()).unwrap();
+        let issue = |name: &str| {
+            let key = rcgen::KeyPair::generate().unwrap();
+            let cert = rcgen::CertificateParams::new(vec![name.to_owned()]).unwrap().signed_by(&key, &ca).unwrap();
+            (cert, key)
+        };
+        let (server_cert, server_key) = issue("127.0.0.1");
+        let (client_cert, client_key) = issue("mailer.example");
+        let provider = Arc::new(rustls::crypto::aws_lc_rs::default_provider());
+        let mut roots = rustls::RootCertStore::empty();
+        roots.add(ca.der().clone()).unwrap();
+        let verifier = WebPkiClientVerifier::builder_with_provider(Arc::new(roots), provider.clone()).build().unwrap();
+        let cfg = rustls::ServerConfig::builder_with_provider(provider)
+            .with_safe_default_protocol_versions()
+            .unwrap()
+            .with_client_cert_verifier(verifier)
+            .with_single_cert(vec![server_cert.der().clone()], PrivateKeyDer::Pkcs8(server_key.serialize_der().into()))
+            .unwrap();
+        let (port, seen) = smtp_mock(Some(Arc::new(cfg))).await;
+        let smtp = EmailProvider::Smtp {
+            host: "127.0.0.1".into(),
+            port,
+            security: SmtpSecurity::Tls,
+            username: None,
+            password: None,
+            from: "no-reply@example.com".into(),
+        };
+        let msg = EmailMessage { to: "a@example.com".into(), subject: "Code".into(), text: "654321".into(), html: None };
+        let http = reqwest::Client::new();
+        let chain = format!("{}{}", client_cert.pem(), ca.pem());
+        let tls = SmtpTls { roots_pem: Some(ca.pem().into_bytes()), identity: Some((chain.into_bytes(), client_key.serialize_pem().into_bytes())) };
+        smtp.send(&http, &tls, &msg).await.unwrap();
+        assert!(seen.lock().unwrap()[0].contains("654321"));
+        // Without the certificate the relay refuses the connection.
+        let anonymous = SmtpTls { roots_pem: tls.roots_pem.clone(), identity: None };
+        assert!(matches!(smtp.send(&http, &anonymous, &msg).await, Err(SendError::Provider(_))));
     }
 }

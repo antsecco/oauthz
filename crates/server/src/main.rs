@@ -68,7 +68,9 @@ async fn main() -> anyhow::Result<()> {
         let tls_port = settings.listen.port();
         let tls = oauthz_server::tls::Tls::new(state.clone(), settings)?;
         if state.config.run_workers {
-            workers.push(oauthz_server::tls::spawn_renewals(tls.clone(), serving_stopped.clone()));
+            // Spread the first run so instances started together do not order at once.
+            let first = std::time::Duration::from_secs(30 + rand::random::<u64>() % 300);
+            workers.push(oauthz_server::tls::spawn_renewals(tls.clone(), serving_stopped.clone(), first));
         }
         tls_server = Some(tokio::spawn(tls.serve(tls_listener, router, serving_stopped.clone())));
         if state.config.http_redirect {
