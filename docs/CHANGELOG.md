@@ -13,6 +13,9 @@ automatically on start).
 - Fixed: the OpenAPI document described an impersonation's `actor_email`
   as always a string; it is `null` when the impersonator has no email
   address.
+- Fixed: a SAML Single Logout request that could not end the browser's
+  session answered PartialLogout but still cleared its session cookie;
+  the cookie now stays until the session has really ended.
 - Changing your password now sends a back-channel logout to the apps of
   the other sessions it ends.
 - Fixed: token, introspection and revocation requests answered

@@ -47,19 +47,44 @@ async fn housekeeping_runs_on_a_timer_and_survives_failures() {
     oauthz_server::housekeeping::run_once(&state).await;
     assert_eq!(count("SELECT count(*) FROM audit_events").await, events);
 
-    // Every step fails: housekeeping logs and carries on, and the database
-    // is as it was.
-    for t in ["impersonations", "authorization_codes", "audit_sinks", "tenants"] {
-        sqlx::query(sqlx::AssertSqlSafe(format!("ALTER TABLE {t} RENAME TO {t}_gone"))).execute(&db).await.unwrap();
-    }
+    let rename = |from: &'static str, to: &'static str| {
+        let db = db.clone();
+        async move {
+            sqlx::query(sqlx::AssertSqlSafe(format!("ALTER TABLE {from} RENAME TO {to}"))).execute(&db).await.unwrap();
+        }
+    };
+    let tenant_events = "SELECT count(*) FROM audit_events WHERE tenant_id IS NOT NULL";
+
+    // Each step fails on its own: housekeeping logs it and the steps after
+    // it still run.
+    // Ending impersonations fails; the purge still runs.
+    sql("INSERT INTO used_jtis (jti_hash, expires_at) VALUES ('\\x02', now() - interval '1 minute')").await;
+    rename("impersonations", "impersonations_gone").await;
     oauthz_server::housekeeping::run_once(&state).await;
-    for t in ["impersonations", "authorization_codes", "audit_sinks", "tenants"] {
-        sqlx::query(sqlx::AssertSqlSafe(format!("ALTER TABLE {t}_gone RENAME TO {t}"))).execute(&db).await.unwrap();
-    }
+    rename("impersonations_gone", "impersonations").await;
+    assert_eq!(count("SELECT count(*) FROM used_jtis").await, 0, "the purge ran after impersonations failed");
+    // The purge fails; this instance's sinks are still registered.
+    sql("DELETE FROM audit_sinks").await;
+    rename("authorization_codes", "authorization_codes_gone").await;
+    oauthz_server::housekeeping::run_once(&state).await;
+    rename("authorization_codes_gone", "authorization_codes").await;
+    assert_eq!(count("SELECT count(*) FROM audit_sinks WHERE name = 'out'").await, 1, "sinks were registered after the purge failed");
     // A tenant whose retention fails is logged and skipped.
+    sql("UPDATE tenants SET settings = settings || '{\"audit_retention_days\": 0}'").await;
+    let before = count(tenant_events).await;
+    assert!(before > 0, "the tenant has events to keep");
     sql("CREATE FUNCTION no_delete() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN RAISE EXCEPTION 'no'; END $$").await;
     sql("CREATE TRIGGER no_delete BEFORE DELETE ON audit_events FOR EACH STATEMENT EXECUTE FUNCTION no_delete()").await;
     oauthz_server::housekeeping::run_once(&state).await;
     sql("DROP TRIGGER no_delete ON audit_events").await;
-    assert_eq!(count("SELECT count(*) FROM audit_events").await, events);
+    assert_eq!(count(tenant_events).await, before, "the failed retention changed nothing");
+    // Registering and expiring sinks fail; retention still runs.
+    rename("audit_sinks", "audit_sinks_gone").await;
+    oauthz_server::housekeeping::run_once(&state).await;
+    rename("audit_sinks_gone", "audit_sinks").await;
+    assert_eq!(count(tenant_events).await, 0, "retention ran after the sink steps failed");
+    // Listing tenants fails: the last step, logged and skipped.
+    rename("tenants", "tenants_gone").await;
+    oauthz_server::housekeeping::run_once(&state).await;
+    rename("tenants_gone", "tenants").await;
 }

@@ -213,10 +213,11 @@ pub async fn slo(State(s): State<AppState>, t: Tenancy, Meta(meta): Meta, header
         let sess = async { oauthz_store::oauth::live_session(&mut *s.db.acquire().await.ok()?, t.tenant_id, sid).await.ok().flatten() }.await;
         let Some(sess) = sess else { continue };
         frames.extend(crate::oauth::userinfo::frontchannel_frames(&s, &t, &sess).await);
-        if crate::oauth::end_session(&s, &t, &sess, &meta).await.is_err() {
-            partial = true;
+        // The browser's cookie is cleared only when its session really ended.
+        match crate::oauth::end_session(&s, &t, &sess, &meta).await {
+            Ok(()) => clear |= current == Some(sid),
+            Err(_) => partial = true,
         }
-        clear |= current == Some(sid);
     }
     let cookie = if clear { set_cookie(&s, SESSION_COOKIE, "", "/", 0) } else { String::new() };
     let status = if partial { slo::PARTIAL_LOGOUT } else { "urn:oasis:names:tc:SAML:2.0:status:Success" };

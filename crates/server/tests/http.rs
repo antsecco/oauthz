@@ -3862,13 +3862,15 @@ async fn saml_encryption_and_single_logout() {
     assert_eq!(slo_get(saml_idp_redirect(&key, "SAMLRequest", &request("_lr4", "slo2"), "r"), None).await.status, StatusCode::INTERNAL_SERVER_ERROR);
     sql("ALTER TABLE saml_sessions_gone RENAME TO saml_sessions".into()).await;
 
-    // A session that can't be ended makes the answer a PartialLogout.
+    // A session that can't be ended makes the answer a PartialLogout, and
+    // the browser keeps its cookie for the session that is still live.
     let stuck = sign_in_as("slo8", "_e8").await;
     sql("CREATE FUNCTION no_revoke() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN RAISE EXCEPTION 'no'; END $$".into()).await;
     sql("CREATE TRIGGER no_revoke BEFORE UPDATE ON sessions FOR EACH ROW WHEN (NEW.revoked_at IS NOT NULL) EXECUTE FUNCTION no_revoke()".into()).await;
-    let r = slo_get(saml_idp_redirect(&key, "SAMLRequest", &request("_lr5", "slo8"), "r"), None).await;
+    let r = slo_get(saml_idp_redirect(&key, "SAMLRequest", &request("_lr5", "slo8"), "r"), Some(stuck.clone())).await;
     sql("DROP TRIGGER no_revoke ON sessions".into()).await;
     assert_eq!(r.status, StatusCode::SEE_OTHER, "{}", String::from_utf8_lossy(&r.body));
+    assert!(r.cookies().iter().all(|c| c != "__Host-oauthz_session="), "{:?}", r.cookies());
     let m = saml::read_redirect(r.location().query().unwrap(), &sp_keys, true).unwrap();
     assert!(m.xml.contains(slo::PARTIAL_LOGOUT), "{}", m.xml);
     assert_eq!(ui_call(&app, BASE, Method::GET, "/api/v1/me", &stuck, None).await.status, StatusCode::OK);

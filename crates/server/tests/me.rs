@@ -297,30 +297,43 @@ async fn access_tokens_carry_their_sign_in_time() {
     assert_eq!(s, StatusCode::CREATED, "{a}");
     let (client, secret) = (a["client_id"].as_str().unwrap(), a["client_secret"].as_str().unwrap());
     let me = Me::sign_in(&app, "fi", "fi's long password").await;
-    let url = format!(
-        "/oauth/authorize?response_type=code&client_id={client}&redirect_uri=https%3A%2F%2Fapp.example%2Fcb&scope=openid%20oauthz%3Aapi\
-         &state=s&code_challenge=E9Melhoa2OwvFrEMTJguCHaoeK1t8URWbuGJSstw-cM&code_challenge_method=S256&org_id={org}"
-    );
-    let r = raw(&app, Method::GET, &url, &[("cookie", me.cookie.clone())], None).await;
-    let flow = query(&r.location(), "flow").expect("consent flow");
-    let fc = r.cookies().into_iter().find(|c| c.starts_with("__Secure-oauthz_flow_")).unwrap();
-    let r = step(&app, &flow, &fc, "consent", json!({"approve": true})).await;
-    let to = r.json()["redirect_to"].as_str().map(str::to_owned).unwrap_or_else(|| r.location().to_string());
-    let code = query(&url::Url::parse(&to).unwrap(), "code").expect("code");
-    let r = raw(
-        &app,
-        Method::POST,
-        "/oauth/token",
-        &[("content-type", FORM.into()), basic(client, secret)],
-        Some(enc(&[
-            ("grant_type", "authorization_code"),
-            ("code", &code),
-            ("redirect_uri", "https://app.example/cb"),
-            ("code_verifier", "dBjftJeZ4CVP-mB92K27uhbUJU1p1r_wW1gFWFOEjXk"),
-        ])),
-    )
-    .await;
-    let at = r.json()["access_token"].as_str().expect("access token").to_owned();
+    // A token for the browser session `cookie`.
+    let token_for = |cookie: String| {
+        let (app, org) = (app.clone(), org.clone());
+        async move {
+            let url = format!(
+                "/oauth/authorize?response_type=code&client_id={client}&redirect_uri=https%3A%2F%2Fapp.example%2Fcb&scope=openid%20oauthz%3Aapi\
+                 &state=s&code_challenge=E9Melhoa2OwvFrEMTJguCHaoeK1t8URWbuGJSstw-cM&code_challenge_method=S256&org_id={org}"
+            );
+            let r = raw(&app, Method::GET, &url, &[("cookie", cookie)], None).await;
+            // Consent is asked once; later requests go straight back with a code.
+            let code = match query(&r.location(), "flow") {
+                Some(flow) => {
+                    let fc = r.cookies().into_iter().find(|c| c.starts_with("__Secure-oauthz_flow_")).unwrap();
+                    let r = step(&app, &flow, &fc, "consent", json!({"approve": true})).await;
+                    let to = r.json()["redirect_to"].as_str().map(str::to_owned).unwrap_or_else(|| r.location().to_string());
+                    query(&url::Url::parse(&to).unwrap(), "code")
+                }
+                None => query(&r.location(), "code"),
+            }
+            .expect("code");
+            let r = raw(
+                &app,
+                Method::POST,
+                "/oauth/token",
+                &[("content-type", FORM.into()), basic(client, secret)],
+                Some(enc(&[
+                    ("grant_type", "authorization_code"),
+                    ("code", &code),
+                    ("redirect_uri", "https://app.example/cb"),
+                    ("code_verifier", "dBjftJeZ4CVP-mB92K27uhbUJU1p1r_wW1gFWFOEjXk"),
+                ])),
+            )
+            .await;
+            r.json()["access_token"].as_str().expect("access token").to_owned()
+        }
+    };
+    let at = token_for(me.cookie.clone()).await;
 
     // Only Bearer and DPoP are understood.
     let r = hraw(&app, Method::GET, BASE, "/api/v1/me", &[("authorization", format!("Basic {at}"))], None).await;
@@ -354,8 +367,13 @@ async fn access_tokens_carry_their_sign_in_time() {
     )
     .await;
     assert_eq!(s, StatusCode::NO_CONTENT, "{b}");
-    // A revoked access token is refused.
+    // A revoked access token is refused, though its session is live (the
+    // password change ended the earlier one).
+    let me = Me::sign_in(&app, "fi", "fi's newer long password").await;
+    let at = token_for(me.cookie.clone()).await;
+    assert_eq!(call(&app, Method::GET, BASE, "/api/v1/me", Some(&at), None).await.0, StatusCode::OK);
     let r = raw(&app, Method::POST, "/oauth/revoke", &[("content-type", FORM.into()), basic(client, secret)], Some(enc(&[("token", &at)]))).await;
     assert_eq!(r.status, StatusCode::OK);
     assert_eq!(call(&app, Method::GET, BASE, "/api/v1/me", Some(&at), None).await.0, StatusCode::UNAUTHORIZED);
+    assert_eq!(me.status(Method::GET, "", None).await, StatusCode::OK, "the session itself stays signed in");
 }

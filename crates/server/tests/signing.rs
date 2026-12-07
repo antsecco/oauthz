@@ -18,7 +18,8 @@ use serde_json::json;
 
 #[tokio::test]
 async fn signing_keys_under_races_corruption_and_stale_caches() {
-    let Ctx { state, _guard: _g, .. } = skip_without_db!();
+    // Caching on, so a stale JWKS entry is really served.
+    let Some(Ctx { state, _guard: _g, .. }) = setup_with(|c| c.cache_ttl_secs = 60).await else { return };
     let db = state.db.clone();
     let tenant: String = sqlx::query_scalar("SELECT id FROM tenants ORDER BY created_at LIMIT 1").fetch_one(&db).await.unwrap();
     let tid: TenantId = tenant.parse().unwrap();
@@ -63,6 +64,7 @@ async fn signing_keys_under_races_corruption_and_stale_caches() {
     // A key this instance has not seen yet (rotated in elsewhere): the JWKS
     // is reloaded once.
     state.caches.jwks.insert(tid, Vec::new());
+    assert_eq!(state.caches.jwks.get(&tid).map(|k| k.len()), Some(0), "the stale entry is cached");
     let claims = signing::verify_access_token(&state, tid, &issuer, &token(&tenant)).await.unwrap();
     assert_eq!(claims["sub"], "u");
     // A token naming another tenant is refused even with this tenant's key.
