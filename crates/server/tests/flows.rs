@@ -176,6 +176,16 @@ async fn org_policy_stages() {
     assert_eq!(f["stage"], "step_up", "{f}");
     assert!(f["methods"].as_array().unwrap().iter().any(|m| m == "password"), "{f}");
 
+    // The org's own max_auth_age, without SSO: re-authenticate.
+    w.policy(json!({"max_auth_age_secs": 60})).await;
+    let (flow, fc) = w.authorize(true, "", Some(&cookie)).await;
+    let f = w.describe(&flow, &fc).await;
+    assert_eq!(f["reasons"][0]["requirement"], "reauthenticate", "{f}");
+    assert!(f["methods"].as_array().unwrap().iter().any(|m| m == "password"), "{f}");
+    let r = w.password(&flow, &fc, "ada").await;
+    assert!(r.json()["redirect_to"].as_str().is_some_and(|u| u.contains("code=")), "a fresh sign-in completes it: {}", r.json());
+    w.policy(json!({})).await;
+
     // Without an org the flow names no org.
     let (flow, fc) = w.authorize(false, "", None).await;
     assert!(w.describe(&flow, &fc).await["org"].is_null());

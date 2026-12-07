@@ -144,6 +144,8 @@ mod tests {
             assert!(detail(check_url(&c, private).await).contains("non-public"), "{private}");
         }
         assert!(detail(check_host(&c, "no-such-host.invalid", 443).await).contains("no-such-host.invalid"));
+        c.allow_private_outbound = true;
+        assert!(check_host(&c, "10.0.0.1", 389).await.is_ok(), "private hosts are allowed when configured");
     }
 
     #[tokio::test]

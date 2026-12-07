@@ -82,7 +82,9 @@ async fn host_routing_discovery_and_branding() {
     assert_eq!(c["org_id"], emea.as_str());
     assert_eq!(c["issuer"], "https://login.acme-emea.io");
 
-    for host in ["evil.com", "unverified.acme.io", "nope.auth.example.com", "x.y.z.auth.example.com", "noorg.acme.auth.example.com"] {
+    for host in
+        ["evil.com", "unverified.acme.io", "nope.auth.example.com", "x.y.z.auth.example.com", "noorg.acme.auth.example.com", "corp.nosuch.auth.example.com"]
+    {
         let (_, d) = get(&app, host, "/.well-known/openid-configuration").await;
         assert_eq!(d["issuer"], "https://auth.example.com", "{host}");
     }
@@ -2144,7 +2146,7 @@ async fn org_admins_cannot_take_over_accounts_outside_their_org() {
 
 #[tokio::test]
 async fn pat_scopes_and_code_send_throttling() {
-    let Ctx { app, super_token, _guard: _g, .. } = skip_without_db!();
+    let Ctx { app, state, super_token, _guard: _g, .. } = skip_without_db!();
     let su = Some(super_token.as_str());
     // --- PAT scopes: read-only tokens cannot change anything ------------------
     let (_, org) = call(&app, Method::POST, BASE, "/api/v1/orgs", su, Some(json!({"slug": "scoped", "name": "Scoped"}))).await;
@@ -2180,6 +2182,19 @@ async fn pat_scopes_and_code_send_throttling() {
     let (flow, fc) = local_flow(&app, &[]).await;
     let r = step(&app, &flow, &fc, "otp/send", json!({"channel": "email", "login": "THROTTLE@example.com"})).await;
     assert_eq!(r.status, StatusCode::TOO_MANY_REQUESTS, "{}", String::from_utf8_lossy(&r.body));
+    // … and a budget per window, however patiently the codes are asked for.
+    let age = || sqlx::query("UPDATE otp_challenges SET created_at = created_at - interval '60 seconds'").execute(&state.db);
+    for _ in 1..oauthz_server::credentials::MAX_CODES_PER_WINDOW {
+        age().await.unwrap();
+        let (flow, fc) = local_flow(&app, &[]).await;
+        let r = step(&app, &flow, &fc, "otp/send", json!({"channel": "email", "login": "throttle@example.com"})).await;
+        assert_eq!(r.status, StatusCode::OK, "{}", String::from_utf8_lossy(&r.body));
+    }
+    age().await.unwrap();
+    let (flow, fc) = local_flow(&app, &[]).await;
+    let r = step(&app, &flow, &fc, "otp/send", json!({"channel": "email", "login": "throttle@example.com"})).await;
+    assert_eq!(r.status, StatusCode::TOO_MANY_REQUESTS, "{}", String::from_utf8_lossy(&r.body));
+    assert!(r.json()["detail"].as_str().unwrap().contains("wait a few minutes"), "{}", r.json());
 }
 
 #[tokio::test]
@@ -3962,6 +3977,12 @@ async fn saml_encryption_and_single_logout() {
     let r = raw(&app, Method::GET, &format!("/login/saml/{idp_id}/slo?{q}"), &[], None).await;
     assert_eq!(r.status, StatusCode::BAD_REQUEST, "the pending sign-out is single use");
     drop(answer);
+    // RP-initiated logout (/oauth/logout) goes on to the IdP as well.
+    let session = sign_in_as("slo1", "_e2b").await;
+    let r = raw(&app, Method::GET, "/oauth/logout", &[("cookie", session.clone())], None).await;
+    assert_eq!(r.status, StatusCode::SEE_OTHER, "{}", String::from_utf8_lossy(&r.body));
+    assert!(r.location().as_str().starts_with("https://idp.saml.test/slo?SAMLRequest="), "{}", r.location());
+    assert_eq!(ui_call(&app, BASE, Method::GET, "/api/v1/me", &session, None).await.status, StatusCode::UNAUTHORIZED);
 
     // IdP-initiated: a signed LogoutRequest ends the user's sessions and is
     // answered with a signed LogoutResponse.
@@ -4509,6 +4530,8 @@ async fn mock_ldap() -> MockLdap {
     use ldap3_proto::proto::{LdapFilter, LdapPartialAttribute, LdapSearchResultEntry};
     use ldap3_proto::{LdapCodec, ServerOps};
     const PERSON: &str = "uid=lee,ou=people,dc=example,dc=com";
+    // Binds, but its entry cannot be read.
+    const GHOST: &str = "uid=ghost,ou=people,dc=example,dc=com";
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let url = format!("ldap://{}", listener.local_addr().unwrap());
     let binds = Arc::new(Mutex::new(Vec::new()));
@@ -4526,8 +4549,10 @@ async fn mock_ldap() -> MockLdap {
                     let replies = match ServerOps::try_from(msg) {
                         Ok(ServerOps::SimpleBind(sbr)) => {
                             b.lock().unwrap().push((sbr.dn.clone(), sbr.pw.clone()));
-                            let ok =
-                                matches!((sbr.dn.as_str(), sbr.pw.as_str()), ("cn=svc,dc=example,dc=com", "service secret") | (PERSON, "lee's directory pw"));
+                            let ok = matches!(
+                                (sbr.dn.as_str(), sbr.pw.as_str()),
+                                ("cn=svc,dc=example,dc=com", "service secret") | (PERSON, "lee's directory pw") | (GHOST, "ghost pw")
+                            );
                             vec![if ok { sbr.gen_success() } else { sbr.gen_invalid_cred() }]
                         }
                         Ok(ServerOps::Search(lsr)) => {
@@ -4642,8 +4667,18 @@ async fn ldap_sign_in() {
     let r = ui_call(&app, BASE, Method::GET, "/api/v1/me", &lee, None).await;
     assert_eq!(r.json()["user"]["id"], users["users"][0]["id"], "the same account");
 
-    // DN-template mode: bind as the formatted DN, then read the entry.
     let idp_id = b["id"].as_str().unwrap();
+    // A service DN without its secret searches anonymously.
+    let anonymous = json!({"ldap_url": dir.url, "ldap_bind_dn": "cn=svc,dc=example,dc=com", "ldap_base_dn": "ou=people,dc=example,dc=com"});
+    let (s, b2) = call(&app, Method::PATCH, BASE, &format!("/api/v1/idps/{idp_id}"), su, Some(json!({"config": anonymous, "client_secret": ""}))).await;
+    assert_eq!(s, StatusCode::OK, "{b2}");
+    assert_eq!(b2["has_client_secret"], false, "{b2}");
+    let before = dir.binds.lock().unwrap().len();
+    browser_sign_in(&app, BASE, "lee", "lee's directory pw").await;
+    let binds = dir.binds.lock().unwrap()[before..].to_vec();
+    assert!(binds.iter().all(|(d, _)| d != "cn=svc,dc=example,dc=com"), "no service bind without its secret: {binds:?}");
+
+    // DN-template mode: bind as the formatted DN, then read the entry.
     let template = json!({"ldap_url": dir.url, "ldap_user_dn_template": "uid={login},ou=people,dc=example,dc=com", "jit_users": true, "trust_email": true});
     let (s, b2) = call(&app, Method::PATCH, BASE, &format!("/api/v1/idps/{idp_id}"), su, Some(json!({"config": template, "client_secret": ""}))).await;
     assert_eq!(s, StatusCode::OK, "{b2}");
@@ -4700,6 +4735,23 @@ async fn ldap_sign_in_edges() {
     let subject: String = sqlx::query_scalar("SELECT external_sub FROM user_identities").fetch_one(&state.db).await.unwrap();
     assert_eq!(subject, "uid=lee,ou=people,dc=example,dc=com", "without the ID attribute, the entry's DN is its identity");
 
+    let refused = |login: &'static str, password: &'static str| {
+        let app = app.clone();
+        async move {
+            let r = hraw(&app, Method::GET, BASE, "/login/start?return_to=%2Fui%2F", &[], None).await;
+            let flow = query(&r.location(), "flow").unwrap();
+            let fc = r.cookies().into_iter().find(|c| c.starts_with("__Secure-oauthz_flow_")).unwrap();
+            hraw(&app, Method::POST, BASE, &format!("/login/flows/{flow}/password"), &[("cookie", fc)], Some(json!({"username": login, "password": password})))
+                .await
+                .status
+        }
+    };
+    assert_eq!(refused("ghost", "ghost pw").await, StatusCode::UNAUTHORIZED, "a bind whose entry cannot be read signs nobody in");
+    // A service secret that no longer opens fails the step instead of skipping the directory.
+    sqlx::query("UPDATE identity_providers SET client_secret_sealed = '\\x00'").execute(&state.db).await.unwrap();
+    assert_eq!(refused("lee", "lee's directory pw").await, StatusCode::INTERNAL_SERVER_ERROR);
+    sqlx::query("UPDATE identity_providers SET client_secret_sealed = NULL").execute(&state.db).await.unwrap();
+
     sqlx::query("UPDATE identity_providers SET config = jsonb_set(config, '{ldap_url}', '\"not a url\"')").execute(&state.db).await.unwrap();
     let r = hraw(&app, Method::GET, BASE, "/login/start?return_to=%2Fui%2F", &[], None).await;
     let flow = query(&r.location(), "flow").unwrap();
@@ -4707,6 +4759,32 @@ async fn ldap_sign_in_edges() {
     let r =
         hraw(&app, Method::POST, BASE, &format!("/login/flows/{flow}/password"), &[("cookie", fc)], Some(json!({"username": "lee", "password": "x"}))).await;
     assert_eq!(r.status, StatusCode::UNAUTHORIZED, "a directory that cannot be reached signs nobody in: {}", String::from_utf8_lossy(&r.body));
+}
+
+/// Where private outbound targets are not allowed, a directory is used only
+/// over TLS (ldaps:// or StartTLS) and at a public address; any other is
+/// skipped at sign-in, so it signs nobody in.
+#[tokio::test]
+async fn ldap_directories_must_be_public_and_encrypted() {
+    let Some(Ctx { app, super_token, _guard: _g, .. }) = setup_with(|c| c.allow_private_outbound = false).await else { return };
+    let dir = mock_ldap().await;
+    let plain = dir.url.clone();
+    let tls = dir.url.replacen("ldap://", "ldaps://", 1);
+    for (url, start_tls) in [(plain.clone(), false), (tls, false), (plain, true)] {
+        let config =
+            json!({"ldap_url": url, "ldap_start_tls": start_tls, "ldap_user_dn_template": "uid={login},ou=people,dc=example,dc=com", "jit_users": true});
+        let (s, b) = call(&app, Method::POST, BASE, "/api/v1/idps", Some(&super_token), Some(json!({"kind": "ldap", "name": "Corp", "config": config}))).await;
+        assert_eq!(s, StatusCode::CREATED, "{b}");
+        let r = hraw(&app, Method::GET, BASE, "/login/start?return_to=%2Fui%2F", &[], None).await;
+        let flow = query(&r.location(), "flow").unwrap();
+        let fc = r.cookies().into_iter().find(|c| c.starts_with("__Secure-oauthz_flow_")).unwrap();
+        let body = json!({"username": "lee", "password": "lee's directory pw"});
+        let r = hraw(&app, Method::POST, BASE, &format!("/login/flows/{flow}/password"), &[("cookie", fc)], Some(body)).await;
+        assert_eq!(r.status, StatusCode::UNAUTHORIZED, "{url} (StartTLS {start_tls})");
+        let (s, _) = call(&app, Method::DELETE, BASE, &format!("/api/v1/idps/{}", b["id"].as_str().unwrap()), Some(&super_token), None).await;
+        assert!(s.is_success());
+    }
+    assert!(dir.binds.lock().unwrap().is_empty(), "the directory was never contacted: {:?}", dir.binds.lock().unwrap());
 }
 
 // --- Built-in TLS -------------------------------------------------------------

@@ -215,5 +215,6 @@ mod tests {
         assert_eq!(escape_dn("a,b=c+d"), "a\\,b\\=c\\+d");
         assert_eq!(escape_dn(" #lead "), "\\ #lead\\ ");
         assert_eq!(escape_dn("#x"), "\\#x");
+        assert_eq!(escape_dn("a\0b"), "a\\00b");
     }
 }

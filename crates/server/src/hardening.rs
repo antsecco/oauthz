@@ -461,6 +461,8 @@ mod tests {
         assert_eq!(l.hit("login", ip).await, 3, "the current window survives pruning");
         assert_eq!(l.windows.lock().unwrap().len(), 2, "windows of past minutes are dropped");
         l.windows.lock().unwrap().insert(("api", ip), (now - 1, 9));
+        assert_eq!(l.hit("api", ip).await, 1, "a window from a past minute starts over");
+        l.windows.lock().unwrap().insert(("api", ip), (now - 1, 9));
         l.sweep();
         assert_eq!(l.windows.lock().unwrap().len(), 2);
     }

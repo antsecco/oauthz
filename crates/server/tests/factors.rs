@@ -388,7 +388,7 @@ fn totp_code_unix(secret_b32: &str, at: i64) -> String {
 /// recovery codes with the step that follows (here: consent).
 #[tokio::test]
 async fn enrollment_recovery_codes_before_consent() {
-    let Ctx { app, super_token, _guard: _g, .. } = skip_without_db!();
+    let Ctx { app, state, super_token, _guard: _g, .. } = skip_without_db!();
     let su = Some(super_token.as_str());
     user(&app, su, "gus", json!({"email_verified": false})).await;
     settings(&app, su, json!({"mfa": "required"})).await;
@@ -420,4 +420,20 @@ async fn enrollment_recovery_codes_before_consent() {
     let f = r.json();
     assert_eq!((f["status"].as_str(), f["flow"]["stage"].as_str()), (Some("continue"), Some("consent")), "{f}");
     assert!(f["flow"]["extra"]["recovery_codes"].as_array().is_some_and(|c| !c.is_empty()), "{f}");
+
+    // With recovery codes switched off, enrolling hands out none.
+    settings(&app, su, json!({"recovery_codes": false})).await;
+    user(&app, su, "hap", json!({"email_verified": false})).await;
+    let r = raw(&app, Method::GET, &url, &[], None).await;
+    let flow = query(&r.location(), "flow").unwrap_or_else(|| panic!("{}", r.location()));
+    let fc = r.cookies().into_iter().find(|c| c.starts_with("__Secure-oauthz_flow_")).unwrap();
+    let r = step(&app, &flow, &fc, "password", json!({"username": "hap", "password": "hap's long password"})).await;
+    assert_eq!(r.json()["flow"]["stage"], "enroll_totp", "{}", r.json());
+    let secret = step(&app, &flow, &fc, "totp/enroll", json!({})).await.json()["secret"].as_str().unwrap().to_owned();
+    away_from_window_edge().await;
+    let f = step(&app, &flow, &fc, "totp", json!({"code": totp_code(&secret)})).await.json();
+    assert_eq!(f["flow"]["stage"], "consent", "{f}");
+    assert!(f["flow"]["extra"].get("recovery_codes").is_none_or(Value::is_null), "{f}");
+    let held: i64 = sqlx::query_scalar("SELECT count(*) FROM credentials WHERE kind = 'recovery_codes'").fetch_one(&state.db).await.unwrap();
+    assert_eq!(held, 1, "only gus's");
 }

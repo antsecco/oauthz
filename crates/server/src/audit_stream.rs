@@ -542,5 +542,6 @@ mod tests {
         assert_eq!(line["kind"], KIND);
         assert!(line.get("ip").is_none());
         assert_eq!(line["id"], "e");
+        assert_eq!(s.line(json!("not an object")), "\"not an object\"", "only objects are shaped");
     }
 }

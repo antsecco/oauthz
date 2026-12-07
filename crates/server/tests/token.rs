@@ -366,8 +366,9 @@ async fn token_exchange_refusals() {
     let (code, _) = w.code("bob").await;
     let bobs = w.redeem(&code).await.json()["access_token"].as_str().unwrap().to_owned();
     let bob = jwt_claims(&bobs)["sub"].as_str().unwrap().to_owned();
-    let (s, b) = w.api(Method::DELETE, &format!("/api/v1/users/{bob}"), None).await;
-    assert_eq!(s, StatusCode::NO_CONTENT, "{b}");
+    // Gone while its session lingers (deleting through the API ends it first).
+    sqlx::query("ALTER TABLE sessions DROP CONSTRAINT sessions_user_id_fkey").execute(&state.db).await.unwrap();
+    sqlx::query("DELETE FROM users WHERE id = $1").bind(&bob).execute(&state.db).await.unwrap();
     refused(&exchange(bobs, vec![]).await, "invalid_grant", "a deleted user's token");
     // A client's own token (no user) cannot be exchanged.
     refused(&exchange(actor.clone(), vec![]).await, "invalid_grant", "a client token as subject");
