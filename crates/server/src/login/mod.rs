@@ -385,8 +385,8 @@ pub async fn assess(s: &AppState, t: &Tenancy, ctx: &FlowCtx, meta: &RequestMeta
         policy_step_up: !step_up_reasons.is_empty(),
     };
     match oauthz_logic::login::stage(facts) {
-        Stage::Identify => unreachable!("identified"),
-        Stage::Denied => {
+        // `Identify` cannot follow an identified user; fail closed.
+        Stage::Identify | Stage::Denied => {
             let detail = serde_json::to_string(&reasons).unwrap_or_default();
             Ok(Assessment {
                 stage: StageName::Denied,
@@ -414,18 +414,20 @@ pub async fn assess(s: &AppState, t: &Tenancy, ctx: &FlowCtx, meta: &RequestMeta
                 offer |= mfa::completing(methods_done, available);
             }
             for r in &step_up_reasons {
-                match r {
-                    Unmet::Method { allowed } => {
-                        offer |= available & allowed.iter().fold(0, |a, m| a | m.mfa_bit());
-                    }
-                    Unmet::Reauthenticate { sso: false, .. } => offer |= available,
-                    Unmet::Sso { idps: only } => {
-                        idps = federation::offered(s, t, ctx.target.org_id(), only.as_deref()).await?;
-                    }
-                    Unmet::Reauthenticate { sso: true, .. } => {
-                        idps = federation::offered(s, t, ctx.target.org_id(), None).await?;
-                    }
-                    _ => {}
+                // Each step-up reason offers methods or providers (Mfa is
+                // handled above; the others are not step-up reasons).
+                offer |= match r {
+                    Unmet::Method { allowed } => available & allowed.iter().fold(0, |a, m| a | m.mfa_bit()),
+                    Unmet::Reauthenticate { sso: false, .. } => available,
+                    _ => 0,
+                };
+                let sso = match r {
+                    Unmet::Sso { idps: only } => Some(only.as_deref()),
+                    Unmet::Reauthenticate { sso: true, .. } => Some(None),
+                    _ => None,
+                };
+                if let Some(only) = sso {
+                    idps = federation::offered(s, t, ctx.target.org_id(), only).await?;
                 }
             }
             let methods = methods_of(offer);
@@ -610,11 +612,11 @@ fn redirect_reply(reply: Reply, url: &str, cookies: Vec<String>, extra: Option<V
 
 /// Ends a flow the user cannot complete: back to the client with an error.
 async fn deny(s: &AppState, t: &Tenancy, ctx: &FlowCtx, reply: Reply, message: &str) -> Response {
-    let mut conn = match s.db.acquire().await {
-        Ok(c) => c,
-        Err(e) => return ApiError::from(e).into_response(),
-    };
-    let _ = store::complete_flow(&mut conn, ctx.flow.id).await;
+    // Best effort: the user is sent back either way, and a flow left open
+    // is denied again (and expires).
+    if let Ok(mut conn) = s.db.acquire().await {
+        let _ = store::complete_flow(&mut conn, ctx.flow.id).await;
+    }
     let clear = set_cookie(s, &flow_cookie_name(&ctx.id()), "", s.config.routes.get("login"), 0);
     match &ctx.target {
         Target::Authorize(req) => {

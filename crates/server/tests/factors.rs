@@ -356,3 +356,41 @@ fn totp_code_unix(secret_b32: &str, at: i64) -> String {
     };
     t.code_at(at as u64)
 }
+
+/// Enrolling an authenticator during an app's sign-in hands out the
+/// recovery codes with the step that follows (here: consent).
+#[tokio::test]
+async fn enrollment_recovery_codes_before_consent() {
+    let Ctx { app, super_token, _guard: _g, .. } = skip_without_db!();
+    let su = Some(super_token.as_str());
+    user(&app, su, "gus", json!({"email_verified": false})).await;
+    settings(&app, su, json!({"mfa": "required"})).await;
+    let (_, org) = call(&app, Method::POST, BASE, "/api/v1/orgs", su, Some(json!({"slug": "o", "name": "O"}))).await;
+    let (_, p) = call(&app, Method::POST, BASE, "/api/v1/projects", su, Some(json!({"org_id": org["id"], "slug": "p", "name": "P"}))).await;
+    let (s, web) = call(
+        &app,
+        Method::POST,
+        BASE,
+        &format!("/api/v1/projects/{}/apps", p["id"].as_str().unwrap()),
+        su,
+        Some(json!({"name": "Web", "app_type": "web", "redirect_uris": ["https://app.example/cb"]})),
+    )
+    .await;
+    assert_eq!(s, StatusCode::CREATED, "{web}");
+    let url = format!(
+        "/oauth/authorize?response_type=code&client_id={}&redirect_uri=https%3A%2F%2Fapp.example%2Fcb&scope=openid&state=s&prompt=consent\
+         &code_challenge=E9Melhoa2OwvFrEMTJguCHaoeK1t8URWbuGJSstw-cM&code_challenge_method=S256",
+        web["client_id"].as_str().unwrap()
+    );
+    let r = raw(&app, Method::GET, &url, &[], None).await;
+    let flow = query(&r.location(), "flow").unwrap_or_else(|| panic!("{}", r.location()));
+    let fc = r.cookies().into_iter().find(|c| c.starts_with("__Secure-oauthz_flow_")).unwrap();
+    let r = step(&app, &flow, &fc, "password", json!({"username": "gus", "password": "gus's long password"})).await;
+    assert_eq!(r.json()["flow"]["stage"], "enroll_totp", "{}", r.json());
+    let secret = step(&app, &flow, &fc, "totp/enroll", json!({})).await.json()["secret"].as_str().unwrap().to_owned();
+    away_from_window_edge().await;
+    let r = step(&app, &flow, &fc, "totp", json!({"code": totp_code(&secret)})).await;
+    let f = r.json();
+    assert_eq!((f["status"].as_str(), f["flow"]["stage"].as_str()), (Some("continue"), Some("consent")), "{f}");
+    assert!(f["flow"]["extra"]["recovery_codes"].as_array().is_some_and(|c| !c.is_empty()), "{f}");
+}

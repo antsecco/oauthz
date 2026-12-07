@@ -370,6 +370,14 @@ async fn flow_failures_and_races() {
     let r = w.password(&flow, &fc, "eli").await;
     assert_eq!(r.status, StatusCode::GONE, "{:?}", status(&r));
     sql("DROP TRIGGER keep_open ON login_flows").await;
+    // So is one that a concurrent request identified as another account.
+    sql("CREATE TRIGGER taken BEFORE UPDATE ON login_flows FOR EACH ROW WHEN (OLD.user_id IS NULL AND NEW.user_id IS NOT NULL) EXECUTE FUNCTION keep_open()")
+        .await;
+    let (flow, fc) = w.authorize(true, "", None).await;
+    let r = w.password(&flow, &fc, "eli").await;
+    assert_eq!(r.status, StatusCode::FORBIDDEN, "{:?}", status(&r));
+    assert!(r.json()["detail"].as_str().unwrap_or_default().contains("belongs to another account"), "{:?}", status(&r));
+    sql("DROP TRIGGER taken ON login_flows").await;
 
     // A failed attempt that can't be audited is a server error.
     let (flow, fc) = w.authorize(true, "", None).await;
@@ -418,10 +426,72 @@ async fn flow_failures_and_races() {
     let r = raw(&app, Method::GET, &format!("/login/flows/{flow}"), &[("cookie", fc)], None).await;
     assert_eq!(r.status, StatusCode::GONE, "{:?}", status(&r));
 
+    // A flow that can't be described (here: its CAPTCHA) is a server error.
+    w.api(Method::PUT, "/api/v1/tenant/providers/captcha", json!({"provider": "turnstile", "site_key": "site", "secret": "s3cret"})).await;
+    w.login_settings(json!({"captcha": true})).await;
+    let (flow, fc) = local_flow(&app, &[]).await;
+    sql("ALTER TABLE tenant_providers RENAME TO tenant_providers_gone").await;
+    let r = step(&app, &flow, &fc, "continue", json!({})).await;
+    assert_eq!(r.status, StatusCode::INTERNAL_SERVER_ERROR, "{:?}", status(&r));
+    sql("ALTER TABLE tenant_providers_gone RENAME TO tenant_providers").await;
+    w.login_settings(json!({"captcha": false})).await;
+
     // Signing out when the session can't be ended is a server error.
     let cookie = browser_sign_in(&app, BASE, "eli", "eli's long password").await;
     sql("ALTER TABLE session_clients RENAME TO session_clients_gone").await;
     let r = raw(&app, Method::POST, "/login/logout", &[("cookie", cookie), ("x-oauthz-csrf", "1".into())], None).await;
     assert_eq!(r.status, StatusCode::INTERNAL_SERVER_ERROR, "{:?}", status(&r));
     sql("ALTER TABLE session_clients_gone RENAME TO session_clients").await;
+}
+
+/// A Turnstile-style siteverify endpoint: the token `good` passes (for this
+/// host), anything else is rejected.
+async fn siteverify() -> String {
+    let app = axum::Router::new().fallback(|body: String| async move {
+        let token = url::form_urlencoded::parse(body.as_bytes()).find(|(k, _)| k == "response").map(|(_, v)| v.into_owned());
+        axum::Json(if token.as_deref() == Some("good") {
+            json!({"success": true, "hostname": "auth.example.com"})
+        } else {
+            json!({"success": false, "error-codes": ["invalid-input-response"]})
+        })
+    });
+    let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = l.local_addr().unwrap();
+    tokio::spawn(async move { axum::serve(l, app).await.unwrap() });
+    format!("http://{addr}/siteverify")
+}
+
+#[tokio::test]
+async fn captcha_guards_the_first_step() {
+    let endpoint = siteverify().await;
+    let Some(Ctx { app, state, super_token, _guard: _g, .. }) = setup_with(move |c| c.captcha_endpoint = Some(endpoint)).await else { return };
+    let w = World::new(&app, &state, &super_token).await;
+    w.user("ivy", json!({})).await;
+    w.api(Method::PUT, "/api/v1/tenant/providers/captcha", json!({"provider": "turnstile", "site_key": "site", "secret": "s3cret"})).await;
+    w.login_settings(json!({"mfa": "off", "captcha": true, "registration": true})).await;
+    let detail = |r: &Raw| r.json()["type"].as_str().unwrap_or_default().rsplit('/').next().unwrap_or_default().to_owned();
+    let pw = |token: Option<&str>| {
+        let mut b = json!({"username": "ivy", "password": "ivy's long password"});
+        if let Some(t) = token {
+            b["captcha_token"] = json!(t);
+        }
+        b
+    };
+
+    // Without a token, or with one the provider rejects: refused.
+    let (flow, fc) = local_flow(&app, &[]).await;
+    let r = step(&app, &flow, &fc, "password", pw(None)).await;
+    assert_eq!((r.status, detail(&r)), (StatusCode::BAD_REQUEST, "captcha_required".into()), "{}", r.json());
+    let r = step(&app, &flow, &fc, "password", pw(Some("bad"))).await;
+    assert_eq!((r.status, detail(&r)), (StatusCode::BAD_REQUEST, "captcha_failed".into()), "{}", r.json());
+    let r = step(&app, &flow, &fc, "password", pw(Some("good"))).await;
+    assert!(r.status.is_success(), "{}", r.json());
+
+    // Self-registration is guarded the same way.
+    let reg = |token: &str| json!({"email": "joe@example.com", "password": "joe's long password", "captcha_token": token});
+    let (flow, fc) = local_flow(&app, &[]).await;
+    let r = step(&app, &flow, &fc, "register", reg("bad")).await;
+    assert_eq!((r.status, detail(&r)), (StatusCode::BAD_REQUEST, "captcha_failed".into()), "{}", r.json());
+    let r = step(&app, &flow, &fc, "register", reg("good")).await;
+    assert!(r.status.is_success(), "{}", r.json());
 }

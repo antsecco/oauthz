@@ -113,16 +113,18 @@ Unless a section header says otherwise, every requirement in it is
 | REQ-ORG-007 | The system shall let only principals with `owner` on the org grant the `owner` role. | T: `members::members_and_their_roles`; R: `api::members::add` |
 | REQ-ORG-008 | **When** a member is removed, the system shall delete the membership row and every role tuple held directly on the org, and record `member.removed`. | T: `members::members_and_their_roles`; R: `store::members::remove` |
 | REQ-ORG-009 | **When** a member's roles are replaced, the system shall require an existing membership and a non-empty set of known roles, write and delete the role tuples so that exactly those roles remain, and require `owner` to grant `owner`. | T: `members::members_and_their_roles` |
+| REQ-ORG-010 | Team members shall be users or service accounts of the tenant (anything else is 404). Adding or removing members shall need `can_manage` on the team (its maintainers and the org's admins); making someone a maintainer shall need `can_manage` on the org. Removals shall be audited as `team.member_removed`. | T: `teams_domains::team_members_come_and_go` |
 
 ## 5. Custom domains (DOM)
 
 | Id | Requirement | Verification |
 |---|---|---|
 | REQ-DOM-001 | **When** a custom domain is added, the system shall normalize the hostname, store it as *pending*, and return a TXT challenge for `_oauthz-challenge.<host>` with a random token. | T: `http::management_audit_and_actions` |
-| REQ-DOM-002 | **When** verification is requested, the system shall mark the domain verified only if a TXT record at the challenge name equals the token. It shall audit both the success (`domain.verified`) and the failure (`domain.verification_failed`). | T: `http::management_audit_and_actions` |
+| REQ-DOM-002 | **When** verification is requested, the system shall mark the domain verified only if a TXT record at the challenge name equals the token. It shall audit both the success (`domain.verified`) and the failure (`domain.verification_failed`). | T: `http::management_audit_and_actions`, `teams_domains::domains_verified_and_deleted` |
 | REQ-DOM-003 | **While** a domain is pending, the system shall not route it to its tenant or org. | T: `http::host_routing_discovery_and_branding` |
 | REQ-DOM-004 | **If** a hostname is under the base domain, or is already claimed, **then** the system shall reject it. | R: `store::domains::add` |
-| REQ-DOM-005 | The system shall let a domain bound to an org be managed by that org's admins, and a tenant-level domain only by tenant admins. | R: `api::domains::require_manage` |
+| REQ-DOM-005 | The system shall let a domain bound to an org be managed by that org's admins, and a tenant-level domain only by tenant admins. | T: `teams_domains::domains_verified_and_deleted`; R: `api::domains::require_manage` |
+| REQ-DOM-006 | **When** a domain is deleted, the system shall record `domain.removed` and stop routing it at once. | T: `teams_domains::domains_verified_and_deleted` |
 
 ## 6. Service accounts and personal access tokens (PAT)
 
@@ -223,6 +225,7 @@ Unless a section header says otherwise, every requirement in it is
 |---|---|---|
 | REQ-CAP-001 | **Where** a CAPTCHA provider is configured (reCAPTCHA v2/v3, hCaptcha or Turnstile), the system shall verify the response token server-side. | T: `captcha::tests::providers` |
 | REQ-CAP-002 | **Where** reCAPTCHA v3 is used, **if** the score is below the threshold or the action does not match, **then** the system shall reject the token. | T: `captcha::tests::providers` |
+| REQ-CAP-003 | **Where** the tenant requires a CAPTCHA and has a provider, the first step of a sign-in (before the user is identified) and self-registration shall be refused with 400 `captcha_required` without a token and `captcha_failed` when the provider rejects it. | T: `flows::captcha_guards_the_first_step` |
 
 ### 11.5 Passkeys (PK)
 
@@ -754,7 +757,7 @@ under proof.
 | `me::*` (software passkey authenticator) | ACCT-008, contact verification, sessions, consents |
 | `factors::*` (software passkey authenticator) | LOGIN-005, STEP-001, PK-001 |
 | `acme::*` (in-process ACME CA) | OPS-010, OPS-011 |
-| `flows::*` | LOGIN-003, LOGIN-009, PRIV-010, PRIV-019, STEP-001 |
+| `flows::*` | CAP-003, LOGIN-003, LOGIN-009, PRIV-010, PRIV-019, STEP-001 |
 | `audit_stream::workers_ship_and_retry` | AUD-009 (workers, TLS and stdout sinks, retries) |
 | `cli::*` (the real binary) | OPS-016, OPS-011 (`serve` with built-in TLS) |
 | `actions::deliveries_targets_and_calls` | ACT-001, ACT-004, ACT-012, ACT-021 |
@@ -774,6 +777,8 @@ under proof.
 | `logout::a_password_change_logs_out_the_other_sessions` | BCL-001 |
 | `logout::apps_get_a_logout_token` | BCL-001 |
 | `logout::refused_endpoints_get_nothing` | BCL-001 |
+| `teams_domains::team_members_come_and_go` | ORG-010, ACCT-006 |
+| `teams_domains::domains_verified_and_deleted` | DOM-002, DOM-005, DOM-006 |
 | `members::members_and_their_roles` | ORG-006, ORG-007, ORG-008, ORG-009 |
 | `principals::service_accounts_and_tokens` | PAT-003, PAT-005, PAT-006 |
 | `principals::tenants_and_projects_go_away` | SYS-006 |
