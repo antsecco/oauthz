@@ -331,7 +331,9 @@ async fn away_from_window_edge() {
 
 /// A six-digit code that no window within reach of the server's skew accepts.
 fn wrong_code(secret_b32: &str) -> String {
-    let near: Vec<String> = (-3..=3).map(|w| totp_code_at(secret_b32, w * 30)).collect();
+    // One reading of the clock, so the windows are exactly those around it.
+    let now = time::OffsetDateTime::now_utc().unix_timestamp();
+    let near: Vec<String> = (-3..=3).map(|w| totp_code_unix(secret_b32, now + w * 30)).collect();
     (0..1_000_000).map(|n| format!("{n:06}")).find(|c| !near.contains(c)).unwrap()
 }
 
@@ -340,6 +342,11 @@ fn totp_code(secret_b32: &str) -> String {
 }
 
 fn totp_code_at(secret_b32: &str, offset: i64) -> String {
+    totp_code_unix(secret_b32, time::OffsetDateTime::now_utc().unix_timestamp() + offset)
+}
+
+/// The code for the window holding the Unix time `at`.
+fn totp_code_unix(secret_b32: &str, at: i64) -> String {
     let t = oauthz_authn::totp::Totp {
         secret: data_encoding::BASE32_NOPAD.decode(secret_b32.as_bytes()).unwrap(),
         algorithm: oauthz_authn::totp::Algorithm::Sha1,
@@ -347,5 +354,5 @@ fn totp_code_at(secret_b32: &str, offset: i64) -> String {
         period: 30,
         skew: 1,
     };
-    t.code_at((time::OffsetDateTime::now_utc().unix_timestamp() + offset) as u64)
+    t.code_at(at as u64)
 }
