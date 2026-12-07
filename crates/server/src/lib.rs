@@ -24,6 +24,7 @@ pub mod paths;
 pub mod providers;
 pub mod routes;
 pub mod scim;
+pub mod shutdown;
 pub mod signing;
 pub mod state;
 pub mod telemetry;

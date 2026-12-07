@@ -57,6 +57,8 @@ const NEGATIVE_TTL: Duration = Duration::from_secs(60);
 /// At most this many hosts are remembered as not served.
 const NOT_SERVED_MAX: usize = 10_000;
 const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
+/// How long open connections may take to finish after the listener stops.
+const DRAIN_TIMEOUT: Duration = Duration::from_secs(10);
 /// How long the first connection to a new host waits for its certificate.
 const ISSUE_WAIT: Duration = Duration::from_secs(90);
 const LEASE: time::Duration = time::Duration::minutes(5);
@@ -118,6 +120,8 @@ pub struct Tls {
     /// How long a connection waits for a new certificate, in milliseconds.
     issue_wait_ms: std::sync::atomic::AtomicU64,
     handshake_timeout_ms: std::sync::atomic::AtomicU64,
+    /// How long open connections may take to finish once serving stops.
+    drain_timeout_ms: std::sync::atomic::AtomicU64,
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -232,6 +236,7 @@ impl Tls {
             orders: tokio::sync::Semaphore::new(2),
             issue_wait_ms: std::sync::atomic::AtomicU64::new(ISSUE_WAIT.as_millis() as u64),
             handshake_timeout_ms: std::sync::atomic::AtomicU64::new(HANDSHAKE_TIMEOUT.as_millis() as u64),
+            drain_timeout_ms: std::sync::atomic::AtomicU64::new(DRAIN_TIMEOUT.as_millis() as u64),
         }))
     }
 
@@ -250,6 +255,13 @@ impl Tls {
     #[doc(hidden)]
     pub fn set_handshake_timeout(&self, timeout: Duration) {
         self.handshake_timeout_ms.store(timeout.as_millis() as u64, std::sync::atomic::Ordering::Relaxed);
+    }
+
+    /// Changes how long open connections may take to finish once serving
+    /// stops (10 seconds by default).
+    #[doc(hidden)]
+    pub fn set_drain_timeout(&self, timeout: Duration) {
+        self.drain_timeout_ms.store(timeout.as_millis() as u64, std::sync::atomic::Ordering::Relaxed);
     }
 
     fn handshake_timeout(&self) -> Duration {
@@ -548,17 +560,11 @@ impl Tls {
     pub async fn serve(self: Arc<Self>, listener: TcpListener, app: axum::Router, mut shutdown: tokio::sync::watch::Receiver<bool>) {
         let graceful = hyper_util::server::graceful::GracefulShutdown::new();
         loop {
-            let (sock, peer) = tokio::select! {
-                r = listener.accept() => match r {
-                    Ok(x) => x,
-                    Err(e) => {
-                        tracing::debug!(error = %e, "accept failed");
-                        tokio::time::sleep(Duration::from_millis(50)).await;
-                        continue;
-                    }
-                },
+            let r = tokio::select! {
+                r = listener.accept() => r,
                 _ = shutdown.changed() => break,
             };
+            let Some((sock, peer)) = accepted(r).await else { continue };
             let tls = self.clone();
             let app = app.clone();
             let watcher = graceful.watcher();
@@ -568,7 +574,8 @@ impl Tls {
                 }
             });
         }
-        if tokio::time::timeout(Duration::from_secs(10), graceful.shutdown()).await.is_err() {
+        let limit = Duration::from_millis(self.drain_timeout_ms.load(std::sync::atomic::Ordering::Relaxed));
+        if tokio::time::timeout(limit, graceful.shutdown()).await.is_err() {
             tracing::warn!("open TLS connections did not finish in time");
         }
     }
@@ -701,9 +708,30 @@ pub async fn redirect_to_https(
     r
 }
 
+/// An accepted connection; after a failed accept (out of file descriptors,
+/// say), a short pause and `None`, so the loop tries again without spinning.
+async fn accepted<T>(r: std::io::Result<T>) -> Option<T> {
+    match r {
+        Ok(x) => Some(x),
+        Err(e) => {
+            tracing::debug!(error = %e, "accept failed");
+            tokio::time::sleep(Duration::from_millis(50)).await;
+            None
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn failed_accepts_pause_and_retry() {
+        assert_eq!(accepted(Ok(7)).await, Some(7));
+        let started = std::time::Instant::now();
+        assert_eq!(accepted::<u8>(Err(std::io::Error::other("too many open files"))).await, None);
+        assert!(started.elapsed() >= Duration::from_millis(50));
+    }
 
     #[test]
     fn challenge_certificate_carries_the_acme_identifier() {

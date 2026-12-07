@@ -642,6 +642,36 @@ async fn acme_issuance_reuse_and_renewal() {
     stop.send(true).unwrap();
     worker.await.unwrap();
     server.await.unwrap();
+
+    // A request still running when serving stops is waited for only up to
+    // the drain limit.
+    let entered = Arc::new(tokio::sync::Notify::new());
+    let slow = {
+        let entered = entered.clone();
+        axum::Router::new().route(
+            "/slow",
+            axum::routing::get(move || {
+                let entered = entered.clone();
+                async move {
+                    entered.notify_one();
+                    tokio::time::sleep(std::time::Duration::from_secs(60)).await;
+                    "late"
+                }
+            }),
+        )
+    };
+    let (stop, stopped) = tokio::sync::watch::channel(false);
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let at = listener.local_addr().unwrap();
+    fixed.set_drain_timeout(std::time::Duration::from_millis(200));
+    let server = tokio::spawn(fixed.clone().serve(listener, slow, stopped));
+    let client = tokio::spawn(async move { no_host_get(at, BASE, "/slow").await });
+    tokio::time::timeout(std::time::Duration::from_secs(10), entered.notified()).await.expect("the slow request started");
+    let started = std::time::Instant::now();
+    stop.send(true).unwrap();
+    tokio::time::timeout(std::time::Duration::from_secs(5), server).await.expect("serving stopped within the drain limit").unwrap();
+    assert!(started.elapsed() >= std::time::Duration::from_millis(200), "{:?}", started.elapsed());
+    client.abort();
 }
 
 /// The plain listener needs a Host to redirect to.

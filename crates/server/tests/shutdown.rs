@@ -170,3 +170,38 @@ async fn sigint_stops_and_flushes_traces() {
     }
     server.cleanup().await;
 }
+
+/// Every drain step is bounded: a worker that does not stop, a connection
+/// that is never returned and a trace provider that cannot flush each give up
+/// after the limit instead of holding the exit.
+#[tokio::test]
+async fn drain_gives_up_on_what_is_stuck() {
+    use oauthz_server::shutdown::{Drained, drain};
+    let Ok(admin_url) = std::env::var("OAUTHZ_TEST_DATABASE_URL") else {
+        eprintln!("OAUTHZ_TEST_DATABASE_URL not set; skipping");
+        return;
+    };
+    let limit = Duration::from_millis(200);
+
+    // Everything stops in time.
+    let pool = sqlx::PgPool::connect(&admin_url).await.unwrap();
+    let done = tokio::spawn(async {});
+    let otel = opentelemetry_sdk::trace::SdkTracerProvider::builder().build();
+    assert_eq!(drain(vec![done], &pool, Some(otel), limit).await, Drained { workers: true, pool: true, traces: true });
+    assert!(pool.is_closed());
+
+    // Nothing does.
+    let pool = sqlx::PgPool::connect(&admin_url).await.unwrap();
+    let held = pool.acquire().await.unwrap();
+    let stuck = tokio::spawn(std::future::pending::<()>());
+    let flushed = opentelemetry_sdk::trace::SdkTracerProvider::builder().build();
+    flushed.shutdown().unwrap();
+    let started = Instant::now();
+    assert_eq!(drain(vec![stuck], &pool, Some(flushed), limit).await, Drained { workers: false, pool: false, traces: false });
+    assert!(started.elapsed() < Duration::from_secs(5), "{:?}", started.elapsed());
+    drop(held);
+
+    // Without tracing there is nothing to flush.
+    let pool = sqlx::PgPool::connect(&admin_url).await.unwrap();
+    assert!(drain(vec![], &pool, None, limit).await.traces);
+}

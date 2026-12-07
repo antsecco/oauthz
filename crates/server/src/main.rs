@@ -88,30 +88,10 @@ async fn main() -> anyhow::Result<()> {
     if let Some(t) = tls_server {
         let _ = t.await;
     }
-    // Let background workers finish their current round, then close the pool.
-    // Both steps are bounded so a stuck connection cannot block the exit.
     let _ = stop_workers.send(true);
-    let drain = tokio::time::Duration::from_secs(10);
-    if tokio::time::timeout(drain, futures_join_all(workers)).await.is_err() {
-        tracing::warn!("background workers did not stop in time");
-    }
-    tracing::info!("draining database connections");
-    if tokio::time::timeout(drain, db.close()).await.is_err() {
-        tracing::warn!("database pool did not close in time");
-    }
-    if let Some(p) = otel
-        && let Err(e) = p.shutdown()
-    {
-        tracing::warn!(error = %e, "flushing traces failed");
-    }
+    oauthz_server::shutdown::drain(workers, &db, otel, std::time::Duration::from_secs(10)).await;
     tracing::info!("stopped");
     Ok(())
-}
-
-async fn futures_join_all(handles: Vec<tokio::task::JoinHandle<()>>) {
-    for h in handles {
-        let _ = h.await;
-    }
 }
 
 /// `oauthz healthcheck`: exits 0 when `/readyz` on the local listener answers
@@ -144,12 +124,9 @@ async fn shutdown_signal() {
     };
     #[cfg(unix)]
     let term = async {
-        match tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate()) {
-            Ok(mut s) => {
-                s.recv().await;
-            }
-            Err(_) => std::future::pending::<()>().await,
-        }
+        // Without a SIGTERM handler, only SIGINT stops the server.
+        let Ok(mut s) = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate()) else { return std::future::pending().await };
+        s.recv().await;
     };
     #[cfg(not(unix))]
     let term = std::future::pending::<()>();
