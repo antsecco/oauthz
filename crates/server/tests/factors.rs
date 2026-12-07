@@ -74,7 +74,7 @@ async fn usernameless_passkey_sign_in() {
     let su = Some(super_token.as_str());
     settings(&app, su, json!({"passkey": true})).await;
     let ann = user(&app, su, "ann", json!({})).await;
-    user(&app, su, "bo", json!({})).await;
+    let bo = user(&app, su, "bo", json!({})).await;
     let mut pk = register(&app, "ann").await;
     let mut bo_pk = register(&app, "bo").await;
 
@@ -119,6 +119,8 @@ async fn usernameless_passkey_sign_in() {
     let o = options(&app, &flow, &fc).await;
     let r = step(&app, &flow, &fc, "passkey", json!({"credential": bo_pk.authenticate(&o, ORIGIN)})).await;
     assert!(r.status.is_success(), "{}", String::from_utf8_lossy(&r.body));
+    let me = ui_call(&app, BASE, Method::GET, "/api/v1/me", &session_cookie(&r), None).await.json();
+    assert_eq!(me["user"]["id"], bo.as_str(), "the session is bo's: {me}");
 
     // A disabled account cannot sign in with its passkey.
     call(&app, Method::PUT, BASE, &format!("/api/v1/users/{ann}/state"), su, Some(json!({"state": "disabled"}))).await;

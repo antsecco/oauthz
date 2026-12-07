@@ -4753,12 +4753,8 @@ async fn ldap_sign_in_edges() {
     sqlx::query("UPDATE identity_providers SET client_secret_sealed = NULL").execute(&state.db).await.unwrap();
 
     sqlx::query("UPDATE identity_providers SET config = jsonb_set(config, '{ldap_url}', '\"not a url\"')").execute(&state.db).await.unwrap();
-    let r = hraw(&app, Method::GET, BASE, "/login/start?return_to=%2Fui%2F", &[], None).await;
-    let flow = query(&r.location(), "flow").unwrap();
-    let fc = r.cookies().into_iter().find(|c| c.starts_with("__Secure-oauthz_flow_")).unwrap();
-    let r =
-        hraw(&app, Method::POST, BASE, &format!("/login/flows/{flow}/password"), &[("cookie", fc)], Some(json!({"username": "lee", "password": "x"}))).await;
-    assert_eq!(r.status, StatusCode::UNAUTHORIZED, "a directory that cannot be reached signs nobody in: {}", String::from_utf8_lossy(&r.body));
+    // The right password: only the broken address keeps lee out.
+    assert_eq!(refused("lee", "lee's directory pw").await, StatusCode::UNAUTHORIZED, "a directory that cannot be reached signs nobody in");
 }
 
 /// Where private outbound targets are not allowed, a directory is used only

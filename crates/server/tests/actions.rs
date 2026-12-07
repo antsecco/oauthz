@@ -235,6 +235,9 @@ async fn delivery_failures_are_retried() {
     assert!(d["last_status"].is_null() && d["last_error"].as_str().unwrap().contains("endpoint refused"), "{d}");
     let d = delivery(&cut).await;
     assert_eq!((d["status"].as_str(), d["last_status"].as_i64()), (Some("pending"), Some(200)), "a cut-off answer is no delivery: {d}");
+    // Both retries would come due again if the calls below took longer than
+    // the backoff; drop them so that the next run claims only the breaker's.
+    sqlx::query("DELETE FROM action_deliveries WHERE target_id = ANY($1)").bind([&refused, &cut]).execute(&state.db).await.unwrap();
 
     // The outcome of a delivery that can't be recorded is logged; the
     // delivery stays claimed and comes back when its lease runs out.
