@@ -173,14 +173,17 @@ async fn change_password(State(s): State<AppState>, auth: Auth, Json(req): Json<
     let phc = s.hash_password(pw).await?;
     let mut tx = auth.begin(&s).await?;
     users::set_password(&mut tx, uid, &phc).await?;
-    // Other sessions end; the current one stays.
+    // Other sessions end, and their apps hear of it; the current one stays.
     let keep = auth.session_id();
+    let mut ended = Vec::new();
     for sid in oauthz_store::oauth::user_session_ids(tx.conn(), auth.tenancy.tenant_id, uid).await? {
         if Some(sid) != keep {
+            ended.push((sid, oauthz_store::oauth::backchannel_targets(tx.conn(), sid).await?));
             oauthz_store::oauth::revoke_session(tx.conn(), auth.tenancy.tenant_id, sid).await?;
         }
     }
     tx.commit().await?;
+    crate::oauth::notify_logouts(&s, &auth.tenancy, uid, ended).await;
     Ok(StatusCode::NO_CONTENT)
 }
 

@@ -124,6 +124,36 @@ async fn apps_get_a_logout_token() {
 }
 
 #[tokio::test]
+async fn a_password_change_logs_out_the_other_sessions() {
+    let Ctx { app, state, super_token, _guard: _g, .. } = skip_without_db!();
+    let w = World::new(app.clone(), super_token).await;
+    let (uri, tokens) = bcl_endpoint(200).await;
+    let web = w.web_app("Web", None).await;
+    sqlx::query("UPDATE apps SET backchannel_logout_uri = $1").bind(&uri).execute(&state.db).await.unwrap();
+    let here = browser_sign_in(&app, BASE, "alice", "alice's long password").await;
+    let elsewhere = browser_sign_in(&app, BASE, "alice", "alice's long password").await;
+    w.sign_in_to(&here, &web).await;
+    w.sign_in_to(&elsewhere, &web).await;
+    let body = json!({"current_password": "alice's long password", "new_password": "alice's newer long password"}).to_string();
+    let h = [("cookie", here.clone()), ("x-oauthz-csrf", "1".into()), ("content-type", "application/json".into())];
+    let r = raw(&app, Method::PUT, "/api/v1/me/password", &h, Some(body)).await;
+    assert_eq!(r.status, StatusCode::NO_CONTENT, "{}", String::from_utf8_lossy(&r.body));
+    for _ in 0..50 {
+        if !tokens.lock().unwrap().is_empty() {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+    }
+    // Only the session that ended: the one that changed the password stays.
+    tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+    let sent = tokens.lock().unwrap().clone();
+    assert_eq!(sent.len(), 1, "{sent:?}");
+    let live: Vec<(String,)> = sqlx::query_as("SELECT id FROM sessions WHERE revoked_at IS NULL").fetch_all(&state.db).await.unwrap();
+    assert_eq!(live.len(), 1);
+    assert_ne!(part(&sent[0], 1)["sid"].as_str(), Some(live[0].0.as_str()), "the remaining session was not logged out");
+}
+
+#[tokio::test]
 async fn refused_endpoints_get_nothing() {
     let Some(Ctx { app, state, super_token, _guard: _g, .. }) = setup_with(|c| c.allow_private_outbound = false).await else { return };
     let w = World::new(app.clone(), super_token).await;

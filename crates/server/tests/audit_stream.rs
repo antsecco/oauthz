@@ -121,7 +121,12 @@ async fn workers_ship_and_retry() {
     loop {
         let m = raw(&app, Method::GET, "/metrics", &[], None).await;
         let text = String::from_utf8_lossy(&m.body).into_owned();
-        if ["siem", "hangup"].iter().all(|k| text.contains(&format!(r#"oauthz_audit_sink_failures_total{{sink="{k}"}}"#))) {
+        // The series appear at a sink's first use, so read the counts.
+        let failures = |k: &str| -> f64 {
+            let series = format!(r#"oauthz_audit_sink_failures_total{{sink="{k}"}} "#);
+            text.lines().find_map(|l| l.strip_prefix(&series)).and_then(|v| v.trim().parse().ok()).unwrap_or(0.0)
+        };
+        if failures("siem") > 0.0 && failures("hangup") > 0.0 {
             break;
         }
         assert!(std::time::Instant::now() < deadline, "sink failures were not counted: {text}");

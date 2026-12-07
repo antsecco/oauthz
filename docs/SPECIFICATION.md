@@ -133,7 +133,7 @@ Unless a section header says otherwise, every requirement in it is
 | REQ-PAT-003 | **If** a PAT is unknown, expired or revoked, or its owner is disabled, **then** the system shall respond 401 without saying which. | T: `principals::service_accounts_and_tokens`; R: `store::principals::authenticate_pat` |
 | REQ-PAT-004 | **Where** a PAT is org-scoped, the system shall allow access only to objects owned by that org or its descendants (orgs, teams, projects, apps, org-bound SAs). It shall deny tenant- and system-level objects and objects of unknown ownership. | R: `auth::Auth::within_org_scope` |
 | REQ-PAT-005 | **If** an org-scoped token requests a token for an org outside its own subtree, **then** the system shall reject it. | T: `principals::service_accounts_and_tokens`; R: `api::principals::create_token` |
-| REQ-PAT-006 | A personal access token shall not create tokens; a person's own tokens shall expire within 1–365 days (90 by default) and a service account's within 1–3650 days or never. A service account shall not disable or delete itself. | T: `principals::service_accounts_and_tokens` |
+| REQ-PAT-006 | A personal access token shall not create a person's own tokens (`/me/tokens`); a service account's tokens may be created with any credential that may manage the service account. A person's own tokens shall expire within 1–365 days (90 by default) and a service account's within 1–3650 days or never. A service account shall not disable or delete itself. | T: `principals::service_accounts_and_tokens` |
 
 ## 7. Authorization (ReBAC) (AUTHZ)
 
@@ -315,7 +315,7 @@ Unless a section header says otherwise, every requirement in it is
 | REQ-OAUTH-CLIENT-004 | **When** decoding Basic credentials, the system shall split at the last colon, because client ids (zids) contain colons. | T: `http::oauth_authorization_code_flow_end_to_end` |
 | REQ-OAUTH-CLIENT-005 | Every token endpoint response shall carry `Cache-Control: no-store`. | T: `http::oauth_authorization_code_flow_end_to_end` |
 | REQ-OAUTH-CLIENT-006 | **If** the `grant_type` is not one the system implements, **then** the system shall respond `unsupported_grant_type`; **if** a client uses a grant type it is not registered for, or `client_credentials` or token exchange without being confidential, **then** `unauthorized_client`. | T: `token::client_authentication_and_grants`; R: `oauth::token::token_inner` |
-| REQ-OAUTH-CLIENT-007 | **If** storage fails while a token, introspection or revocation request is handled, **then** the system shall respond 500 `server_error` (introspection: inactive) and issue or change nothing. This includes failing to look up the authenticating client and, for revocation of an access token, failing to load the keys to verify it. | T: `token::codes_and_refresh_tokens_outlive_nothing`, `token::storage_failures_are_server_errors` |
+| REQ-OAUTH-CLIENT-007 | **If** storage fails while a token, introspection or revocation request is handled, **then** the system shall respond 500 `server_error` (introspection: inactive) and issue or change nothing. This includes failing to look up the authenticating client or the token's user and, for revocation of an access token, failing to load the keys to verify it. | T: `token::codes_and_refresh_tokens_outlive_nothing`, `token::storage_failures_are_server_errors` |
 
 ## 19. Token endpoint — authorization code grant (OAUTH-CODE)
 
@@ -512,7 +512,7 @@ All verified by `http::advanced_oauth_protocols` unless stated otherwise.
 | REQ-RES-001 | An app may register one `resource_uri` (an absolute https URI without a fragment, unique in the tenant). **When** a token request (authorization code, refresh, client credentials or token exchange) carries `resource` (RFC 8707), the system shall issue an access token whose `aud` is that URI if it is a registered resource indicator, and refuse it with `invalid_target` otherwise. The authorization endpoint ignores `resource`. | T |
 | REQ-FCL-001 | **When** a browser session that signed in to apps with a front-channel logout URI logs out at `/oauth/logout`, the system shall return a page loading each URI with `iss` and `sid` in a hidden iframe, with a CSP whose `frame-src` lists only those origins and no script, then continue to the post-logout redirect. | T |
 | REQ-FCL-002 | The hosted UI shall sign out with a top-level form POST to `/login/logout`, accepted only from the tenant's own origin (`Sec-Fetch-Site: same-origin`, or a matching `Origin`), and answered with the same front-channel logout page as REQ-FCL-001 continuing to `/ui/`, or a redirect to `/ui/` when no app has a front-channel URI. Fetch calls with the CSRF header still get 204. | T; T (browser): sign-out |
-| REQ-BCL-001 | **When** a session ends by logout, hosted UI sign-out, the end of an impersonation, or an administrator or SCIM revoking it, the system shall POST a logout token (`typ` `logout+jwt`; `iss`, `aud`, `iat`, `exp`, `jti`, `sub`, `sid` and the back-channel logout event, no `nonce`) to the back-channel logout URI of every app the session signed in to, once, without waiting, and only where the outbound policy allows the URI. | T: `logout::apps_get_a_logout_token`, `logout::refused_endpoints_get_nothing`; R: `oauth::backchannel_logout`, `oauth::notify_logouts` |
+| REQ-BCL-001 | **When** a session ends by logout, hosted UI sign-out, the end of an impersonation other than its expiry, a password change (the user's other sessions), or an administrator or SCIM revoking it, the system shall POST a logout token (`typ` `logout+jwt`; `iss`, `aud`, `iat`, `exp`, `jti`, `sub`, `sid` and the back-channel logout event, no `nonce`) to the back-channel logout URI of every app the session signed in to, once, without waiting, and only where the outbound policy allows the URI. | T: `logout::apps_get_a_logout_token`, `logout::refused_endpoints_get_nothing`, `logout::a_password_change_logs_out_the_other_sessions`; R: `oauth::backchannel_logout`, `oauth::notify_logouts` |
 
 ### 25.10 SAML 2.0 identity providers (SAML)
 
@@ -756,6 +756,36 @@ under proof.
 | `flows::*` | LOGIN-003, PRIV-010, PRIV-019, STEP-001 |
 | `audit_stream::workers_ship_and_retry` | AUD-009 (workers, TLS and stdout sinks, retries) |
 | `cli::*` (the real binary) | OPS-016, OPS-011 (`serve` with built-in TLS) |
+| `actions::deliveries_targets_and_calls` | ACT-001, ACT-004, ACT-012, ACT-021 |
+| `actions::worker_delivers_on_notify` | ACT-010 |
+| `apps::registration_and_update_rules` | APP-002, APP-004, APP-006, PKJ-002 |
+| `authorize::authorization_requests` | OAUTH-AUTHZ-001, OAUTH-AUTHZ-005, OAUTH-AUTHZ-006, OAUTH-AUTHZ-007, OAUTH-AUTHZ-009, OAUTH-AUTHZ-010, OAUTH-AUTHZ-013, CMB-12-1 |
+| `http::api_tour` | OPS-008 |
+| `http::apple_sign_in` | FED-005 |
+| `http::audit_events_stream_to_jsonl_sinks` | AUD-009 |
+| `http::builtin_tls_acme_issuance_with_pebble` | OPS-010 |
+| `http::builtin_tls_serving_and_refusals` | OPS-010, OPS-011 |
+| `http::ldap_sign_in` | FED-006 |
+| `http::mtls_requires_a_client_certificate_from_the_ca` | OPS-014, OPS-015 |
+| `http::remapped_routes_are_served_and_advertised` | OPS-012 |
+| `impersonation::tickets_restore_and_expiry` | IMP-005, IMP-006, IMP-008 |
+| `impersonation::who_may_impersonate_whom` | IMP-002, IMP-003, IMP-009 |
+| `logout::a_password_change_logs_out_the_other_sessions` | BCL-001 |
+| `logout::apps_get_a_logout_token` | BCL-001 |
+| `logout::refused_endpoints_get_nothing` | BCL-001 |
+| `members::members_and_their_roles` | ORG-006, ORG-007, ORG-008, ORG-009 |
+| `principals::service_accounts_and_tokens` | PAT-003, PAT-005, PAT-006 |
+| `principals::tenants_and_projects_go_away` | SYS-006 |
+| `roles::impersonators_cannot_hand_out_impersonation` | ROLE-002 |
+| `roles::role_lifecycle_and_assignees` | ROLE-001, ROLE-002 |
+| `tenant::providers_keep_secrets_send_and_go` | TEN-008 |
+| `tenant::public_deployments_refuse_the_log_provider` | PRIV-018 |
+| `token::client_authentication_and_grants` | OAUTH-CLIENT-003, OAUTH-CLIENT-006, OAUTH-INT-001, OAUTH-REV-002 |
+| `token::codes_and_refresh_tokens_outlive_nothing` | OAUTH-CLIENT-007, OAUTH-CODE-006, OAUTH-RT-005, OAUTH-INT-002, OAUTH-REV-002 |
+| `token::storage_failures_are_server_errors` | OAUTH-CLIENT-007 |
+| `userinfo::userinfo_and_logout_edges` | OAUTH-UI-001, OAUTH-UI-002, OAUTH-LOGOUT-002, CMB-05-4 |
+| `users::administering_users` | USR-003, USR-007 |
+| `users::impersonators_find_users` | USR-003 |
 | `ui/e2e/console.spec.ts` (Playwright, `scripts/e2e.sh`) | UI-003 (password, refusal, reset), ACCT-001, ACCT-002, OPS-001, DEV-001, DEV-002 (hosted device page), FCL-002 |
 | `ui/e2e/stages.spec.ts` | UI-003 (TOTP enrollment and step-up, recovery code, email code, passkey with a virtual authenticator, consent) |
 | `ui/e2e/admin.spec.ts` | UI-002, UI-005, IMP-007, UI-003 (external OIDC IdP) |
@@ -766,8 +796,8 @@ None. Two behaviours that may look like gaps are deliberate:
 
 - Front-channel logout needs the user's browser, so it runs when the browser signs out
   (RP-initiated logout, hosted UI sign-out, SAML Single Logout). Sessions an administrator,
-  SCIM or the API ends notify apps by back-channel logout (REQ-BCL-001). Sessions that idle
-  out or expire notify no one: apps find out when their refresh token stops working.
+  SCIM, a password change or the API ends notify apps by back-channel logout (REQ-BCL-001).
+  Sessions that idle out or expire, impersonation sessions among them, notify no one: apps find out when their refresh token stops working.
 - IdP-initiated SAML sign-in is refused (REQ-SAML-006): an unsolicited assertion cannot be
   bound to a sign-in the browser started, which is what stops login CSRF. IdP portals link
   to the application, which starts an SP-initiated sign-in.

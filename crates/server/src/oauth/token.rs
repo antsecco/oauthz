@@ -258,9 +258,15 @@ impl GrantKind {
     }
 }
 
-async fn active_user(s: &AppState, t: &Tenancy, id: &str) -> Option<oauthz_domain::User> {
-    let uid: UserId = id.parse().ok()?;
-    oauthz_store::users::get(&s.db, t.tenant_id, uid).await.ok().filter(|u| u.state == UserState::Active)
+/// The user if they still exist and are active; a storage failure is an error,
+/// not an inactive user.
+async fn active_user(s: &AppState, t: &Tenancy, id: &str) -> Result<Option<oauthz_domain::User>, OAuthError> {
+    let Ok(uid) = id.parse::<UserId>() else { return Ok(None) };
+    match oauthz_store::users::get(&s.db, t.tenant_id, uid).await {
+        Ok(u) => Ok(Some(u).filter(|u| u.state == UserState::Active)),
+        Err(oauthz_store::StoreError::NotFound) => Ok(None),
+        Err(e) => Err(db_error(e)),
+    }
 }
 
 async fn still_member(s: &AppState, t: &Tenancy, org: Option<&str>, user: UserId) -> bool {
@@ -288,7 +294,7 @@ async fn code_grant(s: &AppState, t: &Tenancy, ctx: AuditCtx, app: &AppRecord, f
             if row.dpop_jkt.as_deref().is_some_and(|j| dpop != Some(j)) {
                 return Err(OAuthError::new(OAuthErrorCode::InvalidDpopProof, "the authorization code is bound to another DPoP key (dpop_jkt)"));
             }
-            let user = active_user(s, t, &row.user_id).await.ok_or_else(|| OAuthError::invalid_grant("user is no longer active"))?;
+            let user = active_user(s, t, &row.user_id).await?.ok_or_else(|| OAuthError::invalid_grant("user is no longer active"))?;
             let sid: SessionId = row.session_id.parse().map_err(db_error)?;
             if store::live_session(tx.conn(), t.tenant_id, sid).await.map_err(db_error)?.is_none() {
                 return Err(OAuthError::invalid_grant("the session has ended"));
@@ -364,7 +370,7 @@ async fn refresh_grant(s: &AppState, t: &Tenancy, ctx: AuditCtx, app: &AppRecord
         None => None,
     };
     let user = match &row {
-        Some(r) => active_user(s, t, &r.subject_id).await,
+        Some(r) => active_user(s, t, &r.subject_id).await?,
         None => None,
     };
     let session_live = match row.as_ref().and_then(|r| r.session_id.as_deref()) {

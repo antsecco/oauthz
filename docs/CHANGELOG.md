@@ -7,9 +7,11 @@ automatically on start).
 
 ## Unreleased
 
+- Changing your password now sends a back-channel logout to the apps of
+  the other sessions it ends.
 - Fixed: token, introspection and revocation requests answered
   `invalid_client` when the client could not be looked up for a storage
-  fault, and revoking an access token answered 200 without revoking it
+  fault (and `invalid_grant` when the user could not be), and revoking an access token answered 200 without revoking it
   when the signing keys could not be loaded; both now answer 500
   `server_error`.
 - Fixed: a `function:` execution that lists a target more than once

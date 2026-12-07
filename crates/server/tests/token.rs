@@ -237,6 +237,21 @@ async fn storage_failures_are_server_errors() {
     let r = w.token(&w.web, &[("grant_type", "client_credentials"), ("scope", "orders:read")]).await;
     let access = r.json()["access_token"].as_str().unwrap_or_else(|| panic!("{}", r.json())).to_owned();
 
+    // A user who can't be looked up is a server error, not an inactive user.
+    w.member("alice").await;
+    let (code, _) = w.code("alice").await;
+    let t = w.redeem(&code).await.json();
+    let rt = t["refresh_token"].as_str().unwrap_or_else(|| panic!("{t}")).to_owned();
+    let (code, _) = w.code("alice").await;
+    sqlx::query("ALTER TABLE users RENAME TO users_gone").execute(&state.db).await.unwrap();
+    let r = w.redeem(&code).await;
+    assert_eq!(oauth_error(&r), (StatusCode::INTERNAL_SERVER_ERROR, "server_error".into()), "code");
+    let r = w.token(&w.web, &[("grant_type", "refresh_token"), ("refresh_token", &rt)]).await;
+    assert_eq!(oauth_error(&r), (StatusCode::INTERNAL_SERVER_ERROR, "server_error".into()), "refresh");
+    sqlx::query("ALTER TABLE users_gone RENAME TO users").execute(&state.db).await.unwrap();
+    let r = w.token(&w.web, &[("grant_type", "refresh_token"), ("refresh_token", &rt)]).await;
+    assert_eq!(r.status, StatusCode::OK, "the failed attempt changed nothing: {}", String::from_utf8_lossy(&r.body));
+
     // A client that can't be looked up is a server error, not a bad client.
     sqlx::query("ALTER TABLE apps RENAME TO apps_gone").execute(&state.db).await.unwrap();
     for path in ["/oauth/token", "/oauth/introspect", "/oauth/revoke"] {
