@@ -326,6 +326,27 @@ async fn any_cert_status(addr: SocketAddr, name: &str) -> Result<(u16, Vec<u8>),
     Ok((status, leaf))
 }
 
+/// `GET path` over TLS with server name `name` and no Host header: the
+/// status and body.
+async fn no_host_get(addr: SocketAddr, name: &str, path: &str) -> Result<(u16, String), String> {
+    use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+    let cfg = rustls::ClientConfig::builder_with_provider(Arc::new(rustls::crypto::aws_lc_rs::default_provider()))
+        .with_safe_default_protocol_versions()
+        .unwrap()
+        .dangerous()
+        .with_custom_certificate_verifier(Arc::new(Keep(Mutex::new(None))))
+        .with_no_client_auth();
+    let tcp = tokio::net::TcpStream::connect(addr).await.map_err(|e| e.to_string())?;
+    let server = ServerName::try_from(name.to_owned()).map_err(|e| e.to_string())?;
+    let mut s = tokio_rustls::TlsConnector::from(Arc::new(cfg)).connect(server, tcp).await.map_err(|e| e.to_string())?;
+    s.write_all(format!("GET {path} HTTP/1.1\r\nConnection: close\r\n\r\n").as_bytes()).await.map_err(|e| e.to_string())?;
+    let mut buf = Vec::new();
+    s.read_to_end(&mut buf).await.map_err(|e| e.to_string())?;
+    let text = String::from_utf8_lossy(&buf).into_owned();
+    let status = text.get(9..12).and_then(|c| c.parse().ok()).ok_or_else(|| "no HTTP response".to_owned())?;
+    Ok((status, text.split_once("\r\n\r\n").map(|(_, b)| b.to_owned()).unwrap_or_default()))
+}
+
 /// The status of `GET /healthz` over TLS with SNI `name` and no Host
 /// header, trusting any certificate.
 async fn no_host_status(addr: SocketAddr, name: &str) -> Result<u16, String> {
@@ -384,7 +405,7 @@ async fn reset(state: &oauthz_server::AppState) {
 
 #[tokio::test]
 async fn acme_issuance_reuse_and_renewal() {
-    let Ctx { state, _guard, .. } = skip_without_db!();
+    let Ctx { app, state, super_token, _guard, .. } = skip_without_db!();
     let (ca, directory, root) = start_ca(&_guard.dir).await;
     let ca_pem = ca.lock().unwrap().issuer.pem();
     let source = CertSource::Acme { directory, contact: Some("ops@example.com".into()), ca_file: Some(root) };
@@ -583,8 +604,19 @@ async fn acme_issuance_reuse_and_renewal() {
     let at = listener.local_addr().unwrap();
     let server = tokio::spawn(fixed.clone().serve(listener, oauthz_server::app(state.clone()), stopped));
     fixed.set_handshake_timeout(std::time::Duration::from_millis(300));
-    // A request without a Host header is answered for the name in SNI.
+    // A request without a Host header is answered for the name in SNI: by
+    // the tenant that name belongs to, not the default one.
     assert_eq!(no_host_status(at, BASE).await, Ok(200));
+    let (st, b) =
+        call(&app, axum::http::Method::POST, BASE, "/api/v1/system/tenants", Some(&super_token), Some(serde_json::json!({"slug": "sni", "name": "SNI"}))).await;
+    assert_eq!(st, axum::http::StatusCode::CREATED, "{b}");
+    let issuer = |name: &'static str| async move {
+        let (status, body) = no_host_get(at, name, "/.well-known/openid-configuration").await.unwrap();
+        assert_eq!(status, 200, "{body}");
+        serde_json::from_str::<serde_json::Value>(body.trim()).map(|v| v["issuer"].as_str().unwrap_or_default().to_owned()).unwrap_or(body)
+    };
+    assert_eq!(issuer("sni.auth.example.com").await, "https://sni.auth.example.com");
+    assert_eq!(issuer(BASE).await, format!("https://{BASE}"));
     // A tls-alpn-01 handshake needs SNI to know which challenge to answer.
     assert!(!challenge_has_identifier(at, "127.0.0.1").await);
     // A client that stalls, before or after its ClientHello, is cut off.

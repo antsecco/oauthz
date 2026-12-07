@@ -607,10 +607,21 @@ impl Tls {
                 if let Some(sni) = &sni {
                     let host = req.headers().get(axum::http::header::HOST).and_then(|h| h.to_str().ok()).or_else(|| req.uri().host());
                     let host = host.map(|h| h.rsplit_once(':').filter(|(_, p)| p.chars().all(|c| c.is_ascii_digit())).map_or(h, |(h, _)| h));
-                    if host.is_some_and(|h| !h.eq_ignore_ascii_case(sni)) {
-                        let mut r = Response::new(Body::from("misdirected request"));
-                        *r.status_mut() = StatusCode::MISDIRECTED_REQUEST;
-                        return Ok::<_, std::convert::Infallible>(r);
+                    match host {
+                        Some(h) if !h.eq_ignore_ascii_case(sni) => {
+                            let mut r = Response::new(Body::from("misdirected request"));
+                            *r.status_mut() = StatusCode::MISDIRECTED_REQUEST;
+                            return Ok::<_, std::convert::Infallible>(r);
+                        }
+                        Some(_) => {}
+                        // Without a Host the request is for the name the
+                        // client asked for in the handshake: route it to
+                        // that tenant, not to the default one.
+                        None => {
+                            if let Ok(v) = axum::http::HeaderValue::from_str(sni) {
+                                req.headers_mut().insert(axum::http::header::HOST, v);
+                            }
+                        }
                     }
                 }
                 req.extensions_mut().insert(ConnectInfo(peer));

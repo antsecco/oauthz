@@ -13,6 +13,9 @@ automatically on start).
 - Fixed: the OpenAPI document described an impersonation's `actor_email`
   as always a string; it is `null` when the impersonator has no email
   address.
+- Fixed: with built-in HTTPS, a request without a `Host` header was
+  answered by the default tenant instead of the tenant named in the TLS
+  server name it connected with.
 - Fixed: a DPoP proof or `private_key_jwt` client assertion with an
   extreme `iat` overflowed the freshness check: debug builds panicked,
   and release builds let such a DPoP proof through to a later check
