@@ -405,6 +405,10 @@ async fn tickets_restore_and_expiry() {
     let (s, e) = call(&app, Method::GET, BASE, "/api/v1/me", Some(&access), None).await;
     assert_eq!(s, StatusCode::UNAUTHORIZED, "{e}");
     assert!(e["type"].as_str().unwrap_or_default().ends_with("impersonation_ended"), "{e}");
+    // So does the browser session it was redeemed into.
+    let r = w.ui(&imp, Method::GET, "/api/v1/me", None).await;
+    assert_eq!(r.status, StatusCode::UNAUTHORIZED);
+    assert!(r.json()["type"].as_str().unwrap_or_default().ends_with("impersonation_ended"), "{}", r.json());
     set_ended(false).await;
     let r = w.ui(&imp, Method::DELETE, "/api/v1/me/impersonation", None).await;
     assert_eq!(r.status, StatusCode::OK);

@@ -117,6 +117,7 @@ pub struct Tls {
     orders: tokio::sync::Semaphore,
     /// How long a connection waits for a new certificate, in milliseconds.
     issue_wait_ms: std::sync::atomic::AtomicU64,
+    handshake_timeout_ms: std::sync::atomic::AtomicU64,
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -191,9 +192,7 @@ fn client_verifier(path: &std::path::Path) -> Result<Arc<dyn ClientCertVerifier>
     for c in CertificateDer::pem_slice_iter(&pem) {
         roots.add(c.map_err(|e| TlsError::Cert(format!("{}: {e}", path.display())))?).map_err(|e| TlsError::Cert(format!("{}: {e}", path.display())))?;
     }
-    if roots.is_empty() {
-        return Err(TlsError::Cert(format!("{}: no CA certificate", path.display())));
-    }
+    // An empty bundle is refused by the builder (no root trust anchors).
     WebPkiClientVerifier::builder_with_provider(Arc::new(roots), Arc::new(rustls::crypto::aws_lc_rs::default_provider()))
         .build()
         .map_err(|e| TlsError::Cert(format!("{}: {e}", path.display())))
@@ -232,6 +231,7 @@ impl Tls {
             account: tokio::sync::Mutex::new(None),
             orders: tokio::sync::Semaphore::new(2),
             issue_wait_ms: std::sync::atomic::AtomicU64::new(ISSUE_WAIT.as_millis() as u64),
+            handshake_timeout_ms: std::sync::atomic::AtomicU64::new(HANDSHAKE_TIMEOUT.as_millis() as u64),
         }))
     }
 
@@ -244,6 +244,16 @@ impl Tls {
 
     fn issue_wait(&self) -> Duration {
         Duration::from_millis(self.issue_wait_ms.load(std::sync::atomic::Ordering::Relaxed))
+    }
+
+    /// Changes how long a TLS handshake may take (10 seconds by default).
+    #[doc(hidden)]
+    pub fn set_handshake_timeout(&self, timeout: Duration) {
+        self.handshake_timeout_ms.store(timeout.as_millis() as u64, std::sync::atomic::Ordering::Relaxed);
+    }
+
+    fn handshake_timeout(&self) -> Duration {
+        Duration::from_millis(self.handshake_timeout_ms.load(std::sync::atomic::Ordering::Relaxed))
     }
 
     /// The ACME settings; `None` with a fixed certificate.
@@ -472,8 +482,9 @@ impl Tls {
         let retry = RetryPolicy::new().timeout(Duration::from_secs(60));
         let status = order.poll_ready(&retry).await.map_err(acme_err)?;
         if status != OrderStatus::Ready {
-            let why = order.state().error.as_ref().and_then(|p| p.detail.clone()).unwrap_or_default();
-            return Err(TlsError::Acme(format!("order is {status:?} {why}").trim().to_owned()));
+            // An order carrying the CA's error is already an Err from
+            // poll_ready, with the CA's detail.
+            return Err(TlsError::Acme(format!("order is {status:?}")));
         }
         let key = rcgen::KeyPair::generate().map_err(cert_err)?;
         let mut params = rcgen::CertificateParams::new(vec![host.to_owned()]).map_err(cert_err)?;
@@ -569,7 +580,7 @@ impl Tls {
         app: axum::Router,
         watcher: hyper_util::server::graceful::Watcher,
     ) -> Result<(), TlsError> {
-        let start = tokio::time::timeout(HANDSHAKE_TIMEOUT, LazyConfigAcceptor::new(Acceptor::default(), sock))
+        let start = tokio::time::timeout(self.handshake_timeout(), LazyConfigAcceptor::new(Acceptor::default(), sock))
             .await
             .map_err(|_| TlsError::Refused("handshake timed out".into()))?
             .map_err(cert_err)?;
@@ -580,12 +591,12 @@ impl Tls {
             // RFC 8737: answer with the challenge certificate, then close.
             let host = sni.ok_or_else(|| TlsError::Refused("tls-alpn-01 without SNI".into()))?;
             let cfg = server_config(self.challenge(&host).await?, vec![ACME_TLS_ALPN.to_vec()], None);
-            let _ = tokio::time::timeout(HANDSHAKE_TIMEOUT, start.into_stream(cfg)).await;
+            let _ = tokio::time::timeout(self.handshake_timeout(), start.into_stream(cfg)).await;
             return Ok(());
         }
         let key = self.certificate(sni.as_deref()).await?;
         let cfg = server_config(key, vec![b"h2".to_vec(), b"http/1.1".to_vec()], self.client_verifier.clone());
-        let stream = tokio::time::timeout(HANDSHAKE_TIMEOUT, start.into_stream(cfg))
+        let stream = tokio::time::timeout(self.handshake_timeout(), start.into_stream(cfg))
             .await
             .map_err(|_| TlsError::Refused("handshake timed out".into()))?
             .map_err(cert_err)?;
@@ -702,7 +713,8 @@ mod tests {
         assert!(parse_chain("").unwrap_err().to_string().contains("no certificate"));
         let empty = std::env::temp_dir().join(format!("oauthz-empty-ca-{}.pem", std::process::id()));
         std::fs::write(&empty, "").unwrap();
-        assert!(client_verifier(&empty).err().unwrap().to_string().contains("no CA certificate"));
+        let e = client_verifier(&empty).err().unwrap().to_string();
+        assert!(e.contains("oauthz-empty-ca") && e.contains("root trust anchors"), "{e}");
         std::fs::remove_file(&empty).unwrap();
         // The not-served memory is bounded.
         let mut ns = HashMap::new();

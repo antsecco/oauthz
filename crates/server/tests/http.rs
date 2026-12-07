@@ -279,6 +279,28 @@ async fn management_audit_and_actions() {
     // Append-only at the database level.
     assert!(sqlx::query("UPDATE audit_events SET event_type = 'x'").execute(&state.db).await.is_err());
     assert!(sqlx::query("DELETE FROM audit_events").execute(&state.db).await.is_err());
+
+    // Events record the caller's request id and user agent; an overlong
+    // request id is replaced and the user agent cut to 512 characters.
+    let auth = ("authorization", format!("Bearer {admin_token}"));
+    let ua = "agent/".to_owned() + &"x".repeat(600);
+    for (slug, request_id) in [("ua-one", "req-audit-1".to_owned()), ("ua-two", "r".repeat(129))] {
+        let headers = [auth.clone(), ("x-request-id", request_id.clone()), ("user-agent", ua.clone())];
+        let r = hraw(&app, Method::POST, acme, "/api/v1/orgs", &headers, Some(json!({"slug": slug, "name": slug}))).await;
+        assert_eq!(r.status, StatusCode::CREATED, "{}", r.json());
+        let (rid, agent): (String, String) =
+            sqlx::query_as("SELECT request_id, user_agent FROM audit_events WHERE event_type = 'org.created' AND resource_id = $1")
+                .bind(r.json()["id"].as_str().unwrap())
+                .fetch_one(&state.db)
+                .await
+                .unwrap();
+        assert_eq!(agent, ua[..512], "the user agent is cut to 512 characters");
+        if request_id.len() <= 128 {
+            assert_eq!(rid, request_id);
+        } else {
+            assert!(uuid::Uuid::parse_str(&rid).is_ok(), "an overlong request id is replaced: {rid}");
+        }
+    }
 }
 
 #[tokio::test]

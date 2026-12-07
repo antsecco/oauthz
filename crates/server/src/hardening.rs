@@ -121,7 +121,7 @@ impl Limiter {
                 Err(e) => tracing::warn!(error = %e, "redis rate limiter unavailable; using local limits"),
             }
         }
-        let mut w = self.windows.lock().unwrap_or_else(|p| p.into_inner());
+        let mut w = self.windows.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
         if w.len() > 100_000 {
             w.retain(|_, (m, _)| *m == minute);
         }
@@ -136,7 +136,7 @@ impl Limiter {
     /// Drops expired windows (called by the housekeeping worker).
     pub fn sweep(&self) {
         let minute = Self::minute();
-        self.windows.lock().unwrap_or_else(|p| p.into_inner()).retain(|_, (m, _)| *m == minute);
+        self.windows.lock().unwrap_or_else(std::sync::PoisonError::into_inner).retain(|_, (m, _)| *m == minute);
     }
 }
 
@@ -262,7 +262,7 @@ impl Metrics {
         let _ = writeln!(o, "# TYPE oauthz_uptime_seconds gauge");
         let up = self.started.get_or_init(Instant::now).elapsed().as_secs();
         let _ = writeln!(o, "oauthz_uptime_seconds {up}");
-        let sinks = self.audit_sinks.lock().unwrap_or_else(|e| e.into_inner()).clone();
+        let sinks = self.audit_sinks.lock().unwrap_or_else(std::sync::PoisonError::into_inner).clone();
         if !sinks.is_empty() {
             let _ = writeln!(o, "# HELP oauthz_audit_sink_events_total Audit events taken from a sink's queue, by outcome.");
             let _ = writeln!(o, "# TYPE oauthz_audit_sink_events_total counter");
@@ -289,7 +289,7 @@ impl Metrics {
 
     /// Updates the delivery counters of an audit sink.
     pub fn audit_sink(&self, name: &str, f: impl FnOnce(&mut crate::audit_stream::SinkStats)) {
-        let mut m = self.audit_sinks.lock().unwrap_or_else(|e| e.into_inner());
+        let mut m = self.audit_sinks.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
         f(m.entry(name.to_owned()).or_default());
     }
 
