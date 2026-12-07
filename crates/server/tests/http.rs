@@ -983,6 +983,11 @@ async fn consent_and_self_registration() {
     let session = session_cookie(&r);
     let me = raw(&app, Method::GET, "/api/v1/me", &[("cookie", session.clone()), ("x-oauthz-csrf", "1".into())], None).await.json();
     assert_eq!(me["user"]["email_verified"], true, "{me}");
+    // The address is taken now.
+    let (flow2, fc2) = local_flow(&app, &[]).await;
+    let r = step(&app, &flow2, &fc2, "register", json!({"email": "Erin@acme.test", "password": "another long password"})).await;
+    assert_eq!(r.status, StatusCode::CONFLICT, "{}", String::from_utf8_lossy(&r.body));
+    assert!(r.json()["type"].as_str().unwrap().ends_with("account_exists"));
     let erin = me["user"]["id"].as_str().unwrap().to_owned();
     // Registration is not membership: the org denies until an admin adds her.
     let r = raw(&app, Method::GET, &authorize_url(&client_id, &org_id, ""), &[("cookie", session.clone())], None).await;
@@ -2461,6 +2466,13 @@ async fn password_policy_reset_and_invitations() {
         .await
         .unwrap();
     assert_eq!(accept(&third, "erin's newer password").await.0, StatusCode::BAD_REQUEST);
+    // An account disabled after its invitation was sent cannot accept it.
+    call(&app, Method::POST, BASE, &invite, su, None).await;
+    let fourth = token_of(last_message(&state, "erin@example.com").unwrap());
+    call(&app, Method::PUT, BASE, &format!("/api/v1/users/{erin_id}/state"), su, Some(json!({"state": "disabled"}))).await;
+    assert_eq!(accept(&fourth, "erin's newest password").await.0, StatusCode::BAD_REQUEST);
+    call(&app, Method::PUT, BASE, &format!("/api/v1/users/{erin_id}/state"), su, Some(json!({"state": "active"}))).await;
+    browser_sign_in(&app, BASE, "erin@example.com", "erin's long password").await;
     let (_, frank) = call(&app, Method::POST, BASE, "/api/v1/users", su, Some(json!({"username": "frank"}))).await;
     let (s, _) = call(&app, Method::POST, BASE, &format!("/api/v1/users/{}/invite", frank["id"].as_str().unwrap()), su, None).await;
     assert_eq!(s, StatusCode::BAD_REQUEST);

@@ -254,6 +254,29 @@ async fn consent_decisions() {
     let (lflow, lfc) = local_flow(&app, &[]).await;
     assert_eq!(step(&app, &lflow, &lfc, "consent", json!({"approve": true})).await.status, StatusCode::BAD_REQUEST);
 
+    // Once signed in, a flow waiting for consent asks for no more codes and
+    // registers no one.
+    let (_, before) = call(&app, Method::GET, BASE, "/api/v1/tenant/settings", Some(&super_token), None).await;
+    let before = json!({"email_otp": before["login"]["email_otp"], "registration": before["login"]["registration"]});
+    w.login_settings(json!({"email_otp": true, "registration": true})).await;
+    let (cflow, cfc) = w.authorize(true, "&prompt=consent", None).await;
+    assert_eq!(w.password(&cflow, &cfc, "cal").await.json()["flow"]["stage"], "consent");
+    let r = step(&app, &cflow, &cfc, "otp/send", json!({"channel": "email"})).await;
+    assert!(r.json()["type"].as_str().unwrap().ends_with("method_not_offered"), "{}", r.json());
+    // The app stops asking for consent while a flow waits for it: nothing is
+    // left to verify.
+    sqlx::query("UPDATE apps SET require_consent = true").execute(&state.db).await.unwrap();
+    let (nflow, nfc) = w.authorize(true, "", None).await;
+    assert_eq!(w.password(&nflow, &nfc, "cal").await.json()["flow"]["stage"], "consent");
+    sqlx::query("UPDATE apps SET require_consent = false").execute(&state.db).await.unwrap();
+    let r = step(&app, &nflow, &nfc, "otp/send", json!({"channel": "email"})).await;
+    assert_eq!(r.status, StatusCode::CONFLICT, "{}", String::from_utf8_lossy(&r.body));
+    assert!(r.json()["type"].as_str().unwrap().ends_with("nothing_to_do"));
+    let r = step(&app, &cflow, &cfc, "register", json!({"email": "new@example.com", "password": "a new long password"})).await;
+    assert_eq!(r.status, StatusCode::BAD_REQUEST, "{}", String::from_utf8_lossy(&r.body));
+    assert!(r.json()["detail"].as_str().unwrap().contains("already signed in"));
+    w.login_settings(before).await;
+
     // Refused (anything but yes is a no) …
     assert_eq!(w.password(&flow, &fc, "cal").await.json()["flow"]["stage"], "consent");
     let r = step(&app, &flow, &fc, "consent", json!({"approve": 1})).await;

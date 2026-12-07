@@ -112,6 +112,13 @@ async fn usernameless_passkey_sign_in() {
     let r = step(&app, &flow, &fc, "passkey", json!({"credential": pk.authenticate(&o, ORIGIN)})).await;
     assert!(r.status.is_success(), "{}", String::from_utf8_lossy(&r.body));
     session_cookie(&r);
+    // An authenticator without a counter signs in too (nothing to update).
+    bo_pk.counterless = true;
+    bo_pk.counter = 0;
+    let (flow, fc) = local_flow(&app, &[]).await;
+    let o = options(&app, &flow, &fc).await;
+    let r = step(&app, &flow, &fc, "passkey", json!({"credential": bo_pk.authenticate(&o, ORIGIN)})).await;
+    assert!(r.status.is_success(), "{}", String::from_utf8_lossy(&r.body));
 
     // A disabled account cannot sign in with its passkey.
     call(&app, Method::PUT, BASE, &format!("/api/v1/users/{ann}/state"), su, Some(json!({"state": "disabled"}))).await;
@@ -248,6 +255,26 @@ async fn password_and_code_refusals() {
     assert_eq!(r.status, StatusCode::UNAUTHORIZED);
     let r = step(&app, &flow, &fc, "password", json!({"password": "gil's long password"})).await;
     assert!(r.status.is_success(), "{}", String::from_utf8_lossy(&r.body));
+
+    // Methods the flow cannot use: switched off, or not offered to this
+    // user at this step; codes go only to verified addresses.
+    let ida = user(&app, su, "ida", json!({"email_verified": false})).await;
+    let (flow, fc) = local_flow(&app, &[]).await;
+    let r = step(&app, &flow, &fc, "otp/send", json!({"channel": "email", "login": "ida"})).await;
+    assert_eq!(r.status, StatusCode::OK, "answered as if sent: {}", String::from_utf8_lossy(&r.body));
+    assert!(!state.outbox.lock().unwrap().iter().any(|m| m.to == "ida@example.com"), "nothing goes to an unverified address");
+    let (flow, fc) = local_flow(&app, &[]).await;
+    let r = step(&app, &flow, &fc, "password", json!({"username": "ida", "password": "ida's long password"})).await;
+    assert!(r.status.is_success(), "{}", String::from_utf8_lossy(&r.body));
+    let r = step(&app, &flow, &fc, "otp/send", json!({"channel": "email"})).await;
+    assert_eq!(r.status, StatusCode::BAD_REQUEST, "{}", String::from_utf8_lossy(&r.body));
+    assert!(r.json()["type"].as_str().unwrap().ends_with("method_not_offered"), "{}", r.json());
+    call(&app, Method::DELETE, BASE, &format!("/api/v1/users/{ida}"), su, None).await;
+    settings(&app, su, json!({"sms_otp": false})).await;
+    let (flow, fc) = local_flow(&app, &[]).await;
+    let r = step(&app, &flow, &fc, "otp/send", json!({"channel": "sms", "login": "eve"})).await;
+    assert_eq!(r.status, StatusCode::BAD_REQUEST);
+    assert!(r.json()["type"].as_str().unwrap().ends_with("method_disabled"), "{}", r.json());
 
     // A reset code does not help an account disabled after it was sent.
     let (flow, fc) = local_flow(&app, &[]).await;

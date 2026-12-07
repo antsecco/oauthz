@@ -615,9 +615,7 @@ fn redirect_reply(reply: Reply, url: &str, cookies: Vec<String>, extra: Option<V
 async fn deny(s: &AppState, t: &Tenancy, ctx: &FlowCtx, reply: Reply, message: &str) -> Response {
     // Best effort: the user is sent back either way, and a flow left open
     // is denied again (and expires).
-    if let Ok(mut conn) = s.db.acquire().await {
-        let _ = store::complete_flow(&mut conn, ctx.flow.id).await;
-    }
+    let _: Result<_, oauthz_store::StoreError> = async { store::complete_flow(&mut *s.db.acquire().await?, ctx.flow.id).await }.await;
     let clear = set_cookie(s, &flow_cookie_name(&ctx.id()), "", s.config.routes.get("login"), 0);
     match &ctx.target {
         Target::Authorize(req) => {
