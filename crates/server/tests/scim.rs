@@ -431,3 +431,51 @@ async fn scim_requests_at_the_edges() {
     let (_, u) = c.get(&p).await;
     assert_eq!(u["userName"], u["id"]);
 }
+
+/// An org-bound token's confinement check walks every relationship of the
+/// user: a userset reached along two paths and two relations on one object
+/// are followed once and still confine; a user with more relationships than
+/// the walk follows is treated as not confined.
+#[tokio::test]
+async fn confinement_walks_the_relationship_graph() {
+    let Ctx { app, state, super_token, _guard: _g, .. } = skip_without_db!();
+    let su = super_token.as_str();
+    let eu = org(&app, su, "eu").await;
+    let c = Scim { app: &app, token: scim_token(&app, su, Some(&eu)).await };
+    let (s, u) = c.req(Method::POST, "/Users", Some(json!({"userName": "walker"}))).await;
+    assert_eq!(s, StatusCode::CREATED, "{u}");
+    let uid = u["id"].as_str().unwrap().to_owned();
+    let mut teams = vec![];
+    for slug in ["a", "b"] {
+        let (s, t) = call(&app, Method::POST, BASE, "/api/v1/teams", Some(su), Some(json!({"org_id": eu, "slug": slug, "name": slug}))).await;
+        assert_eq!(s, StatusCode::CREATED, "{t}");
+        teams.push(t["id"].as_str().unwrap().to_owned());
+    }
+    let (a, b) = (&teams[0], &teams[1]);
+    let writes = json!({"writes": [
+        format!("org:{eu}#admin@user:{uid}"),
+        format!("team:{a}#member@user:{uid}"),
+        format!("team:{b}#member@user:{uid}"),
+        format!("team:{b}#member@team:{a}#member"),
+    ]});
+    let (s, e) = call(&app, Method::POST, BASE, "/api/v1/authz/tuples", Some(su), Some(writes)).await;
+    assert_eq!(s, StatusCode::OK, "{e}");
+    let rename = |given: &'static str| json!([{"op": "replace", "path": "name.givenName", "value": given}]);
+    let (s, e) = c.patch(&format!("/Users/{uid}"), rename("Wanda")).await;
+    assert_eq!(s, StatusCode::OK, "still confined to eu: {e}");
+    assert_eq!(e["name"]["givenName"], "Wanda");
+
+    sqlx::query(
+        "INSERT INTO relation_tuples (tenant_id, object_type, object_id, relation, subject_type, subject_id, subject_relation)
+         SELECT t.id, 'org', $1, 'r' || g, 'user', $2, '' FROM tenants t, generate_series(1, 2001) g WHERE t.is_default",
+    )
+    .bind(&eu)
+    .bind(&uid)
+    .execute(&state.db)
+    .await
+    .unwrap();
+    let (s, e) = c.patch(&format!("/Users/{uid}"), rename("Walter")).await;
+    assert!(s.is_client_error(), "too many relationships to prove confinement: {s} {e}");
+    let (_, u) = c.get(&format!("/Users/{uid}")).await;
+    assert_eq!(u["name"]["givenName"], "Wanda");
+}

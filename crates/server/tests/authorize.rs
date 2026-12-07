@@ -80,6 +80,9 @@ async fn authorization_requests() {
     assert_eq!(error(at(&web, "&max_age=-1".into()).await), "invalid_request");
     assert_eq!(error(at(&web, "&prompt=none%20login".into()).await), "invalid_request");
     assert_eq!(error(at(&web, "&org_id=nonsense".into()).await), "invalid_request");
+    // prompt=login ignores the signed-in session: a fresh login flow.
+    let r = at(&web, "&prompt=login".into()).await;
+    assert!(query(&r.location(), "flow").is_some(), "{} {}", r.status, r.location());
 
     // An org-restricted app needs an org context: its org or a descendant,
     // as a parameter or from the host.

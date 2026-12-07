@@ -111,6 +111,16 @@ async fn userinfo_and_logout_edges() {
     let broken = target("broken", endpoint(500, "").await).await;
     su(Method::PUT, "/api/v1/actions/executions".into(), Some(json!({"condition": "function:pre_userinfo", "target_ids": [broken]}))).await;
     assert_eq!(userinfo(at(&full)).await.status, StatusCode::INTERNAL_SERVER_ERROR);
+    // An answer without a claims object changes nothing, for UserInfo and tokens.
+    let silent = target("silent", endpoint(200, r#"{"note": "nothing to change"}"#).await).await;
+    su(Method::PUT, "/api/v1/actions/executions".into(), Some(json!({"condition": "function:pre_userinfo", "target_ids": [silent]}))).await;
+    let info = userinfo(at(&full)).await.json();
+    assert_eq!((&info["sub"], &info["email"]), (&u["id"], &u["email"]), "{info}");
+    su(Method::PUT, "/api/v1/actions/executions".into(), Some(json!({"condition": "function:pre_access_token", "target_ids": [silent]}))).await;
+    let ac = jwt_claims(tokens("openid").await["access_token"].as_str().unwrap());
+    assert_eq!(ac["sub"], u["id"], "{ac}");
+    assert!(ac.get("note").is_none(), "{ac}");
+    su(Method::PUT, "/api/v1/actions/executions".into(), Some(json!({"condition": "function:pre_access_token", "target_ids": []}))).await;
     su(Method::PUT, "/api/v1/actions/executions".into(), Some(json!({"condition": "function:pre_userinfo", "target_ids": []}))).await;
 
     // Token functions: pre_access_token and pre_id_token replace the

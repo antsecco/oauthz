@@ -119,6 +119,16 @@ async fn client_authentication_and_grants() {
     let w = World::new(&app, &super_token).await;
     let (web, _) = w.web.clone();
 
+    // A client id of the right form that names no client.
+    let ghost = oauthz_zid::AppId::generate().to_string();
+    let r = w.token(&(ghost.clone(), "secret".into()), &[("grant_type", "client_credentials")]).await;
+    assert_eq!(oauth_error(&r), (StatusCode::UNAUTHORIZED, "invalid_client".into()), "basic");
+    let jwt_bearer = "urn:ietf:params:oauth:client-assertion-type:jwt-bearer";
+    let r = w
+        .post("/oauth/token", &[], &[("grant_type", "client_credentials"), ("client_assertion", &assertion(&ghost)), ("client_assertion_type", jwt_bearer)])
+        .await;
+    assert_eq!(oauth_error(&r), (StatusCode::UNAUTHORIZED, "invalid_client".into()), "assertion");
+
     // Basic credentials for one client, client_id for another.
     let r = w.post("/oauth/token", &[basic(&w.web.0, &w.web.1)], &[("grant_type", "client_credentials"), ("client_id", &w.other.0)]).await;
     assert_eq!(oauth_error(&r), (StatusCode::UNAUTHORIZED, "invalid_client".into()));
@@ -127,7 +137,6 @@ async fn client_authentication_and_grants() {
     let a = assertion(&web);
     let r = w.post("/oauth/token", &[], &[("grant_type", "client_credentials"), ("client_assertion", &a), ("client_assertion_type", "jwt")]).await;
     assert_eq!(oauth_error(&r), (StatusCode::UNAUTHORIZED, "invalid_client".into()));
-    let jwt_bearer = "urn:ietf:params:oauth:client-assertion-type:jwt-bearer";
     let r = w
         .post(
             "/oauth/token",
@@ -227,6 +236,18 @@ async fn codes_and_refresh_tokens_outlive_nothing() {
     assert_eq!(r["active"], false, "revoked by its client");
     let r = w.token(&w.web, &[("grant_type", "refresh_token"), ("refresh_token", "not-a-refresh-token")]).await;
     assert_eq!(oauth_error(&r), (StatusCode::BAD_REQUEST, "invalid_grant".into()));
+
+    // A refresh token whose user no longer exists.
+    let (code, _) = w.code("alice").await;
+    let orphan = w.redeem(&code).await.json()["refresh_token"].as_str().unwrap().to_owned();
+    sqlx::query("UPDATE refresh_tokens SET subject_id = $1 WHERE subject_id = $2")
+        .bind(oauthz_zid::UserId::generate().to_string())
+        .bind(&alice)
+        .execute(&state.db)
+        .await
+        .unwrap();
+    let r = w.token(&w.web, &[("grant_type", "refresh_token"), ("refresh_token", &orphan)]).await;
+    assert_eq!(oauth_error(&r), (StatusCode::BAD_REQUEST, "invalid_grant".into()), "{}", r.json());
 
     // Storage failures are server errors, never a token.
     sqlx::query("ALTER TABLE refresh_tokens RENAME TO refresh_tokens_gone").execute(&state.db).await.unwrap();
@@ -340,6 +361,14 @@ async fn token_exchange_refusals() {
     refused(&r, "invalid_request", "a refresh token as subject");
     let r = w.token(&w.web, &[("grant_type", TOKEN_EXCHANGE), ("subject_token_type", ACCESS_TOKEN)]).await;
     refused(&r, "invalid_request", "no subject token");
+    // A user token whose user has since been deleted.
+    w.member("bob").await;
+    let (code, _) = w.code("bob").await;
+    let bobs = w.redeem(&code).await.json()["access_token"].as_str().unwrap().to_owned();
+    let bob = jwt_claims(&bobs)["sub"].as_str().unwrap().to_owned();
+    let (s, b) = w.api(Method::DELETE, &format!("/api/v1/users/{bob}"), None).await;
+    assert_eq!(s, StatusCode::NO_CONTENT, "{b}");
+    refused(&exchange(bobs, vec![]).await, "invalid_grant", "a deleted user's token");
     // A client's own token (no user) cannot be exchanged.
     refused(&exchange(actor.clone(), vec![]).await, "invalid_grant", "a client token as subject");
     // Tokens that don't verify, or were revoked, are invalid grants.

@@ -157,14 +157,11 @@ pub async fn logout(State(s): State<AppState>, t: Tenancy, Meta(meta): Meta, hea
 /// The front-channel logout URIs of the apps a session signed in to, with
 /// `iss` and `sid`.
 pub(crate) async fn frontchannel_frames(s: &AppState, t: &Tenancy, session: &oauthz_store::oauth::Session) -> Vec<url::Url> {
-    let mut frames = Vec::new();
-    if let Ok(mut c) = s.db.acquire().await {
-        for uri in oauthz_store::oauth::frontchannel_targets(&mut c, session.id).await.unwrap_or_default() {
-            if let Ok(mut u) = url::Url::parse(&uri) {
-                u.query_pairs_mut().append_pair("iss", &t.issuer).append_pair("sid", &session.id.to_string());
-                frames.push(u);
-            }
-        }
+    // Best effort: sign-out goes on without the frames if they can't be read.
+    let targets: Result<_, oauthz_store::StoreError> = async { oauthz_store::oauth::frontchannel_targets(&mut *s.db.acquire().await?, session.id).await }.await;
+    let mut frames: Vec<url::Url> = targets.unwrap_or_default().iter().filter_map(|uri| url::Url::parse(uri).ok()).collect();
+    for u in &mut frames {
+        u.query_pairs_mut().append_pair("iss", &t.issuer).append_pair("sid", &session.id.to_string());
     }
     frames
 }
