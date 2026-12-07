@@ -78,15 +78,14 @@ fn walk(n: Node<'_, '_>, exclude: Option<Node<'_, '_>>, inclusive: &[String], re
         NodeType::Element => element(n, exclude, inclusive, rendered, out),
         NodeType::Text => escape_text(n.text().unwrap_or_default(), out),
         NodeType::PI => {
-            if let Some(pi) = n.pi() {
-                out.push_str("<?");
-                out.push_str(pi.target);
-                if let Some(v) = pi.value.filter(|v| !v.is_empty()) {
-                    out.push(' ');
-                    out.push_str(v);
-                }
-                out.push_str("?>");
+            let Some(pi) = n.pi() else { return };
+            out.push_str("<?");
+            out.push_str(pi.target);
+            if let Some(v) = pi.value.filter(|v| !v.is_empty()) {
+                out.push(' ');
+                out.push_str(v);
             }
+            out.push_str("?>");
         }
         NodeType::Comment | NodeType::Root => {}
     }

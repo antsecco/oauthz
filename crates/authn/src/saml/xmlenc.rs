@@ -120,7 +120,8 @@ fn decrypt_content(alg: &str, key: &[u8], mut data: Vec<u8>) -> Option<Vec<u8>> 
             body.truncate(n);
             Some(body)
         }
-        AES128_CBC | AES192_CBC | AES256_CBC => {
+        // The caller admits only the GCM and CBC algorithms.
+        _ => {
             let a = match alg {
                 AES128_CBC => &AES_128,
                 AES192_CBC => &AES_192,
@@ -143,7 +144,6 @@ fn decrypt_content(alg: &str, key: &[u8], mut data: Vec<u8>) -> Option<Vec<u8>> 
             body.truncate(body.len() - pad);
             Some(body)
         }
-        _ => None,
     }
 }
 

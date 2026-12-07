@@ -102,6 +102,10 @@ mod tests {
         assert_eq!(check_policy("short"), Err(PasswordError::TooShort(8)));
         assert_eq!(check_length("eleven char", 12), Err(PasswordError::TooShort(12)));
         assert!(check_length("twelve chars", 12).is_ok());
+        let long = "x".repeat(MAX_LEN + 1);
+        assert_eq!(check_policy(&long), Err(PasswordError::TooLong(MAX_LEN)));
+        assert_eq!(check_length(&long, 12), Err(PasswordError::TooLong(MAX_LEN)));
+        assert!(check_policy(&long[1..]).is_ok(), "exactly MAX_LEN is allowed");
         // SHA-1("password") = 5BAA61E4C9B93F3F0682250B6CF8331B7EE68FD8
         let (p, sfx) = breach_query("password");
         assert_eq!(p, "5BAA6");

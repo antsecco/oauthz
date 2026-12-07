@@ -184,10 +184,9 @@ pub fn validate_response(xml: &str, e: &Expect<'_>) -> Result<Assertion, SamlErr
     let plain = xmlenc::decrypt_assertion(enc, key)?;
     let plain = plain.trim();
     let range = enc.range();
+    // No larger than the response: the plaintext is shorter than the
+    // base64 ciphertext it was decrypted from.
     let spliced = format!("{}{}{}", &xml[..range.start], plain, &xml[range.end..]);
-    if spliced.len() > 2 * MAX_RESPONSE_BYTES {
-        return Err(SamlError::malformed("response too large"));
-    }
     let doc2 = parse(&spliced)?;
     // The plaintext must be exactly one element, standing where the
     // encrypted one stood: nothing may leak into the response around it.

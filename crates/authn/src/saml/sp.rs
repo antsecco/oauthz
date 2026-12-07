@@ -164,6 +164,24 @@ mod tests {
     }
 
     #[test]
+    fn debug_hides_the_key() {
+        let g = SpKey::generate("dbg", OffsetDateTime::now_utc()).unwrap();
+        assert_eq!(format!("{:?}", SpKey::from_parts(&g.pkcs8, g.certificate).unwrap()), "SpKey { .. }");
+    }
+
+    #[test]
+    fn times_from_2050_are_generalized() {
+        let t = |s| OffsetDateTime::parse(s, &time::format_description::well_known::Rfc3339).unwrap();
+        assert_eq!(der_time(t("2049-12-31T23:59:59Z")), tlv(0x17, b"491231235959Z"));
+        assert_eq!(der_time(t("2050-01-01T00:00:00Z")), tlv(0x18, b"20500101000000Z"));
+        assert_eq!(der_time(t("1949-06-01T01:02:03+01:00")), tlv(0x18, b"19490601000203Z"));
+        // A certificate made in 2045 is valid into 2055, and still parses.
+        let g = SpKey::generate("late", t("2045-01-01T00:00:00Z")).unwrap();
+        let (_, cert) = x509_parser::parse_x509_certificate(&g.certificate).unwrap();
+        assert_eq!(cert.validity().not_after.to_datetime().year(), 2054);
+    }
+
+    #[test]
     fn der_lengths() {
         assert_eq!(tlv(0x04, &[0; 5])[..2], [0x04, 5]);
         assert_eq!(tlv(0x04, &[0; 200])[..3], [0x04, 0x81, 200]);

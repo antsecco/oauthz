@@ -181,6 +181,14 @@ mod tests {
         format!("http://{addr}/siteverify")
     }
 
+    #[test]
+    fn recaptcha_v3_score_defaults_to_one_half() {
+        let c: CaptchaConfig = serde_json::from_str(r#"{"provider":"recaptcha_v3","site_key":"k","secret":"s"}"#).unwrap();
+        assert!(matches!(c, CaptchaConfig::RecaptchaV3 { min_score, .. } if min_score == 0.5));
+        let c: CaptchaConfig = serde_json::from_str(r#"{"provider":"recaptcha_v3","site_key":"k","secret":"s","min_score":0.7}"#).unwrap();
+        assert!(matches!(c, CaptchaConfig::RecaptchaV3 { min_score, .. } if min_score == 0.7));
+    }
+
     #[tokio::test]
     async fn providers() {
         let url = mock().await;
