@@ -281,7 +281,8 @@ async fn default_tenant_is_created_with_its_event_or_not_at_all() {
 }
 
 /// Two first starts at once: the one that loses the race to insert the
-/// default tenant records nothing and adopts the winner's tenant.
+/// default tenant records nothing and adopts the winner's tenant, even
+/// with a single database connection.
 #[tokio::test]
 async fn a_concurrent_first_start_adopts_the_default_tenant() {
     use oauthz_server::bootstrap::ensure_default_tenant;
@@ -294,10 +295,15 @@ async fn a_concurrent_first_start_adopts_the_default_tenant() {
     let mut other = db.begin().await.unwrap();
     let winner = oauthz_zid::TenantId::generate().to_string();
     sqlx::query("INSERT INTO tenants (id, slug, name, is_default) VALUES ($1, 'winner', 'Winner', TRUE)").bind(&winner).execute(&mut *other).await.unwrap();
-    let loser = tokio::spawn({
-        let db = db.clone();
-        async move { ensure_default_tenant(&db, &cfg).await }
-    });
+    // On a pool of one connection: the read after a lost race must not wait
+    // for the connection its own rolled-back insert held.
+    let single = sqlx::postgres::PgPoolOptions::new()
+        .max_connections(1)
+        .acquire_timeout(std::time::Duration::from_secs(5))
+        .connect_with((*db.connect_options()).clone())
+        .await
+        .unwrap();
+    let loser = tokio::spawn(async move { ensure_default_tenant(&single, &cfg).await });
     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
     loop {
         let waiting: (i64,) = sqlx::query_as("SELECT count(*) FROM pg_stat_activity WHERE datname = current_database() AND wait_event_type = 'Lock'")

@@ -36,8 +36,11 @@ pub async fn ensure_default_tenant(db: &PgPool, cfg: &Config) -> anyhow::Result<
     if inserted == 1 {
         tx.record(Event::new(EventType::TenantCreated).resource(id).data(json!({"slug": cfg.default_tenant_slug, "default": true})));
         tx.commit().await?;
+    } else {
+        // A concurrent start created it. Roll back now, so that the read below
+        // can have the connection even when the pool holds only one.
+        drop(tx);
     }
-    // Otherwise a concurrent start created it; dropping the transaction rolls it back.
     let (found,): (String,) = sqlx::query_as("SELECT id FROM tenants WHERE is_default").fetch_one(db).await?;
     let tenant_id: TenantId = found.parse()?;
     tracing::info!(tenant_id = %tenant_id, "default tenant ready");
