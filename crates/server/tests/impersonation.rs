@@ -314,6 +314,28 @@ async fn tickets_restore_and_expiry() {
     let r = w.redeem(BASE, &start, None).await;
     assert_eq!(r.status, StatusCode::GONE);
 
+    // Revoked while its ticket was being redeemed: the revocation stands,
+    // and the impersonation is not ended (or recorded) a second time.
+    sqlx::raw_sql(
+        "CREATE FUNCTION revoke_on_redeem() RETURNS trigger LANGUAGE plpgsql AS $$
+         BEGIN UPDATE impersonations SET ended_at = now(), end_reason = 'revoked' WHERE id = NEW.id; RETURN NULL; END $$;
+         CREATE TRIGGER revoke_on_redeem AFTER UPDATE ON impersonations FOR EACH ROW
+             WHEN (OLD.ticket_hash IS NOT NULL AND NEW.ticket_hash IS NULL AND NEW.ended_at IS NULL) EXECUTE FUNCTION revoke_on_redeem();",
+    )
+    .execute(&state.db)
+    .await
+    .unwrap();
+    let start = w.start(&sup, &alice, json!({"reason": "ticket 2b"})).await.json();
+    w.set_state(&alice, "disabled").await;
+    let r = w.redeem(BASE, &start, None).await;
+    assert_eq!(r.status, StatusCode::FORBIDDEN, "{}", String::from_utf8_lossy(&r.body));
+    sqlx::raw_sql("DROP TRIGGER revoke_on_redeem ON impersonations").execute(&state.db).await.unwrap();
+    w.set_state(&alice, "active").await;
+    let id = start["impersonation"]["id"].as_str().unwrap();
+    let (_, list) = w.su(Method::GET, &format!("/api/v1/impersonations?target_user_id={alice}"), None).await;
+    let row = list["impersonations"].as_array().unwrap().iter().find(|i| i["id"] == id).cloned().unwrap();
+    assert_eq!(row["end_reason"], "revoked", "{row}");
+
     // Stopping without the impersonator's session kept aside clears the cookie.
     // A return path inside the hosted UI is kept; anything else is replaced.
     let start = w.start(&sup, &alice, json!({"reason": "ticket 3", "return_to": "https://evil.example/ui/"})).await.json();

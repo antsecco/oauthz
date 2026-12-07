@@ -192,6 +192,17 @@ async fn tenancy_resolution_edges() {
         .unwrap();
     let r = hraw(&app, Method::GET, "corrupt.example", "/.well-known/openid-configuration", &[], None).await;
     assert_eq!(r.status, StatusCode::INTERNAL_SERVER_ERROR, "{}", String::from_utf8_lossy(&r.body));
+    // Nor does CORS allow any origin there.
+    let r = hraw(
+        &app,
+        Method::OPTIONS,
+        "corrupt.example",
+        "/api/v1/me",
+        &[("origin", "https://spa.example".into()), ("access-control-request-method", "GET".into())],
+        None,
+    )
+    .await;
+    assert!(r.headers.get("access-control-allow-origin").is_none(), "{:?}", r.headers);
 }
 
 /// First-start bootstrap run again (`bootstrap.rs`): a restart changes
