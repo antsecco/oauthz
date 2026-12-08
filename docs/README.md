@@ -6,6 +6,7 @@
 | [QUICKSTART.md](QUICKSTART.md) | from nothing to signing in, on your machine |
 | [CONFIGURATION.md](CONFIGURATION.md) | every setting and where it comes from; defaults in [`oauthz.yaml`](../oauthz.yaml) |
 | [FEATURES.md](FEATURES.md) | what oauthz does, area by area |
+| [UI_CUSTOMIZATION.md](UI_CUSTOMIZATION.md) | branding, themes, custom CSS, texts and translations, your own UI build |
 | [SELF_HOSTING.md](SELF_HOSTING.md) | install with Helm, Docker Compose, Kustomize or a binary; your first admin |
 | [OPERATIONS.md](OPERATIONS.md) | operations: TLS, routes, backups, key rotation, upgrades, monitoring, audit streaming |
 | [API.md](API.md) | endpoints, management API, authentication, errors, pagination |

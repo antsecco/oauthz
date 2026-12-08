@@ -101,6 +101,7 @@ the full report (coverage per crate, open alerts), rebuilt on every merge.
 | [Quickstart](docs/QUICKSTART.md) | from nothing to signing in, on your machine |
 | [Configuration](docs/CONFIGURATION.md) · [`oauthz.yaml`](oauthz.yaml) | every setting, its default and where it can be set |
 | [Features](docs/FEATURES.md) | what oauthz does |
+| [UI customization](docs/UI_CUSTOMIZATION.md) | branding, themes, custom CSS, translations, your own UI |
 | [Self-hosting](docs/SELF_HOSTING.md) | Helm, Docker Compose, Kustomize, binaries, going live |
 | [Operations](docs/OPERATIONS.md) | TLS, routes, providers, backups, upgrades, monitoring |
 | [API](docs/API.md) | endpoints, management API, authentication |
