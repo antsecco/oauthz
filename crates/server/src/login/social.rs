@@ -305,3 +305,24 @@ pub fn get(kind: &str) -> Option<&'static Preset> {
 pub fn is_host(v: &str) -> bool {
     !v.is_empty() && v.len() <= 253 && !v.starts_with(['.', '-']) && v.bytes().all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-' || b == b'.')
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The table is built at compile time; the same constructor at run time
+    /// gives what the table holds for a plain OpenID Connect preset.
+    #[test]
+    fn oidc_presets_are_plain_openid_connect() {
+        let built = oidc("google", "Google", "https://accounts.google.com");
+        let stored = get("google").unwrap();
+        assert_eq!((built.kind, built.label, built.scopes, built.auth, built.params), (stored.kind, stored.label, stored.scopes, stored.auth, stored.params));
+        assert!(matches!(built.protocol, Protocol::Oidc { issuer: "https://accounts.google.com" }));
+        assert!(matches!(stored.protocol, Protocol::Oidc { issuer: "https://accounts.google.com" }));
+        // Kinds are unique.
+        let mut kinds: Vec<_> = PRESETS.iter().map(|p| p.kind).collect();
+        kinds.sort_unstable();
+        kinds.dedup();
+        assert_eq!(kinds.len(), PRESETS.len());
+    }
+}

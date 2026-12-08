@@ -392,10 +392,7 @@ mod tests {
 
     #[test]
     fn services_have_their_own_endpoints() {
-        let url = |v: Value| match provider(v) {
-            EmailProvider::Api(a) => a.url().unwrap(),
-            other => panic!("{other:?}"),
-        };
+        let url = |v: Value| if let EmailProvider::Api(a) = provider(v) { a.url().ok() } else { None };
         let from = "no-reply@example.com";
         for (v, want) in [
             (json!({"provider": "sendgrid", "api_key": "k", "from": from}), "https://api.sendgrid.com/v3/mail/send"),
@@ -419,7 +416,7 @@ mod tests {
             (json!({"provider": "mailchimp", "api_key": "k", "from": from}), "https://mandrillapp.com/api/1.0/messages/send"),
             (json!({"provider": "resend", "api_key": "k", "from": from, "api_base": "https://mail.example.com/"}), "https://mail.example.com/emails"),
         ] {
-            assert_eq!(url(v), want);
+            assert_eq!(url(v).as_deref(), Some(want));
         }
         // Configurations round-trip, and the built-in providers keep their tags.
         let ses = json!({"provider": "ses", "region": "us-east-1", "access_key_id": "a", "secret_access_key": "s", "from": from, "configuration_set": null, "api_base": null});
