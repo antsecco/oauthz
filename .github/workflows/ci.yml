@@ -202,7 +202,7 @@ jobs:
           # Upgrades keep the generated master key and database password.
           helm upgrade oauthz charts/oauthz --wait --timeout 10m \
             --set image.repository=oauthz --set image.tag=ci --set image.pullPolicy=Never --set redis.enabled=true --set mtls.enabled=false \
-            --set routes.token=/connect/token \
+            --set pqc.mode=loose --set routes.token=/connect/token \
             --set 'auditSinks[0].name=stdout' --set 'auditSinks[0].type=stdout'
           [ "$key" = "$(kubectl get secret oauthz -o jsonpath='{.data.OAUTHZ_MASTER_KEYS}')" ]
           [ "$pw" = "$(kubectl get secret oauthz-postgresql -o jsonpath='{.data.password}')" ]
@@ -246,7 +246,7 @@ jobs:
           kubectl -n $ns create secret generic test-client --from-file=ca.crt --from-file=client.crt --from-file=client.key
           helm install oauthz "$GITHUB_WORKSPACE/charts/oauthz" -n $ns --wait --timeout 10m \
             --set image.repository=oauthz --set image.tag=ci --set image.pullPolicy=Never \
-            --set postgresql.persistence.enabled=false \
+            --set postgresql.persistence.enabled=false --set pqc.mode=loose \
             --set mtls.server.ca.secretName=mtls-ca --set mtls.server.ca.key=bundle.pem \
             --set mtls.server.cert.secretName=mtls-cert --set mtls.server.cert.key=server.pem \
             --set mtls.server.key.secretName=mtls-key --set mtls.server.key.key=server-key.pem \

@@ -65,12 +65,14 @@ Then create your first admin (below) and sign in at `http://localhost:8080/ui/`.
 Mutual TLS is required by default: give the chart the Secrets with the
 server's CA, certificate and key (`mtls.server.*`, see the
 [chart's README](../charts/oauthz/README.md#mutual-tls)), or turn it off for a
-trial as below. Otherwise no values are needed: one replica, a bundled Postgres
+trial as below. The bundled Postgres needs `pqc.mode=loose`, since it does not
+serve post-quantum TLS ([Post-quantum TLS](OPERATIONS.md#post-quantum-tls)).
+Otherwise no values are needed: one replica, a bundled Postgres
 with a persistent volume, and a generated master key and database password that
 are kept across upgrades and on uninstall.
 
 ```bash
-helm install oauthz oci://ghcr.io/antsecco/charts/oauthz --version 0.1.0-alpha.1 --set mtls.enabled=false
+helm install oauthz oci://ghcr.io/antsecco/charts/oauthz --version 0.1.0-alpha.1 --set mtls.enabled=false --set pqc.mode=loose
 kubectl rollout status deploy/oauthz
 kubectl exec deploy/oauthz -- oauthz bootstrap-token
 ```
