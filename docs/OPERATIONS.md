@@ -330,6 +330,69 @@ OAUTHZ_ROUTES='{"api": "/manage/v1", "login": "/auth"}'   # merged; OAUTHZ_ROUTE
   OTP and recovery-code hashes do not depend on the master key: they use a
   derivation secret stored (sealed) in the database, which `rekey` re-seals too.
 
+## Social and enterprise sign-in presets
+
+*Console → Identity providers → Add provider* lists presets for well-known
+providers. Register oauthz as an application with the provider, using the
+redirect URI shown on that page (`https://<issuer>/login/callback`), then enter
+the client ID and secret it gives you; endpoints, scopes and claim names come
+from the preset.
+
+| Kind | Protocol | Also needed |
+|---|---|---|
+| `google`, `linkedin`, `slack`, `twitch`, `yahoo`, `line`, `kakao`, `dropbox`, `huggingface` | OpenID Connect | — |
+| `gitlab`, `salesforce` | OpenID Connect | optional `issuer`: a self-managed GitLab, a Salesforce My Domain or sandbox |
+| `microsoft` | OpenID Connect | optional `microsoft_tenant` (default `common`) and `issuer` (national clouds) |
+| `apple` | OpenID Connect | `apple_team_id`, `apple_key_id`, the `.p8` key as the secret |
+| `okta`, `auth0`, `onelogin`, `zitadel` | OpenID Connect | `domain`, e.g. `example.okta.com` (or an `issuer`, e.g. an Okta custom authorization server) |
+| `keycloak`, `cognito` | OpenID Connect | `issuer`: the realm URL, or `https://cognito-idp.<region>.amazonaws.com/<pool>` |
+| `github`, `facebook`, `x`, `discord`, `amazon`, `spotify`, `bitbucket`, `reddit`, `zoom`, `paypal`, `atlassian`, `naver` | OAuth 2.0 | — (endpoints can point at GitHub Enterprise Server or a sandbox) |
+
+Any other provider works as `oidc` (with its issuer) or `oauth2` (with its
+endpoints and a claim mapping, whose names may be paths such as `data.id`).
+
+* `scopes` replaces the preset's scopes; X needs the app's OAuth 2.0 client
+  (confidential) with `users.read tweet.read`, and Twitch, Zoom and Atlassian need
+  the scopes listed by the preset enabled on the app.
+* X and Reddit do not share an address, so JIT users from them get a
+  `<kind>_<id>` username. Facebook and Amazon share addresses without saying they
+  are verified: tick *The provider only releases verified email addresses*
+  (`trust_email`) only if you accept that, since verified addresses drive account
+  linking and email-domain rules.
+
+## Email delivery
+
+Email (one-time codes, verification, invitations, resets) goes through the
+tenant's provider (*Console → Email, SMS & CAPTCHA*) or the deployment default,
+`OAUTHZ_EMAIL_PROVIDER`, a JSON object chosen by `provider`:
+
+| `provider` | Fields |
+|---|---|
+| `sendgrid` | `api_key`, `from` |
+| `mailgun` | `api_key`, `domain`, `from`, `region` (`us` or `eu`) |
+| `postmark` | `server_token`, `from`, `message_stream` (default `outbound`) |
+| `ses` | `region`, `access_key_id`, `secret_access_key`, `from`, `configuration_set` |
+| `resend` | `api_key`, `from` |
+| `brevo` (or `sendinblue`) | `api_key`, `from` |
+| `sparkpost` | `api_key`, `from`, `region` (`us` or `eu`) |
+| `mailjet` | `api_key`, `secret_key`, `from` |
+| `mandrill` (or `mailchimp`) | `api_key`, `from` |
+| `smtp` | `host`, `port`, `security` (`starttls`, `tls`, `none`), `username`, `password`, `from` |
+| `http` | `endpoint`, `signing_key`: a signed JSON POST for anything else |
+
+`from` is an address or `Name <address>` and must be a sender the service has
+verified. Each API provider also takes `api_base` to reach another host of the
+service (a regional or private endpoint). Examples:
+
+```bash
+OAUTHZ_EMAIL_PROVIDER={"provider":"postmark","server_token":"...","from":"Example <login@example.com>"}
+OAUTHZ_EMAIL_PROVIDER={"provider":"ses","region":"eu-west-1","access_key_id":"AKIA...","secret_access_key":"...","from":"login@example.com"}
+```
+
+The SES key needs only `ses:SendEmail`. A refusal by the service (an unverified
+sender, a bad key) fails the request with `delivery_failed` and the service's
+message; *Send test* on the console shows it.
+
 ## SAML identity providers
 
 * Create the provider (*Console → Identity providers → Add provider → SAML 2.0*) by

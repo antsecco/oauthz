@@ -33,6 +33,8 @@ struct St {
     userinfo: Value,
     emails: Value,
     forms: Vec<Vec<(String, String)>>,
+    /// The `authorization` header of each token request.
+    auths: Vec<Option<String>>,
 }
 
 #[derive(Clone)]
@@ -101,9 +103,10 @@ async fn mock() -> Mock {
         )
         .route(
             "/token",
-            axum::routing::post(move |axum::Form(form): axum::Form<Vec<(String, String)>>| {
+            axum::routing::post(move |h: axum::http::HeaderMap, axum::Form(form): axum::Form<Vec<(String, String)>>| {
                 let mut st = s3.lock().unwrap();
                 st.forms.push(form);
+                st.auths.push(h.get("authorization").and_then(|v| v.to_str().ok()).map(str::to_owned));
                 let reply = if let Some(t) = st.token_text.clone() {
                     t.into_response()
                 } else {
@@ -160,6 +163,9 @@ impl Mock {
     }
     fn last_form(&self) -> Vec<(String, String)> {
         self.st.lock().unwrap().forms.last().cloned().unwrap_or_default()
+    }
+    fn last_auth(&self) -> Option<String> {
+        self.st.lock().unwrap().auths.last().cloned().flatten()
     }
 }
 
@@ -398,6 +404,221 @@ async fn microsoft_multi_tenant_issuer() {
     for kind in ["google", "gitlab"] {
         create_idp(&app, su, json!({"kind": kind, "name": kind, "config": {"client_id": "c"}})).await;
     }
+}
+
+/// Well-known OAuth 2.0 providers, with their endpoints at the mock: each
+/// preset's scopes, extra parameters, client authentication and profile
+/// shape (nested claims, address lists, numeric flags).
+#[tokio::test]
+async fn social_presets() {
+    use base64::Engine as _;
+    let Ctx { app, super_token, _guard: _g, .. } = skip_without_db!();
+    let su = Some(super_token.as_str());
+    let m = mock().await;
+    let b = &m.base;
+    let basic = format!("Basic {}", base64::engine::general_purpose::STANDARD.encode("mock-client:sek"));
+    // kind, scope, Basic client authentication, extra config, profile, address list,
+    // then the user it makes: login, email, verified, display name.
+    type Want = (&'static str, Option<&'static str>, bool, Option<&'static str>);
+    let cases: Vec<(&str, &str, bool, Value, Value, Value, Want)> = vec![
+        (
+            "facebook",
+            "email public_profile",
+            false,
+            json!({"trust_email": true}),
+            json!({"id": "10", "name": "Fay Book", "email": "Fay@FB.example", "first_name": "Fay", "last_name": "Book", "picture": {"data": {"url": "https://fb.example/p"}}}),
+            json!(null),
+            ("fay@fb.example", Some("fay@fb.example"), true, Some("Fay Book")),
+        ),
+        (
+            "x",
+            "users.read tweet.read",
+            true,
+            json!({}),
+            json!({"data": {"id": "20", "name": "Ex User", "username": "exuser", "profile_image_url": "https://x.example/p"}}),
+            json!(null),
+            ("exuser", None, false, Some("Ex User")),
+        ),
+        (
+            "discord",
+            "identify email",
+            false,
+            json!({}),
+            json!({"id": "30", "username": "disco", "global_name": "Disco", "email": "disco@discord.example", "verified": true}),
+            json!(null),
+            ("disco", Some("disco@discord.example"), true, Some("Disco")),
+        ),
+        (
+            "amazon",
+            "profile",
+            false,
+            json!({}),
+            json!({"user_id": "amzn1.account.A", "email": "amy@amazon.example", "name": "Amy"}),
+            json!(null),
+            ("amy@amazon.example", Some("amy@amazon.example"), false, Some("Amy")),
+        ),
+        (
+            "spotify",
+            "user-read-email user-read-private",
+            true,
+            json!({}),
+            json!({"id": "spot", "email": "spot@spotify.example", "display_name": "Spot", "images": [{"url": "https://i.example/1"}]}),
+            json!(null),
+            ("spot@spotify.example", Some("spot@spotify.example"), false, Some("Spot")),
+        ),
+        (
+            "bitbucket",
+            "account email",
+            true,
+            json!({}),
+            json!({"uuid": "{b1}", "display_name": "Bit", "username": "bitty", "links": {"avatar": {"href": "https://bb.example/a"}}}),
+            json!({"values": [{"email": "old@bb.example", "is_primary": false, "is_confirmed": true}, {"email": "bit@bb.example", "is_primary": true, "is_confirmed": true}]}),
+            ("bitty", Some("bit@bb.example"), true, Some("Bit")),
+        ),
+        (
+            "reddit",
+            "identity",
+            true,
+            json!({}),
+            json!({"id": "t2r", "name": "redditor", "icon_img": "https://r.example/i"}),
+            json!(null),
+            ("redditor", None, false, None),
+        ),
+        (
+            "zoom",
+            "user:read:user",
+            true,
+            json!({}),
+            json!({"id": "z1", "email": "zed@zoom.example", "verified": 1, "display_name": "Zed", "first_name": "Z", "last_name": "Oom"}),
+            json!(null),
+            ("zed@zoom.example", Some("zed@zoom.example"), true, Some("Zed")),
+        ),
+        (
+            "paypal",
+            "openid email profile",
+            true,
+            json!({}),
+            json!({"user_id": "https://www.paypal.com/webapps/auth/identity/user/pp1", "email": "pal@paypal.example", "email_verified": true, "name": "Pay Pal"}),
+            json!(null),
+            ("pal@paypal.example", Some("pal@paypal.example"), true, Some("Pay Pal")),
+        ),
+        (
+            "atlassian",
+            "read:me",
+            false,
+            json!({}),
+            json!({"account_id": "acc1", "email": "atla@atlassian.example", "email_verified": true, "name": "Atla", "nickname": "atla"}),
+            json!(null),
+            ("atla", Some("atla@atlassian.example"), true, Some("Atla")),
+        ),
+        (
+            "naver",
+            "",
+            false,
+            json!({}),
+            json!({"resultcode": "00", "response": {"id": "nv1", "email": "na@naver.example", "name": "Na", "nickname": "naver1"}}),
+            json!(null),
+            ("naver1", Some("na@naver.example"), false, Some("Na")),
+        ),
+    ];
+    for (kind, scope, is_basic, extra, profile, emails, (login, email, verified, name)) in cases {
+        let mut config = json!({
+            "client_id": "mock-client", "jit_users": true, "authorization_endpoint": format!("{b}/authorize"),
+            "token_endpoint": format!("{b}/token"), "userinfo_endpoint": format!("{b}/userinfo"),
+        });
+        merge(&mut config, &extra);
+        let idp = create_idp(&app, su, json!({"kind": kind, "name": kind, "client_secret": "sek", "config": config})).await;
+        let (fc, to) = begin(&app, &idp).await;
+        assert_eq!((to.path(), query(&to, "scope").as_deref()), ("/authorize", Some(scope)), "{kind}");
+        assert_eq!(query(&to, "nonce"), None, "{kind}");
+        m.set(|s| {
+            s.userinfo = profile;
+            s.emails = emails;
+        });
+        assert_eq!(login_error(&back(&app, &fc, &to).await), None, "{kind}");
+        let secret_in_form = m.last_form().contains(&("client_secret".into(), "sek".into()));
+        if is_basic {
+            assert_eq!((m.last_auth(), secret_in_form), (Some(basic.clone()), false), "{kind}");
+        } else {
+            assert_eq!((m.last_auth(), secret_in_form), (None, true), "{kind}");
+        }
+        let u = user_by(&app, su, login).await;
+        assert_eq!((u["email"].as_str(), &u["email_verified"], u["display_name"].as_str()), (email, &json!(verified), name), "{kind}: {u}");
+        if kind == "atlassian" {
+            assert_eq!((query(&to, "audience").as_deref(), query(&to, "prompt").as_deref()), (Some("api.atlassian.com"), Some("consent")));
+        }
+        if kind == "facebook" {
+            assert_eq!(u["given_name"], "Fay", "{u}");
+        }
+    }
+
+    // Without endpoints, each provider's own.
+    for (kind, host, path) in [
+        ("facebook", "www.facebook.com", "/v21.0/dialog/oauth"),
+        ("x", "x.com", "/i/oauth2/authorize"),
+        ("discord", "discord.com", "/oauth2/authorize"),
+        ("amazon", "www.amazon.com", "/ap/oa"),
+        ("spotify", "accounts.spotify.com", "/authorize"),
+        ("bitbucket", "bitbucket.org", "/site/oauth2/authorize"),
+        ("reddit", "www.reddit.com", "/api/v1/authorize"),
+        ("zoom", "zoom.us", "/oauth/authorize"),
+        ("paypal", "www.paypal.com", "/signin/authorize"),
+        ("atlassian", "auth.atlassian.com", "/authorize"),
+        ("naver", "nid.naver.com", "/oauth2.0/authorize"),
+    ] {
+        let idp = create_idp(&app, su, json!({"kind": kind, "name": format!("{kind} default"), "config": {"client_id": "c"}})).await;
+        let (_, to) = begin(&app, &idp).await;
+        assert_eq!((to.host_str(), to.path()), (Some(host), path), "{kind}");
+    }
+
+    // A Bitbucket account without a primary address, and an address list
+    // that is not a list: no email.
+    let bb = create_idp(
+        &app,
+        su,
+        json!({"kind": "bitbucket", "name": "BB", "config": {
+            "client_id": "mock-client", "jit_users": true, "authorization_endpoint": format!("{b}/authorize"),
+            "token_endpoint": format!("{b}/token"), "userinfo_endpoint": format!("{b}/userinfo"),
+        }}),
+    )
+    .await;
+    for (sub, emails) in [("{b2}", json!({"values": [{"email": "x@bb.example", "is_primary": false}]})), ("{b3}", json!({"values": "none"}))] {
+        let (fc, to) = begin(&app, &bb).await;
+        m.set(|s| {
+            s.userinfo = json!({"uuid": sub});
+            s.emails = emails;
+        });
+        assert_eq!(login_error(&back(&app, &fc, &to).await), None);
+        let login = format!("bitbucket_{}", sub.trim_matches(['{', '}']));
+        assert!(user_by(&app, su, &login).await["email"].is_null(), "{login}");
+    }
+
+    // Twitch (OpenID Connect) asks for the address in the ID token.
+    let twitch =
+        create_idp(&app, su, json!({"kind": "twitch", "name": "Twitch", "config": {"client_id": "mock-client", "issuer": m.base, "jit_users": true}})).await;
+    let (fc, to) = begin(&app, &twitch).await;
+    assert_eq!(query(&to, "scope").as_deref(), Some("openid user:read:email"));
+    assert!(query(&to, "claims").unwrap().contains("email_verified"));
+    m.claims(&to, "tw-1", json!({"email": "tw@twitch.example", "email_verified": true, "preferred_username": "streamer"}));
+    assert_eq!(login_error(&back(&app, &fc, &to).await), None);
+    assert_eq!(user_by(&app, su, "streamer").await["email"], "tw@twitch.example");
+
+    // Hosted identity services need their domain or issuer.
+    for (body, want) in [
+        (json!({"kind": "okta", "name": "O", "config": {"client_id": "c"}}), "domain"),
+        (json!({"kind": "okta", "name": "O", "config": {"client_id": "c", "domain": "example.okta.com/evil"}}), "host name"),
+        (json!({"kind": "auth0", "name": "A", "config": {"client_id": "c", "domain": "EXAMPLE.auth0.com"}}), "host name"),
+        (json!({"kind": "keycloak", "name": "K", "config": {"client_id": "c"}}), "issuer"),
+        (json!({"kind": "cognito", "name": "C", "config": {"client_id": "c"}}), "issuer"),
+    ] {
+        let (s, e) = call(&app, Method::POST, BASE, "/api/v1/idps", su, Some(body)).await;
+        assert_eq!(s, StatusCode::BAD_REQUEST, "{e}");
+        assert!(e.to_string().contains(want), "{want}: {e}");
+    }
+    let okta = create_idp(&app, su, json!({"kind": "okta", "name": "Okta", "config": {"client_id": "c", "domain": "example.okta.com"}})).await;
+    let (s, i) = call(&app, Method::GET, BASE, &format!("/api/v1/idps/{okta}"), su, None).await;
+    assert_eq!((s, i["config"]["domain"].as_str()), (StatusCode::OK, Some("example.okta.com")), "{i}");
+    create_idp(&app, su, json!({"kind": "keycloak", "name": "KC", "config": {"client_id": "c", "issuer": "https://sso.example/realms/main"}})).await;
 }
 
 #[tokio::test]

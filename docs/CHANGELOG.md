@@ -7,6 +7,17 @@ automatically on start).
 
 ## Unreleased
 
+- Added: sign-in presets for well-known providers, configured with a client ID
+  and secret: LinkedIn, Slack, Twitch, Salesforce, Yahoo, LINE, Kakao, Dropbox,
+  Hugging Face, Facebook, X, Discord, Amazon, Spotify, Bitbucket, Reddit, Zoom,
+  PayPal, Atlassian and NAVER, and Okta, Auth0, OneLogin and ZITADEL by their
+  `domain`, Keycloak and Amazon Cognito by their issuer.
+- Added: generic OAuth 2.0 claim mappings may name nested claims
+  (`data.id`, `images.0.url`), and `trust_email` applies to OAuth 2.0 and
+  OpenID Connect providers too.
+- Added: email through the APIs of SendGrid, Mailgun, Postmark, Amazon SES,
+  Resend, Brevo, SparkPost, Mailjet and Mailchimp Transactional, configured with
+  an API key and sender (tenant console or `OAUTHZ_EMAIL_PROVIDER`).
 - Added: post-quantum TLS. `OAUTHZ_PQC_ENABLED` (default true) and
   `OAUTHZ_PQC_MODE` (`strict`, the default, or `loose`; Helm `pqc.enabled`,
   `pqc.mode`) set what every TLS connection may negotiate, from one place,

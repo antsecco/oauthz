@@ -24,7 +24,7 @@ use oauthz_zid::{IdpId, OrgId, TenantId};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
-use super::{FlowCtx, Reply, advance, load, step_done};
+use super::{FlowCtx, Reply, advance, load, social, step_done};
 use crate::auth::Meta;
 use crate::error::ApiError;
 use crate::error::Internal as _;
@@ -32,7 +32,14 @@ use crate::oauth::{hash, now, random_token};
 use crate::state::AppState;
 use crate::tenancy::Tenancy;
 
-pub const KINDS: [&str; 9] = ["oidc", "oauth2", "google", "microsoft", "github", "gitlab", "apple", "saml", "ldap"];
+/// Kinds with their own handling here; the well-known providers of
+/// [`social`] come on top.
+const OWN_KINDS: [&str; 6] = ["oidc", "oauth2", "microsoft", "apple", "saml", "ldap"];
+
+/// Every IdP kind.
+pub fn kinds() -> Vec<&'static str> {
+    OWN_KINDS.into_iter().chain(social::PRESETS.iter().map(|p| p.kind)).collect()
+}
 
 const STATE_TTL_SECS: i64 = 600;
 
@@ -44,15 +51,19 @@ pub struct IdpConfig {
     /// OIDC issuer (discovery). Presets fill it in. For `microsoft`, the
     /// login host of a national cloud (default `https://login.microsoftonline.com`).
     pub issuer: Option<String>,
-    /// Endpoints override discovery; for `github` they point at GitHub
-    /// Enterprise Server (`https://HOST/login/oauth/authorize`,
+    /// Hosted identity services (`okta`, `auth0`, `onelogin`, `zitadel`):
+    /// the tenant's host name, e.g. `example.okta.com`.
+    pub domain: Option<String>,
+    /// Endpoints override discovery and presets; for `github` they point
+    /// at GitHub Enterprise Server (`https://HOST/login/oauth/authorize`,
     /// `…/login/oauth/access_token`, `https://HOST/api/v3/user`).
     pub authorization_endpoint: Option<String>,
     pub token_endpoint: Option<String>,
     pub userinfo_endpoint: Option<String>,
     pub jwks_uri: Option<String>,
     pub scopes: Vec<String>,
-    /// Claim names for generic OAuth 2.0 userinfo responses.
+    /// Claim names for generic OAuth 2.0 userinfo responses; a name that
+    /// is not a key is followed as a path (`data.id`, `images.0.url`).
     pub claim_mapping: ClaimMapping,
     /// Create a user on first sign-in if none is linked.
     pub jit_users: bool,
@@ -254,11 +265,33 @@ pub fn client_secret(s: &AppState, idp: &Idp) -> Result<Option<String>, ApiError
     }
 }
 
+/// The issuer of a well-known OpenID Connect provider: the configured one,
+/// or the preset's with the provider's domain filled in.
+fn social_issuer(p: &social::Preset, template: &str, cfg: &IdpConfig) -> Result<String, ApiError> {
+    if let Some(i) = &cfg.issuer {
+        return Ok(i.clone());
+    }
+    if template.is_empty() {
+        return Err(ApiError::bad_request(format!("{} providers need an issuer", p.kind)));
+    }
+    if template.contains("{domain}") {
+        let d = cfg.domain.as_deref().filter(|d| social::is_host(d));
+        let d = d.ok_or_else(|| ApiError::bad_request(format!("{} providers need a domain (host name) or an issuer", p.kind)))?;
+        return Ok(template.replace("{domain}", d));
+    }
+    Ok(template.to_owned())
+}
+
 fn preset(kind: &str, cfg: &IdpConfig) -> Result<(Option<String>, Vec<String>), ApiError> {
     let std = || vec!["openid".to_owned(), "email".to_owned(), "profile".to_owned()];
+    if let Some(p) = social::get(kind) {
+        let scopes = p.scopes.iter().map(|s| (*s).to_owned()).collect();
+        return Ok(match p.protocol {
+            social::Protocol::Oidc { issuer } => (Some(social_issuer(p, issuer, cfg)?), scopes),
+            social::Protocol::OAuth2 { .. } => (None, scopes),
+        });
+    }
     Ok(match kind {
-        "google" => (Some("https://accounts.google.com".into()), std()),
-        "gitlab" => (Some(cfg.issuer.clone().unwrap_or_else(|| "https://gitlab.com".into())), std()),
         "microsoft" => {
             // `issuer` points at a national cloud (login.microsoftonline.us, …).
             let tenant = cfg.microsoft_tenant.clone().unwrap_or_else(|| "common".into());
@@ -267,8 +300,8 @@ fn preset(kind: &str, cfg: &IdpConfig) -> Result<(Option<String>, Vec<String>), 
         }
         "oidc" => (Some(cfg.issuer.clone().ok_or_else(|| ApiError::bad_request("oidc providers need an issuer"))?), std()),
         "apple" => (Some(cfg.issuer.clone().unwrap_or_else(|| APPLE_ISSUER.into())), vec!["openid".into(), "email".into(), "name".into()]),
-        // github and oauth2 have no discovery; prepare_config has already
-        // refused unknown kinds.
+        // oauth2 has no discovery; prepare_config has already refused
+        // unknown kinds.
         _ => (None, vec![]),
     })
 }
@@ -300,19 +333,15 @@ async fn fetch_json_cached(s: &AppState, url: &str, reload: bool) -> Result<Valu
 async fn endpoints(s: &AppState, idp: &Idp) -> Result<Endpoints, ApiError> {
     let cfg = &idp.config;
     let (issuer, default_scopes) = preset(&idp.kind, cfg)?;
-    let scopes = if cfg.scopes.is_empty() {
-        if idp.kind == "github" { vec!["read:user".into(), "user:email".into()] } else { default_scopes }
-    } else {
-        cfg.scopes.clone()
-    };
-    if idp.kind == "github" {
-        // The endpoints point at GitHub Enterprise Server when set.
+    let scopes = if cfg.scopes.is_empty() { default_scopes } else { cfg.scopes.clone() };
+    if let Some(social::Preset { protocol: social::Protocol::OAuth2 { authorization, token, userinfo, .. }, .. }) = social::get(&idp.kind) {
+        // Configured endpoints win: GitHub Enterprise Server, sandboxes, …
         let or = |o: &Option<String>, d: &str| o.clone().unwrap_or_else(|| d.into());
         return Ok(Endpoints {
             issuer: None,
-            authorization: or(&cfg.authorization_endpoint, "https://github.com/login/oauth/authorize"),
-            token: or(&cfg.token_endpoint, "https://github.com/login/oauth/access_token"),
-            userinfo: Some(or(&cfg.userinfo_endpoint, "https://api.github.com/user")),
+            authorization: or(&cfg.authorization_endpoint, authorization),
+            token: or(&cfg.token_endpoint, token),
+            userinfo: Some(or(&cfg.userinfo_endpoint, userinfo)),
             jwks: None,
             scopes,
             oidc: false,
@@ -352,8 +381,8 @@ fn is_https(u: &str) -> bool {
 /// Applies SAML metadata (if given), then validates an IdP configuration
 /// (kind, required fields, URLs, certificates).
 pub fn prepare_config(kind: &str, cfg: &mut IdpConfig) -> Result<(), ApiError> {
-    if !KINDS.contains(&kind) {
-        return Err(ApiError::bad_request(format!("kind must be one of {KINDS:?}")));
+    if !kinds().contains(&kind) {
+        return Err(ApiError::bad_request(format!("kind must be one of {:?}", kinds())));
     }
     if kind == "ldap" {
         cfg.saml_metadata = None;
@@ -392,6 +421,9 @@ pub fn prepare_config(kind: &str, cfg: &mut IdpConfig) -> Result<(), ApiError> {
     cfg.saml_metadata = None;
     if cfg.client_id.trim().is_empty() {
         return Err(ApiError::bad_request("client_id is required"));
+    }
+    if cfg.domain.as_deref().is_some_and(|d| !social::is_host(d)) {
+        return Err(ApiError::bad_request("domain must be a host name, e.g. example.okta.com"));
     }
     preset(kind, cfg)?;
     if kind == "apple" {
@@ -462,6 +494,9 @@ pub async fn start(State(s): State<AppState>, t: Tenancy, headers: HeaderMap, Pa
                 .append_pair("state", &state)
                 .append_pair("code_challenge", &challenge)
                 .append_pair("code_challenge_method", "S256");
+            for (k, v) in social::get(&idp.kind).map_or(&[][..], |p| p.params) {
+                q.append_pair(k, v);
+            }
             if ep.oidc {
                 q.append_pair("nonce", &nonce);
             }
@@ -569,8 +604,22 @@ pub struct External {
     pub raw: Value,
 }
 
+/// The claim `k`: a key, or else a path of keys and array indexes
+/// (`picture.data.url`, `images.0.url`).
+fn claim<'a>(v: &'a Value, k: &str) -> Option<&'a Value> {
+    if k.is_empty() {
+        return None;
+    }
+    v.get(k).or_else(|| {
+        k.split('.').try_fold(v, |v, part| match v {
+            Value::Array(a) => a.get(part.parse::<usize>().ok()?),
+            _ => v.get(part),
+        })
+    })
+}
+
 fn claim_str(v: &Value, k: &str) -> Option<String> {
-    match v.get(k)? {
+    match claim(v, k)? {
         Value::String(s) if !s.is_empty() => Some(s.clone()),
         Value::Number(n) => Some(n.to_string()),
         _ => None,
@@ -581,9 +630,10 @@ fn map_claims(v: &Value, m: &ClaimMapping) -> External {
     External {
         sub: claim_str(v, &m.sub).unwrap_or_default(),
         email: claim_str(v, &m.email),
-        email_verified: match v.get(&m.email_verified) {
+        email_verified: match claim(v, &m.email_verified) {
             Some(Value::Bool(b)) => *b,
             Some(Value::String(s)) => s == "true",
+            Some(Value::Number(n)) => n.as_u64() == Some(1),
             _ => false,
         },
         name: claim_str(v, &m.name),
@@ -595,8 +645,25 @@ fn map_claims(v: &Value, m: &ClaimMapping) -> External {
     }
 }
 
+impl From<social::Claims> for ClaimMapping {
+    fn from(c: social::Claims) -> Self {
+        Self {
+            sub: c.sub.into(),
+            email: c.email.into(),
+            email_verified: c.email_verified.into(),
+            name: c.name.into(),
+            given_name: c.given_name.into(),
+            family_name: c.family_name.into(),
+            picture: c.picture.into(),
+            username: c.username.into(),
+        }
+    }
+}
+
 async fn exchange(s: &AppState, idp: &Idp, ep: &Endpoints, code: &str, verifier: &str, redirect_uri: &str, nonce: &str) -> Result<External, ApiError> {
     let secret = client_secret(s, idp)?;
+    let preset = social::get(&idp.kind);
+    let basic = preset.is_some_and(|p| p.auth == social::ClientAuth::Basic);
     let mut form = vec![
         ("grant_type", "authorization_code".to_owned()),
         ("code", code.to_owned()),
@@ -609,23 +676,16 @@ async fn exchange(s: &AppState, idp: &Idp, ep: &Endpoints, code: &str, verifier:
         // Discovery always sets the issuer of an OpenID Connect provider.
         let aud = ep.issuer.as_deref().unwrap_or(APPLE_ISSUER);
         form.push(("client_secret", apple_client_secret(idp, p8, aud)?));
-    } else if let Some(sec) = &secret {
+    } else if let Some(sec) = secret.as_ref().filter(|_| !basic) {
         form.push(("client_secret", sec.clone()));
     }
     crate::outbound::check_url(&s.config, &ep.token).await?;
     let gateway = |e: String| ApiError::new(axum::http::StatusCode::BAD_GATEWAY, "idp_error", e);
-    let tok: Value = s
-        .http
-        .post(&ep.token)
-        .header("accept", "application/json")
-        .timeout(std::time::Duration::from_secs(10))
-        .form(&form)
-        .send()
-        .await
-        .map_err(|e| gateway(e.to_string()))?
-        .json()
-        .await
-        .map_err(|e| gateway(e.to_string()))?;
+    let mut req = s.http.post(&ep.token).header("accept", "application/json").timeout(std::time::Duration::from_secs(10)).form(&form);
+    if basic {
+        req = req.basic_auth(&idp.config.client_id, secret.as_deref());
+    }
+    let tok: Value = req.send().await.map_err(|e| gateway(e.to_string()))?.json().await.map_err(|e| gateway(e.to_string()))?;
     if let Some(err) = tok.get("error").and_then(Value::as_str) {
         return Err(gateway(format!("token endpoint: {err}")));
     }
@@ -689,30 +749,31 @@ async fn exchange(s: &AppState, idp: &Idp, ep: &Endpoints, code: &str, verifier:
         // were it missing, the empty URL would be refused as invalid.
         let ui = ep.userinfo.as_deref().unwrap_or_default();
         let v = get_with_token(s, ui, &at).await?;
-        if idp.kind == "github" {
-            let mut ext = External {
-                sub: claim_str(&v, "id").unwrap_or_default(),
-                name: claim_str(&v, "name"),
-                picture: claim_str(&v, "avatar_url"),
-                username: claim_str(&v, "login"),
-                raw: v.clone(),
-                ..Default::default()
-            };
-            if let Some(emails_url) = child_url(ui, "emails")
-                && let Ok(Value::Array(emails)) = get_with_token(s, emails_url.as_str(), &at).await
-                && let Some(e) = emails.iter().find(|e| e.get("primary").and_then(Value::as_bool) == Some(true))
-            {
-                ext.email = claim_str(e, "email");
-                ext.email_verified = e.get("verified").and_then(Value::as_bool) == Some(true);
+        match preset.map(|p| p.protocol) {
+            Some(social::Protocol::OAuth2 { claims, emails, .. }) => {
+                let mut ext = map_claims(&v, &claims.into());
+                // The primary address from the provider's list of addresses.
+                if ext.email.is_none()
+                    && let Some(e) = emails
+                    && let Some(url) = child_url(ui, "emails")
+                    && let Ok(list) = get_with_token(s, url.as_str(), &at).await
+                    && let Some(Value::Array(items)) = if e.list.is_empty() { Some(&list) } else { claim(&list, e.list) }
+                    && let Some(p) = items.iter().find(|x| x.get(e.primary).and_then(Value::as_bool) == Some(true))
+                {
+                    ext.email = claim_str(p, e.address);
+                    ext.email_verified = p.get(e.verified).and_then(Value::as_bool) == Some(true);
+                }
+                ext
             }
-            ext
-        } else {
-            map_claims(&v, &idp.config.claim_mapping)
+            _ => map_claims(&v, &idp.config.claim_mapping),
         }
     };
     if ext.sub.is_empty() {
         return Err(gateway("IdP did not return a subject".into()));
     }
+    // Some providers only release addresses they have verified, without
+    // saying so (Facebook, Amazon): the tenant can vouch for them.
+    ext.email_verified |= idp.config.trust_email && ext.email.is_some();
     ext.email = ext.email.map(|e| e.to_ascii_lowercase());
     Ok(ext)
 }
@@ -1203,6 +1264,54 @@ pub async fn saml_continue(State(s): State<AppState>, t: Tenancy, Meta(meta): Me
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Every OpenID Connect preset resolves to its issuer; hosted services
+    /// need their domain, issuer-only ones an issuer, and a configured
+    /// issuer always wins.
+    #[test]
+    fn social_presets_resolve_their_issuers() {
+        let with =
+            |domain: Option<&str>, issuer: Option<&str>| IdpConfig { domain: domain.map(Into::into), issuer: issuer.map(Into::into), ..Default::default() };
+        for p in social::PRESETS {
+            let iss = preset(p.kind, &with(Some("id.example.com"), None)).ok().and_then(|r| r.0);
+            assert!(!p.scopes.is_empty() || p.kind == "naver", "{}", p.kind);
+            match p.protocol {
+                social::Protocol::Oidc { issuer: "" } => {
+                    assert!(preset(p.kind, &with(None, None)).unwrap_err().detail.contains("need an issuer"), "{}", p.kind);
+                    assert_eq!(preset(p.kind, &with(None, Some("https://sso.example"))).unwrap().0.as_deref(), Some("https://sso.example"));
+                }
+                social::Protocol::Oidc { issuer } if issuer.contains("{domain}") => {
+                    assert!(iss.as_deref().is_some_and(|i| i.starts_with("https://id.example.com")), "{}: {iss:?}", p.kind);
+                    assert!(preset(p.kind, &with(None, None)).unwrap_err().detail.contains("need a domain"), "{}", p.kind);
+                    assert!(preset(p.kind, &with(Some("a/b"), None)).is_err(), "{}", p.kind);
+                }
+                social::Protocol::Oidc { issuer } => assert_eq!(iss.as_deref(), Some(issuer), "{}", p.kind),
+                social::Protocol::OAuth2 { .. } => assert_eq!(iss, None, "{}", p.kind),
+            }
+            assert!(kinds().contains(&p.kind));
+        }
+        assert_eq!(preset("auth0", &with(Some("acme.eu.auth0.com"), None)).unwrap().0.as_deref(), Some("https://acme.eu.auth0.com/"));
+        assert_eq!(preset("gitlab", &with(None, Some("https://git.example"))).unwrap().0.as_deref(), Some("https://git.example"));
+        assert!(social::get("myspace").is_none());
+        for bad in ["", ".example.com", "-x.com", "EXAMPLE.com", "a b", "example.com:8443", &"a".repeat(254)] {
+            assert!(!social::is_host(bad), "{bad:?}");
+        }
+    }
+
+    #[test]
+    fn claims_follow_paths() {
+        let v = json!({"data": {"id": 7, "tags": ["a", "b"]}, "dotted.key": "exact", "flag": 1, "off": 0});
+        assert_eq!(claim_str(&v, "data.id").as_deref(), Some("7"));
+        assert_eq!(claim_str(&v, "data.tags.1").as_deref(), Some("b"));
+        assert_eq!(claim_str(&v, "dotted.key").as_deref(), Some("exact"), "a key with dots is a key first");
+        for missing in ["", "data.tags.x", "data.tags.9", "data.id.more", "nothing"] {
+            assert_eq!(claim(&v, missing), None, "{missing:?}");
+        }
+        let m = |verified: &str| ClaimMapping { email_verified: verified.into(), ..Default::default() };
+        assert!(map_claims(&v, &m("flag")).email_verified);
+        assert!(!map_claims(&v, &m("off")).email_verified);
+        assert!(!map_claims(&v, &m("data")).email_verified);
+    }
 
     fn assertion(name_id: &str, format: Option<&str>, attributes: &[(&str, &str)]) -> saml::Assertion {
         saml::Assertion {

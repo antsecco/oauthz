@@ -162,6 +162,26 @@ async fn providers_that_cannot_send() {
         assert!(e["type"].as_str().unwrap_or_default().ends_with("delivery_failed"), "{kind}: {e}");
     }
 
+    // An email service's API that cannot be reached; its key is never shown.
+    let resend = json!({"provider": "resend", "api_key": "re_secret", "from": "ops@example.com", "api_base": "http://127.0.0.1:1"});
+    let (s, b) = su(Method::PUT, "/api/v1/tenant/providers/email", Some(resend)).await;
+    assert_eq!(s, StatusCode::OK, "{b}");
+    assert_eq!(b["config"]["api_key"], "***", "{b}");
+    let (s, e) = test("email").await;
+    assert_eq!(s, StatusCode::BAD_GATEWAY, "{e}");
+    assert!(e["type"].as_str().unwrap_or_default().ends_with("delivery_failed"), "{e}");
+    let (_, b) = su(Method::GET, "/api/v1/tenant/providers", None).await;
+    assert_eq!((b["email"]["config"]["provider"].as_str(), b["email"]["config"]["api_key"].as_str()), (Some("resend"), Some("***")), "{b}");
+    // A region or sending domain that is not a DNS name is refused on save.
+    for bad in [
+        json!({"provider": "ses", "region": "eu-west-1.evil/x", "access_key_id": "a", "secret_access_key": "s", "from": "ops@example.com"}),
+        json!({"provider": "mailgun", "api_key": "k", "domain": "a/b", "from": "ops@example.com"}),
+    ] {
+        let (s, e) = su(Method::PUT, "/api/v1/tenant/providers/email", Some(bad)).await;
+        assert_eq!(s, StatusCode::BAD_REQUEST, "{e}");
+        assert!(e["detail"].as_str().unwrap_or_default().contains("DNS name"), "{e}");
+    }
+
     // A stored configuration that does not open, or opens to something
     // that is not a configuration.
     let tenant: String = sqlx::query_scalar("SELECT tenant_id FROM tenant_providers WHERE kind = 'email'").fetch_one(&state.db).await.unwrap();

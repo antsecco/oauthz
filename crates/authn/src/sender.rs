@@ -1,8 +1,11 @@
 //! Delivery of emails and SMS (one-time codes, verification, invitations).
 //!
-//! Providers are configured per tenant. Besides SMTP and Twilio, an `http`
-//! provider POSTs a signed JSON message to any endpoint (same signature
-//! scheme as Actions), so any email/SMS vendor can be plugged in.
+//! Providers are configured per tenant. Besides SMTP, Twilio and the HTTP
+//! APIs of well-known email services ([`api`]), an `http` provider POSTs a
+//! signed JSON message to any endpoint (same signature scheme as Actions),
+//! so any email/SMS vendor can be plugged in.
+
+pub mod api;
 
 use lettre::message::{MultiPart, header::ContentType};
 use lettre::transport::smtp::authentication::Credentials;
@@ -80,7 +83,7 @@ pub enum SmtpSecurity {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(tag = "provider", rename_all = "snake_case")]
+#[serde(remote = "Self", tag = "provider", rename_all = "snake_case")]
 pub enum EmailProvider {
     Smtp {
         host: String,
@@ -96,6 +99,32 @@ pub enum EmailProvider {
     },
     /// Logs messages instead of sending them (development only).
     Log,
+    /// The HTTP API of a well-known service (`sendgrid`, `mailgun`, …).
+    #[serde(skip)]
+    Api(api::EmailApi),
+}
+
+// The services' configurations carry their own `provider` tag; choosing by
+// the tag keeps serde's errors precise ("missing field `port`").
+impl Serialize for EmailProvider {
+    fn serialize<S: serde::Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
+        match self {
+            Self::Api(a) => a.serialize(s),
+            other => Self::serialize(other, s),
+        }
+    }
+}
+
+impl<'de> Deserialize<'de> for EmailProvider {
+    fn deserialize<D: serde::Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+        use serde::de::Error;
+        let v = serde_json::Value::deserialize(d)?;
+        if v.get("provider").and_then(serde_json::Value::as_str).is_some_and(|p| api::NAMES.contains(&p)) {
+            api::EmailApi::deserialize(v).map(Self::Api).map_err(D::Error::custom)
+        } else {
+            Self::deserialize(v).map_err(D::Error::custom)
+        }
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -161,6 +190,7 @@ impl EmailProvider {
                 Ok(())
             }
             Self::Http { endpoint, signing_key } => post_signed(http, endpoint, signing_key, "email", json!(msg)).await,
+            Self::Api(a) => a.send(http, msg).await,
             Self::Log => {
                 tracing::info!(to = %msg.to, subject = %msg.subject, body = %msg.text, "email (log provider)");
                 Ok(())

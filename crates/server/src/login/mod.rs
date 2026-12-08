@@ -25,6 +25,7 @@ pub mod ldap;
 mod page;
 mod register;
 pub mod saml_sp;
+pub mod social;
 
 use axum::Router;
 use axum::extract::{Path, Query, State};
