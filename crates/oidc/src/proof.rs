@@ -49,7 +49,7 @@ pub struct Assertion {
 /// registered keys: `iss` = `sub` = `client_id`, `aud` one of `audiences`
 /// (the token endpoint URL or the issuer), a `jti`, and a short lifetime.
 pub fn verify_client_assertion(token: &str, jwks: &[Value], client_id: &str, audiences: &[&str], now: i64) -> Result<Assertion, ProofError> {
-    let claims = verify_by(token, &Validation { issuer: client_id, typ: None, now, leeway: 30 }, |header, signing_input, sig| {
+    let claims = verify_by(token, &Validation { issuer: client_id, typ: None, now, leeway: 30 }, &|header, signing_input, sig| {
         let alg = pq_alg(header)?;
         let jwk = find_key(header, jwks)?;
         let sig = B64.decode(sig).map_err(|_| JwtError::Malformed)?;

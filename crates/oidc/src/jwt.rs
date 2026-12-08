@@ -50,7 +50,7 @@ pub struct Validation<'a> {
 /// Verifies a compact JWS against a JWK set and validates `iss`, `exp`, `nbf`.
 /// Returns the claims.
 pub fn verify(token: &str, jwks: &[Value], v: &Validation<'_>) -> Result<Value, JwtError> {
-    verify_by(token, v, |header, signing_input, sig| {
+    verify_by(token, v, &|header, signing_input, sig| {
         let alg = header.get("alg").and_then(Value::as_str).and_then(Alg::parse).ok_or(JwtError::Algorithm)?;
         let jwk = find_key(header, jwks)?;
         let sig = B64.decode(sig).map_err(|_| JwtError::Malformed)?;
@@ -67,7 +67,7 @@ pub(crate) fn find_key<'k>(header: &Value, jwks: &'k [Value]) -> Result<&'k Valu
 /// Verifies a compact JWS whose signature `check` accepts (given the
 /// header, the signing input and the base64url signature), then validates
 /// `typ`, `iss`, `exp` and `nbf`. Returns the claims.
-pub(crate) fn verify_by(token: &str, v: &Validation<'_>, check: impl FnOnce(&Value, &[u8], &str) -> Result<(), JwtError>) -> Result<Value, JwtError> {
+pub(crate) fn verify_by(token: &str, v: &Validation<'_>, check: &dyn Fn(&Value, &[u8], &str) -> Result<(), JwtError>) -> Result<Value, JwtError> {
     let mut parts = token.split('.');
     let (Some(h), Some(p), Some(s), None) = (parts.next(), parts.next(), parts.next(), parts.next()) else {
         return Err(JwtError::Malformed);
