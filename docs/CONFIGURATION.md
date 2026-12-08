@@ -35,7 +35,7 @@ OAUTHZ_CONFIG_FILE=/etc/oauthz/oauthz.yaml oauthz
 - Settings that take JSON (`OAUTHZ_EMAIL_PROVIDER`, `OAUTHZ_SMS_PROVIDER`,
   `OAUTHZ_AUDIT_SINKS`, `OAUTHZ_ROUTES`) can be written as YAML maps and
   lists.
-- `<NAME>_FILE` keys work in the file too.
+- The `<NAME>_FILE` forms of the secrets below work in the file too.
 - Keep secrets out of the file: the database URL, master keys, provider
   credentials, Redis passwords and the metrics token belong in the
   environment or in `<NAME>_FILE`.

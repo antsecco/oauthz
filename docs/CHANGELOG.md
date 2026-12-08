@@ -7,6 +7,10 @@ automatically on start).
 
 ## Unreleased
 
+- Added: `OAUTHZ_CONFIG_FILE`, a YAML file of settings under the same names
+  as the environment variables (which win over it). `oauthz.yaml` lists every
+  setting with its default; `docs/CONFIGURATION.md` explains them and
+  `docs/QUICKSTART.md` goes from nothing to a first sign-in.
 - Added: sign-in presets for well-known providers, configured with a client ID
   and secret: LinkedIn, Slack, Twitch, Salesforce, Yahoo, LINE, Kakao, Dropbox,
   Hugging Face, Facebook, X, Discord, Amazon, Spotify, Bitbucket, Reddit, Zoom,
