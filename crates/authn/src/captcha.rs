@@ -193,7 +193,7 @@ mod tests {
     async fn providers() {
         let url = mock().await;
         let http = reqwest::Client::new();
-        let exp = Expectation { hostname: Some("login.acme.com"), action: Some("login"), remote_ip: None };
+        let exp = Expectation { hostname: Some("login.acme.com"), action: Some("login"), remote_ip: Some("192.0.2.7".parse().unwrap()) };
 
         let v3 = CaptchaVerifier::new(CaptchaConfig::RecaptchaV3 { site_key: "k".into(), secret: "s3cret".into(), min_score: 0.5 }, http.clone())
             .with_endpoint(&url);

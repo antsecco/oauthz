@@ -536,6 +536,9 @@ mod tests {
         ] {
             assert!(parse(bad).is_err(), "{bad}");
         }
+        // Headers and flags are optional.
+        let plain = parse(r#"[{"name":"plain","type":"http","url":"https://siem.example.com"}]"#).unwrap();
+        assert_eq!(plain[0].target.kind(), "http");
         let kinds: Vec<&str> = sinks.iter().map(|s| s.target.kind()).collect();
         assert_eq!(kinds, ["http", "tcp", "file", "stdout"]);
     }

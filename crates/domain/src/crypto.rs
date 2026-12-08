@@ -169,6 +169,7 @@ mod tests {
         assert!(s.open("ctx:b", &sealed).is_err());
         let other = Sealer::from_base64(&Sealer::generate_key()).unwrap();
         assert!(other.open("ctx:a", &sealed).is_err());
+        assert!(s.open("ctx:a", &[]).is_err() && s.open("ctx:a", &[9; 40]).is_err(), "no known format");
         assert!(Sealer::from_base64("c2hvcnQ=").is_err());
         assert_eq!(s.derive_key("a"), s.derive_key("a"));
         assert_ne!(s.derive_key("a"), s.derive_key("b"));

@@ -153,7 +153,7 @@ impl EmailProvider {
                     SmtpSecurity::StartTls => AsyncSmtpTransport::<Tokio1Executor>::starttls_relay(host),
                     SmtpSecurity::None => Ok(AsyncSmtpTransport::<Tokio1Executor>::builder_dangerous(host)),
                 }
-                .map_err(|e| SendError::Provider(e.to_string()))?
+                .map_err(smtp_failed)?
                 .port(*port);
                 if let Some(p) = smtp_tls.parameters(host)? {
                     use lettre::transport::smtp::client::Tls;
@@ -166,7 +166,7 @@ impl EmailProvider {
                 if let (Some(u), Some(p)) = (username, password) {
                     t = t.credentials(Credentials::new(u.clone(), p.clone()));
                 }
-                t.build().send(email).await.map_err(|e| SendError::Provider(e.to_string()))?;
+                t.build().send(email).await.map_err(smtp_failed)?;
                 Ok(())
             }
             Self::Http { endpoint, signing_key } => post_signed(http, endpoint, signing_key, "email", json!(msg)).await,
@@ -176,6 +176,11 @@ impl EmailProvider {
             }
         }
     }
+}
+
+/// The SMTP server, or the TLS set-up for it, failed.
+fn smtp_failed(e: lettre::transport::smtp::Error) -> SendError {
+    SendError::Provider(e.to_string())
 }
 
 impl SmsProvider {

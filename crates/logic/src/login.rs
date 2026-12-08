@@ -53,6 +53,14 @@ mod tests {
         assert_eq!(stage(f), Stage::Identify, "nothing else matters before a first factor");
         assert_eq!(stage(Facts { identified: true, ..f }), Stage::Denied);
     }
+
+    #[test]
+    fn identified_flows_step_up_until_satisfied() {
+        let f = Facts { identified: true, mfa_required: true, methods: 0, policy_fatal: false, policy_step_up: false };
+        assert_eq!(stage(f), Stage::StepUp, "MFA required and not done");
+        assert_eq!(stage(Facts { mfa_required: false, policy_step_up: true, ..f }), Stage::StepUp, "an org requirement left");
+        assert_eq!(stage(Facts { mfa_required: false, ..f }), Stage::Complete);
+    }
 }
 
 #[cfg(kani)]

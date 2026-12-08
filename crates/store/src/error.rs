@@ -54,6 +54,48 @@ where
 mod tests {
     use super::*;
 
+    /// A unique violation as Postgres reports it.
+    #[derive(Debug)]
+    struct UniqueViolation;
+    impl std::fmt::Display for UniqueViolation {
+        fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            f.write_str("duplicate key")
+        }
+    }
+    impl std::error::Error for UniqueViolation {}
+    impl sqlx::error::DatabaseError for UniqueViolation {
+        fn message(&self) -> &str {
+            "duplicate key"
+        }
+        fn code(&self) -> Option<std::borrow::Cow<'_, str>> {
+            Some("23505".into())
+        }
+        fn as_error(&self) -> &(dyn std::error::Error + Send + Sync + 'static) {
+            self
+        }
+        fn as_error_mut(&mut self) -> &mut (dyn std::error::Error + Send + Sync + 'static) {
+            self
+        }
+        fn into_error(self: Box<Self>) -> Box<dyn std::error::Error + Send + Sync + 'static> {
+            self
+        }
+        fn kind(&self) -> sqlx::error::ErrorKind {
+            sqlx::error::ErrorKind::UniqueViolation
+        }
+    }
+
+    #[test]
+    fn conflicts_are_put_in_the_callers_words() {
+        let reworded = conflict_as(String::new)(sqlx::Error::Database(Box::new(UniqueViolation)));
+        assert!(matches!(reworded, StoreError::Conflict(m) if m.is_empty()));
+    }
+
+    #[test]
+    fn ids_that_do_not_parse_are_corrupt() {
+        let _ = oauthz_zid::init_region("test1");
+        assert!(matches!(id::<oauthz_zid::UserId>("not an id"), Err(StoreError::Corrupt(m)) if m.contains("not an id")));
+    }
+
     #[test]
     fn conflict_as_keeps_other_errors() {
         assert!(matches!(conflict_as(String::new)(sqlx::Error::RowNotFound), StoreError::NotFound));

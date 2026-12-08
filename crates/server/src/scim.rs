@@ -915,6 +915,9 @@ mod tests {
     fn errors_map_to_scim_errors() {
         let e = ScimError::from(StoreError::Conflict("taken".into()));
         assert_eq!((e.status, e.scim_type, e.detail.as_str()), (StatusCode::CONFLICT, Some("uniqueness"), "taken"));
+        assert_eq!(ScimError::from(StoreError::NotFound).status, StatusCode::NOT_FOUND);
+        let e = ScimError::from(StoreError::Invalid("bad".into()));
+        assert_eq!((e.status, e.scim_type, e.detail.as_str()), (StatusCode::BAD_REQUEST, Some("invalidValue"), "bad"));
         // Internal failures do not leak their cause.
         let e = ScimError::from(sqlx::Error::PoolTimedOut);
         assert_eq!((e.status, e.detail.as_str()), (StatusCode::INTERNAL_SERVER_ERROR, "internal error"));

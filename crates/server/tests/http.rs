@@ -4898,6 +4898,16 @@ async fn builtin_tls_serving_and_refusals() {
     assert_eq!(r.status, 421);
     let r = tls_get(addr, BASE, &[b"http/1.1"], roots.clone(), &format!("{BASE}:443"), "/healthz").await.unwrap();
     assert_eq!(r.status, 200);
+    // Without a Host, the request is for the name in SNI.
+    {
+        use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+        let mut s = tls_connect(addr, BASE, &[b"http/1.1"], roots.clone()).await.unwrap();
+        s.write_all(b"GET /.well-known/openid-configuration HTTP/1.0\r\n\r\n").await.unwrap();
+        let mut buf = Vec::new();
+        let _ = s.read_to_end(&mut buf).await;
+        let text = String::from_utf8_lossy(&buf);
+        assert!(text.starts_with("HTTP/1.0 200") && text.contains(&format!("\"issuer\":\"https://{BASE}\"")), "{text}");
+    }
 
     // ACME: hosts this server does not serve never reach the CA …
     let unreachable = CertSource::Acme { directory: "https://127.0.0.1:9/directory".into(), contact: None, ca_file: None };

@@ -532,6 +532,17 @@ mod tests {
         assert_eq!(l.windows.lock().unwrap().len(), 1);
     }
 
+    /// With a working Redis, the shared count is the one used.
+    #[tokio::test]
+    async fn redis_keeps_the_shared_count() {
+        let Ok(url) = std::env::var("OAUTHZ_TEST_REDIS_URL") else { return };
+        let l = Limiter::new(Some(&url)).await.unwrap();
+        let ip: IpAddr = "203.0.113.3".parse().unwrap();
+        let minute = rand::random::<u32>() as u64;
+        assert_eq!((l.hit_at("login", ip, minute).await, l.hit_at("login", ip, minute).await), (1, 2));
+        assert!(l.windows.lock().unwrap().is_empty(), "nothing counted locally");
+    }
+
     #[test]
     fn metrics_render() {
         let m = Metrics::default();

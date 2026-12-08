@@ -90,6 +90,23 @@ mod tests {
         assert_eq!(redeem_code(f), CodeOutcome::Invalid);
         assert_eq!(redeem_code(CodeFacts { found: true, ..f }), CodeOutcome::Issue);
     }
+
+    /// Every combination of facts, against the rule stated plainly.
+    #[test]
+    fn code_redemption_is_exhaustively_right() {
+        for bits in 0u8..64 {
+            let b = |i: u8| bits & (1 << i) != 0;
+            let f = CodeFacts { found: b(0), consumed: b(1), expired: b(2), client_matches: b(3), redirect_matches: b(4), pkce_ok: b(5) };
+            let want = if f.found && f.consumed && f.client_matches {
+                CodeOutcome::Replay
+            } else if f.found && !f.consumed && !f.expired && f.client_matches && f.redirect_matches && f.pkce_ok {
+                CodeOutcome::Issue
+            } else {
+                CodeOutcome::Invalid
+            };
+            assert_eq!(redeem_code(f), want, "{f:?}");
+        }
+    }
 }
 
 #[cfg(kani)]

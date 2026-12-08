@@ -109,7 +109,7 @@ pub async fn password(State(s): State<AppState>, t: Tenancy, Meta(meta): Meta, h
         other => {
             // LDAP directories offered on this flow, with the same password.
             let login = match &ctx.user {
-                Some(u) => u.username.clone().or_else(|| u.email.clone()).unwrap_or_default(),
+                Some(u) => u.username.as_deref().or(u.email.as_deref()).unwrap_or_default().to_owned(),
                 None => step.username.trim().to_owned(),
             };
             match ldap_sign_in(&s, &t, &ctx, &meta, &login, &step.password).await {

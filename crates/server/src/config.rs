@@ -348,6 +348,17 @@ mod tls_tests {
     }
 
     #[test]
+    fn certificates_come_from_files_or_acme() {
+        let listen = [("OAUTHZ_TLS_LISTEN", "0.0.0.0:8443"), ("OAUTHZ_MTLS", "disabled")];
+        let e = settings(&listen, "http://localhost:8080", true).unwrap_err().to_string();
+        assert!(e.contains("needs an https OAUTHZ_PUBLIC_URL"), "{e}");
+        let t = settings(&listen, "https://auth.example.com", true).unwrap().unwrap();
+        assert!(matches!(t.source, crate::tls::CertSource::Acme { ref directory, .. } if directory == crate::tls::LETS_ENCRYPT));
+        let e = settings(&[&listen[..], &[("OAUTHZ_TLS_CERT_FILE", "/tls/tls.crt")]].concat(), "https://auth.example.com", true).unwrap_err().to_string();
+        assert!(e.contains("or neither (ACME)"), "{e}");
+    }
+
+    #[test]
     fn mtls_can_be_disabled_explicitly() {
         assert!(settings(&[("OAUTHZ_MTLS", "disabled")], "http://localhost:8080", true).unwrap().is_none());
         let t = settings(&[FULL, &[("OAUTHZ_MTLS", "disabled")]].concat(), "https://auth.example.com", false).unwrap().unwrap();
@@ -356,10 +367,12 @@ mod tls_tests {
 
     #[test]
     fn client_tls_needs_cert_and_key_together() {
-        let only_cert = |k: &str| (k == "OAUTHZ_CLIENT_TLS_CERT_FILE").then(|| "/c.crt".to_owned());
-        assert!(ClientTlsFiles::from_env(&only_cert).is_err());
-        let both = |k: &str| matches!(k, "OAUTHZ_CLIENT_TLS_CERT_FILE" | "OAUTHZ_CLIENT_TLS_KEY_FILE").then(|| "/f".to_owned());
-        assert!(ClientTlsFiles::from_env(&both).unwrap().cert_file.is_some());
+        let files = |vars: &[&str]| {
+            let set: Vec<String> = vars.iter().map(|v| (*v).to_owned()).collect();
+            ClientTlsFiles::from_env(&|k: &str| set.iter().any(|v| v == k).then(|| "/f".to_owned()))
+        };
+        assert!(files(&["OAUTHZ_CLIENT_TLS_CERT_FILE"]).is_err());
+        assert!(files(&["OAUTHZ_CLIENT_TLS_CERT_FILE", "OAUTHZ_CLIENT_TLS_KEY_FILE"]).unwrap().cert_file.is_some());
     }
 }
 

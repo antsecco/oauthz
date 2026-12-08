@@ -564,6 +564,17 @@ async fn acme_issuance_reuse_and_renewal() {
         assert!(!tls.issue(BASE).await.unwrap(), "{mode:?}: backing off");
     }
 
+    // On a handshake: the refusal is the answer, and while the order backs
+    // off the earlier failure is given at once.
+    reset(&state).await;
+    ca.lock().unwrap().mode = Mode::OrderRejected;
+    let fresh = Tls::new(state.clone(), TlsSettings { listen: addr, source: source.clone(), client_ca: None }).unwrap();
+    let e = fresh.certificate(Some(BASE)).await.err().unwrap().to_string();
+    assert!(e.contains("policy forbids this name"), "{e}");
+    let e = fresh.certificate(Some(BASE)).await.err().unwrap().to_string();
+    assert!(e.contains("failed recently") && e.contains("policy forbids this name"), "{e}");
+    ca.lock().unwrap().mode = Mode::Issue;
+
     // A fixed certificate never orders or renews.
     let key = rcgen::KeyPair::generate().unwrap();
     let cert = rcgen::CertificateParams::new(vec![BASE.to_owned()]).unwrap().self_signed(&key).unwrap();

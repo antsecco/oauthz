@@ -304,13 +304,13 @@ mod tests {
 
     #[test]
     fn reads_the_environment() {
-        let env = |k: &str| match k {
-            "OAUTHZ_ROUTES" => Some(r#"{"token": "/t", "jwks": "/keys"}"#.to_owned()),
-            "OAUTHZ_ROUTE_TOKEN" => Some("/token".to_owned()),
-            _ => None,
+        let from = |vars: &[(&str, &str)]| {
+            let map: BTreeMap<String, String> = vars.iter().map(|(k, v)| ((*k).to_owned(), (*v).to_owned())).collect();
+            Routes::from_env(|k: &str| map.get(k).cloned())
         };
-        let r = Routes::from_env(env).unwrap();
+        let r = from(&[("OAUTHZ_ROUTES", r#"{"token": "/t", "jwks": "/keys"}"#), ("OAUTHZ_ROUTE_TOKEN", "/token")]).unwrap();
         assert_eq!((r.get("token"), r.get("jwks")), ("/token", "/keys"));
-        assert!(Routes::from_env(|k| (k == "OAUTHZ_ROUTES").then(|| "[]".to_owned())).is_err());
+        assert_eq!(from(&[("OAUTHZ_ROUTE_JWKS", "/keys")]).unwrap().get("jwks"), "/keys", "OAUTHZ_ROUTE_<NAME> alone");
+        assert!(from(&[("OAUTHZ_ROUTES", "[]")]).is_err());
     }
 }

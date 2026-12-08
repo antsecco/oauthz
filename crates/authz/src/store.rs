@@ -66,3 +66,20 @@ impl TupleStore for MemoryStore {
         Ok(())
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn deletes_remove_only_what_they_name() {
+        let s = MemoryStore::new();
+        let (a, b) = ("doc:1#viewer@user:a".parse::<Tuple>().unwrap(), "doc:1#viewer@user:b".parse::<Tuple>().unwrap());
+        s.write(&[a.clone(), b.clone()], &[]).await.unwrap();
+        s.write(&[], &[a.clone(), "doc:2#viewer@user:a".parse::<Tuple>().unwrap()]).await.unwrap();
+        assert_eq!(s.read(&b.object, "viewer").await.unwrap(), vec![b.subject.clone()]);
+        s.write(&[], std::slice::from_ref(&b)).await.unwrap();
+        assert!(s.read(&b.object, "viewer").await.unwrap().is_empty());
+        assert!(s.read_reverse(&a.subject).await.unwrap().is_empty());
+    }
+}

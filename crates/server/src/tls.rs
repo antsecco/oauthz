@@ -727,7 +727,7 @@ mod tests {
 
     #[tokio::test]
     async fn failed_accepts_pause_and_retry() {
-        assert_eq!(accepted(Ok(7)).await, Some(7));
+        assert_eq!(accepted::<u8>(Ok(7)).await, Some(7));
         let started = std::time::Instant::now();
         assert_eq!(accepted::<u8>(Err(std::io::Error::other("too many open files"))).await, None);
         assert!(started.elapsed() >= Duration::from_millis(50));
@@ -750,6 +750,9 @@ mod tests {
     #[test]
     fn refusals_of_files_and_bounds() {
         assert!(parse_chain("").unwrap_err().to_string().contains("no certificate"));
+        let key = rcgen::KeyPair::generate().unwrap();
+        let cert = rcgen::CertificateParams::new(vec!["a.example.com".to_owned()]).unwrap().self_signed(&key).unwrap();
+        assert_eq!(parse_chain(&cert.pem()).unwrap().len(), 1);
         let empty = std::env::temp_dir().join(format!("oauthz-empty-ca-{}.pem", std::process::id()));
         std::fs::write(&empty, "").unwrap();
         let e = client_verifier(&empty).err().unwrap().to_string();

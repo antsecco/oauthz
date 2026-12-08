@@ -320,12 +320,12 @@ mod tests {
             ip_allowlist: Some(vec!["10.1.0.0/16".parse().unwrap(), "172.16.0.0/12".parse().unwrap()]),
             ..Default::default()
         };
-        assert_eq!(MembershipPolicy::effective([]), MembershipPolicy::default(), "no orgs, no requirements");
+        assert_eq!(MembershipPolicy::effective(Vec::new()), MembershipPolicy::default(), "no orgs, no requirements");
         // The narrower block wins whichever side holds it.
         let wide = MembershipPolicy { ip_allowlist: Some(vec!["10.0.0.0/8".parse().unwrap()]), ..Default::default() };
         let narrow = MembershipPolicy { ip_allowlist: Some(vec!["10.2.0.0/16".parse().unwrap()]), ..Default::default() };
         assert_eq!(narrow.tighten(&wide).ip_allowlist, narrow.ip_allowlist);
-        let eff = MembershipPolicy::effective([&parent, &child]);
+        let eff = MembershipPolicy::effective(vec![&parent, &child]);
         assert!(eff.sso_required && eff.mfa_required);
         assert_eq!(eff.sso_idps, Some(vec![b]));
         assert_eq!(eff.max_auth_age_secs, Some(3600));

@@ -126,16 +126,18 @@ async fn scim_group_replace_keeps_service_account_members() {
             .unwrap();
     let new = |u: &str| oauthz_store::users::NewUser { username: Some(u.to_owned()), ..serde_json::from_value(json!({})).unwrap() };
     let (a, b) = (oauthz_store::users::create(&mut tx, &new("a"), None).await.unwrap(), oauthz_store::users::create(&mut tx, &new("b"), None).await.unwrap());
+    let c = oauthz_store::users::create(&mut tx, &new("c"), None).await.unwrap();
+    oauthz_store::teams::add_member(&mut tx, &team, Principal::User(c.id), "member").await.unwrap();
     let sa = oauthz_store::principals::create_service_account(&mut tx, Some(org.id), "bot", None).await.unwrap();
     oauthz_store::teams::add_member(&mut tx, &team, Principal::ServiceAccount(sa.id), "maintainer").await.unwrap();
     oauthz_store::teams::add_member(&mut tx, &team, Principal::User(a.id), "member").await.unwrap();
-    // a goes, b comes, the service account stays.
-    oauthz_store::teams::set_members(&mut tx, &team, &[b.id, b.id]).await.unwrap();
+    // a goes, b comes, c and the service account stay.
+    oauthz_store::teams::set_members(&mut tx, &team, &[b.id, c.id, b.id]).await.unwrap();
     tx.commit().await.unwrap();
     let mut members: Vec<(String, String)> =
         oauthz_store::teams::members(&state.db, t.id, team.id).await.unwrap().into_iter().map(|m| (m.principal_id, m.role)).collect();
     members.sort();
-    let mut want = vec![(b.id.to_string(), "member".to_owned()), (sa.id.to_string(), "maintainer".to_owned())];
+    let mut want = vec![(b.id.to_string(), "member".to_owned()), (c.id.to_string(), "member".to_owned()), (sa.id.to_string(), "maintainer".to_owned())];
     want.sort();
     assert_eq!(members, want);
 }
