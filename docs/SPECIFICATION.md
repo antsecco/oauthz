@@ -509,8 +509,9 @@ All verified by `http::advanced_oauth_protocols` unless stated otherwise.
 | Id | Requirement | Verification |
 |---|---|---|
 | REQ-PKJ-001 | **When** a client authenticates with `private_key_jwt` (RFC 7523), the system shall accept the assertion only if it is signed by a key in the app's registered JWK set, `iss` = `sub` = the client id, `aud` is the token, PAR, introspection, revocation or device endpoint URL (or the issuer), it lives at most 5 minutes, and its `jti` has not been used before. | T: `http::advanced_oauth_protocols`, `proof::tests::client_assertions` |
-| REQ-PKJ-002 | App registration shall refuse `private_key_jwt` without a JWK set, JWK sets with private key material, without `kid`/`kty` or with more than 10 keys, and authentication methods that do not suit the client type. | T: `apps::registration_and_update_rules` |
-| REQ-DPOP-001 | **When** a token request carries a valid `DPoP` proof (RFC 9449: `typ` `dpop+jwt`, a supported `alg`, a public `jwk`, `htm`/`htu` of the request, `iat` within 5 minutes, an unused `jti`), the system shall bind the access token to the key (`cnf.jkt`) and answer `token_type` `DPoP`. An invalid proof shall be refused with `invalid_dpop_proof`. | T: `http::advanced_oauth_protocols`, `proof::tests::dpop_proofs` |
+| REQ-PKJ-002 | App registration shall refuse `private_key_jwt` without a JWK set, JWK sets with private key material, keys without `kid` or with more than 10 keys, and authentication methods that do not suit the client type. | T: `apps::registration_and_update_rules` |
+| REQ-PKJ-003 | Client keys shall be post-quantum: app registration and updates shall accept only public ML-DSA (FIPS 204) keys in the AKP form (`kty` `AKP`, `alg` `ML-DSA-44`, `ML-DSA-65` or `ML-DSA-87`, `pub` the raw public key of that parameter set's length) and refuse every other key (RSA, EC, OKP, symmetric) whatever its size. **If** a client assertion or DPoP proof is signed with any other algorithm (`RS256`, `ES256`, `EdDSA`, `HS*`, `none`, …) or key, **then** the system shall refuse it (`invalid_client`, `invalid_dpop_proof`). Discovery shall advertise only the ML-DSA algorithms for client signatures. | T: `apps::registration_and_update_rules`, `http::advanced_oauth_protocols`, `pq::tests::only_public_ml_dsa_keys_pass`, `proof::tests::classical_client_assertions_are_refused`, `proof::tests::classical_dpop_proofs_are_refused` |
+| REQ-DPOP-001 | **When** a token request carries a valid `DPoP` proof (RFC 9449: `typ` `dpop+jwt`, an ML-DSA `alg`, a public ML-DSA `jwk` (REQ-PKJ-003), `htm`/`htu` of the request, `iat` within 5 minutes, an unused `jti`), the system shall bind the access token to the key (`cnf.jkt`) and answer `token_type` `DPoP`. An invalid proof shall be refused with `invalid_dpop_proof`. | T: `http::advanced_oauth_protocols`, `proof::tests::dpop_proofs` |
 | REQ-DPOP-002 | **Where** an app requires DPoP, token requests without a proof shall be refused with `invalid_dpop_proof`. | T: `http::advanced_oauth_protocols` |
 | REQ-DPOP-003 | Refresh tokens issued to public clients with a proof shall be bound to its key; **if** a refresh request does not prove the same key, **then** the system shall refuse it before rotating, so a stolen token cannot burn the family. Confidential clients' refresh tokens are not bound (they authenticate). | T: `http::advanced_oauth_protocols` |
 | REQ-DPOP-004 | UserInfo and the management API shall accept a bound access token only with the `DPoP` scheme and a fresh, single-use proof for that request whose key matches `cnf.jkt` and whose `ath` matches the token; they shall refuse the `Bearer` scheme for bound tokens and the `DPoP` scheme for unbound tokens and PATs. Introspection shall report `token_type` `DPoP` and `cnf`. | T: `http::advanced_oauth_protocols` |
@@ -755,7 +756,7 @@ under proof.
 | `http::rate_limits_are_shared_through_redis` | REDIS-001 |
 | `authorize::pushed_request_refusals` | PAR-001 |
 | `device::device_grant_edges` | DEV-001, DEV-002 |
-| `http::advanced_oauth_protocols` | PKJ-001, -002, DPOP-001…005, PAR-001, -002, DEV-001, -002, TX-001, -002, RES-001, FCL-001, -002, OAUTH-CLIENT-001, -002, OIDC-DISC-001 |
+| `http::advanced_oauth_protocols` | PKJ-001, -002, -003, DPOP-001…005, PAR-001, -002, DEV-001, -002, TX-001, -002, RES-001, FCL-001, -002, OAUTH-CLIENT-001, -002, OIDC-DISC-001 |
 | `http::dpop_server_nonces` | DPOP-006 |
 | `http::pg_list_objects`, `engine::list_objects_matches_brute_force` | AUTHZ-007 |
 | `http::housekeeping_purges_and_applies_retention` | OPS-007 |
@@ -777,7 +778,7 @@ under proof.
 | `cli::*` (the real binary) | OPS-016, OPS-011 (`serve` with built-in TLS), OPS-020 |
 | `actions::deliveries_targets_and_calls` | ACT-001, ACT-004, ACT-012, ACT-021 |
 | `actions::worker_delivers_on_notify` | ACT-010 |
-| `apps::registration_and_update_rules` | APP-002, APP-004, APP-006, PKJ-002 |
+| `apps::registration_and_update_rules` | APP-002, APP-004, APP-006, PKJ-002, PKJ-003 |
 | `authorize::authorization_requests` | OAUTH-AUTHZ-001, OAUTH-AUTHZ-005, OAUTH-AUTHZ-006, OAUTH-AUTHZ-007, OAUTH-AUTHZ-009, OAUTH-AUTHZ-010, OAUTH-AUTHZ-013, CMB-12-1 |
 | `http::api_tour` | OPS-008 |
 | `http::apple_sign_in` | FED-005 |

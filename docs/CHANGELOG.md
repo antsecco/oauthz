@@ -7,6 +7,14 @@ automatically on start).
 
 ## Unreleased
 
+- Changed: client keys must be post-quantum. Apps register only ML-DSA
+  (FIPS 204) public keys for `private_key_jwt` (JWK `kty` `AKP`, `alg`
+  `ML-DSA-44`, `ML-DSA-65` or `ML-DSA-87`), and client assertions and DPoP
+  proofs signed with RSA, EC or Ed25519 keys are refused. Discovery
+  advertises only the ML-DSA algorithms for client signatures. Apps
+  registered with classical keys must replace them; until then their
+  `private_key_jwt` authentication fails. oauthz's own token signing keys are
+  unchanged.
 - Changed: the container image runs a static (musl) binary on distroless
   `static-debian13` instead of glibc on `base-nossl-debian12` plus libgcc.
   The image no longer contains libc, libgcc or gcc-12-base, which accounted

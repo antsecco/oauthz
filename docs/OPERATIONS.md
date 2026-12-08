@@ -282,7 +282,9 @@ OAUTHZ_ROUTES='{"api": "/manage/v1", "login": "/auth"}'   # merged; OAUTHZ_ROUTE
 - [ ] Clients that can keep keys use `private_key_jwt` instead of client secrets, and
       public clients that call your APIs use DPoP (*Console → App → Client
       authentication / Require DPoP*). Resource servers that accept oauthz access
-      tokens must honour `cnf.jkt` (RFC 9449) for DPoP-bound tokens.
+      tokens must honour `cnf.jkt` (RFC 9449) for DPoP-bound tokens. Both sign
+      with ML-DSA keys only (`ML-DSA-44`, `-65` or `-87`, JWK `kty` `AKP`):
+      RSA, EC and Ed25519 client keys are refused.
 - [ ] CAPTCHA provider configured and `login.captcha` enabled if you allow
       self-registration.
 - [ ] Audit retention set per tenant if required by your data policy.

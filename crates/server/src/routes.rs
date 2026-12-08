@@ -62,7 +62,8 @@ async fn discovery(State(s): State<AppState>, t: Tenancy) -> Json<Value> {
     let i = &t.issuer;
     let u = |name: &str| s.config.routes.url(i, name);
     let methods = ["client_secret_basic", "client_secret_post", "private_key_jwt", "none"];
-    let algs: Vec<&str> = oauthz_oidc::keys::Alg::ALL.iter().map(|a| a.as_str()).collect();
+    // Clients sign assertions and DPoP proofs with ML-DSA only (oauthz_oidc::pq).
+    let algs: Vec<&str> = oauthz_oidc::pq::PqAlg::ALL.iter().map(|a| a.as_str()).collect();
     Json(json!({
         "issuer": i,
         "authorization_endpoint": u("authorize"),

@@ -381,7 +381,7 @@ async fn token_exchange_refusals() {
     assert_eq!(r.status, StatusCode::OK);
     refused(&exchange(at.clone(), as_actor(&revoked_actor)).await, "invalid_grant", "a revoked actor token");
     // A DPoP-bound actor token is refused like a bound subject token.
-    let key = oauthz_oidc::SigningKey::generate(oauthz_oidc::Alg::ES256).unwrap();
+    let key = oauthz_oidc::pq::PqSigningKey::generate(oauthz_oidc::pq::PqAlg::MlDsa65).unwrap();
     let proof =
         oauthz_oidc::proof::dpop_proof(&key, "POST", &format!("https://{BASE}/oauth/token"), None, time::OffsetDateTime::now_utc().unix_timestamp()).unwrap();
     let r = raw(

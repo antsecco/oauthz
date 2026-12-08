@@ -1,14 +1,18 @@
 //! Proof-of-possession JWTs from clients: `private_key_jwt` client
 //! assertions (RFC 7523 §2.2, OIDC Core §9) and DPoP proofs (RFC 9449).
 //! Replay of their `jti` is checked by the caller, which has storage.
+//!
+//! Both are signed with ML-DSA only ([`crate::pq`]): a classical signature
+//! (`RS256`, `ES256`, `EdDSA`) is refused as an unsupported algorithm.
 
 use base64::Engine as _;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD as B64;
 use serde_json::Value;
 use sha2::{Digest, Sha256};
 
-use crate::jwt::{JwtError, Validation, verify};
-use crate::keys::{Alg, KeyError, SigningKey, thumbprint, verify_with_jwk};
+use crate::jwt::{JwtError, Validation, find_key, verify_by};
+use crate::keys::KeyError;
+use crate::pq::{self, PqAlg, PqSigningKey};
 
 pub const CLIENT_ASSERTION_TYPE: &str = "urn:ietf:params:oauth:client-assertion-type:jwt-bearer";
 /// Longest accepted lifetime of a client assertion or age of a DPoP proof.
@@ -22,8 +26,8 @@ pub enum ProofError {
     Claim(&'static str),
     #[error("the proof lives too long or is too old")]
     Lifetime,
-    #[error("the proof's key is not an acceptable public key")]
-    Key,
+    #[error("the proof's key is not an acceptable public key: {0}")]
+    Key(#[from] pq::JwkError),
 }
 
 fn aud_matches(aud: Option<&Value>, accepted: &[&str]) -> bool {
@@ -45,7 +49,12 @@ pub struct Assertion {
 /// registered keys: `iss` = `sub` = `client_id`, `aud` one of `audiences`
 /// (the token endpoint URL or the issuer), a `jti`, and a short lifetime.
 pub fn verify_client_assertion(token: &str, jwks: &[Value], client_id: &str, audiences: &[&str], now: i64) -> Result<Assertion, ProofError> {
-    let claims = verify(token, jwks, &Validation { issuer: client_id, typ: None, now, leeway: 30 })?;
+    let claims = verify_by(token, &Validation { issuer: client_id, typ: None, now, leeway: 30 }, |header, signing_input, sig| {
+        let alg = pq_alg(header)?;
+        let jwk = find_key(header, jwks)?;
+        let sig = B64.decode(sig).map_err(|_| JwtError::Malformed)?;
+        pq::verify(jwk, alg, signing_input, &sig).then_some(()).ok_or(JwtError::Signature)
+    })?;
     if claims.get("sub").and_then(Value::as_str) != Some(client_id) {
         return Err(ProofError::Claim("sub"));
     }
@@ -60,6 +69,11 @@ pub fn verify_client_assertion(token: &str, jwks: &[Value], client_id: &str, aud
         return Err(ProofError::Lifetime);
     }
     Ok(Assertion { jti: jti.to_owned(), exp })
+}
+
+/// The header's `alg`, which must name an ML-DSA parameter set.
+fn pq_alg(header: &Value) -> Result<PqAlg, JwtError> {
+    header.get("alg").and_then(Value::as_str).and_then(PqAlg::parse).ok_or(JwtError::Algorithm)
 }
 
 /// A verified DPoP proof.
@@ -96,13 +110,11 @@ pub fn verify_dpop(proof: &str, method: &str, url: &str, access_token: Option<&s
     if !header.get("typ").and_then(Value::as_str).is_some_and(|t| t.eq_ignore_ascii_case("dpop+jwt")) {
         return Err(JwtError::Type.into());
     }
-    let alg = header.get("alg").and_then(Value::as_str).and_then(Alg::parse).ok_or(JwtError::Algorithm)?;
-    let jwk = header.get("jwk").filter(|j| j.is_object()).ok_or(ProofError::Key)?;
-    if ["d", "p", "q", "dp", "dq", "qi", "k"].iter().any(|m| jwk.get(m).is_some()) {
-        return Err(ProofError::Key);
-    }
+    let alg = pq_alg(&header)?;
+    let jwk = header.get("jwk").unwrap_or(&Value::Null);
+    pq::check_public_jwk(jwk)?;
     let sig = B64.decode(s).map_err(|_| JwtError::Malformed)?;
-    if !verify_with_jwk(jwk, alg, &proof.as_bytes()[..h.len() + 1 + p.len()], &sig) {
+    if !pq::verify(jwk, alg, &proof.as_bytes()[..h.len() + 1 + p.len()], &sig) {
         return Err(JwtError::Signature.into());
     }
     let claims: Value = B64.decode(p).ok().and_then(|b| serde_json::from_slice(&b).ok()).ok_or(JwtError::Malformed)?;
@@ -124,27 +136,35 @@ pub fn verify_dpop(proof: &str, method: &str, url: &str, access_token: Option<&s
         return Err(ProofError::Claim("ath"));
     }
     let nonce = claims.get("nonce").and_then(Value::as_str).filter(|n| n.len() <= 256).map(str::to_owned);
-    Ok(Dpop { jkt: thumbprint(jwk), jti: jti.to_owned(), iat, nonce })
+    Ok(Dpop { jkt: pq::thumbprint(jwk), jti: jti.to_owned(), iat, nonce })
 }
 
 /// Signs a JWT with an explicit header (for clients and tests: assertions
 /// and DPoP proofs).
-pub fn sign_with_header(key: &SigningKey, header: &Value, claims: &Value) -> Result<String, KeyError> {
+pub fn sign_with_header(key: &PqSigningKey, header: &Value, claims: &Value) -> Result<String, KeyError> {
     let input = format!("{}.{}", B64.encode(serde_json::to_vec(header).expect("json")), B64.encode(serde_json::to_vec(claims).expect("json")));
     let sig = key.sign(input.as_bytes())?;
     Ok(format!("{input}.{}", B64.encode(sig)))
 }
 
 /// A DPoP proof (for clients and tests).
-pub fn dpop_proof(key: &SigningKey, method: &str, url: &str, access_token: Option<&str>, iat: i64) -> Result<String, KeyError> {
+pub fn dpop_proof(key: &PqSigningKey, method: &str, url: &str, access_token: Option<&str>, iat: i64) -> Result<String, KeyError> {
     dpop_proof_with_nonce(key, method, url, access_token, iat, None)
 }
 
 /// A DPoP proof carrying a server-provided nonce (for clients and tests).
-pub fn dpop_proof_with_nonce(key: &SigningKey, method: &str, url: &str, access_token: Option<&str>, iat: i64, nonce: Option<&str>) -> Result<String, KeyError> {
-    // A public JWK is a JSON object; the proof carries it without kid, use and alg.
+pub fn dpop_proof_with_nonce(
+    key: &PqSigningKey,
+    method: &str,
+    url: &str,
+    access_token: Option<&str>,
+    iat: i64,
+    nonce: Option<&str>,
+) -> Result<String, KeyError> {
+    // The proof carries the public JWK without its kid (an AKP key keeps its
+    // alg, one of the members its thumbprint covers).
     let mut jwk = key.public_jwk().as_object().cloned().unwrap_or_default();
-    jwk.retain(|k, _| !["kid", "use", "alg"].contains(&k.as_str()));
+    jwk.remove("kid");
     let header = serde_json::json!({"typ": "dpop+jwt", "alg": key.alg.as_str(), "jwk": jwk});
     let mut claims = serde_json::json!({"jti": uuid_like(), "htm": method, "htu": url, "iat": iat});
     if let Some(at) = access_token {
@@ -166,14 +186,21 @@ fn uuid_like() -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::keys::{Alg, SigningKey};
     use serde_json::json;
+
+    /// A JWS over `header` and `claims` signed with a classical key.
+    fn classical(key: &SigningKey, header: &Value, claims: &Value) -> String {
+        let input = format!("{}.{}", B64.encode(serde_json::to_vec(header).unwrap()), B64.encode(serde_json::to_vec(claims).unwrap()));
+        format!("{input}.{}", B64.encode(key.sign(input.as_bytes()).unwrap()))
+    }
 
     #[test]
     fn client_assertions() {
-        let k = SigningKey::generate(Alg::ES256).unwrap();
+        let k = PqSigningKey::generate(PqAlg::MlDsa65).unwrap();
         let jwks = vec![k.public_jwk().clone()];
         let aud = ["https://a/oauth/token", "https://a"];
-        let mk = |claims: Value| sign_with_header(&k, &json!({"alg": "ES256", "kid": k.kid}), &claims).unwrap();
+        let mk = |claims: Value| sign_with_header(&k, &json!({"alg": "ML-DSA-65", "kid": k.kid}), &claims).unwrap();
         let ok = mk(json!({"iss": "c1", "sub": "c1", "aud": "https://a/oauth/token", "jti": "j", "iat": 1000, "exp": 1060}));
         assert_eq!(verify_client_assertion(&ok, &jwks, "c1", &aud, 1010).unwrap().jti, "j");
         assert!(verify_client_assertion(&ok, &jwks, "c2", &aud, 1010).is_err(), "another client");
@@ -193,15 +220,45 @@ mod tests {
         assert_eq!(verify_client_assertion(&other_sub, &jwks, "c1", &aud, 1010).unwrap_err(), ProofError::Claim("sub"));
         let odd_aud = mk(json!({"iss": "c1", "sub": "c1", "aud": 7, "jti": "j", "iat": 1000, "exp": 1060}));
         assert_eq!(verify_client_assertion(&odd_aud, &jwks, "c1", &aud, 1010).unwrap_err(), ProofError::Claim("aud"));
+        // The signature is checked.
+        let mut tampered = ok.clone();
+        tampered.push('!');
+        assert_eq!(verify_client_assertion(&tampered, &jwks, "c1", &aud, 1010).unwrap_err(), ProofError::from(JwtError::Malformed));
+        let other = PqSigningKey::generate(PqAlg::MlDsa65).unwrap();
+        let forged = sign_with_header(
+            &other,
+            &json!({"alg": "ML-DSA-65", "kid": k.kid}),
+            &json!({"iss": "c1", "sub": "c1", "aud": "https://a", "jti": "j", "iat": 1000, "exp": 1060}),
+        )
+        .unwrap();
+        assert_eq!(verify_client_assertion(&forged, &jwks, "c1", &aud, 1010).unwrap_err(), ProofError::from(JwtError::Signature));
+        let unknown = sign_with_header(&k, &json!({"alg": "ML-DSA-65", "kid": "x"}), &json!({"iss": "c1"})).unwrap();
+        assert_eq!(verify_client_assertion(&unknown, &jwks, "c1", &aud, 1010).unwrap_err(), ProofError::from(JwtError::UnknownKey));
+    }
+
+    #[test]
+    fn classical_client_assertions_are_refused() {
+        let claims = json!({"iss": "c1", "sub": "c1", "aud": "https://a", "jti": "j", "iat": 1000, "exp": 1060});
+        for alg in Alg::ALL {
+            let k = SigningKey::generate(alg).unwrap();
+            let t = classical(&k, &json!({"alg": alg.as_str(), "kid": k.kid}), &claims);
+            let e = verify_client_assertion(&t, &[k.public_jwk().clone()], "c1", &["https://a"], 1010).unwrap_err();
+            assert_eq!(e, ProofError::from(JwtError::Algorithm), "{alg:?}");
+        }
+        // An ML-DSA alg over a classical key verifies nothing.
+        let ec = SigningKey::generate(Alg::ES256).unwrap();
+        let t = classical(&ec, &json!({"alg": "ML-DSA-65", "kid": ec.kid}), &claims);
+        let e = verify_client_assertion(&t, &[ec.public_jwk().clone()], "c1", &["https://a"], 1010).unwrap_err();
+        assert_eq!(e, ProofError::from(JwtError::Signature));
     }
 
     #[test]
     fn dpop_proofs() {
-        let k = SigningKey::generate(Alg::ES256).unwrap();
+        let k = PqSigningKey::generate(PqAlg::MlDsa44).unwrap();
         let url = "https://a/oauth/token";
         let p = dpop_proof(&k, "POST", url, None, 1000).unwrap();
         let d = verify_dpop(&p, "POST", "https://a/oauth/token?x=1", None, 1010).unwrap();
-        assert_eq!(d.jkt, thumbprint(k.public_jwk()));
+        assert_eq!(d.jkt, k.kid, "the jkt is the key's thumbprint");
         assert_eq!(verify_dpop(&p, "GET", url, None, 1010).unwrap_err(), ProofError::Claim("htm"));
         assert_eq!(verify_dpop(&p, "POST", "https://b/oauth/token", None, 1010).unwrap_err(), ProofError::Claim("htu"));
         assert_eq!(verify_dpop(&p, "POST", url, None, 5000).unwrap_err(), ProofError::Lifetime);
@@ -214,22 +271,41 @@ mod tests {
         assert_eq!(verify_dpop(&p, "POST", url, Some("at"), 1010).unwrap_err(), ProofError::Claim("ath"));
         let bound = dpop_proof(&k, "GET", "https://a/oauth/userinfo", Some("at"), 1000).unwrap();
         assert!(verify_dpop(&bound, "GET", "https://a/oauth/userinfo", Some("at"), 1000).is_ok());
-        // A private key in the header, or a plain JWT, is refused.
+        // A private key in the header, a missing key, or a plain JWT, is refused.
+        let claims = json!({"jti": "j", "htm": "POST", "htu": url, "iat": 1000});
         let mut jwk = k.public_jwk().clone();
-        jwk["d"] = json!("secret");
-        let bad = sign_with_header(&k, &json!({"typ": "dpop+jwt", "alg": "ES256", "jwk": jwk}), &json!({"jti": "j", "htm": "POST", "htu": url, "iat": 1000}))
-            .unwrap();
-        assert_eq!(verify_dpop(&bad, "POST", url, None, 1000).unwrap_err(), ProofError::Key);
-        let other = SigningKey::generate(Alg::ES256).unwrap();
-        let swapped = sign_with_header(
-            &other,
-            &json!({"typ": "dpop+jwt", "alg": "ES256", "jwk": k.public_jwk()}),
-            &json!({"jti": "j", "htm": "POST", "htu": url, "iat": 1000}),
-        )
-        .unwrap();
-        assert!(verify_dpop(&swapped, "POST", url, None, 1000).is_err(), "signed by another key than the header's");
+        jwk["priv"] = json!("secret");
+        let bad = sign_with_header(&k, &json!({"typ": "dpop+jwt", "alg": "ML-DSA-44", "jwk": jwk}), &claims).unwrap();
+        assert_eq!(verify_dpop(&bad, "POST", url, None, 1000).unwrap_err(), ProofError::Key(pq::JwkError::Private));
+        let keyless = sign_with_header(&k, &json!({"typ": "dpop+jwt", "alg": "ML-DSA-44"}), &claims).unwrap();
+        assert_eq!(verify_dpop(&keyless, "POST", url, None, 1000).unwrap_err(), ProofError::Key(pq::JwkError::KeyType(String::new())));
+        let other = PqSigningKey::generate(PqAlg::MlDsa44).unwrap();
+        let swapped = sign_with_header(&other, &json!({"typ": "dpop+jwt", "alg": "ML-DSA-44", "jwk": k.public_jwk()}), &claims).unwrap();
+        assert_eq!(
+            verify_dpop(&swapped, "POST", url, None, 1000).unwrap_err(),
+            ProofError::from(JwtError::Signature),
+            "signed by another key than the header's"
+        );
+        let mut cut = p.clone();
+        cut.push('!');
+        assert_eq!(verify_dpop(&cut, "POST", url, None, 1010).unwrap_err(), ProofError::from(JwtError::Malformed));
         assert_eq!(verify_dpop("a.b", "POST", url, None, 1000).unwrap_err(), ProofError::from(JwtError::Malformed));
-        let plain = sign_with_header(&k, &json!({"typ": "JWT", "alg": "ES256", "jwk": k.public_jwk()}), &json!({"jti": "j"})).unwrap();
+        let plain = sign_with_header(&k, &json!({"typ": "JWT", "alg": "ML-DSA-44", "jwk": k.public_jwk()}), &json!({"jti": "j"})).unwrap();
         assert_eq!(verify_dpop(&plain, "POST", url, None, 1000).unwrap_err(), ProofError::from(JwtError::Type));
+        let key_error = ProofError::Key(pq::JwkError::Private).to_string();
+        assert!(key_error.contains("private key material"), "{key_error}");
+    }
+
+    #[test]
+    fn classical_dpop_proofs_are_refused() {
+        let claims = json!({"jti": "j", "htm": "POST", "htu": "https://a/t", "iat": 1000});
+        for alg in Alg::ALL {
+            let k = SigningKey::generate(alg).unwrap();
+            let p = classical(&k, &json!({"typ": "dpop+jwt", "alg": alg.as_str(), "jwk": k.public_jwk()}), &claims);
+            assert_eq!(verify_dpop(&p, "POST", "https://a/t", None, 1000).unwrap_err(), ProofError::from(JwtError::Algorithm), "{alg:?}");
+            // Claiming ML-DSA does not let a classical key through.
+            let p = classical(&k, &json!({"typ": "dpop+jwt", "alg": "ML-DSA-65", "jwk": k.public_jwk()}), &claims);
+            assert!(matches!(verify_dpop(&p, "POST", "https://a/t", None, 1000).unwrap_err(), ProofError::Key(pq::JwkError::KeyType(_))), "{alg:?}");
+        }
     }
 }
