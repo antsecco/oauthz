@@ -38,13 +38,25 @@ pub fn is_subset<T>(subset: &[T], superset: &[T], eq: impl Fn(&T, &T) -> bool) -
 mod tests {
     use super::*;
 
+    fn same(a: &i32, b: &i32) -> bool {
+        a == b
+    }
+
     #[test]
     fn disjoint_lists_deny_all() {
-        let t = tighten(Some(&[1, 2][..]), Some(&[3][..]), |a, b| a == b);
+        let t = tighten(Some(&[1, 2][..]), Some(&[3][..]), same);
         assert_eq!(t, Some(vec![]));
-        assert!(!admits(t.as_deref(), &1, |a, b| a == b));
-        assert_eq!(tighten::<u8>(None, None, |a, b| a == b), None);
-        assert!(admits(None, &1, |a: &i32, b| a == b), "no list admits everything");
+        assert!(!admits(t.as_deref(), &1, same));
+        assert_eq!(tighten(None, None, same), None);
+        assert!(admits(None, &1, same), "no list admits everything");
+    }
+
+    #[test]
+    fn a_list_admits_only_its_members() {
+        assert!(admits(Some(&[1, 2][..]), &2, same));
+        assert!(!admits(Some(&[1, 2][..]), &3, same));
+        assert_eq!(tighten(Some(&[1, 2][..]), None, same), Some(vec![1, 2]));
+        assert!(is_subset(&[1], &[1, 2], same) && !is_subset(&[3], &[1, 2], same));
     }
 }
 

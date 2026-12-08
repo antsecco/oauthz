@@ -240,6 +240,14 @@ mod tests {
     }
 
     #[test]
+    fn templates_layer_key_by_key() {
+        let base = Branding { templates: [("a".into(), "1".into()), ("b".into(), "2".into())].into(), ..Default::default() };
+        let top = Branding { templates: [("b".into(), "3".into())].into(), ..Default::default() };
+        let got = base.layer(&top).templates;
+        assert_eq!((got["a"].as_str(), got["b"].as_str()), ("1", "3"));
+    }
+
+    #[test]
     fn dark_themes_layer_field_by_field() {
         let base = Theme {
             dark: Some(Box::new(Theme { primary_color: Some("#111".into()), text_color: Some("#eee".into()), ..Default::default() })),

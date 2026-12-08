@@ -220,6 +220,7 @@ pub async fn update(tx: &mut AuditedTx, user_id: UserId, p: &UserPatch) -> Resul
         Some(v) => v.clone().filter(|s| !s.trim().is_empty()),
         None => cur.clone(),
     };
+    let metadata = p.metadata.clone().unwrap_or(cur.metadata.clone());
     let new = NewUser {
         username: pick(&p.username, &cur.username),
         email: pick(&p.email, &cur.email),
@@ -229,7 +230,7 @@ pub async fn update(tx: &mut AuditedTx, user_id: UserId, p: &UserPatch) -> Resul
         given_name: pick(&p.given_name, &cur.given_name),
         family_name: pick(&p.family_name, &cur.family_name),
         locale: pick(&p.locale, &cur.locale),
-        metadata: Some(p.metadata.clone().unwrap_or(cur.metadata.clone())),
+        metadata: Some(metadata.clone()),
     };
     validate(&new)?;
     // Changing the address un-verifies it unless the caller says otherwise.
@@ -258,7 +259,7 @@ pub async fn update(tx: &mut AuditedTx, user_id: UserId, p: &UserPatch) -> Resul
     .bind(&new.family_name)
     .bind(&new.locale)
     .bind(&picture)
-    .bind(new.metadata.clone().unwrap_or_else(|| json!({})))
+    .bind(&metadata)
     .fetch_one(tx.conn())
     .await?;
     let user = User::try_from(row)?;

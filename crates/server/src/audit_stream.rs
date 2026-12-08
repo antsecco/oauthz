@@ -312,7 +312,7 @@ impl Transport {
                     c.flush().await
                 })
                 .await
-                .unwrap_or_else(|_| Err(std::io::Error::new(std::io::ErrorKind::TimedOut, "write timed out")));
+                .unwrap_or_else(write_timed_out);
                 // A broken or stalled connection is dropped; the next batch reconnects.
                 if wrote.is_err() {
                     *conn = None;
@@ -483,10 +483,21 @@ async fn run(s: AppState, sink: Sink, mut shutdown: tokio::sync::watch::Receiver
 /// For `/metrics`: a snapshot of the per-sink counters.
 pub type StatsMap = BTreeMap<String, SinkStats>;
 
+/// A stalled sink: the write did not finish in time.
+fn write_timed_out(_: tokio::time::error::Elapsed) -> std::io::Result<()> {
+    Err(std::io::Error::new(std::io::ErrorKind::TimedOut, "write timed out"))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[tokio::test]
+    async fn a_stalled_write_times_out() {
+        let elapsed = tokio::time::timeout(std::time::Duration::ZERO, std::future::pending::<()>()).await.unwrap_err();
+        assert_eq!(write_timed_out(elapsed).unwrap_err().kind(), std::io::ErrorKind::TimedOut);
+    }
 
     #[test]
     fn parses_sinks_and_refuses_mistakes() {

@@ -96,6 +96,11 @@ fn healthcheck_asks_the_local_listener() {
     // Nothing listening (an IPv6 wildcard goes to ::1).
     let free = std::net::TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port();
     assert!(!oauthz(&["healthcheck"], &[("OAUTHZ_LISTEN", format!("[::]:{free}"))]).status.success());
+    // Without OAUTHZ_LISTEN it asks the default port, 8080.
+    if std::net::TcpListener::bind("127.0.0.1:8080").is_ok() {
+        let o = oauthz(&["healthcheck"], &[]);
+        assert!(!o.status.success(), "{}", out(&o));
+    }
 }
 
 #[tokio::test]
@@ -166,6 +171,10 @@ async fn serve_tls(redirect: bool) {
     if let Ok(profile) = std::env::var("LLVM_PROFILE_FILE") {
         cmd.env("LLVM_PROFILE_FILE", profile);
     }
+    // Without RUST_LOG the server logs at its default level, which still shows info.
+    if redirect {
+        cmd.env("RUST_LOG", "info");
+    }
     let mut child = cmd
         .env("OAUTHZ_REGION", "test1")
         .env("DATABASE_URL", db_url.as_str())
@@ -180,7 +189,6 @@ async fn serve_tls(redirect: bool) {
         .env("OAUTHZ_BOOTSTRAP_PAT_FILE", dir.join("bootstrap.pat"))
         .env("OAUTHZ_UI_DIR", dir.join("no-ui"))
         .env("OAUTHZ_LOG_FORMAT", "json")
-        .env("RUST_LOG", "info")
         .stdout(log.try_clone().unwrap())
         .stderr(log)
         .spawn()

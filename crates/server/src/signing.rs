@@ -34,7 +34,7 @@ pub async fn signing_key(state: &AppState, tenant_id: TenantId, alg: Alg) -> Res
         return Ok(key);
     }
     drop(tx); // another request generated it; nothing to commit
-    let k = keys::active(&state.db, &state.sealer, tenant_id, alg.as_str()).await?.ok_or_else(|| internal("key vanished"))?;
+    let k = keys::active(&state.db, &state.sealer, tenant_id, alg.as_str()).await?.ok_or(ApiError::internal("key vanished"))?;
     SigningKey::from_pkcs8(alg, k.pkcs8).map_err(internal)
 }
 

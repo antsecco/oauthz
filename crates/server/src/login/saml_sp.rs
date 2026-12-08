@@ -50,7 +50,8 @@ pub async fn sp_key(s: &AppState, t: &Tenancy, idp: IdpId) -> Result<saml::SpKey
             .bind(idp.to_string())
             .bind(t.tenant_id.to_string())
     };
-    let row = select().fetch_optional(&s.db).await?.ok_or_else(|| ApiError::not_found("identity provider not found"))?;
+    // Callers have loaded the IdP; a row deleted since is a plain not found.
+    let row = select().fetch_one(&s.db).await.map_err(oauthz_store::StoreError::from)?;
     let (sealed, cert) = match row {
         (Some(k), Some(c)) => (k, c),
         _ => {

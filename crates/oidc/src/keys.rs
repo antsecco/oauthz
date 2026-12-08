@@ -210,6 +210,13 @@ mod tests {
     }
 
     #[test]
+    fn malformed_pkcs8_is_invalid_for_every_alg() {
+        for alg in Alg::ALL {
+            assert!(matches!(SigningKey::from_pkcs8(alg, b"not a key".to_vec()), Err(KeyError::Invalid(_))), "{alg:?}");
+        }
+    }
+
+    #[test]
     fn rfc7638_thumbprint_example() {
         // RFC 7638 §3.1.
         let jwk = json!({

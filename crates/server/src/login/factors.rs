@@ -457,7 +457,7 @@ pub async fn passkey_options(State(s): State<AppState>, t: Tenancy, Meta(meta): 
         Some(u) => {
             tri!(s, reply, id, offered(&s, &t, &ctx, &meta, super::Method::Passkey).await);
             let keys: Vec<_> = tri!(s, reply, id, creds::user_passkeys(&s, t.tenant_id, u.id).await).into_iter().map(|(_, p)| p).collect();
-            let (opts, st) = tri!(s, reply, id, svc.start_login(&keys).map_err(|e| ApiError::bad_request(e.to_string())));
+            let (opts, st) = tri!(s, reply, id, svc.start_login(&keys).internal());
             state["passkey"] = serde_json::to_value(&st).unwrap_or_default();
             opts
         }

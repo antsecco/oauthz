@@ -213,8 +213,9 @@ pub async fn check_allowed_org(s: &AppState, t: &Tenancy, app: &AppRecord, org: 
     if app.app.allowed_orgs.contains(&org) {
         return Ok(());
     }
-    let o = oauthz_store::orgs::get(&s.db, t.tenant_id, org).await.map_err(|_| OAuthError::invalid_request("unknown org"))?;
-    if app.app.allowed_orgs.iter().any(|a| o.is_descendant_of(*a)) {
+    // Callers have resolved the org; one deleted since is in no allowed org.
+    let org = oauthz_store::orgs::get(&s.db, t.tenant_id, org).await;
+    if org.is_ok_and(|o| app.app.allowed_orgs.iter().any(|a| o.is_descendant_of(*a))) {
         Ok(())
     } else {
         Err(OAuthError::new(OAuthErrorCode::AccessDenied, "this client is not available in this organization"))

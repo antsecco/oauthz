@@ -24,6 +24,13 @@ fn invalid<T: std::fmt::Debug>(r: Result<T, StoreError>, want: &str) {
     }
 }
 
+fn corrupt<T>(r: Result<T, StoreError>, want: &str) {
+    match r {
+        Err(StoreError::Corrupt(m)) => assert!(m.contains(want), "want {want:?}, got {m:?}"),
+        other => panic!("want Corrupt({want:?}), got {:?}", other.map(|_| ())),
+    }
+}
+
 #[tokio::test]
 async fn store_validation_and_missing_rows() {
     let Ctx { state, _guard: _g, .. } = skip_without_db!();
@@ -144,4 +151,187 @@ async fn listed_keys_show_their_kid() {
     assert!(!keys.is_empty());
     assert!(keys.iter().all(|k| k["kid"].as_str().is_some_and(|kid| !kid.is_empty())), "{b}");
     assert!(keys.iter().any(|k| k["status"] == "active"), "{b}");
+}
+
+/// Rows the store did not write itself (a bad restore, a manual edit) are
+/// reported as corrupt rather than trusted.
+#[tokio::test]
+async fn corrupt_rows_are_reported() {
+    let Ctx { app, state, super_token, _guard: _g, .. } = skip_without_db!();
+    let t = oauthz_store::tenants::default_tenant(&state.db).await.unwrap();
+    let mut tx = begin(&state, t.id).await;
+    let org = oauthz_store::orgs::create(
+        &mut tx,
+        oauthz_store::orgs::NewOrg { parent_id: None, slug: "acme", name: "Acme", branding: Default::default(), policy: Default::default() },
+    )
+    .await
+    .unwrap();
+    let project = oauthz_store::projects::create(&mut tx, org.id, "web", "Web").await.unwrap();
+    let new_app = |jwks| oauthz_store::apps::NewApp {
+        project_id: project.id,
+        name: "portal".into(),
+        app_type: oauthz_domain::AppType::Web,
+        redirect_uris: vec!["https://app.example/cb".into()],
+        post_logout_redirect_uris: vec![],
+        allowed_scopes: vec!["openid".into()],
+        grant_types: None,
+        allowed_orgs: vec![],
+        jwks,
+        token_endpoint_auth_method: None,
+    };
+    invalid(oauthz_store::apps::create(&mut tx, new_app(Some(json!({"not": "a set"})))).await, "jwks must be a JWK set");
+    let (app_row, _) = oauthz_store::apps::create(&mut tx, new_app(None)).await.unwrap();
+    let (target, _) = oauthz_store::actions::create_target(
+        &mut tx,
+        &state.sealer,
+        &oauthz_store::actions::NewTarget {
+            name: "fn".into(),
+            target_type: oauthz_store::actions::TargetType::Call,
+            endpoint: "https://hooks.example/fn".into(),
+            timeout_ms: None,
+            interrupt_on_error: false,
+        },
+    )
+    .await
+    .unwrap();
+    oauthz_store::actions::set_execution(&mut tx, "function:pre_userinfo", &[target.id]).await.unwrap();
+    tx.commit().await.unwrap();
+    let (s, b) = call(&app, Method::POST, BASE, "/api/v1/keys/rotate", Some(&super_token), Some(json!({}))).await;
+    assert_eq!(s, StatusCode::OK, "{b}");
+
+    let exec = |sql: &'static str, arg: Vec<u8>| {
+        let db = state.db.clone();
+        async move { sqlx::query(sql).bind(arg).execute(&db).await.unwrap() }
+    };
+    let short = vec![0u8; 3];
+
+    // A client secret hash, a login flow binding and an OTP hash of the wrong length.
+    exec("UPDATE apps SET client_secret_hash = $1", short.clone()).await;
+    corrupt(oauthz_store::apps::get(&state.db, t.id, app_row.id).await, "secret hash");
+    let fid = oauthz_store::oauth::create_flow(
+        &state.db,
+        oauthz_store::oauth::NewFlow {
+            tenant_id: t.id,
+            kind: "authorize",
+            org_id: None,
+            binding_hash: &[7; 32],
+            request: &json!({}),
+            ttl_secs: 60,
+            user_id: None,
+            session_id: None,
+        },
+    )
+    .await
+    .unwrap();
+    exec("UPDATE login_flows SET binding_hash = $1", short.clone()).await;
+    corrupt(oauthz_store::oauth::get_flow(&state.db, t.id, fid).await, "binding hash");
+    let oid = oauthz_zid::OtpId::generate();
+    sqlx::query(
+        "INSERT INTO otp_challenges (id, tenant_id, channel, purpose, destination, code_hash, expires_at)
+         VALUES ($1, $2, 'email', 'login', 'lee@example.com', $3, now() + interval '5 minutes')",
+    )
+    .bind(oid.to_string())
+    .bind(t.id.to_string())
+    .bind(&short)
+    .execute(&state.db)
+    .await
+    .unwrap();
+    let mut conn = state.db.acquire().await.unwrap();
+    corrupt(oauthz_store::otp::lock(&mut conn, t.id, oid).await, "otp hash");
+    drop(conn);
+
+    // A signing key whose public JWK lost its kid.
+    sqlx::query("UPDATE signing_keys SET public_jwk = public_jwk - 'kid'").execute(&state.db).await.unwrap();
+    corrupt(oauthz_store::keys::active(&state.db, &state.sealer, t.id, "RS256").await, "jwk kid");
+
+    // Sealed secrets that open but hold the wrong thing.
+    let not_utf8 = state.sealer.seal(&oauthz_store::actions::signing_key_context(target.id), &[0xff, 0xfe]);
+    exec("UPDATE action_targets SET signing_key_sealed = $1", not_utf8).await;
+    corrupt(oauthz_store::actions::resolve_sync(&state.db, &state.sealer, t.id, &["function:pre_userinfo".into()]).await, "not utf-8");
+    let mut sealer = state.sealer.clone();
+    oauthz_store::deployment::load_kdf(&state.db, &mut sealer).await.unwrap();
+    exec("UPDATE deployment_secrets SET sealed = $1 WHERE name = 'kdf'", sealer.seal("deployment_secret:kdf", b"short")).await;
+    corrupt(oauthz_store::deployment::load_kdf(&state.db, &mut sealer).await, "kdf secret");
+}
+
+/// Filters and optional fields that the HTTP layer does not pass through.
+#[tokio::test]
+async fn store_filters_and_defaults() {
+    let Ctx { state, _guard: _g, .. } = skip_without_db!();
+    let t = oauthz_store::tenants::default_tenant(&state.db).await.unwrap();
+    let mut tx = begin(&state, t.id).await;
+    let org = |parent_id, slug| oauthz_store::orgs::NewOrg { parent_id, slug, name: "Org", branding: Default::default(), policy: Default::default() };
+    let root = oauthz_store::orgs::create(&mut tx, org(None, "root")).await.unwrap();
+    let child = oauthz_store::orgs::create(&mut tx, org(Some(root.id), "child")).await.unwrap();
+    let grandchild = oauthz_store::orgs::create(&mut tx, org(Some(child.id), "grandchild")).await.unwrap();
+    assert_eq!(grandchild.ancestors, vec![root.id, child.id]);
+    invalid(oauthz_store::domains::add(&mut tx, None, "not a host", "example.com").await, "invalid hostname");
+
+    // A PAT for an owner that is not in the tenant.
+    invalid(
+        oauthz_store::principals::create_pat(
+            &mut tx,
+            oauthz_store::principals::NewPat {
+                owner: Principal::User(oauthz_zid::UserId::generate()),
+                name: "ci",
+                scopes: vec![],
+                org_id: None,
+                expires_at: None,
+            },
+        )
+        .await,
+        "token owner does not exist",
+    );
+
+    let project = oauthz_store::projects::create(&mut tx, child.id, "web", "Web").await.unwrap();
+    let sa = oauthz_store::principals::create_service_account(&mut tx, Some(child.id), "bot", None).await.unwrap();
+    let team = oauthz_store::teams::create(
+        &mut tx,
+        oauthz_store::teams::NewTeam { org_id: child.id, slug: "devs", name: "Devs", description: None, external_id: None },
+    )
+    .await
+    .unwrap();
+    let perms = ["admin".to_owned(), "member".to_owned()];
+    let role = oauthz_store::roles::create(
+        &mut tx,
+        oauthz_store::roles::NewRole { org_id: Some(child.id), key: "ops", name: "Ops", description: None, permissions: &perms },
+    )
+    .await
+    .unwrap();
+    // Dropping a permission removes its grant.
+    let patch = oauthz_store::roles::RolePatch { permissions: Some(vec!["member".into()]), ..Default::default() };
+    let role = oauthz_store::roles::update(&mut tx, &role, &patch).await.unwrap();
+    assert_eq!(role.permissions, vec!["member".to_owned()]);
+
+    tx.commit().await.unwrap();
+
+    let page = oauthz_store::Keyset { after: None, limit: 50 };
+    let ids = |orgs: Vec<oauthz_domain::Org>| orgs.into_iter().map(|o| o.id).collect::<Vec<_>>();
+    assert_eq!(ids(oauthz_store::orgs::list(&state.db, t.id, Some(child.id), page).await.unwrap()), vec![grandchild.id]);
+    let projects = oauthz_store::projects::list(&state.db, t.id, Some(child.id), page).await.unwrap();
+    assert_eq!(projects.iter().map(|p| p.id).collect::<Vec<_>>(), vec![project.id]);
+    assert!(oauthz_store::projects::list(&state.db, t.id, Some(root.id), page).await.unwrap().is_empty());
+    let sas = oauthz_store::principals::list_service_accounts(&state.db, t.id, Some(Some(child.id)), page).await.unwrap();
+    assert_eq!(sas.iter().map(|s| s.id).collect::<Vec<_>>(), vec![sa.id]);
+    let roles = oauthz_store::roles::list(&state.db, t.id, Some(child.id), false).await.unwrap();
+    assert!(roles.iter().any(|r| r.id == role.id));
+    let teams = oauthz_store::teams::list(&state.db, t.id, Some(child.id), Some("D%e_"), page).await.unwrap();
+    assert_eq!(teams.iter().map(|t| t.id).collect::<Vec<_>>(), vec![team.id]);
+    assert!(oauthz_store::teams::list(&state.db, t.id, None, Some("ops"), page).await.unwrap().is_empty());
+}
+
+/// Constraint violations raised without a constraint name (by a trigger or
+/// a function) still map to a conflict or invalid input.
+#[tokio::test]
+async fn unnamed_constraint_violations() {
+    let Ctx { state, _guard: _g, .. } = skip_without_db!();
+    let raise = |sql: &'static str| {
+        let db = state.db.clone();
+        async move { StoreError::from(sqlx::query(sql).execute(&db).await.unwrap_err()) }
+    };
+    match raise("DO $$ BEGIN RAISE unique_violation USING MESSAGE = 'already taken'; END $$").await {
+        StoreError::Conflict(m) => assert_eq!(m, "already taken"),
+        other => panic!("{other:?}"),
+    }
+    invalid::<()>(Err(raise("DO $$ BEGIN RAISE foreign_key_violation USING MESSAGE = 'gone'; END $$").await), "referenced resource does not exist (fk)");
 }

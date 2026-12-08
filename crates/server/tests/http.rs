@@ -4989,8 +4989,20 @@ async fn mtls_requires_a_client_certificate_from_the_ca() {
     let e = tls_get_with(addr, client(Some((&rogue_crt, &rogue_key))), BASE, "/readyz").await.unwrap_err();
     assert!(e.to_lowercase().contains("certificate") || e.contains("UnknownCA") || e.contains("BadCertificate"), "{e}");
     // A mismatched certificate and key are refused at start-up.
-    let mismatched = oauthz_server::config::ClientTlsFiles { ca_file: None, cert_file: Some(client_crt), key_file: Some(rogue_key) };
+    let mismatched = oauthz_server::config::ClientTlsFiles { ca_file: None, cert_file: Some(client_crt.clone()), key_file: Some(rogue_key) };
     assert!(oauthz_server::client_tls::ClientTls::load(&mismatched).is_err());
+    // Unreadable or malformed files name the setting and the file.
+    let load_err = |files: oauthz_server::config::ClientTlsFiles| format!("{:#}", oauthz_server::client_tls::ClientTls::load(&files).unwrap_err());
+    let (garbled, garbage) = (dir.join("garbled.crt"), dir.join("garbage.key"));
+    std::fs::write(&garbled, "-----BEGIN CERTIFICATE-----\n!!!\n-----END CERTIFICATE-----\n").unwrap();
+    std::fs::write(&garbage, "not a key").unwrap();
+    let e = load_err(oauthz_server::config::ClientTlsFiles { ca_file: Some(garbled.clone()), cert_file: None, key_file: None });
+    assert!(e.contains("OAUTHZ_CLIENT_TLS_CA_FILE") && e.contains("garbled.crt"), "{e}");
+    let pair = |key: std::path::PathBuf| oauthz_server::config::ClientTlsFiles { ca_file: None, cert_file: Some(client_crt.clone()), key_file: Some(key) };
+    let e = load_err(pair(dir.join("missing.key")));
+    assert!(e.contains("OAUTHZ_CLIENT_TLS_KEY_FILE: cannot read"), "{e}");
+    let e = load_err(pair(garbage));
+    assert!(e.contains("OAUTHZ_CLIENT_TLS_KEY_FILE") && e.contains("garbage.key"), "{e}");
 }
 
 /// A DNS server answering every A query with 127.0.0.1 (for Pebble).

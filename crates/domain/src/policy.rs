@@ -341,6 +341,13 @@ mod tests {
     }
 
     #[test]
+    fn allowed_methods_intersect() {
+        let parent = MembershipPolicy { allowed_methods: Some(vec![AuthMethod::Password, AuthMethod::Federated]), ..Default::default() };
+        let child = MembershipPolicy { allowed_methods: Some(vec![AuthMethod::Federated]), ..Default::default() };
+        assert_eq!(parent.tighten(&child).allowed_methods, Some(vec![AuthMethod::Federated]));
+    }
+
+    #[test]
     fn method_bits_and_amr() {
         use oauthz_logic::mfa;
         let all = [

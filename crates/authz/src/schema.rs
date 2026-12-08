@@ -169,6 +169,12 @@ impl Schema {
         self.types.get(object_type)?.relations.get(relation)
     }
 
+    /// Like [`relation`](Self::relation), but an unknown relation is an error.
+    pub fn rewrite(&self, object_type: &str, relation: &str) -> Result<&Rewrite, crate::engine::AuthzError> {
+        self.relation(object_type, relation)
+            .ok_or_else(|| crate::engine::AuthzError::UnknownRelation { object_type: object_type.to_owned(), relation: relation.to_owned() })
+    }
+
     pub fn has_type(&self, t: &str) -> bool {
         self.types.contains_key(t)
     }

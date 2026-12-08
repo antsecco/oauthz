@@ -570,6 +570,10 @@ async fn masked_accounts_and_malformed_steps() {
     let (_, fc) = local_flow(&app, &[]).await;
     let r = step(&app, "not-a-flow-id", &fc, "password", json!({"username": "una", "password": "x"})).await;
     assert_eq!(r.status, StatusCode::NOT_FOUND);
+    // A well-formed flow ID that names no flow.
+    let ghost = oauthz_zid::FlowId::generate().to_string();
+    let r = step(&app, &ghost, &fc, "password", json!({"username": "una", "password": "x"})).await;
+    assert_eq!(r.status, StatusCode::NOT_FOUND);
 
     // Bodies that do not parse, as JSON or as a form.
     w.user("vic", json!({})).await;

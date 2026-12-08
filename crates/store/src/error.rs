@@ -56,7 +56,7 @@ mod tests {
 
     #[test]
     fn conflict_as_keeps_other_errors() {
-        assert!(matches!(conflict_as(|| "taken".into())(sqlx::Error::RowNotFound), StoreError::NotFound));
-        assert!(matches!(conflict_as(|| "taken".into())(sqlx::Error::PoolTimedOut), StoreError::Db(_)));
+        assert!(matches!(conflict_as(String::new)(sqlx::Error::RowNotFound), StoreError::NotFound));
+        assert!(matches!(conflict_as(String::new)(sqlx::Error::PoolTimedOut), StoreError::Db(_)));
     }
 }
