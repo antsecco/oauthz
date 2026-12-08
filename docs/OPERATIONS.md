@@ -284,7 +284,12 @@ OAUTHZ_ROUTES='{"api": "/manage/v1", "login": "/auth"}'   # merged; OAUTHZ_ROUTE
       authentication / Require DPoP*). Resource servers that accept oauthz access
       tokens must honour `cnf.jkt` (RFC 9449) for DPoP-bound tokens. Both sign
       with ML-DSA keys only (`ML-DSA-44`, `-65` or `-87`, JWK `kty` `AKP`):
-      RSA, EC and Ed25519 client keys are refused.
+      RSA, EC and Ed25519 client keys are refused. ML-DSA proofs are large
+      (an ML-DSA-87 `DPoP` header exceeds 10 KiB), so let a reverse proxy
+      in front of oauthz accept header lines of at least 16 KiB: nginx
+      `large_client_header_buffers 4 16k;`, ingress-nginx ConfigMap
+      `large-client-header-buffers: "4 16k"`. `client_max_body_size` does
+      not cover headers.
 - [ ] CAPTCHA provider configured and `login.captcha` enabled if you allow
       self-registration.
 - [ ] Audit retention set per tenant if required by your data policy.
