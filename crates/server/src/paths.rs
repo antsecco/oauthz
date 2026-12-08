@@ -216,10 +216,11 @@ pub async fn rewrite(
             Some(q) => format!("{internal}?{q}"),
             None => internal,
         };
-        if let Some(uri) = with_path(&original, &pq) {
-            req.extensions_mut().insert(axum::extract::OriginalUri(original));
-            *req.uri_mut() = uri;
-        }
+        // The query came from a valid URI and the path is a route, so this
+        // only fails on a bug: pass the request on unchanged then.
+        let Some(uri) = with_path(&original, &pq) else { return next.run(req).await };
+        req.extensions_mut().insert(axum::extract::OriginalUri(original));
+        *req.uri_mut() = uri;
     }
     next.run(req).await
 }

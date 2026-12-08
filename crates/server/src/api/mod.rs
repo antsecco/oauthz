@@ -198,5 +198,12 @@ mod tests {
         assert!(!p.more());
         assert!(!p.push("d".into(), 4, true), "and stays full");
         assert_eq!(p.finish(), (vec![2], Some("b".into())));
+
+        // A full batch may have more rows behind it; a short one is the end.
+        let mut p = Page { after: None, limit: Some(1) }.pager::<u8>();
+        p.fetched(p.batch as usize);
+        assert!(p.more());
+        p.fetched(0);
+        assert!(!p.more());
     }
 }

@@ -117,3 +117,50 @@ async fn registration_and_update_rules() {
     let (s, e) = su(Method::GET, format!("{apps}?limit=lots"), None).await;
     assert_eq!(s, StatusCode::BAD_REQUEST, "{e}");
 }
+
+/// An app registered for one way of sending its secret refuses the other.
+#[tokio::test]
+async fn client_secret_basic_and_post_are_enforced() {
+    let Ctx { app, super_token, _guard: _g, .. } = skip_without_db!();
+    let su = Some(super_token.as_str());
+    let (_, o) = call(&app, Method::POST, BASE, "/api/v1/orgs", su, Some(json!({"slug": "auth", "name": "Auth"}))).await;
+    let (_, p) = call(&app, Method::POST, BASE, "/api/v1/projects", su, Some(json!({"org_id": o["id"], "slug": "p", "name": "P"}))).await;
+    let body = json!({
+        "name": "Svc", "app_type": "web", "redirect_uris": ["https://app.example/cb"],
+        "grant_types": ["client_credentials"], "token_endpoint_auth_method": "client_secret_basic",
+    });
+    let (s, a) = call(&app, Method::POST, BASE, &format!("/api/v1/projects/{}/apps", p["id"].as_str().unwrap()), su, Some(body)).await;
+    assert_eq!(s, StatusCode::CREATED, "{a}");
+    let (id, secret) = (a["client_id"].as_str().unwrap().to_owned(), a["client_secret"].as_str().unwrap().to_owned());
+    let token = |via_basic: bool| {
+        let (app, id, secret) = (app.clone(), id.clone(), secret.clone());
+        async move {
+            let mut form = url::form_urlencoded::Serializer::new(String::new());
+            form.append_pair("grant_type", "client_credentials");
+            let mut headers = vec![("content-type", "application/x-www-form-urlencoded".to_owned())];
+            if via_basic {
+                headers.push(basic(&id, &secret));
+            } else {
+                form.append_pair("client_id", &id).append_pair("client_secret", &secret);
+            }
+            raw(&app, Method::POST, "/oauth/token", &headers, Some(form.finish())).await
+        }
+    };
+    assert_eq!(token(true).await.status, StatusCode::OK);
+    let r = token(false).await;
+    assert_eq!((r.status, &r.json()["error"]), (StatusCode::UNAUTHORIZED, &json!("invalid_client")));
+
+    let (s, a) = call(
+        &app,
+        Method::PATCH,
+        BASE,
+        &format!("/api/v1/apps/{}", a["id"].as_str().unwrap()),
+        su,
+        Some(json!({"token_endpoint_auth_method": "client_secret_post"})),
+    )
+    .await;
+    assert_eq!(s, StatusCode::OK, "{a}");
+    assert_eq!(token(false).await.status, StatusCode::OK);
+    let r = token(true).await;
+    assert_eq!((r.status, &r.json()["error"]), (StatusCode::UNAUTHORIZED, &json!("invalid_client")));
+}

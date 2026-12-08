@@ -26,10 +26,10 @@ pub fn provider() -> anyhow::Result<Option<SdkTracerProvider>> {
         return Ok(None);
     }
     let exporter = opentelemetry_otlp::SpanExporter::builder().with_http().build()?;
-    let mut resource = opentelemetry_sdk::Resource::builder().with_attribute(opentelemetry::KeyValue::new("service.version", env!("CARGO_PKG_VERSION")));
-    if std::env::var("OTEL_SERVICE_NAME").is_err() {
-        resource = resource.with_service_name("oauthz");
-    }
+    // OTEL_SERVICE_NAME, when set, names the service; oauthz otherwise.
+    let resource = opentelemetry_sdk::Resource::builder()
+        .with_attribute(opentelemetry::KeyValue::new("service.version", env!("CARGO_PKG_VERSION")))
+        .with_service_name(std::env::var("OTEL_SERVICE_NAME").unwrap_or_else(|_| "oauthz".to_owned()));
     let provider = SdkTracerProvider::builder().with_batch_exporter(exporter).with_resource(resource.build()).build();
     opentelemetry::global::set_text_map_propagator(TraceContextPropagator::new());
     opentelemetry::global::set_tracer_provider(provider.clone());
@@ -59,9 +59,8 @@ struct HeaderInjector<'a>(&'a mut reqwest::header::HeaderMap);
 
 impl Injector for HeaderInjector<'_> {
     fn set(&mut self, key: &str, value: String) {
-        if let (Ok(k), Ok(v)) = (reqwest::header::HeaderName::from_bytes(key.as_bytes()), reqwest::header::HeaderValue::from_str(&value)) {
-            self.0.insert(k, v);
-        }
+        let name = reqwest::header::HeaderName::from_bytes(key.as_bytes()).ok();
+        self.0.extend(name.zip(reqwest::header::HeaderValue::from_str(&value).ok()));
     }
 }
 

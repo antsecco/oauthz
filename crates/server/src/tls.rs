@@ -629,9 +629,7 @@ impl Tls {
                         // client asked for in the handshake: route it to
                         // that tenant, not to the default one.
                         None => {
-                            if let Ok(v) = axum::http::HeaderValue::from_str(sni) {
-                                req.headers_mut().insert(axum::http::header::HOST, v);
-                            }
+                            req.headers_mut().extend(axum::http::HeaderValue::from_str(sni).ok().map(|v| (axum::http::header::HOST, v)));
                         }
                     }
                 }
@@ -706,9 +704,7 @@ pub async fn redirect_to_https(
     let pq = req.uri().path_and_query().map_or("/", |p| p.as_str());
     let mut r = Response::new(Body::empty());
     *r.status_mut() = StatusCode::PERMANENT_REDIRECT;
-    if let Ok(v) = format!("https://{host}{port}{pq}").parse() {
-        r.headers_mut().insert(axum::http::header::LOCATION, v);
-    }
+    r.headers_mut().extend(format!("https://{host}{port}{pq}").parse().ok().map(|v| (axum::http::header::LOCATION, v)));
     r
 }
 

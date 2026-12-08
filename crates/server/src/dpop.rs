@@ -133,12 +133,12 @@ pub async fn nonce_header(
     let (mut parts, body) = req.into_parts();
     let tenant = Tenancy::from_request_parts(&mut parts, &s).await.ok().map(|t| t.tenant_id);
     let mut res = next.run(axum::extract::Request::from_parts(parts, body)).await;
-    if let Some(t) = tenant
-        && let Ok(v) = header::HeaderValue::from_str(&current_nonce(&s, t))
-    {
-        res.headers_mut().insert(header::HeaderName::from_static("dpop-nonce"), v);
-        res.headers_mut().append(header::ACCESS_CONTROL_EXPOSE_HEADERS, header::HeaderValue::from_static("DPoP-Nonce"));
-    }
+    // Only a database failure leaves the tenant unknown (unknown hosts are
+    // the default tenant's); the response then goes out without a nonce.
+    let Some(t) = tenant else { return res };
+    let nonce = header::HeaderValue::try_from(current_nonce(&s, t)).expect("a base64url nonce is a valid header value");
+    res.headers_mut().insert(header::HeaderName::from_static("dpop-nonce"), nonce);
+    res.headers_mut().append(header::ACCESS_CONTROL_EXPOSE_HEADERS, header::HeaderValue::from_static("DPoP-Nonce"));
     res
 }
 

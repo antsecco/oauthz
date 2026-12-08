@@ -300,6 +300,9 @@ mod tests {
         let unmet = p.evaluate(&ctx(&[ev(AuthMethod::Password, None, 1)]));
         assert_eq!(unmet.len(), 2);
         assert!(unmet.iter().all(|u| !u.is_step_up()));
+        // A verified address in an allowed domain (any case) meets the rule.
+        let p = MembershipPolicy { email_domains: Some(vec!["ACME.com".into()]), ..Default::default() };
+        assert!(p.evaluate(&ctx(&[ev(AuthMethod::Password, None, 1)])).is_empty());
     }
 
     #[test]

@@ -318,19 +318,8 @@ pub async fn assess(s: &AppState, t: &Tenancy, ctx: &FlowCtx, meta: &RequestMeta
 
     let Some(user) = &ctx.user else {
         // Identify: every enabled first factor.
-        let mut bits = 0;
-        if l.password {
-            bits |= mfa::PASSWORD;
-        }
-        if l.passkey {
-            bits |= mfa::PASSKEY;
-        }
-        if l.email_otp {
-            bits |= mfa::EMAIL;
-        }
-        if l.sms_otp {
-            bits |= mfa::SMS;
-        }
+        let enabled = [(l.password, mfa::PASSWORD), (l.passkey, mfa::PASSKEY), (l.email_otp, mfa::EMAIL), (l.sms_otp, mfa::SMS)];
+        let bits = enabled.into_iter().filter(|(on, _)| *on).fold(0, |b, (_, bit)| b | bit);
         let idps = federation::offered(s, t, ctx.target.org_id(), None).await?;
         return Ok(Assessment { stage: StageName::Identify, methods: methods_of(bits), idps, reasons: vec![], message: None });
     };
@@ -601,11 +590,7 @@ pub async fn advance(s: &AppState, t: &Tenancy, id: &str, headers: &HeaderMap, m
 
 fn redirect_reply(reply: Reply, url: &str, cookies: Vec<String>, extra: Option<Value>) -> Response {
     let mut headers = HeaderMap::new();
-    for c in cookies {
-        if let Ok(v) = c.parse() {
-            headers.append(header::SET_COOKIE, v);
-        }
-    }
+    headers.extend(cookies.iter().filter_map(|c| c.parse().ok()).map(|v| (header::SET_COOKIE, v)));
     match reply {
         Reply::Form => (headers, Redirect::to(url)).into_response(),
         Reply::Json => (headers, axum::Json(json!({"status": "complete", "redirect_to": url, "extra": extra}))).into_response(),
@@ -866,11 +851,7 @@ async fn logout(State(s): State<AppState>, t: Tenancy, Meta(meta): Meta, headers
         r.headers_mut().remove(header::SET_COOKIE);
         r
     };
-    for c in cookies {
-        if let Ok(v) = c.parse() {
-            resp.headers_mut().append(header::SET_COOKIE, v);
-        }
-    }
+    resp.headers_mut().extend(cookies.iter().filter_map(|c| c.parse().ok()).map(|v| (header::SET_COOKIE, v)));
     resp
 }
 

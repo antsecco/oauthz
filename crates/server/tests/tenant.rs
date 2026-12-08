@@ -111,6 +111,19 @@ async fn public_deployments_refuse_the_log_provider() {
             call(&app, Method::POST, BASE, &format!("/api/v1/tenant/providers/{kind}/test"), Some(&super_token), Some(json!({"to": "+15555550100"}))).await;
         assert_eq!(s, StatusCode::SERVICE_UNAVAILABLE, "{e}");
     }
+
+    // Nor does the server start with it as the deployment default.
+    for sms in [false, true] {
+        let mut config = state.config.as_ref().clone();
+        config.public_url = "https://auth.example.com".parse().unwrap();
+        if sms {
+            config.sms_provider = Some(oauthz_authn::sender::SmsProvider::Log);
+        } else {
+            config.email_provider = Some(oauthz_authn::sender::EmailProvider::Log);
+        }
+        let e = oauthz_server::init(config, None).await.err().expect("refused").to_string();
+        assert!(e.contains("OAUTHZ_ALLOW_LOG_PROVIDER"), "{e}");
+    }
 }
 
 /// Without a deployment default, a kind with no provider cannot send; a

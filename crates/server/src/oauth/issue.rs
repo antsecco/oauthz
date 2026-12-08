@@ -219,15 +219,9 @@ pub async fn issue(s: &AppState, t: &Tenancy, tx: &mut AuditedTx, g: Grant<'_>) 
         if let Some(n) = &g.nonce {
             it.insert("nonce".into(), json!(n));
         }
-        if let Some(a) = g.auth_time {
-            it.insert("auth_time".into(), json!(a.unix_timestamp()));
-        }
-        if !g.amr.is_empty() {
-            it.insert("amr".into(), json!(g.amr));
-        }
-        if let Some(sid) = &g.session_id {
-            it.insert("sid".into(), json!(sid));
-        }
+        it.extend(g.auth_time.map(|a| ("auth_time".to_owned(), json!(a.unix_timestamp()))));
+        it.extend((!g.amr.is_empty()).then(|| ("amr".to_owned(), json!(g.amr))));
+        it.extend(g.session_id.as_ref().map(|sid| ("sid".to_owned(), json!(sid))));
         if let Some(o) = &g.org_id {
             it.insert("org_id".into(), json!(o));
         }

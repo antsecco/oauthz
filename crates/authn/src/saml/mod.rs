@@ -321,10 +321,8 @@ fn validate_doc(doc: &Document<'_>, e: &Expect<'_>, outer_verified: bool) -> Res
         confirmed = Some(until);
         break;
     }
-    let mut expires_at = confirmed.ok_or_else(|| SamlError::invalid("no bearer subject confirmation matches this request, ACS URL and time"))?;
-    if let Some(c) = cond_expiry {
-        expires_at = expires_at.min(c);
-    }
+    let confirmed = confirmed.ok_or_else(|| SamlError::invalid("no bearer subject confirmation matches this request, ACS URL and time"))?;
+    let expires_at = cond_expiry.map_or(confirmed, |c| confirmed.min(c));
 
     let authn = child(assertion, ASSERTION_NS, "AuthnStatement").ok_or_else(|| SamlError::invalid("the assertion has no AuthnStatement"))?;
     if time_attr(authn, "SessionNotOnOrAfter")?.is_some_and(|t| e.now - skew >= t) {

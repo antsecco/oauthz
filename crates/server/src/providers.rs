@@ -123,9 +123,6 @@ pub async fn check_captcha(s: &AppState, tenant_id: TenantId, required: bool, to
     let Some(cfg) = captcha(s, tenant_id).await? else { return Ok(()) };
     let token =
         token.filter(|t| !t.is_empty()).ok_or_else(|| ApiError::new(axum::http::StatusCode::BAD_REQUEST, "captcha_required", "complete the CAPTCHA"))?;
-    let mut v = CaptchaVerifier::new(cfg, s.http.clone());
-    if let Some(ep) = &s.config.captcha_endpoint {
-        v = v.with_endpoint(ep.clone());
-    }
+    let v = s.config.captcha_endpoint.iter().fold(CaptchaVerifier::new(cfg, s.http.clone()), |v, ep| v.with_endpoint(ep.clone()));
     v.verify(token, &expect).await.map_err(|e| ApiError::new(axum::http::StatusCode::BAD_REQUEST, "captcha_failed", e.to_string()))
 }

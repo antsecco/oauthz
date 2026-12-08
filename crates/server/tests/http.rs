@@ -1115,7 +1115,7 @@ async fn hardening_headers_cors_rate_limit_and_metrics() {
 
 #[tokio::test]
 async fn management_crud_teams_and_scim() {
-    let Ctx { app, super_token, _guard: _g, .. } = skip_without_db!();
+    let Ctx { app, state, super_token, _guard: _g, .. } = skip_without_db!();
     let su = Some(super_token.as_str());
     let req = |m: Method, path: String, body: Option<Value>| {
         let app = app.clone();
@@ -1262,6 +1262,38 @@ async fn management_crud_teams_and_scim() {
     assert_eq!(s, StatusCode::OK, "{g}");
     assert_eq!(g["displayName"], "Sales");
     assert_eq!(g["members"], json!([]));
+    // Clearing the emails of a user whose userName is the address keeps it;
+    // a name with one part sent changes only that part.
+    let (s, u1) = sc(
+        Method::PATCH,
+        format!("/scim/v2/Users/{uma}"),
+        Some(json!({
+            "schemas": ["urn:ietf:params:scim:api:messages:2.0:PatchOp"],
+            "Operations": [{"op": "remove", "path": "emails"}, {"op": "replace", "path": "name", "value": {"familyName": "Ngo"}}],
+        })),
+    )
+    .await;
+    assert_eq!(s, StatusCode::OK, "{u1}");
+    assert_eq!(u1["emails"][0]["value"], "uma@acme.test", "{u1}");
+    assert_eq!((&u1["name"]["givenName"], &u1["name"]["familyName"]), (&json!("Uma"), &json!("Ngo")), "{u1}");
+    // Relationships with objects the child org owns (an org role, a service
+    // account, as an extended schema could relate them) keep her confined.
+    let (s, role) = req(Method::POST, "/api/v1/roles".into(), Some(json!({"org_id": child_id, "key": "helpers", "name": "Helpers", "permissions": []}))).await;
+    assert_eq!(s, StatusCode::CREATED, "{role}");
+    let (s, e) = req(Method::POST, format!("/api/v1/roles/{}/assignees", role["id"].as_str().unwrap()), Some(json!({"assignee_id": uma}))).await;
+    assert!(s.is_success(), "{e}");
+    let (_, sa) = req(Method::POST, "/api/v1/service-accounts".into(), Some(json!({"name": "bot", "org_id": child_id}))).await;
+    let (_, t) = req(Method::GET, "/api/v1/tenant".into(), None).await;
+    sqlx::query(
+        "INSERT INTO relation_tuples (tenant_id, object_type, object_id, relation, subject_type, subject_id, subject_relation)
+         VALUES ($1, 'sa', $2, 'manager', 'user', $3, '')",
+    )
+    .bind(t["tenant"]["id"].as_str().unwrap())
+    .bind(sa["id"].as_str().unwrap())
+    .bind(&uma)
+    .execute(&state.db)
+    .await
+    .unwrap();
     // Deactivate, then delete (removes membership only for org tokens).
     let (s, u2) = sc(
         Method::PATCH,

@@ -83,6 +83,11 @@ mod tests {
         c.insert(2, "b");
         c.insert(3, "c");
         assert!(c.map.lock().unwrap().len() <= 2);
+        // A full map first drops expired entries; only live ones force a clear.
+        std::thread::sleep(Duration::from_millis(60));
+        c.insert(4, "d");
+        c.insert(5, "e");
+        assert_eq!((c.get(&4), c.get(&5)), (Some("d"), Some("e")), "the expired entry made room");
         let off = TtlCache::new(Duration::ZERO, 2);
         off.insert(1, "a");
         assert_eq!(off.get(&1), None);

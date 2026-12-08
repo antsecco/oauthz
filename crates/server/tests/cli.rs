@@ -185,6 +185,8 @@ async fn serve_tls(redirect: bool) {
         .env("OAUTHZ_TLS_KEY_FILE", dir.join("tls-key.pem"))
         .env("OAUTHZ_MTLS", "disabled")
         .env("OAUTHZ_HTTP_REDIRECT", redirect.to_string())
+        // Instances that only serve (workers run elsewhere) start the same way.
+        .env("OAUTHZ_RUN_WORKERS", redirect.to_string())
         .env("OAUTHZ_PUBLIC_URL", format!("https://localhost:{https}"))
         .env("OAUTHZ_BOOTSTRAP_PAT_FILE", dir.join("bootstrap.pat"))
         .env("OAUTHZ_UI_DIR", dir.join("no-ui"))

@@ -446,11 +446,8 @@ pub async fn search(pool: &PgPool, tenant_id: TenantId, q: Option<&str>, limit: 
         .bind(limit.clamp(1, 500))
         .bind(offset.max(0))
         .fetch_all(pool)
-        .await?
-        .into_iter()
-        .map(User::try_from)
-        .collect::<Result<_>>()?;
-    Ok((users, total))
+        .await?;
+    Ok((users.into_iter().map(User::try_from).collect::<Result<_>>()?, total))
 }
 
 /// Attributes SCIM clients filter users by (`attr eq "value"`).

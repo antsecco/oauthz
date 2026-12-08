@@ -140,9 +140,7 @@ fn render(v: &View) -> String {
             }
         }
         StageName::StepUp | StageName::VerifyEmail => {
-            if let Some(u) = &v.user {
-                body.push_str(&format!("<p>Signing in as <b>{}</b></p>", html_escape(u)));
-            }
+            body.push_str(&v.user.as_ref().map(|u| format!("<p>Signing in as <b>{}</b></p>", html_escape(u))).unwrap_or_default());
             if a.methods.contains(&Method::Totp) {
                 body.push_str(&form(&format!("{base}/totp"), code_field, "Verify authenticator code"));
             }
