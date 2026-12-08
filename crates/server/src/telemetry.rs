@@ -26,10 +26,10 @@ pub fn provider() -> anyhow::Result<Option<SdkTracerProvider>> {
         return Ok(None);
     }
     let exporter = opentelemetry_otlp::SpanExporter::builder().with_http().build()?;
-    // OTEL_SERVICE_NAME, when set, names the service; oauthz otherwise.
+    // OTEL_SERVICE_NAME, when set and not empty, names the service; oauthz otherwise.
     let resource = opentelemetry_sdk::Resource::builder()
         .with_attribute(opentelemetry::KeyValue::new("service.version", env!("CARGO_PKG_VERSION")))
-        .with_service_name(std::env::var("OTEL_SERVICE_NAME").unwrap_or_else(|_| "oauthz".to_owned()));
+        .with_service_name(Some(std::env::var("OTEL_SERVICE_NAME").unwrap_or_default()).filter(|v| !v.is_empty()).unwrap_or_else(|| "oauthz".to_owned()));
     let provider = SdkTracerProvider::builder().with_batch_exporter(exporter).with_resource(resource.build()).build();
     opentelemetry::global::set_text_map_propagator(TraceContextPropagator::new());
     opentelemetry::global::set_tracer_provider(provider.clone());

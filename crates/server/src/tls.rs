@@ -629,7 +629,10 @@ impl Tls {
                         // client asked for in the handshake: route it to
                         // that tenant, not to the default one.
                         None => {
-                            req.headers_mut().extend(axum::http::HeaderValue::from_str(sni).ok().map(|v| (axum::http::header::HOST, v)));
+                            // `insert` replaces a Host that isn't usable text. An SNI
+                            // name has passed `normalize_hostname`: ASCII letters, digits, `-`, `.`.
+                            let v = axum::http::HeaderValue::from_str(sni).expect("an SNI name is a valid header value");
+                            req.headers_mut().insert(axum::http::header::HOST, v);
                         }
                     }
                 }

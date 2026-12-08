@@ -187,25 +187,27 @@ OAUTHZ_AUDIT_SINKS: []
 # Public paths of the well-known routes, for deployments that must match an
 # existing URL layout. OAUTHZ_ROUTES maps route names to paths in one go;
 # OAUTHZ_ROUTE_<NAME> sets one and wins. Discovery documents follow.
+# Each OAUTHZ_ROUTE_<NAME> is unset (the comment gives its default path), so
+# that it doesn't override OAUTHZ_ROUTES.
 OAUTHZ_ROUTES: {}
-OAUTHZ_ROUTE_AUTHORIZE: /oauth/authorize
-OAUTHZ_ROUTE_TOKEN: /oauth/token
-OAUTHZ_ROUTE_PAR: /oauth/par
-OAUTHZ_ROUTE_DEVICE_AUTHORIZATION: /oauth/device_authorization
-OAUTHZ_ROUTE_DEVICE: /oauth/device
-OAUTHZ_ROUTE_INTROSPECT: /oauth/introspect
-OAUTHZ_ROUTE_REVOKE: /oauth/revoke
-OAUTHZ_ROUTE_USERINFO: /oauth/userinfo
-OAUTHZ_ROUTE_END_SESSION: /oauth/logout
-OAUTHZ_ROUTE_JWKS: /oauth/jwks
-OAUTHZ_ROUTE_LOGIN: /login
-OAUTHZ_ROUTE_API: /api/v1
-OAUTHZ_ROUTE_SCIM: /scim/v2
-OAUTHZ_ROUTE_UI: /ui
-OAUTHZ_ROUTE_HEALTHZ: /healthz
-OAUTHZ_ROUTE_READYZ: /readyz
-OAUTHZ_ROUTE_METRICS: /metrics
-OAUTHZ_ROUTE_TLS_ASK: /tls/ask
+OAUTHZ_ROUTE_AUTHORIZE: null  # /oauth/authorize
+OAUTHZ_ROUTE_TOKEN: null  # /oauth/token
+OAUTHZ_ROUTE_PAR: null  # /oauth/par
+OAUTHZ_ROUTE_DEVICE_AUTHORIZATION: null  # /oauth/device_authorization
+OAUTHZ_ROUTE_DEVICE: null  # /oauth/device
+OAUTHZ_ROUTE_INTROSPECT: null  # /oauth/introspect
+OAUTHZ_ROUTE_REVOKE: null  # /oauth/revoke
+OAUTHZ_ROUTE_USERINFO: null  # /oauth/userinfo
+OAUTHZ_ROUTE_END_SESSION: null  # /oauth/logout
+OAUTHZ_ROUTE_JWKS: null  # /oauth/jwks
+OAUTHZ_ROUTE_LOGIN: null  # /login
+OAUTHZ_ROUTE_API: null  # /api/v1
+OAUTHZ_ROUTE_SCIM: null  # /scim/v2
+OAUTHZ_ROUTE_UI: null  # /ui
+OAUTHZ_ROUTE_HEALTHZ: null  # /healthz
+OAUTHZ_ROUTE_READYZ: null  # /readyz
+OAUTHZ_ROUTE_METRICS: null  # /metrics
+OAUTHZ_ROUTE_TLS_ASK: null  # /tls/ask
 
 # --- Environment only ----------------------------------------------------------------------
 #

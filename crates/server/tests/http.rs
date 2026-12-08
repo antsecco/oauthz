@@ -4933,8 +4933,15 @@ async fn builtin_tls_serving_and_refusals() {
     let Ctx { state, _guard, .. } = skip_without_db!();
     // A fixed certificate, served for every host.
     let key = rcgen::KeyPair::generate().unwrap();
-    let cert = rcgen::CertificateParams::new(vec![BASE.to_owned(), "127.0.0.1".to_owned()]).unwrap().self_signed(&key).unwrap();
+    const ACME: &str = "acme.auth.example.com";
+    let cert = rcgen::CertificateParams::new(vec![BASE.to_owned(), ACME.to_owned(), "127.0.0.1".to_owned()]).unwrap().self_signed(&key).unwrap();
     let (cert_file, key_file) = (_guard.dir.join("tls.pem"), _guard.dir.join("tls-key.pem"));
+    // A second tenant, so routing by SNI differs from the default tenant.
+    sqlx::query("INSERT INTO tenants (id, slug, name, branding) VALUES ($1, 'acme', 'Acme', '{}')")
+        .bind(TenantId::generate().to_string())
+        .execute(&state.db)
+        .await
+        .unwrap();
     std::fs::write(&cert_file, cert.pem()).unwrap();
     std::fs::write(&key_file, key.serialize_pem()).unwrap();
     let roots = roots_of(&[&cert.pem()]);
@@ -4954,15 +4961,16 @@ async fn builtin_tls_serving_and_refusals() {
     // A client connecting by address sends no SNI: the Host alone routes it.
     let r = tls_get(addr, "127.0.0.1", &[b"http/1.1"], roots.clone(), BASE, "/healthz").await.unwrap();
     assert_eq!(r.status, 200);
-    // Without a Host, the request is for the name in SNI.
-    {
+    // Without a usable Host (none, or one that isn't text), the request is
+    // for the name in SNI.
+    for (sni, head) in [(BASE, &b""[..]), (ACME, &b""[..]), (ACME, &b"Host: caf\xe9.example\r\n"[..])] {
         use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
-        let mut s = tls_connect(addr, BASE, &[b"http/1.1"], roots.clone()).await.unwrap();
-        s.write_all(b"GET /.well-known/openid-configuration HTTP/1.0\r\n\r\n").await.unwrap();
+        let mut s = tls_connect(addr, sni, &[b"http/1.1"], roots.clone()).await.unwrap();
+        s.write_all(&[&b"GET /.well-known/openid-configuration HTTP/1.0\r\n"[..], head, b"\r\n"].concat()).await.unwrap();
         let mut buf = Vec::new();
         let _ = s.read_to_end(&mut buf).await;
         let text = String::from_utf8_lossy(&buf);
-        assert!(text.starts_with("HTTP/1.0 200") && text.contains(&format!("\"issuer\":\"https://{BASE}\"")), "{text}");
+        assert!(text.starts_with("HTTP/1.0 200") && text.contains(&format!("\"issuer\":\"https://{sni}\"")), "{text}");
     }
     // The post-quantum strict policy (the default): TLS 1.3 with ML-KEM key
     // exchange and 256-bit ciphers; TLS 1.2 and classical-only clients are refused.

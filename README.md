@@ -41,7 +41,7 @@ Try it on your machine with Docker Compose (everything on
 ```bash
 git clone https://github.com/antsecco/oauthz && cd oauthz/examples/docker-compose
 export OAUTHZ_MASTER_KEY=$(openssl rand -base64 32)
-docker compose -f compose.quickstart.yaml up -d
+docker compose -f compose.quickstart.yaml up -d --wait
 docker compose -f compose.quickstart.yaml exec oauthz oauthz bootstrap-token
 ```
 

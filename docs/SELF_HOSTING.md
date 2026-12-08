@@ -54,7 +54,7 @@ codes are written to the log):
 ```bash
 cd examples/docker-compose
 export OAUTHZ_MASTER_KEY=$(openssl rand -base64 32)
-docker compose -f compose.quickstart.yaml up -d
+docker compose -f compose.quickstart.yaml up -d --wait
 docker compose -f compose.quickstart.yaml exec oauthz oauthz bootstrap-token
 ```
 

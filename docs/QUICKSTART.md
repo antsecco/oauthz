@@ -8,10 +8,11 @@ Docker with Compose, `openssl`, `curl` and `jq`.
 ```bash
 git clone https://github.com/antsecco/oauthz && cd oauthz/examples/docker-compose
 export OAUTHZ_MASTER_KEY=$(openssl rand -base64 32)
-docker compose -f compose.quickstart.yaml up -d
+docker compose -f compose.quickstart.yaml up -d --wait
 ```
 
-This runs oauthz and Postgres on `http://localhost:8080`. Emails and one-time
+This runs oauthz and Postgres on `http://localhost:8080` (this machine only)
+and returns once oauthz is ready. Emails and one-time
 codes go to the log (`docker compose -f compose.quickstart.yaml logs oauthz`).
 
 ## 2. Get the admin token
@@ -27,8 +28,10 @@ start. Keep it safe.
 
 ```bash
 BASE=http://localhost:8080
-USER_ID=$(curl -s -H "authorization: Bearer $PAT" -H 'content-type: application/json' $BASE/api/v1/users \
-  -d '{"email":"you@example.com","email_verified":true,"password":"a long password you will remember"}' | jq -r .id)
+read -rsp 'Password for you@example.com: ' PASSWORD; echo
+USER_ID=$(jq -n --arg p "$PASSWORD" '{email:"you@example.com",email_verified:true,password:$p}' |
+  curl -s -H "authorization: Bearer $PAT" -H 'content-type: application/json' $BASE/api/v1/users -d @- | jq -r .id)
+unset PASSWORD
 TENANT=$(curl -s -H "authorization: Bearer $PAT" $BASE/api/v1/me | jq -r .tenant_id)
 curl -s -H "authorization: Bearer $PAT" -H 'content-type: application/json' $BASE/api/v1/authz/tuples \
   -d "{\"writes\":[\"tenant:$TENANT#admin@user:$USER_ID\"]}"
