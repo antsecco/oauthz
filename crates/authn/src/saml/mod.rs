@@ -367,10 +367,11 @@ pub fn authn_request(id: &str, sp_entity_id: &str, acs_url: &str, sso_url: &str,
     )
 }
 
-fn deflate(xml: &str) -> Result<Vec<u8>, SamlError> {
+fn deflate(xml: &str) -> Vec<u8> {
     let mut enc = flate2::write::DeflateEncoder::new(Vec::new(), flate2::Compression::default());
-    enc.write_all(xml.as_bytes()).map_err(|e| SamlError::config(e.to_string()))?;
-    enc.finish().map_err(|e| SamlError::config(e.to_string()))
+    // Compressing into memory cannot fail.
+    enc.write_all(xml.as_bytes()).expect("deflate into a Vec");
+    enc.finish().expect("deflate into a Vec")
 }
 
 fn form_encode(v: &str) -> String {
@@ -384,7 +385,7 @@ fn form_encode(v: &str) -> String {
 /// `param=..&RelayState=..&SigAlg=..` exactly as sent.
 pub fn redirect_url(endpoint: &str, param: &str, xml: &str, relay_state: Option<&str>, key: Option<&SpKey>) -> Result<String, SamlError> {
     let u = url::Url::parse(endpoint).map_err(|_| SamlError::config("invalid IdP endpoint URL"))?;
-    let mut q = format!("{param}={}", form_encode(&STANDARD.encode(deflate(xml)?)));
+    let mut q = format!("{param}={}", form_encode(&STANDARD.encode(deflate(xml))));
     if let Some(r) = relay_state {
         q.push_str(&format!("&RelayState={}", form_encode(r)));
     }

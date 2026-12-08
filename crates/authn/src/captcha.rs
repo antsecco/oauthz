@@ -163,7 +163,7 @@ mod tests {
 
     async fn mock() -> String {
         // token → response
-        let app = Router::new().route(
+        let app = Router::new().route("/text", post(|| async { "not json" })).route(
             "/siteverify",
             post(|Form(f): Form<HashMap<String, String>>| async move {
                 assert_eq!(f["secret"], "s3cret");
@@ -210,5 +210,8 @@ mod tests {
 
         let down = CaptchaVerifier::new(CaptchaConfig::Hcaptcha { site_key: "k".into(), secret: "s3cret".into() }, http).with_endpoint("http://127.0.0.1:9/x");
         assert!(matches!(down.verify("good", &exp).await, Err(CaptchaError::Unavailable(_))));
+        let garbled = CaptchaVerifier::new(CaptchaConfig::Hcaptcha { site_key: "k".into(), secret: "s3cret".into() }, reqwest::Client::new())
+            .with_endpoint(url.replace("/siteverify", "/text"));
+        assert!(matches!(garbled.verify("good", &exp).await, Err(CaptchaError::Unavailable(_))), "an unreadable answer is no answer");
     }
 }

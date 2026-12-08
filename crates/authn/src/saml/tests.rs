@@ -628,8 +628,8 @@ fn every_content_algorithm_decrypts() {
     ] {
         let cek = vec![9u8; len];
         let cipher = if gcm_mode { gcm(&cek, plain.as_bytes()) } else { cbc(&cek, &pad(plain.as_bytes())) };
-        let a = built(&with_key(alg, &cipher, &wrap_key(&OAEP_SHA1_MGF1SHA1, &cek))).unwrap_or_else(|e| panic!("{alg}: {e}"));
-        assert_eq!(a.name_id, "alice@example.test", "{alg}");
+        let a = built(&with_key(alg, &cipher, &wrap_key(&OAEP_SHA1_MGF1SHA1, &cek)));
+        assert_eq!(a.map(|a| a.name_id), Ok("alice@example.test".to_owned()), "{alg}");
     }
 }
 
@@ -781,4 +781,116 @@ fn metadata_without_a_signing_certificate_is_refused() {
     let md = r#"<md:EntityDescriptor xmlns:md="urn:oasis:names:tc:SAML:2.0:metadata" entityID="https://idp"><md:IDPSSODescriptor><md:SingleSignOnService Binding="urn:oasis:names:tc:SAML:2.0:bindings:HTTP-Redirect" Location="https://idp/sso"/></md:IDPSSODescriptor></md:EntityDescriptor>"#;
     let err = parse_idp_metadata(md).unwrap_err();
     assert!(err.to_string().contains("no signing certificate"), "{err}");
+}
+
+// --- Missing pieces ------------------------------------------------------------
+
+#[test]
+fn signatures_missing_a_piece_are_refused() {
+    let ok = response(ASSERTION);
+    let refused_by = |f: &dyn Fn(String) -> String, want: &str| {
+        let err = built(&sign_with(&ok, "_a", f)).unwrap_err().to_string();
+        assert!(err.contains(want), "want {want:?}, got {err:?}");
+    };
+    let cut = |s: &str, from: &str, to: &str| {
+        let i = s.find(from).unwrap();
+        let j = s[i..].find(to).unwrap() + i + to.len();
+        format!("{}{}", &s[..i], &s[j..])
+    };
+    refused_by(&|s| cut(&s, "<ds:CanonicalizationMethod", "/>"), "missing CanonicalizationMethod");
+    refused_by(&|s| cut(&s, "<ds:SignatureMethod", "/>"), "missing SignatureMethod");
+    refused_by(&|s| cut(&s, "<ds:Reference", "</ds:Reference>"), "missing Reference");
+    refused_by(&|s| cut(&s, "<ds:DigestMethod", "/>"), "missing DigestMethod");
+    refused_by(
+        &|s| s.replace(&format!(r#"<ds:SignatureMethod Algorithm="{}"/>"#, dsig::RSA_SHA256), "<ds:SignatureMethod/>"),
+        "ds:SignatureMethod has no Algorithm",
+    );
+    refused_by(&|s| s.replace("<ds:DigestValue>", "<ds:DigestValue>!!"), "invalid base64 in signature");
+    // A signature on an element without an ID cannot point at it.
+    let no_id = sign(&ok, "_a").replacen(r#"<saml:Assertion ID="_a" "#, "<saml:Assertion ", 1);
+    refused(&no_id, "the signed element has no ID");
+}
+
+#[test]
+fn assertions_missing_a_piece_are_refused() {
+    let without = |from: &str, to: &str| {
+        let xml = response(ASSERTION);
+        let i = xml.find(from).unwrap();
+        let j = xml[i..].find(to).unwrap() + i + to.len();
+        sign(&format!("{}{}", &xml[..i], &xml[j..]), "_a")
+    };
+    refused(&without("<saml:Conditions", "</saml:Conditions>"), "the assertion has no Conditions");
+    refused(&without("<saml:Subject>", "</saml:Subject>"), "the assertion has no Subject");
+    refused(&without("<saml:NameID", "</saml:NameID>"), "the subject has no NameID");
+    refused(&without("<saml:AuthnStatement", "/>"), "the assertion has no AuthnStatement");
+    refused(&signed_with(r#"NotOnOrAfter="2026-01-01T00:10:00Z""#, r#"NotOnOrAfter="soon""#), "NotOnOrAfter is not a valid time");
+    // Signed on the response: an assertion without an ID, or not where it belongs.
+    let plain = ASSERTION.replace("<!--sig:_a-->", "");
+    refused(&sign(&response(&plain.replacen(r#" ID="_a""#, "", 1)), "_r"), "the assertion has no ID");
+    let nested = response(&format!("<samlp:Extensions>{plain}</samlp:Extensions>"));
+    refused(&sign(&nested, "_r"), "not a direct child of the response");
+}
+
+#[test]
+fn encrypted_assertions_missing_a_piece_are_refused() {
+    use aws_lc_rs::rsa::OAEP_SHA1_MGF1SHA1;
+    let gcm128 = "http://www.w3.org/2009/xmlenc11#aes128-gcm";
+    let cek = [2u8; 16];
+    let ek = encrypted_key("_ek", &oaep_method(MGF1P, ""), &wrap_key(&OAEP_SHA1_MGF1SHA1, &cek));
+    let ok = encrypted_data(gcm128, &key_info(&ek), &gcm(&cek, signed_assertion().as_bytes()));
+    built(&enc_response(&ok)).unwrap();
+    refused(&enc_response(""), "EncryptedAssertion without EncryptedData");
+    refused(&enc_response(&ok.replace(&format!(r#"<xenc:EncryptionMethod Algorithm="{gcm128}"/>"#), "")), "EncryptedData without EncryptionMethod");
+    let i = ok.rfind("<xenc:CipherData>").unwrap();
+    let j = ok.rfind("</xenc:CipherData>").unwrap() + "</xenc:CipherData>".len();
+    refused(&enc_response(&format!("{}{}", &ok[..i], &ok[j..])), "without CipherData/CipherValue");
+    let bad = format!("{}<xenc:CipherData><xenc:CipherValue>!!</xenc:CipherValue></xenc:CipherData>{}", &ok[..i], &ok[j..]);
+    refused(&enc_response(&bad), "CipherValue is not base64");
+    refused(&enc_response(&ok.replace(&oaep_method(MGF1P, ""), "")), "EncryptedKey without EncryptionMethod");
+}
+
+#[test]
+fn posted_and_redirected_messages_must_decode() {
+    assert!(decode_post("!!!").unwrap_err().to_string().contains("not base64"));
+    assert!(decode_post(&STANDARD.encode([0xff, 0xfe])).unwrap_err().to_string().contains("not UTF-8"));
+    let err = |q: &str| read_redirect(q, &keys(), false).unwrap_err().to_string();
+    assert!(err("RelayState=x").contains("no SAMLRequest or SAMLResponse"));
+    assert!(err("SAMLRequest=!!").contains("SAMLRequest is not base64"));
+    assert!(err(&format!("SAMLResponse={}", STANDARD.encode("not deflated"))).contains("not DEFLATE-compressed"));
+    assert!(err(&format!("SAMLRequest=AA&SigAlg={}&Signature=!!", form_encode(dsig::RSA_SHA256))).contains("Signature is not base64"));
+}
+
+#[test]
+fn logout_messages_missing_a_piece_are_refused() {
+    let now = at("2026-01-01T00:00:00Z");
+    let lr = slo::logout_request("_l", IDP, SLO, "alice@example.test", None, None, now);
+    let err = |xml: &str| slo::parse_logout_request(xml, IDP, SLO, now).unwrap_err().to_string();
+    let issue = r#"IssueInstant="2026-01-01T00:00:00Z""#;
+    assert!(lr.contains(issue));
+    assert!(err(&lr.replace(issue, "")).contains("no IssueInstant"));
+    assert!(err(&lr.replace(r#"ID="_l" "#, "")).contains("the logout request has no ID"));
+    assert!(err(&lr.replace(">alice@example.test<", "><")).contains("the logout request has no NameID"));
+    let resp = slo::logout_response("_lr", IDP, SLO, "_l", PROTOCOL_SUCCESS, now);
+    let i = resp.find("<samlp:Status>").unwrap();
+    let j = resp.find("</samlp:Status>").unwrap() + "</samlp:Status>".len();
+    let no_status = format!("{}{}", &resp[..i], &resp[j..]);
+    assert!(slo::parse_logout_response(&no_status, IDP, SLO, "_l", now).unwrap_err().to_string().contains("no status"));
+}
+
+#[test]
+fn metadata_missing_a_piece_is_refused() {
+    const MD: &str = "urn:oasis:names:tc:SAML:2.0:metadata";
+    for (xml, want) in [
+        ("<x/>".to_owned(), "no EntityDescriptor"),
+        (format!(r#"<md:EntityDescriptor xmlns:md="{MD}" entityID="https://idp"/>"#), "no IDPSSODescriptor"),
+        (
+            format!(
+                r#"<md:EntityDescriptor xmlns:md="{MD}" entityID="https://idp"><md:IDPSSODescriptor><md:SingleSignOnService Binding="{HTTP_POST}" Location="https://idp/sso"/></md:IDPSSODescriptor></md:EntityDescriptor>"#
+            ),
+            "no HTTP-Redirect SingleSignOnService",
+        ),
+    ] {
+        let err = parse_idp_metadata(&xml).unwrap_err().to_string();
+        assert!(err.contains(want), "{want}: {err}");
+    }
 }

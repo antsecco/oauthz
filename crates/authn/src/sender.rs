@@ -119,7 +119,7 @@ pub enum SmsProvider {
 }
 
 async fn post_signed(http: &reqwest::Client, endpoint: &str, key: &str, kind: &str, body: serde_json::Value) -> Result<(), SendError> {
-    let bytes = serde_json::to_vec(&body).map_err(|e| SendError::Invalid(e.to_string()))?;
+    let bytes = body.to_string().into_bytes();
     let ts = time::OffsetDateTime::now_utc().unix_timestamp();
     http.post(endpoint)
         .timeout(std::time::Duration::from_secs(15))
@@ -142,11 +142,12 @@ impl EmailProvider {
                     .from(from.parse().map_err(|e| SendError::Invalid(format!("from: {e}")))?)
                     .to(msg.to.parse().map_err(|e| SendError::Invalid(format!("to: {e}")))?)
                     .subject(&msg.subject);
+                // A build fails only without From or To, both set above.
                 let email = match &msg.html {
                     Some(html) => builder.multipart(MultiPart::alternative_plain_html(msg.text.clone(), html.clone())),
                     None => builder.header(ContentType::TEXT_PLAIN).body(msg.text.clone()),
                 }
-                .map_err(|e| SendError::Invalid(e.to_string()))?;
+                .expect("a message with From and To builds");
                 let mut t = match security {
                     SmtpSecurity::Tls => AsyncSmtpTransport::<Tokio1Executor>::relay(host),
                     SmtpSecurity::StartTls => AsyncSmtpTransport::<Tokio1Executor>::starttls_relay(host),
@@ -356,6 +357,15 @@ mod tests {
                 _ => assert!(matches!(r, Err(SendError::Provider(_))), "{security:?}: {r:?}"),
             }
         }
+        let unnamed = EmailProvider::Smtp {
+            host: "not a host name".into(),
+            port,
+            security: SmtpSecurity::Tls,
+            username: None,
+            password: None,
+            from: "no-reply@example.com".into(),
+        };
+        assert!(matches!(unnamed.send(&http, &none, &msg("a@example.com", None)).await, Err(SendError::Provider(_))), "TLS needs a valid server name");
         let bad = SmtpTls { roots_pem: Some(b"not a certificate".to_vec()), identity: None };
         assert!(matches!(plain.send(&http, &bad, &msg("a@example.com", None)).await, Err(SendError::Provider(_))));
         for identity in [(b"x".to_vec(), b"y".to_vec()), (ca.cert.pem().into_bytes(), b"no key".to_vec())] {
