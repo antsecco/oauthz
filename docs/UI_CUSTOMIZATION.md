@@ -16,8 +16,9 @@ to change it, and the limits.
 
 ## Branding
 
-Branding is a set of optional fields. Set it in the admin console (**Tenant →
-Branding**, or an organization's **Edit**), or through the management API:
+Branding is a set of optional fields. Set it in the admin console (**Sign-in → Login &
+sessions → Branding** for the tenant, or an organization's **Branding** tab),
+or through the management API:
 
 ```bash
 curl -s -X PATCH -H "authorization: Bearer $PAT" -H 'content-type: application/json' \
@@ -95,15 +96,19 @@ organization from the root down to the one the host belongs to:
 defaults ← tenant ← root org ← … ← org
 ```
 
-Each layer overrides only the fields it sets. Leave a field empty to inherit
-it.
+Each layer overrides only the fields it sets. To inherit a field, leave it
+out or send `null`: an empty string `""` is a value, and overrides the
+parent's. The console sends `null` for empty inputs.
 - `texts` merge key by key, so an organization can change one string and keep
   the tenant's others.
 - `custom_css` accumulates: an organization's CSS comes after its parent's.
+  The 64 KiB limit also applies to the combined stylesheet: if all layers
+  together exceed it, none of the custom CSS is served.
 
-An organization's look appears on its own host: its subdomain
-(`corp.acme.auth.example.com`) or a verified custom domain
-(`login.acme-emea.io`); see Tenancy in [FEATURES.md](FEATURES.md). The UI
+An organization's look appears on its own host. A root organization has a
+subdomain (`corp.acme.auth.example.com`); any organization, nested ones
+included, can have a verified custom domain (`login.acme-emea.io`). See
+Tenancy in [FEATURES.md](FEATURES.md). The UI
 reads the result from `GET /api/v1/branding` when it loads, so a change shows
 on the next page load.
 
@@ -121,13 +126,18 @@ on the next page load.
 }
 ```
 
-The UI picks the user's languages in browser order. For each language it uses
-an exact match (`pt-BR`) first, then the base language (`pt`), then `en`,
-then the built-in English text. A key you don't set keeps the built-in text,
+The UI goes through the user's languages in browser order. For each one it
+uses an exact match (`pt-BR`) first, then the base language (`pt`). Only when
+none of the user's languages has the key does it use `en`, then the built-in
+English text. A user whose browser asks for `fr-CA` and then `de` therefore
+sees your German text before your English text. A key you don't set keeps the built-in text,
 so you can translate a few strings or all of them.
 
 These keys cover the sign-in, registration, password reset, verification,
-enrolment, recovery and consent pages. The account pages and the admin
+enrolment, recovery and consent pages. `method.<name>` labels the buttons
+for choosing a second step, and `scope.<scope>` describes a permission on
+the consent page; any other scope you define can be given a `scope.` text
+too. The account pages and the admin
 console are in English only.
 
 | Key | Default text |
@@ -136,69 +146,81 @@ console are in English only.
 | `consent.as` | You are signed in as |
 | `consent.deny` | Deny |
 | `consent.wants` | wants to |
-| `enroll.explain` | Scan this QR code with an authenticator app, then enter the 6-digit code. |
-| `enroll.manual` | Can't scan? Enter this key manually |
+| `enroll.explain` | Your organization requires a second step when you sign in. Scan this code with an authenticator app, then enter the 6-digit code it shows. |
+| `enroll.manual` | Can't scan? Enter the key manually |
 | `enroll.submit` | Verify and continue |
-| `enroll.title` | Set up an authenticator |
-| `login.cancel` | Cancel |
+| `enroll.title` | Set up two-step verification |
+| `login.cancel` | Cancel and return to the application |
 | `login.code` | Code |
-| `login.code_sent` | Code sent. |
+| `login.code_sent` | If an account exists for this address, we sent it a code and a sign-in link. Enter the code, or open the link in this browser. |
 | `login.code_sent_you` | We sent you a code. |
 | `login.continue` | Continue |
 | `login.continue_to` | to continue to |
-| `login.denied` | You don't have access to this application. |
+| `login.denied` | You cannot sign in here. |
 | `login.email` | Email |
-| `login.email_code` | Email me a code |
-| `login.email_explain` | Enter the code we emailed you. |
-| `login.expired` | This sign-in link has expired. Go back to the application and try again. |
-| `login.forgot` | Forgot password? |
-| `login.help` | Need help? |
-| `login.no_account` | Don't have an account? |
-| `login.no_flow` | Start signing in from the application you want to use. |
-| `login.no_methods` | No sign-in methods are enabled. |
+| `login.email_code` | Email me a sign-in code |
+| `login.email_explain` | We'll email a code to your verified address. |
+| `login.expired` | This sign-in link has expired. Please start again from the application. |
+| `login.forgot` | Forgot your password? |
+| `login.help` | Help |
+| `login.no_account` | No account? |
+| `login.no_flow` | Start signing in from the application you want to use, or open your account. |
+| `login.no_methods` | No sign-in method is available for your account. Contact your administrator. |
 | `login.or` | or |
-| `login.other_method` | Use another method |
+| `login.other_method` | or use |
 | `login.passkey` | Sign in with a passkey |
 | `login.password` | Password |
 | `login.privacy` | Privacy |
-| `login.reauth` | Confirm it's you to continue. |
-| `login.recovery_code` | Use a recovery code |
-| `login.register` | Create account |
-| `login.resend` | Resend code |
-| `login.send_code` | Send a code |
+| `login.reauth` | Please confirm it's you to continue. |
+| `login.recovery_code` | Recovery code |
+| `login.register` | Create one |
+| `login.resend` | Send a new code |
+| `login.send_code` | Email me a code |
 | `login.send_code_btn` | Send code |
 | `login.signing_in_as` | Signing in as |
-| `login.sms_explain` | Enter the code we texted you. |
+| `login.sms_explain` | We'll text a code to your verified phone. |
 | `login.submit` | Sign in |
 | `login.terms` | Terms |
-| `login.to_account` | to your account |
-| `login.use_passkey` | Use a passkey |
-| `login.use_password` | Use password |
+| `login.to_account` | Sign in to your account |
+| `login.use_passkey` | Use your passkey |
+| `login.use_password` | Use a password instead |
 | `login.username` | Email or username |
 | `login.verify` | Verify |
 | `login.verify_title` | Verify it's you |
-| `recovery.explain` | Store these codes somewhere safe. Each can be used once if you lose your authenticator. |
-| `recovery.saved` | I've saved them |
+| `method.email_otp` | Code by email |
+| `method.passkey` | Passkey or security key |
+| `method.password` | Password |
+| `method.recovery_code` | Recovery code |
+| `method.sms_otp` | Code by text message |
+| `method.totp` | Authenticator app |
+| `recovery.explain` | If you lose your device, each of these codes signs you in once. Store them somewhere safe; they won't be shown again. |
+| `recovery.saved` | I have saved these codes |
 | `recovery.title` | Save your recovery codes |
-| `register.back` | Back to sign in |
+| `register.back` | I already have an account |
 | `register.email` | Email |
 | `register.family_name` | Last name |
 | `register.given_name` | First name |
 | `register.password` | Password |
-| `register.password_hint` | At least 12 characters. |
+| `register.password_hint` | Use a long password you don't use anywhere else. |
 | `register.submit` | Create account |
 | `register.title` | Create your account |
 | `reset.back` | Back to sign in |
-| `reset.done` | Your password has been changed. You can sign in now. |
-| `reset.hint` | Enter your email and we'll send you a link to reset your password. |
+| `reset.done` | Your password was changed. Sign in with the new one. |
+| `reset.hint` | Use a long password you don't use anywhere else. |
 | `reset.new_password` | New password |
-| `reset.send` | Send reset link |
-| `reset.sent` | If an account exists for that address, we've sent a reset link. |
-| `reset.submit` | Change password |
+| `reset.send` | Email me a code |
+| `reset.sent` | If the account has a verified email address, we sent it a code. |
+| `reset.submit` | Set new password |
 | `reset.title` | Reset your password |
-| `verify.explain` | Confirm your email address to continue. |
+| `scope.email` | See your email address |
+| `scope.oauthz:api` | Manage your account and organizations on your behalf |
+| `scope.offline_access` | Stay signed in (refresh access while you are away) |
+| `scope.openid` | Sign you in |
+| `scope.phone` | See your phone number |
+| `scope.profile` | See your name and profile picture |
+| `verify.explain` | Confirm your email address to finish signing in. |
 | `verify.send` | Send code |
-| `verify.sent` | We sent a code to your email. |
+| `verify.sent` | We sent a code to your email address. |
 | `verify.title` | Verify your email |
 
 The UI's source defines each key with its default text, as
@@ -254,6 +276,8 @@ it can't hide the impersonation banner.
 ## Your own UI
 
 To go further than branding, build the UI yourself and have oauthz serve it.
+One build serves the whole instance, every tenant and organization; branding
+still differs per tenant and organization on top of it.
 oauthz serves whatever is in `OAUTHZ_UI_DIR` under `/ui`, and falls back to
 `index.html` for unknown paths. The container image points `OAUTHZ_UI_DIR` at
 `/usr/share/oauthz/ui`.
@@ -262,7 +286,7 @@ oauthz serves whatever is in `OAUTHZ_UI_DIR` under `/ui`, and falls back to
    restructure the sign-in page, add pages or change the layout.
    `make ui-dev` runs it with live reload against a local server; see
    [BUILDING.md](BUILDING.md).
-2. `npm run build` writes `ui/dist`.
+2. `make ui` (or `npm run build` in `ui/`) writes `ui/dist`.
 3. Serve it: set `OAUTHZ_UI_DIR` to that directory, or build an image from
    the Dockerfile, which copies `ui/dist` into place.
 
@@ -275,8 +299,9 @@ Your UI must keep two things the server relies on:
   be served by oauthz on that host (or through a proxy on the same origin),
   not from another domain.
 
-Without `OAUTHZ_UI_DIR`, oauthz uses a minimal built-in sign-in page at
-`/login?flow=<id>`. That page has no branding, account pages or console.
+Without `OAUTHZ_UI_DIR`, oauthz serves `./ui/dist` if it contains an
+`index.html`. Only when neither exists does it use a minimal built-in sign-in
+page at `/login?flow=<id>`. That page has no branding, account pages or console.
 
 Branding still applies to your own build if it keeps
 [`ui/src/lib/branding.ts`](../ui/src/lib/branding.ts), which loads

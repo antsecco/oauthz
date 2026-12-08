@@ -329,7 +329,10 @@ Implemented in `crates/authz`. Zanzibar-style:
   1. Theme tokens (colors, radius, fonts, logo, favicon, dark-mode overrides).
   2. Text/i18n overrides for every string (`texts[locale][key]`).
   3. Custom CSS.
-  4. A fully custom login app, built from `ui/` or from scratch, served from `OAUTHZ_UI_DIR` on the same origin and driving the flow API. (`custom_login_url` is stored but not yet acted on; see [UI_CUSTOMIZATION.md](UI_CUSTOMIZATION.md#your-own-ui).)
+- A fully custom login app, built from `ui/` or from scratch, replaces the bundle in
+  `OAUTHZ_UI_DIR` for the whole instance (not per tenant) and drives the flow API on the
+  same origin. `custom_login_url` is stored but not yet acted on; see
+  [UI_CUSTOMIZATION.md](UI_CUSTOMIZATION.md#your-own-ui).
 - The UI fetches `GET /api/v1/branding` (resolved for the current host) at boot, so a
   custom domain gets its org's look without a rebuild.
 
