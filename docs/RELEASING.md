@@ -164,9 +164,12 @@ The Minimal image has no package database Trivy can read, so its OS packages
 so instead of showing zeros. oauthz's own dependencies are scanned from the
 lockfiles either way.
 
-The container image is distroless `base-nossl` plus libgcc: the server links
-only libc, libm and libgcc_s (TLS is rustls), so there is no OpenSSL in the
-image to patch.
+The container image is distroless `static` with a static musl binary (TLS is
+rustls): there is no libc, libgcc or OpenSSL in the image to patch, only CA
+certificates and time zone data. Releases made before the static build were
+dynamically linked; their nightly patch releases keep the glibc base
+(`base-nossl` plus libgcc), chosen from the `oauthz.runtime` label that newer
+images carry.
 
 Scans report but do not block a publish: a release that ships with known
 vulnerabilities says so on its page. Pull requests are still gated by
