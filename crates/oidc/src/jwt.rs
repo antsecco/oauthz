@@ -64,10 +64,14 @@ pub(crate) fn find_key<'k>(header: &Value, jwks: &'k [Value]) -> Result<&'k Valu
     jwks.iter().find(|k| k.get("kid").and_then(Value::as_str) == Some(kid)).ok_or(JwtError::UnknownKey)
 }
 
+/// Checks a JWS signature, given the header, the signing input and the
+/// base64url signature.
+pub(crate) type SignatureCheck<'a> = &'a dyn Fn(&Value, &[u8], &str) -> Result<(), JwtError>;
+
 /// Verifies a compact JWS whose signature `check` accepts (given the
 /// header, the signing input and the base64url signature), then validates
 /// `typ`, `iss`, `exp` and `nbf`. Returns the claims.
-pub(crate) fn verify_by(token: &str, v: &Validation<'_>, check: &dyn Fn(&Value, &[u8], &str) -> Result<(), JwtError>) -> Result<Value, JwtError> {
+pub(crate) fn verify_by(token: &str, v: &Validation<'_>, check: SignatureCheck<'_>) -> Result<Value, JwtError> {
     let mut parts = token.split('.');
     let (Some(h), Some(p), Some(s), None) = (parts.next(), parts.next(), parts.next(), parts.next()) else {
         return Err(JwtError::Malformed);
