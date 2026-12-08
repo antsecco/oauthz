@@ -394,7 +394,7 @@ mod tests {
     fn services_have_their_own_endpoints() {
         let url = |v: Value| if let EmailProvider::Api(a) = provider(v) { a.url().ok() } else { None };
         let from = "no-reply@example.com";
-        for (v, want) in [
+        let cases = [
             (json!({"provider": "sendgrid", "api_key": "k", "from": from}), "https://api.sendgrid.com/v3/mail/send"),
             (json!({"provider": "mailgun", "api_key": "k", "domain": "mg.example.com", "from": from}), "https://api.mailgun.net/v3/mg.example.com/messages"),
             (
@@ -415,7 +415,8 @@ mod tests {
             (json!({"provider": "mandrill", "api_key": "k", "from": from}), "https://mandrillapp.com/api/1.0/messages/send"),
             (json!({"provider": "mailchimp", "api_key": "k", "from": from}), "https://mandrillapp.com/api/1.0/messages/send"),
             (json!({"provider": "resend", "api_key": "k", "from": from, "api_base": "https://mail.example.com/"}), "https://mail.example.com/emails"),
-        ] {
+        ];
+        for (v, want) in cases {
             assert_eq!(url(v).as_deref(), Some(want));
         }
         // Configurations round-trip, and the built-in providers keep their tags.
@@ -550,6 +551,9 @@ mod tests {
         // Nothing listens there.
         let closed = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap().local_addr().unwrap();
         let r = send(json!({"provider": "postmark", "server_token": "k", "from": "a@example.com", "api_base": format!("http://{closed}")})).await;
+        assert!(matches!(r, Err(SendError::Provider(_))), "{r:?}");
+        // On a default port (no port in the Host header), an unreachable host.
+        let r = send(json!({"provider": "ses", "region": "eu-west-1", "access_key_id": "a", "secret_access_key": "s", "from": "a@example.com", "api_base": "http://ses.invalid"})).await;
         assert!(matches!(r, Err(SendError::Provider(_))), "{r:?}");
     }
 }

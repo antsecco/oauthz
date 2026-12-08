@@ -80,9 +80,7 @@ impl PasskeyService {
         // with a passkey" works. Preferred, not required: security keys
         // without free slots still register (and work once identified).
         let mut ccr = ccr;
-        if let Some(sel) = ccr.public_key.authenticator_selection.as_mut() {
-            sel.resident_key = Some(webauthn_rs_proto::ResidentKeyRequirement::Preferred);
-        }
+        ccr.public_key.authenticator_selection.iter_mut().for_each(|sel| sel.resident_key = Some(webauthn_rs_proto::ResidentKeyRequirement::Preferred));
         Ok((ccr, state))
     }
 

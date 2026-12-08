@@ -98,10 +98,11 @@ pub fn plan(opts: &PgConnectOptions, policy: &Policy) -> Result<Plan, DbTlsError
 
 /// The URL's `sslrootcert`, `sslcert` and `sslkey` (or sqlx's dashed
 /// spellings).
-fn files(url: &str) -> Result<[Option<PathBuf>; 3], DbTlsError> {
-    let url = url::Url::parse(url).map_err(|e| DbTlsError::Url(e.to_string()))?;
-    let get = |names: [&str; 2]| url.query_pairs().find(|(k, _)| names.contains(&k.as_ref())).map(|(_, v)| PathBuf::from(v.as_ref()));
-    Ok([get(["sslrootcert", "ssl-root-cert"]), get(["sslcert", "ssl-cert"]), get(["sslkey", "ssl-key"])])
+/// The URL already parsed as connection options, so it parses here too.
+fn files(url: &str) -> [Option<PathBuf>; 3] {
+    let url = url::Url::parse(url).ok();
+    let get = |names: [&str; 2]| url.iter().flat_map(|u| u.query_pairs()).find(|(k, _)| names.contains(&k.as_ref())).map(|(_, v)| PathBuf::from(v.as_ref()));
+    [get(["sslrootcert", "ssl-root-cert"]), get(["sslcert", "ssl-cert"]), get(["sslkey", "ssl-key"])]
 }
 
 fn read(path: &Path) -> Result<Vec<u8>, DbTlsError> {
@@ -295,11 +296,16 @@ impl Drop for Relay {
 /// through, if any: keep it as long as the pool. sqlx itself never
 /// negotiates TLS.
 pub async fn connect_options(url: &str, policy: &Policy) -> Result<(PgConnectOptions, Option<Relay>), DbTlsError> {
+    connect_options_in(url, policy, &std::env::temp_dir()).await
+}
+
+/// [`connect_options`], with the relay's socket directory under `parent`.
+pub async fn connect_options_in(url: &str, policy: &Policy, parent: &Path) -> Result<(PgConnectOptions, Option<Relay>), DbTlsError> {
     let opts = PgConnectOptions::from_str(url).map_err(|e| DbTlsError::Url(e.to_string()))?;
     let Plan::Relay { host, port, check, fallback } = plan(&opts, policy)? else {
         return Ok((opts.ssl_mode(PgSslMode::Disable), None));
     };
-    let [root, cert, key] = files(url)?;
+    let [root, cert, key] = files(url);
     let identity = match (&cert, &key) {
         (Some(c), Some(k)) => Some((c.as_path(), k.as_path())),
         (None, None) => None,
@@ -307,7 +313,7 @@ pub async fn connect_options(url: &str, policy: &Policy) -> Result<(PgConnectOpt
     };
     let upstream = Upstream::new(&host, port, client_config(policy, check, root.as_deref(), identity)?, fallback)?;
     upstream.probe().await?;
-    let relay = Relay::start(upstream, &std::env::temp_dir()).map_err(|e| DbTlsError::Tls(format!("relay socket: {e}")))?;
+    let relay = Relay::start(upstream, parent).map_err(|e| DbTlsError::Tls(format!("relay socket: {e}")))?;
     let opts = opts.socket(relay.dir()).ssl_mode(PgSslMode::Disable);
     Ok((opts, Some(relay)))
 }

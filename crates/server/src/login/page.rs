@@ -101,12 +101,8 @@ fn render(v: &View) -> String {
     let a = v.a;
     let base = html_escape(&v.base);
     let mut body = String::from("<h1>Sign in</h1>");
-    if let Some(e) = v.error {
-        body.push_str(&format!("<p role=alert class=err>{}</p>", html_escape(e)));
-    }
-    if let Some(m) = &a.message {
-        body.push_str(&format!("<p>{}</p>", html_escape(m)));
-    }
+    body.push_str(&v.error.map(|e| format!("<p role=alert class=err>{}</p>", html_escape(e))).unwrap_or_default());
+    body.push_str(&a.message.as_ref().map(|m| format!("<p>{}</p>", html_escape(m))).unwrap_or_default());
     let otp_sent = v.otp_sent;
     let code_field = "<label>Code<br><input name=code inputmode=numeric autocomplete=one-time-code required autofocus></label>";
     match a.stage {
@@ -140,9 +136,7 @@ fn render(v: &View) -> String {
             }
         }
         StageName::StepUp | StageName::VerifyEmail => {
-            if let Some(u) = &v.user {
-                body.push_str(&format!("<p>Signing in as <b>{}</b></p>", html_escape(u)));
-            }
+            body.push_str(&v.user.as_ref().map(|u| format!("<p>Signing in as <b>{}</b></p>", html_escape(u))).unwrap_or_default());
             if a.methods.contains(&Method::Totp) {
                 body.push_str(&form(&format!("{base}/totp"), code_field, "Verify authenticator code"));
             }

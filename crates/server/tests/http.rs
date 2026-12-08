@@ -1076,6 +1076,11 @@ async fn hardening_headers_cors_rate_limit_and_metrics() {
     assert_eq!(r.headers["access-control-allow-origin"], "https://spa.example");
     assert!(r.headers.get("access-control-allow-credentials").is_none());
     assert_eq!(pre("https://evil.example").await.status, StatusCode::FORBIDDEN);
+    // A plain request from an origin not on the list is answered, but
+    // without the header that would let the browser hand it to the page.
+    let r = raw(&app, Method::GET, "/api/v1/me", &[("origin", "https://evil.example".into())], None).await;
+    assert!(r.headers.get("access-control-allow-origin").is_none(), "{:?}", r.headers);
+    assert_eq!(r.headers["vary"], "Origin");
 
     // Metrics need the configured token.
     assert_eq!(raw(&app, Method::GET, "/metrics", &[], None).await.status, StatusCode::UNAUTHORIZED);
@@ -1115,7 +1120,7 @@ async fn hardening_headers_cors_rate_limit_and_metrics() {
 
 #[tokio::test]
 async fn management_crud_teams_and_scim() {
-    let Ctx { app, super_token, _guard: _g, .. } = skip_without_db!();
+    let Ctx { app, state, super_token, _guard: _g, .. } = skip_without_db!();
     let su = Some(super_token.as_str());
     let req = |m: Method, path: String, body: Option<Value>| {
         let app = app.clone();
@@ -1262,6 +1267,38 @@ async fn management_crud_teams_and_scim() {
     assert_eq!(s, StatusCode::OK, "{g}");
     assert_eq!(g["displayName"], "Sales");
     assert_eq!(g["members"], json!([]));
+    // Clearing the emails of a user whose userName is the address keeps it;
+    // a name with one part sent changes only that part.
+    let (s, u1) = sc(
+        Method::PATCH,
+        format!("/scim/v2/Users/{uma}"),
+        Some(json!({
+            "schemas": ["urn:ietf:params:scim:api:messages:2.0:PatchOp"],
+            "Operations": [{"op": "remove", "path": "emails"}, {"op": "replace", "path": "name", "value": {"familyName": "Ngo"}}],
+        })),
+    )
+    .await;
+    assert_eq!(s, StatusCode::OK, "{u1}");
+    assert_eq!(u1["emails"][0]["value"], "uma@acme.test", "{u1}");
+    assert_eq!((&u1["name"]["givenName"], &u1["name"]["familyName"]), (&json!("Uma"), &json!("Ngo")), "{u1}");
+    // Relationships with objects the child org owns (an org role, a service
+    // account, as an extended schema could relate them) keep her confined.
+    let (s, role) = req(Method::POST, "/api/v1/roles".into(), Some(json!({"org_id": child_id, "key": "helpers", "name": "Helpers", "permissions": []}))).await;
+    assert_eq!(s, StatusCode::CREATED, "{role}");
+    let (s, e) = req(Method::POST, format!("/api/v1/roles/{}/assignees", role["id"].as_str().unwrap()), Some(json!({"assignee_id": uma}))).await;
+    assert!(s.is_success(), "{e}");
+    let (_, sa) = req(Method::POST, "/api/v1/service-accounts".into(), Some(json!({"name": "bot", "org_id": child_id}))).await;
+    let (_, t) = req(Method::GET, "/api/v1/tenant".into(), None).await;
+    sqlx::query(
+        "INSERT INTO relation_tuples (tenant_id, object_type, object_id, relation, subject_type, subject_id, subject_relation)
+         VALUES ($1, 'sa', $2, 'manager', 'user', $3, '')",
+    )
+    .bind(t["tenant"]["id"].as_str().unwrap())
+    .bind(sa["id"].as_str().unwrap())
+    .bind(&uma)
+    .execute(&state.db)
+    .await
+    .unwrap();
     // Deactivate, then delete (removes membership only for org tokens).
     let (s, u2) = sc(
         Method::PATCH,
@@ -4896,8 +4933,15 @@ async fn builtin_tls_serving_and_refusals() {
     let Ctx { state, _guard, .. } = skip_without_db!();
     // A fixed certificate, served for every host.
     let key = rcgen::KeyPair::generate().unwrap();
-    let cert = rcgen::CertificateParams::new(vec![BASE.to_owned(), "127.0.0.1".to_owned()]).unwrap().self_signed(&key).unwrap();
+    const ACME: &str = "acme.auth.example.com";
+    let cert = rcgen::CertificateParams::new(vec![BASE.to_owned(), ACME.to_owned(), "127.0.0.1".to_owned()]).unwrap().self_signed(&key).unwrap();
     let (cert_file, key_file) = (_guard.dir.join("tls.pem"), _guard.dir.join("tls-key.pem"));
+    // A second tenant, so routing by SNI differs from the default tenant.
+    sqlx::query("INSERT INTO tenants (id, slug, name, branding) VALUES ($1, 'acme', 'Acme', '{}')")
+        .bind(TenantId::generate().to_string())
+        .execute(&state.db)
+        .await
+        .unwrap();
     std::fs::write(&cert_file, cert.pem()).unwrap();
     std::fs::write(&key_file, key.serialize_pem()).unwrap();
     let roots = roots_of(&[&cert.pem()]);
@@ -4917,15 +4961,16 @@ async fn builtin_tls_serving_and_refusals() {
     // A client connecting by address sends no SNI: the Host alone routes it.
     let r = tls_get(addr, "127.0.0.1", &[b"http/1.1"], roots.clone(), BASE, "/healthz").await.unwrap();
     assert_eq!(r.status, 200);
-    // Without a Host, the request is for the name in SNI.
-    {
+    // Without a usable Host (none, or one that isn't text), the request is
+    // for the name in SNI.
+    for (sni, head) in [(BASE, &b""[..]), (ACME, &b""[..]), (ACME, &b"Host: caf\xe9.example\r\n"[..])] {
         use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
-        let mut s = tls_connect(addr, BASE, &[b"http/1.1"], roots.clone()).await.unwrap();
-        s.write_all(b"GET /.well-known/openid-configuration HTTP/1.0\r\n\r\n").await.unwrap();
+        let mut s = tls_connect(addr, sni, &[b"http/1.1"], roots.clone()).await.unwrap();
+        s.write_all(&[&b"GET /.well-known/openid-configuration HTTP/1.0\r\n"[..], head, b"\r\n"].concat()).await.unwrap();
         let mut buf = Vec::new();
         let _ = s.read_to_end(&mut buf).await;
         let text = String::from_utf8_lossy(&buf);
-        assert!(text.starts_with("HTTP/1.0 200") && text.contains(&format!("\"issuer\":\"https://{BASE}\"")), "{text}");
+        assert!(text.starts_with("HTTP/1.0 200") && text.contains(&format!("\"issuer\":\"https://{sni}\"")), "{text}");
     }
     // The post-quantum strict policy (the default): TLS 1.3 with ML-KEM key
     // exchange and 256-bit ciphers; TLS 1.2 and classical-only clients are refused.

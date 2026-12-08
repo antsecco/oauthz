@@ -614,9 +614,7 @@ pub async fn password_reset(State(s): State<AppState>, t: Tenancy, Meta(meta): M
     .await;
     tri!(s, reply, id, r);
     let mut state = ctx.flow.state.clone();
-    if let Some(m) = state.as_object_mut() {
-        m.remove("reset_otp");
-    }
+    let _ = state.as_object_mut().and_then(|m| m.remove("reset_otp"));
     tri!(s, reply, id, oauthz_store::oauth::set_flow_state(&s.db, ctx.flow.id, &state).await);
     axum::Json(json!({"status": "password_reset"})).into_response()
 }

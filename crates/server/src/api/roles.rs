@@ -83,9 +83,8 @@ async fn list(State(s): State<AppState>, auth: Auth, Query(q): Query<ListQuery>)
     };
     let mut out = Vec::new();
     for r in rows {
-        if visible(&s, &auth, &r).await? {
-            out.push(r);
-        }
+        let keep = visible(&s, &auth, &r).await?;
+        out.extend(keep.then_some(r));
     }
     Ok(Json(json!({"roles": out})))
 }

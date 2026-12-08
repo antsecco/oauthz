@@ -116,10 +116,13 @@ HTML report to `coverage-html/`. On `main`, CI publishes the results to the
 * **Outbound HTTP** goes through the SSRF-guarded client in the server state.
 * **Errors**: management API answers RFC 9457 problem JSON (`ApiError`);
   OAuth endpoints answer OAuth errors (`OAuthError`).
-* **Config** comes from `OAUTHZ_*` environment variables (`config.rs`); any of
-  them can be read from a file with `<NAME>_FILE`. Document new ones in
-  `docs/OPERATIONS.md` and `examples/env/production.env`, and expose them in
-  the Helm chart when operators need them.
+* **Config** comes from `OAUTHZ_*` environment variables (`config.rs`), over
+  an optional YAML file of the same names (`OAUTHZ_CONFIG_FILE`); secrets can
+  be read from a file with `<NAME>_FILE`. A new setting goes in
+  `config::SETTINGS` and `oauthz.yaml` with its default (tests fail until
+  both list it); document it in `docs/OPERATIONS.md` and
+  `examples/env/production.env`, and expose it in the Helm chart when
+  operators need it.
 * **Style**: `rustfmt.toml` (max width 160); clippy clean with `-D warnings`;
   no `unwrap()` on input in request paths; comments say why, not what.
 * **Dependencies**: keep `cargo audit` free of vulnerabilities; prefer crates

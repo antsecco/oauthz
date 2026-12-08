@@ -46,9 +46,7 @@ pub async fn security_headers(State(s): State<AppState>, req: Request, next: Nex
              style-src 'self' 'unsafe-inline'; img-src 'self' https: data:; font-src 'self' https: data:; \
              connect-src 'self'; form-action 'self' https:; frame-ancestors 'none'; base-uri 'none'; object-src 'none'"
         );
-        if let Ok(v) = HeaderValue::from_str(&csp) {
-            h.insert(header::CONTENT_SECURITY_POLICY, v);
-        }
+        h.extend(HeaderValue::from_str(&csp).ok().map(|v| (header::CONTENT_SECURITY_POLICY, v)));
     }
     res
 }
@@ -164,9 +162,7 @@ pub async fn rate_limit(State(s): State<AppState>, req: Request, next: Next) -> 
         s.metrics.rate_limited.fetch_add(1, Ordering::Relaxed);
         let secs = 60 - (time::OffsetDateTime::now_utc().unix_timestamp() % 60);
         let mut r = crate::error::ApiError::new(StatusCode::TOO_MANY_REQUESTS, "rate_limited", "too many requests; slow down").into_response();
-        if let Ok(v) = HeaderValue::from_str(&secs.to_string()) {
-            r.headers_mut().insert(header::RETRY_AFTER, v);
-        }
+        r.headers_mut().insert(header::RETRY_AFTER, HeaderValue::from(secs));
         return r;
     }
     next.run(req).await

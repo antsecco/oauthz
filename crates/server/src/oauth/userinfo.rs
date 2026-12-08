@@ -24,9 +24,7 @@ fn bearer_error(code: &str, desc: &str) -> Response {
     let algs = crate::signing::DEFAULT_ALG.as_str();
     let challenge = format!("Bearer error=\"{code}\", error_description=\"{desc}\", DPoP algs=\"{algs}\"");
     let mut r = (StatusCode::UNAUTHORIZED, Json(json!({"error": code, "error_description": desc}))).into_response();
-    if let Ok(v) = header::HeaderValue::from_str(&challenge) {
-        r.headers_mut().insert(header::WWW_AUTHENTICATE, v);
-    }
+    r.headers_mut().extend(header::HeaderValue::from_str(&challenge).ok().map(|v| (header::WWW_AUTHENTICATE, v)));
     r
 }
 
@@ -63,9 +61,7 @@ pub async fn userinfo(State(s): State<AppState>, t: Tenancy, method: axum::http:
     let mut out = user_claims(&user, &scopes);
     out.insert("sub".into(), json!(user.id));
     out.insert("tenant_id".into(), json!(t.tenant_id));
-    if let Some(o) = claims.get("org_id") {
-        out.insert("org_id".into(), o.clone());
-    }
+    out.extend(claims.get("org_id").map(|o| ("org_id".to_owned(), o.clone())));
     if let Some(a) = claims.get("act") {
         out.insert("act".into(), a.clone());
     }
@@ -184,9 +180,7 @@ pub(crate) fn frontchannel_page(issuer: &str, frames: &[url::Url], next: Option<
     let csp =
         format!("default-src 'none'; frame-src {}; style-src 'unsafe-inline'; frame-ancestors 'none'; base-uri 'none'; form-action 'none'", origins.join(" "));
     let mut r = ([(header::SET_COOKIE, clear)], Html(html)).into_response();
-    if let Ok(v) = header::HeaderValue::from_str(&csp) {
-        r.headers_mut().insert(header::CONTENT_SECURITY_POLICY, v);
-    }
+    r.headers_mut().extend(header::HeaderValue::from_str(&csp).ok().map(|v| (header::CONTENT_SECURITY_POLICY, v)));
     r
 }
 

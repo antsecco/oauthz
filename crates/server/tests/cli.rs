@@ -58,6 +58,25 @@ fn version_and_unknown_commands() {
     assert!(out(&o).contains("unknown command \"frobnicate\""), "{}", out(&o));
 }
 
+/// `OAUTHZ_CONFIG_FILE` is read at start: its settings count, and one it
+/// does not know stops the server before anything else happens.
+#[test]
+fn the_configuration_file_is_read_at_start() {
+    let dir = std::env::temp_dir().join(format!("oauthz-cli-{}", rand::random::<u32>()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let file = dir.join("oauthz.yaml");
+    std::fs::write(&file, "OAUTHZ_REGION: eu1\nOAUTHZ_LISTN: 0.0.0.0:1\n").unwrap();
+    let o = oauthz(&["serve"], &[("OAUTHZ_CONFIG_FILE", file.display().to_string())]);
+    assert!(!o.status.success());
+    assert!(out(&o).contains("OAUTHZ_LISTN is not a setting"), "{}", out(&o));
+    // A known file whose settings are incomplete: the error names what is missing.
+    std::fs::write(&file, "OAUTHZ_REGION: eu1\nOAUTHZ_MTLS: disabled\n").unwrap();
+    let o = oauthz(&["serve"], &[("OAUTHZ_CONFIG_FILE", file.display().to_string())]);
+    assert!(!o.status.success());
+    assert!(out(&o).contains("DATABASE_URL is required"), "{}", out(&o));
+    let _ = std::fs::remove_dir_all(dir);
+}
+
 #[test]
 fn bootstrap_token_is_printed_once_written() {
     let dir = std::env::temp_dir().join(format!("oauthz-cli-{}", rand::random::<u32>()));
@@ -185,6 +204,8 @@ async fn serve_tls(redirect: bool) {
         .env("OAUTHZ_TLS_KEY_FILE", dir.join("tls-key.pem"))
         .env("OAUTHZ_MTLS", "disabled")
         .env("OAUTHZ_HTTP_REDIRECT", redirect.to_string())
+        // Instances that only serve (workers run elsewhere) start the same way.
+        .env("OAUTHZ_RUN_WORKERS", redirect.to_string())
         .env("OAUTHZ_PUBLIC_URL", format!("https://localhost:{https}"))
         .env("OAUTHZ_BOOTSTRAP_PAT_FILE", dir.join("bootstrap.pat"))
         .env("OAUTHZ_UI_DIR", dir.join("no-ui"))

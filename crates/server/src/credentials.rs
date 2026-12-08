@@ -115,11 +115,8 @@ pub async fn tenant_origins(s: &AppState, tenant_id: TenantId, tenant_slug: &str
     let host = format!("{tenant_slug}.{base}");
     let mut out = vec![(host.clone(), format!("{}://{host}{port}", u.scheme()))];
     // The default tenant is also served on the public URL's own host.
-    if tenant_slug == s.config.default_tenant_slug
-        && let Some(h) = u.host_str()
-    {
-        out.insert(0, (h.to_owned(), format!("{}://{h}{port}", u.scheme())));
-    }
+    let own = u.host_str().filter(|_| tenant_slug == s.config.default_tenant_slug);
+    out.splice(0..0, own.map(|h| (h.to_owned(), format!("{}://{h}{port}", u.scheme()))));
     for o in oauthz_store::orgs::list(&s.db, tenant_id, None, oauthz_store::Keyset::ALL).await? {
         if o.parent_id.is_none() {
             let h = format!("{}.{host}", o.slug);

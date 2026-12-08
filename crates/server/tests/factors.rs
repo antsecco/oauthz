@@ -242,6 +242,14 @@ async fn password_and_code_refusals() {
     step(&app, &flow, &fc, "password", json!({"username": "eve", "password": "eve's long password"})).await;
     let r = step(&app, &flow, &fc, "otp/send", json!({"channel": "sms"})).await;
     assert!(r.status.is_success(), "{}", String::from_utf8_lossy(&r.body));
+    let code = {
+        let outbox = state.outbox.lock().unwrap();
+        let m = outbox.iter().rev().find(|m| m.to == "+15555550188").unwrap();
+        m.text.split(|c: char| !c.is_ascii_digit()).find(|w| w.len() == 6).unwrap().to_owned()
+    };
+    let r = step(&app, &flow, &fc, "otp/verify", json!({"code": code})).await;
+    assert!(r.status.is_success(), "{}", String::from_utf8_lossy(&r.body));
+    assert_eq!(r.json()["status"], "complete", "the text message is the second factor: {}", r.json());
     user(&app, su, "gil", json!({})).await;
     let (flow, fc) = local_flow(&app, &[]).await;
     let r = step(&app, &flow, &fc, "otp/send", json!({"channel": "email", "login": "gil@example.com"})).await;

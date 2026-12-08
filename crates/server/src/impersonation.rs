@@ -108,11 +108,7 @@ async fn restore(State(s): State<AppState>, t: Tenancy, headers: HeaderMap) -> R
         cookies.push(set_cookie(&s, SESSION_COOKIE, "", "/", 0));
     }
     let mut resp = Json(json!({"restored": restored, "redirect": s.config.routes.public("/ui/")})).into_response();
-    for c in cookies {
-        if let Ok(v) = c.parse() {
-            resp.headers_mut().append(header::SET_COOKIE, v);
-        }
-    }
+    resp.headers_mut().extend(cookies.iter().filter_map(|c| c.parse().ok()).map(|v| (header::SET_COOKIE, v)));
     resp
 }
 
@@ -543,11 +539,7 @@ async fn stop(State(s): State<AppState>, auth: Auth, headers: HeaderMap) -> Resu
     let cookies = restore_cookies(&s, &auth.tenancy, &headers, &i).await;
     let redirect = i.return_url.clone().unwrap_or_else(|| s.config.routes.public("/ui/"));
     let mut resp = Json(json!({"redirect": redirect})).into_response();
-    for c in cookies {
-        if let Ok(v) = c.parse() {
-            resp.headers_mut().append(header::SET_COOKIE, v);
-        }
-    }
+    resp.headers_mut().extend(cookies.iter().filter_map(|c| c.parse().ok()).map(|v| (header::SET_COOKIE, v)));
     Ok(resp)
 }
 
@@ -581,11 +573,7 @@ async fn redeem(State(s): State<AppState>, t: Tenancy, Meta(meta): Meta, headers
         Ok(cookies) => {
             let mut resp = Redirect::to(&s.config.routes.public("/ui/")).into_response();
             *resp.status_mut() = StatusCode::SEE_OTHER;
-            for c in cookies {
-                if let Ok(v) = c.parse() {
-                    resp.headers_mut().append(header::SET_COOKIE, v);
-                }
-            }
+            resp.headers_mut().extend(cookies.iter().filter_map(|c| c.parse().ok()).map(|v| (header::SET_COOKIE, v)));
             resp
         }
         Err(e) => error_page(e.status, &e.detail),

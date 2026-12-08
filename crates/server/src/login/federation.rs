@@ -234,9 +234,7 @@ pub async fn offered(s: &AppState, t: &Tenancy, org: Option<OrgId>, only: Option
     for r in rows {
         let i = idp_from_row(r)?;
         // Directories are used by the password step, not as buttons.
-        if i.kind != "ldap" && only.is_none_or(|ids| ids.contains(&i.id)) {
-            out.push(info(&i));
-        }
+        out.extend((i.kind != "ldap" && only.is_none_or(|ids| ids.contains(&i.id))).then(|| info(&i)));
     }
     Ok(out)
 }
@@ -552,10 +550,10 @@ fn apple_name(ext: &mut External, user: Option<&str>) {
         |k: &str| v.get("name").and_then(|n| n.get(k)).and_then(Value::as_str).map(str::trim).filter(|x| !x.is_empty() && x.len() <= 200).map(str::to_owned);
     ext.given_name = ext.given_name.take().or_else(|| part("firstName"));
     ext.family_name = ext.family_name.take().or_else(|| part("lastName"));
-    if ext.name.is_none() {
+    ext.name = ext.name.take().or_else(|| {
         let full = [ext.given_name.clone(), ext.family_name.clone()].into_iter().flatten().collect::<Vec<_>>().join(" ");
-        ext.name = (!full.is_empty()).then_some(full);
-    }
+        (!full.is_empty()).then_some(full)
+    });
 }
 
 const APPLE_ISSUER: &str = "https://appleid.apple.com";

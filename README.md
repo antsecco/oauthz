@@ -5,6 +5,9 @@
   </picture>
 </h1>
 
+**→ [Quickstart](docs/QUICKSTART.md)**: running and signing in within five minutes. ·
+**[Configuration](docs/CONFIGURATION.md)**: every setting, with defaults in [`oauthz.yaml`](oauthz.yaml).
+
 [![CI](https://github.com/antsecco/oauthz/actions/workflows/ci.yml/badge.svg?branch=main)](https://github.com/antsecco/oauthz/actions/workflows/ci.yml?query=branch%3Amain) [![Coverage](https://img.shields.io/endpoint?url=https%3A%2F%2Fraw.githubusercontent.com%2Fantsecco%2Foauthz%2Fquality%2Fbadges%2Fcoverage.json)](https://github.com/antsecco/oauthz/blob/quality/QUALITY.md) [![CodeQL alerts](https://img.shields.io/endpoint?url=https%3A%2F%2Fraw.githubusercontent.com%2Fantsecco%2Foauthz%2Fquality%2Fbadges%2Fcodeql.json)](https://github.com/antsecco/oauthz/blob/quality/QUALITY.md)
 
 A self-hostable, multi-tenant OpenID Connect and OAuth 2.1 provider with
@@ -32,12 +35,13 @@ Postgres.
 ## Quick start
 
 Try it on your machine with Docker Compose (everything on
-`http://localhost:8080`; emails and one-time codes go to the log):
+`http://localhost:8080`; emails and one-time codes go to the log). The
+[Quickstart](docs/QUICKSTART.md) walks through it to your first sign-in:
 
 ```bash
 git clone https://github.com/antsecco/oauthz && cd oauthz/examples/docker-compose
 export OAUTHZ_MASTER_KEY=$(openssl rand -base64 32)
-docker compose -f compose.quickstart.yaml up -d
+docker compose -f compose.quickstart.yaml up -d --wait
 docker compose -f compose.quickstart.yaml exec oauthz oauthz bootstrap-token
 ```
 
@@ -94,9 +98,11 @@ the full report (coverage per crate, open alerts), rebuilt on every merge.
 
 | | |
 |---|---|
+| [Quickstart](docs/QUICKSTART.md) | from nothing to signing in, on your machine |
+| [Configuration](docs/CONFIGURATION.md) · [`oauthz.yaml`](oauthz.yaml) | every setting, its default and where it can be set |
 | [Features](docs/FEATURES.md) | what oauthz does |
 | [Self-hosting](docs/SELF_HOSTING.md) | Helm, Docker Compose, Kustomize, binaries, going live |
-| [Operations](docs/OPERATIONS.md) | configuration reference, TLS, backups, upgrades, monitoring |
+| [Operations](docs/OPERATIONS.md) | TLS, routes, providers, backups, upgrades, monitoring |
 | [API](docs/API.md) | endpoints, management API, authentication |
 | [Building](docs/BUILDING.md) | build, run and test from source |
 | [Contributing](docs/CONTRIBUTING.md) | how to send a change |

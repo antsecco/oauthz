@@ -48,9 +48,8 @@ pub async fn create(tx: &mut AuditedTx, slug: &str, name: &str) -> Result<Tenant
     let t = Tenant::try_from(row)?;
     let data = json!({"slug": t.slug, "name": t.name});
     tx.record(Event::new(EventType::TenantCreated).resource(t.id).data(data.clone()));
-    if tx.ctx().tenant_id != t.id {
-        tx.record(Event::new(EventType::TenantCreated).resource(t.id).in_tenant(t.id).data(data));
-    }
+    // The id is new, so never the actor's tenant: record it there too.
+    tx.record(Event::new(EventType::TenantCreated).resource(t.id).in_tenant(t.id).data(data));
     Ok(t)
 }
 

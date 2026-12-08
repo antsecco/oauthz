@@ -431,13 +431,10 @@ impl UserAttrs {
                 self.given_name = Some(None);
                 self.family_name = Some(None);
             }
+            // Sub-attributes left out keep what an earlier operation set.
             "name" => {
-                if let Some(g) = v.get("givenName") {
-                    self.given_name = Some(opt_str(g));
-                }
-                if let Some(f) = v.get("familyName") {
-                    self.family_name = Some(opt_str(f));
-                }
+                self.given_name = v.get("givenName").map(opt_str).or(self.given_name.take());
+                self.family_name = v.get("familyName").map(opt_str).or(self.family_name.take());
             }
             "emails" => self.email = Some(if null { None } else { primary_value(v) }),
             p if p.starts_with("emails[") && p.ends_with("].value") => self.email = Some(opt_str(v)),
@@ -539,9 +536,7 @@ async fn create_user(State(s): State<AppState>, a: ScimAuth, Json(body): Json<Va
     tx.commit().await?;
     let user = users::get(&s.db, a.tenancy.tenant_id, user.id).await?;
     let mut r = scim_json(StatusCode::CREATED, render_user(&a, &user, ext));
-    if let Ok(loc) = HeaderValue::from_str(&format!("{}/Users/{}", a.base, user.id)) {
-        r.headers_mut().insert(header::LOCATION, loc);
-    }
+    r.headers_mut().extend(HeaderValue::from_str(&format!("{}/Users/{}", a.base, user.id)).ok().map(|loc| (header::LOCATION, loc)));
     Ok(r)
 }
 
@@ -805,9 +800,7 @@ async fn create_group(State(s): State<AppState>, a: ScimAuth, Json(body): Json<V
     teams::set_members(&mut tx, &t, &members).await?;
     tx.commit().await?;
     let mut r = scim_json(StatusCode::CREATED, render_group(&s, &a, &t).await?);
-    if let Ok(loc) = HeaderValue::from_str(&format!("{}/Groups/{}", a.base, t.id)) {
-        r.headers_mut().insert(header::LOCATION, loc);
-    }
+    r.headers_mut().extend(HeaderValue::from_str(&format!("{}/Groups/{}", a.base, t.id)).ok().map(|loc| (header::LOCATION, loc)));
     Ok(r)
 }
 

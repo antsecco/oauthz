@@ -257,9 +257,7 @@ pub fn record(tx: &mut AuditedTx, i: &Impersonation, event: EventType, extra: se
         "impersonation_id": i.id, "target_user_id": i.target_user_id, "actor_id": i.actor_id,
         "actor_tenant_id": i.actor_tenant_id, "via": i.via, "reason": i.reason,
     });
-    if let (Some(d), serde_json::Value::Object(e)) = (data.as_object_mut(), extra) {
-        d.extend(e);
-    }
+    data.as_object_mut().into_iter().zip(extra.as_object()).for_each(|(d, e)| d.extend(e.clone()));
     let ev = Event::new(event).resource(i.target_user_id).data(data);
     if i.actor_tenant_id != i.tenant_id {
         tx.record(Event { tenant_id: Some(i.actor_tenant_id), ..ev.clone() });

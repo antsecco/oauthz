@@ -113,17 +113,13 @@ fn check_name(name: &str) -> Result<()> {
 /// Validates and normalizes (sorts, dedups) a permission list for a scope.
 pub fn normalize_permissions(org: Option<OrgId>, perms: &[String]) -> Result<Vec<String>> {
     let allowed = permissions_for(org);
-    let mut out: Vec<String> = Vec::new();
-    for p in perms {
-        if !allowed.iter().any(|a| a.key == p) {
-            let keys: Vec<&str> = allowed.iter().map(|a| a.key).collect();
-            return Err(StoreError::Invalid(format!("unknown permission {p:?} for this scope; use one of {keys:?}")));
-        }
-        if !out.contains(p) {
-            out.push(p.clone());
-        }
+    if let Some(p) = perms.iter().find(|p| !allowed.iter().any(|a| a.key == *p)) {
+        let keys: Vec<&str> = allowed.iter().map(|a| a.key).collect();
+        return Err(StoreError::Invalid(format!("unknown permission {p:?} for this scope; use one of {keys:?}")));
     }
+    let mut out = perms.to_vec();
     out.sort();
+    out.dedup();
     Ok(out)
 }
 

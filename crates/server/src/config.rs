@@ -1,5 +1,8 @@
-//! Process configuration, read from environment variables.
+//! Process configuration, read from environment variables and, when
+//! `OAUTHZ_CONFIG_FILE` names one, a YAML file of the same settings
+//! (`oauthz.yaml` at the repository root lists them all with defaults).
 
+use std::collections::BTreeMap;
 use std::net::SocketAddr;
 use std::path::PathBuf;
 
@@ -182,7 +185,20 @@ impl Config {
     }
 
     pub fn from_env() -> anyhow::Result<Self> {
-        Self::from_vars(|k: &str| std::env::var(k).ok())
+        Self::from_env_and_file(|k: &str| std::env::var(k).ok())
+    }
+
+    /// The configuration from the environment `env` over the settings of
+    /// the file `OAUTHZ_CONFIG_FILE` names, if any: a variable that is set
+    /// (and not empty) wins over the file. A secret set in the environment,
+    /// as `<NAME>` or `<NAME>_FILE`, hides both forms in the file, so a
+    /// file's `<NAME>_FILE` can't replace the environment's `<NAME>`.
+    pub fn from_env_and_file(env: impl Fn(&str) -> Option<String>) -> anyhow::Result<Self> {
+        let env = |k: &str| env(k).filter(|v| !v.is_empty());
+        let file = env("OAUTHZ_CONFIG_FILE").map(|path| read_settings_file(&path)).transpose()?.unwrap_or_default();
+        let in_env = |n: &str| env(n).or_else(|| env(&format!("{n}_FILE"))).is_some();
+        let hidden = |k: &str| [k.strip_suffix("_FILE").unwrap_or(k)].iter().any(|n| FILE_SETTINGS.contains(n) && in_env(n));
+        Self::from_vars(|k| env(k).or_else(|| file.get(k).filter(|_| !hidden(k)).cloned()))
     }
 
     /// The configuration from `var` (the environment, in production). Empty
@@ -310,6 +326,102 @@ impl Config {
     pub fn base_domain(&self) -> String {
         self.public_url.host_str().unwrap_or_default().to_ascii_lowercase()
     }
+}
+
+/// Every setting `Config::from_vars` reads, besides `OAUTHZ_ROUTE_<NAME>`
+/// and the `<NAME>_FILE` forms of [`FILE_SETTINGS`]. `oauthz.yaml` lists
+/// each one (tests keep the three in step).
+pub const SETTINGS: &[&str] = &[
+    "OAUTHZ_REGION",
+    "DATABASE_URL",
+    "OAUTHZ_MASTER_KEY",
+    "OAUTHZ_MASTER_KEYS",
+    "OAUTHZ_LISTEN",
+    "OAUTHZ_PUBLIC_URL",
+    "OAUTHZ_DEFAULT_TENANT_SLUG",
+    "OAUTHZ_BOOTSTRAP_PAT_FILE",
+    "OAUTHZ_UI_DIR",
+    "OAUTHZ_REQUEST_TIMEOUT_SECS",
+    "OAUTHZ_MAX_BODY_BYTES",
+    "OAUTHZ_RUN_WORKERS",
+    "OAUTHZ_MTLS",
+    "OAUTHZ_TLS_LISTEN",
+    "OAUTHZ_TLS_CERT_FILE",
+    "OAUTHZ_TLS_KEY_FILE",
+    "OAUTHZ_TLS_CA_FILE",
+    "OAUTHZ_ACME_DIRECTORY",
+    "OAUTHZ_ACME_EMAIL",
+    "OAUTHZ_ACME_CA_FILE",
+    "OAUTHZ_HTTP_REDIRECT",
+    "OAUTHZ_PQC_ENABLED",
+    "OAUTHZ_PQC_MODE",
+    "OAUTHZ_CLIENT_TLS_CA_FILE",
+    "OAUTHZ_CLIENT_TLS_CERT_FILE",
+    "OAUTHZ_CLIENT_TLS_KEY_FILE",
+    "OAUTHZ_TRUST_PROXY_HEADERS",
+    "OAUTHZ_TRUSTED_PROXY_HOPS",
+    "OAUTHZ_ALLOW_PRIVATE_OUTBOUND",
+    "OAUTHZ_DB_MAX_CONNECTIONS",
+    "REDIS_URL",
+    "OAUTHZ_CACHE_TTL_SECS",
+    "OAUTHZ_RATE_LIMIT_PER_MINUTE",
+    "OAUTHZ_DPOP_NONCE",
+    "OAUTHZ_BREACH_RANGE_URL",
+    "OAUTHZ_CAPTCHA_VERIFY_URL",
+    "OAUTHZ_EMAIL_PROVIDER",
+    "OAUTHZ_SMS_PROVIDER",
+    "OAUTHZ_ALLOW_LOG_PROVIDER",
+    "OAUTHZ_LOG_FORMAT",
+    "OAUTHZ_METRICS",
+    "OAUTHZ_METRICS_TOKEN",
+    "OAUTHZ_AUDIT_SINKS",
+    "OAUTHZ_ROUTES",
+];
+
+/// Settings that may also be read from a file named by `<NAME>_FILE`.
+pub const FILE_SETTINGS: &[&str] = &[
+    "DATABASE_URL",
+    "REDIS_URL",
+    "OAUTHZ_MASTER_KEY",
+    "OAUTHZ_MASTER_KEYS",
+    "OAUTHZ_EMAIL_PROVIDER",
+    "OAUTHZ_SMS_PROVIDER",
+    "OAUTHZ_METRICS_TOKEN",
+    "OAUTHZ_AUDIT_SINKS",
+];
+
+/// Is `name` a setting a configuration file may hold?
+pub fn is_setting(name: &str) -> bool {
+    SETTINGS.contains(&name)
+        || name.strip_suffix("_FILE").is_some_and(|n| FILE_SETTINGS.contains(&n))
+        || name.strip_prefix("OAUTHZ_ROUTE_").is_some_and(|r| crate::paths::ROUTES.iter().any(|route| route.name.to_ascii_uppercase() == r))
+}
+
+/// The settings of the YAML file at `path`.
+pub fn read_settings_file(path: &str) -> anyhow::Result<BTreeMap<String, String>> {
+    let text = std::fs::read_to_string(path).with_context(|| format!("OAUTHZ_CONFIG_FILE: cannot read {path}"))?;
+    parse_settings(&text).with_context(|| format!("OAUTHZ_CONFIG_FILE {path}"))
+}
+
+/// A YAML map of setting names to values, as the environment would hold
+/// them: strings as they are, booleans and numbers as written, maps and
+/// lists as JSON. Null values are left out (unset); unknown names are
+/// refused, so a misspelt setting does not go unnoticed.
+pub fn parse_settings(yaml: &str) -> anyhow::Result<BTreeMap<String, String>> {
+    let map: Option<BTreeMap<String, serde_json::Value>> = serde_saphyr::from_str(yaml).map_err(|e| anyhow::anyhow!("not a YAML map of settings: {e}"))?;
+    let mut out = BTreeMap::new();
+    for (name, value) in map.unwrap_or_default() {
+        if !is_setting(&name) {
+            bail!("{name} is not a setting (oauthz.yaml lists them all)");
+        }
+        let value = match value {
+            serde_json::Value::Null => continue,
+            serde_json::Value::String(s) => s,
+            other => other.to_string(),
+        };
+        out.insert(name, value);
+    }
+    Ok(out)
 }
 
 fn num<T: std::str::FromStr>(v: Option<String>, default: T, name: &str) -> anyhow::Result<T> {
@@ -477,5 +589,151 @@ mod env_tests {
         assert!(err(&half).contains("or neither (ACME)"));
         assert!(err(&[("OAUTHZ_PQC_ENABLED", "maybe")]).contains("OAUTHZ_PQC_ENABLED must be true or false"));
         assert!(err(&[("OAUTHZ_PQC_MODE", "off")]).contains("OAUTHZ_PQC_MODE must be strict or loose"));
+    }
+}
+
+#[cfg(test)]
+mod file_tests {
+    use super::*;
+    use std::cell::RefCell;
+    use std::collections::{BTreeSet, HashMap};
+
+    const REFERENCE: &str = include_str!("../../../oauthz.yaml");
+    const REQUIRED: &[(&str, &str)] = &[("OAUTHZ_REGION", "eu1"), ("DATABASE_URL", "postgres://db/oauthz"), ("OAUTHZ_MASTER_KEY", "a2V5")];
+
+    fn env(vars: &[(&str, &str)]) -> impl Fn(&str) -> Option<String> + use<> {
+        let map: HashMap<String, String> = vars.iter().map(|(k, v)| ((*k).to_owned(), (*v).to_owned())).collect();
+        move |k: &str| map.get(k).cloned()
+    }
+
+    fn temp_file(contents: &str) -> String {
+        let p = std::env::temp_dir().join(format!("oauthz-{}.yaml", uuid::Uuid::new_v4()));
+        std::fs::write(&p, contents).unwrap();
+        p.to_string_lossy().into_owned()
+    }
+
+    #[test]
+    fn the_reference_file_holds_the_defaults() {
+        let file = parse_settings(REFERENCE).unwrap();
+        let with_file = |extra: &[(&str, &str)]| {
+            let get = env(&[REQUIRED, extra].concat());
+            Config::from_vars(|k| get(k).or_else(|| file.get(k).cloned()))
+        };
+        let without = |extra: &[(&str, &str)]| Config::from_vars(env(&[REQUIRED, extra].concat()));
+        // Mutual TLS is required by default: both refuse to start alike.
+        assert_eq!(format!("{:#}", with_file(&[]).unwrap_err()), format!("{:#}", without(&[]).unwrap_err()));
+        // With it disabled they are the same configuration.
+        let off = [("OAUTHZ_MTLS", "disabled"), ("OAUTHZ_BOOTSTRAP_PAT_FILE", "/pat")];
+        assert_eq!(format!("{:?}", with_file(&off).unwrap()), format!("{:?}", without(&off).unwrap()));
+        // Its route entries leave OAUTHZ_ROUTES in charge.
+        let c = with_file(&[off[0], ("OAUTHZ_ROUTES", r#"{"token":"/custom/token"}"#)]).unwrap();
+        assert_eq!(c.routes.public("/oauth/token"), "/custom/token");
+    }
+
+    #[test]
+    fn the_reference_file_lists_every_setting_the_server_reads() {
+        // Every key in the file is a setting, and every setting is in it.
+        let keys: BTreeMap<String, serde_json::Value> = serde_saphyr::from_str(REFERENCE).unwrap();
+        assert!(keys.keys().all(|k| is_setting(k)), "{keys:?}");
+        for s in SETTINGS {
+            assert!(keys.contains_key(*s), "{s} is missing from oauthz.yaml");
+        }
+        for r in crate::paths::ROUTES {
+            let k = format!("OAUTHZ_ROUTE_{}", r.name.to_ascii_uppercase());
+            // Unset, so OAUTHZ_ROUTES isn't overridden; the comment gives the default.
+            assert_eq!(keys.get(&k), Some(&serde_json::Value::Null), "{k}");
+            assert!(REFERENCE.lines().any(|l| l == format!("{k}: null  # {}", r.internal)), "{k}");
+        }
+        // Every name the server asks for, on every path through the
+        // configuration, is a known setting, and each setting is asked for.
+        let asked = RefCell::new(BTreeSet::new());
+        let run = |vars: &[(&str, &str)]| {
+            let get = env(vars);
+            let _ = Config::from_vars(|k| {
+                asked.borrow_mut().insert(k.to_owned());
+                get(k)
+            });
+        };
+        run(&[REQUIRED, &[("OAUTHZ_MTLS", "disabled")]].concat());
+        run(&[REQUIRED, &[("OAUTHZ_MTLS", "disabled"), ("OAUTHZ_PUBLIC_URL", "https://a.example"), ("OAUTHZ_TLS_LISTEN", "0.0.0.0:8443")]].concat());
+        let asked = asked.into_inner();
+        for k in &asked {
+            assert!(is_setting(k), "{k} is read but is not in SETTINGS");
+        }
+        for s in SETTINGS {
+            assert!(asked.contains(*s), "{s} is in SETTINGS but never read");
+        }
+    }
+
+    #[test]
+    fn settings_files_are_checked() {
+        let p = |y: &str| parse_settings(y).map_err(|e| format!("{e:#}"));
+        // Comments only, or nothing: no settings.
+        assert!(p("# nothing yet\n").unwrap().is_empty());
+        assert!(p("").unwrap().is_empty());
+        // Values as the environment would hold them.
+        let s = p("OAUTHZ_LISTEN: 127.0.0.1:9000\nOAUTHZ_METRICS: false\nOAUTHZ_CACHE_TTL_SECS: 0\nREDIS_URL: null\n\
+                   OAUTHZ_ROUTE_TOKEN: /token\nOAUTHZ_MASTER_KEY_FILE: /run/key\n\
+                   OAUTHZ_AUDIT_SINKS:\n  - {name: out, type: stdout}\nOAUTHZ_ROUTES: {jwks: /keys}\n")
+        .unwrap();
+        assert_eq!(s["OAUTHZ_LISTEN"], "127.0.0.1:9000");
+        assert_eq!((s["OAUTHZ_METRICS"].as_str(), s["OAUTHZ_CACHE_TTL_SECS"].as_str()), ("false", "0"));
+        assert!(!s.contains_key("REDIS_URL"), "null is unset");
+        assert_eq!((s["OAUTHZ_ROUTE_TOKEN"].as_str(), s["OAUTHZ_MASTER_KEY_FILE"].as_str()), ("/token", "/run/key"));
+        assert_eq!(serde_json::from_str::<serde_json::Value>(&s["OAUTHZ_AUDIT_SINKS"]).unwrap(), serde_json::json!([{"name": "out", "type": "stdout"}]));
+        assert_eq!(s["OAUTHZ_ROUTES"], r#"{"jwks":"/keys"}"#);
+        // Misspelt, unknown, or not a map of settings.
+        assert!(p("OAUTHZ_LISTN: 0.0.0.0:1\n").unwrap_err().contains("OAUTHZ_LISTN is not a setting"));
+        assert!(p("OAUTHZ_ROUTE_NOPE: /x\n").unwrap_err().contains("is not a setting"));
+        // Routes are read as OAUTHZ_ROUTE_<NAME> in upper case only.
+        assert!(p("OAUTHZ_ROUTE_token: /x\n").unwrap_err().contains("OAUTHZ_ROUTE_token is not a setting"));
+        assert!(p("OAUTHZ_LISTEN_FILE: /x\n").unwrap_err().contains("is not a setting"), "only secrets come from files");
+        assert!(p("RUST_LOG: debug\n").unwrap_err().contains("is not a setting"));
+        assert!(p("- OAUTHZ_LISTEN\n").unwrap_err().contains("not a YAML map of settings"));
+        assert!(p("OAUTHZ_LISTEN: [unclosed\n").unwrap_err().contains("not a YAML map of settings"));
+    }
+
+    #[test]
+    fn the_environment_wins_over_the_file() {
+        let path = temp_file("OAUTHZ_REGION: file1\nOAUTHZ_LISTEN: 127.0.0.1:9000\nOAUTHZ_MTLS: disabled\nOAUTHZ_DEFAULT_TENANT_SLUG: acme\n");
+        let c = Config::from_env_and_file(env(&[
+            ("OAUTHZ_CONFIG_FILE", &path),
+            ("OAUTHZ_REGION", "env1"),
+            ("OAUTHZ_DEFAULT_TENANT_SLUG", ""),
+            ("DATABASE_URL", "postgres://db/x"),
+            ("OAUTHZ_MASTER_KEY", "a2V5"),
+        ]))
+        .unwrap();
+        assert_eq!(c.region, "env1", "the environment wins");
+        assert_eq!(c.listen.to_string(), "127.0.0.1:9000", "the file fills in");
+        assert_eq!(c.default_tenant_slug, "acme", "an empty variable is unset");
+        // Without a file, the environment alone.
+        let c = Config::from_env_and_file(env(&[REQUIRED, &[("OAUTHZ_MTLS", "disabled"), ("OAUTHZ_CONFIG_FILE", "")]].concat())).unwrap();
+        assert_eq!(c.listen.port(), 8080);
+        // A file that cannot be read, or is not settings, stops the start.
+        let e = format!("{:#}", Config::from_env_and_file(env(&[("OAUTHZ_CONFIG_FILE", "/nonexistent/oauthz.yaml")])).unwrap_err());
+        assert!(e.contains("cannot read /nonexistent/oauthz.yaml"), "{e}");
+        let bad = temp_file("OAUTHZ_LISTN: x\n");
+        let e = format!("{:#}", Config::from_env_and_file(env(&[("OAUTHZ_CONFIG_FILE", &bad)])).unwrap_err());
+        assert!(e.contains(&bad) && e.contains("OAUTHZ_LISTN is not a setting"), "{e}");
+    }
+
+    #[test]
+    fn a_secret_in_the_environment_hides_both_forms_in_the_file() {
+        let (env_db, file_db, file_redis) = (temp_file("postgres://env-file/x\n"), temp_file("postgres://file-file/x\n"), temp_file("redis://file-file\n"));
+        let path = temp_file(&format!(
+            "OAUTHZ_REGION: eu1\nOAUTHZ_MTLS: disabled\nOAUTHZ_MASTER_KEY: a2V5\nDATABASE_URL_FILE: {file_db}\nDATABASE_URL: postgres://file/x\nREDIS_URL_FILE: {file_redis}\n"
+        ));
+        let load = |vars: &[(&str, &str)]| Config::from_env_and_file(env(&[&[("OAUTHZ_CONFIG_FILE", path.as_str())], vars].concat())).unwrap();
+        // The environment's value beats the file's, in either form.
+        assert_eq!(load(&[("DATABASE_URL", "postgres://env/x")]).database_url, "postgres://env/x");
+        assert_eq!(load(&[("DATABASE_URL_FILE", &env_db)]).database_url, "postgres://env-file/x");
+        // Within the environment, <NAME>_FILE still wins over <NAME>.
+        assert_eq!(load(&[("DATABASE_URL", "postgres://env/x"), ("DATABASE_URL_FILE", &env_db)]).database_url, "postgres://env-file/x");
+        // With neither in the environment, the file's <NAME>_FILE wins over its <NAME>.
+        let c = load(&[]);
+        assert_eq!((c.database_url.as_str(), c.redis_url.as_deref()), ("postgres://file-file/x", Some("redis://file-file")));
+        // A setting that isn't a secret is unaffected by <NAME>_FILE logic.
+        assert_eq!(load(&[("OAUTHZ_LISTEN", "127.0.0.1:9001")]).listen.port(), 9001);
     }
 }

@@ -231,3 +231,16 @@ async fn revoke_my_token(State(s): State<AppState>, auth: Auth, Path(tid): Path<
     tx.commit().await?;
     Ok(StatusCode::NO_CONTENT)
 }
+
+#[cfg(test)]
+mod tests {
+    use super::validated_scopes;
+
+    #[test]
+    fn scopes_are_known_and_listed_once() {
+        let v = |s: &[&str]| validated_scopes(s.iter().map(|x| (*x).to_owned()).collect());
+        assert_eq!(v(&["write", "read", "write"]).unwrap(), ["write", "read"]);
+        assert!(v(&[]).unwrap().is_empty());
+        assert!(v(&["admin"]).is_err());
+    }
+}

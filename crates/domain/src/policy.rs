@@ -283,6 +283,16 @@ mod tests {
     }
 
     #[test]
+    fn freshness_and_methods_without_sso() {
+        let p = MembershipPolicy { max_auth_age_secs: Some(3600), ..Default::default() };
+        assert_eq!(p.evaluate(&ctx(&[ev(AuthMethod::Password, None, 7200)])), vec![Unmet::Reauthenticate { max_age_secs: 3600, sso: false }]);
+        assert!(p.evaluate(&ctx(&[ev(AuthMethod::Password, None, 60)])).is_empty());
+        let p = MembershipPolicy { allowed_methods: Some(vec![AuthMethod::Passkey]), ..Default::default() };
+        assert_eq!(p.evaluate(&ctx(&[ev(AuthMethod::Password, None, 1)])), vec![Unmet::Method { allowed: vec![AuthMethod::Passkey] }]);
+        assert!(p.evaluate(&ctx(&[ev(AuthMethod::Passkey, None, 1)])).is_empty());
+    }
+
+    #[test]
     fn mfa() {
         let p = MembershipPolicy { mfa_required: true, ..Default::default() };
         assert_eq!(p.evaluate(&ctx(&[ev(AuthMethod::Password, None, 1)])), vec![Unmet::Mfa]);
@@ -300,6 +310,9 @@ mod tests {
         let unmet = p.evaluate(&ctx(&[ev(AuthMethod::Password, None, 1)]));
         assert_eq!(unmet.len(), 2);
         assert!(unmet.iter().all(|u| !u.is_step_up()));
+        // A verified address in an allowed domain (any case) meets the rule.
+        let p = MembershipPolicy { email_domains: Some(vec!["ACME.com".into()]), ..Default::default() };
+        assert!(p.evaluate(&ctx(&[ev(AuthMethod::Password, None, 1)])).is_empty());
     }
 
     #[test]

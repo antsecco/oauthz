@@ -115,9 +115,7 @@ impl CaptchaVerifier {
             return Err(CaptchaError::Missing);
         }
         let mut form = vec![("secret", self.config.secret().to_owned()), ("response", token.to_owned())];
-        if let Some(ip) = expect.remote_ip {
-            form.push(("remoteip", ip.to_string()));
-        }
+        form.extend(expect.remote_ip.map(|ip| ("remoteip", ip.to_string())));
         let endpoint = self.endpoint.as_deref().unwrap_or(self.config.default_endpoint());
         let res: SiteVerify = self
             .http

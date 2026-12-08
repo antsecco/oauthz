@@ -38,11 +38,8 @@ async fn render(s: &AppState, auth: &Auth, org: &Org) -> Result<Value, ApiError>
         let port = crate::tenancy::port_suffix(u);
         urls.push(format!("{}://{}.{}.{}{port}", u.scheme(), org.slug, auth.tenancy.tenant_slug, s.config.base_domain()));
     }
-    for d in oauthz_store::domains::list(&s.db, org.tenant_id, Some(org.id)).await? {
-        if d.status == DomainStatus::Verified {
-            urls.push(format!("https://{}", d.hostname));
-        }
-    }
+    let domains = oauthz_store::domains::list(&s.db, org.tenant_id, Some(org.id)).await?;
+    urls.extend(domains.into_iter().filter(|d| d.status == DomainStatus::Verified).map(|d| format!("https://{}", d.hostname)));
     let mut v = serde_json::to_value(org).internal()?;
     v["urls"] = json!(urls);
     Ok(v)

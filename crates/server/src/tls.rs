@@ -335,7 +335,7 @@ impl Tls {
             tokio::time::sleep(left.min(Duration::from_secs(2))).await;
             // Budget spent: a last look rather than an order with no time left.
             if Instant::now() >= deadline {
-                return self.load(&host).await?.map(|c| c.key).ok_or_else(|| TlsError::Acme(format!("no certificate for {host} yet")));
+                return Ok(self.load(&host).await?.ok_or_else(|| TlsError::Acme(format!("no certificate for {host} yet")))?.key);
             }
         }
     }
@@ -629,9 +629,10 @@ impl Tls {
                         // client asked for in the handshake: route it to
                         // that tenant, not to the default one.
                         None => {
-                            if let Ok(v) = axum::http::HeaderValue::from_str(sni) {
-                                req.headers_mut().insert(axum::http::header::HOST, v);
-                            }
+                            // `insert` replaces a Host that isn't usable text. An SNI
+                            // name has passed `normalize_hostname`: ASCII letters, digits, `-`, `.`.
+                            let v = axum::http::HeaderValue::from_str(sni).expect("an SNI name is a valid header value");
+                            req.headers_mut().insert(axum::http::header::HOST, v);
                         }
                     }
                 }
@@ -706,9 +707,7 @@ pub async fn redirect_to_https(
     let pq = req.uri().path_and_query().map_or("/", |p| p.as_str());
     let mut r = Response::new(Body::empty());
     *r.status_mut() = StatusCode::PERMANENT_REDIRECT;
-    if let Ok(v) = format!("https://{host}{port}{pq}").parse() {
-        r.headers_mut().insert(axum::http::header::LOCATION, v);
-    }
+    r.headers_mut().extend(format!("https://{host}{port}{pq}").parse().ok().map(|v| (axum::http::header::LOCATION, v)));
     r
 }
 
