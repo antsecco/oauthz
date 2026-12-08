@@ -7,6 +7,9 @@ automatically on start).
 
 ## Unreleased
 
+- Docs: `docs/UI_CUSTOMIZATION.md`, a guide to branding, themes, custom CSS,
+  text overrides and serving your own UI build. The console's hint for the
+  custom login page URL now says the server does not redirect there yet.
 - Added: `OAUTHZ_CONFIG_FILE`, a YAML file of settings under the same names
   as the environment variables (which win over it). `oauthz.yaml` lists every
   setting with its default; `docs/CONFIGURATION.md` explains them and
