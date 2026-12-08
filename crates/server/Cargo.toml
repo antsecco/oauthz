@@ -59,6 +59,11 @@ hyper-util = { version = "0.1.21", features = ["server-auto", "server-graceful",
 flate2 = "1.1.11"
 webpki-roots = "1"
 
+# musl's allocator serialises allocating threads: the static image's binary
+# served a third of the glibc build's requests per second without this.
+[target.'cfg(target_env = "musl")'.dependencies]
+mimalloc = { version = "0.1", default-features = false }
+
 [dev-dependencies]
 rustls = { version = "0.23", default-features = false, features = ["aws_lc_rs", "std", "tls12"] }
 tokio-rustls = { version = "0.26", default-features = false, features = ["aws-lc-rs", "tls12"] }

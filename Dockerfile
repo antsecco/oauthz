@@ -47,6 +47,9 @@ RUN --mount=type=cache,id=cargo-registry-${TARGETARCH},target=/usr/local/cargo/r
     --mount=type=cache,id=cargo-git-${TARGETARCH},target=/usr/local/cargo/git \
     --mount=type=cache,id=cargo-target-${TARGETARCH},target=/src/target \
     t="$(uname -m)-unknown-linux-musl" \
+ # C dependencies (aws-lc, mimalloc) compile with musl-gcc: cc looks for an
+ # aarch64-linux-musl-gcc that Debian does not ship and would fall back to glibc's gcc.
+ && export "CC_$(echo "$t" | tr - _)=musl-gcc" \
  && cargo build --release --locked -p oauthz-server --target "$t" \
  && install -D -m 0755 "target/$t/release/oauthz" /out/oauthz
 RUN install -d -o 65532 -g 65532 /out/var/lib/oauthz
