@@ -4880,7 +4880,7 @@ async fn builtin_tls_serving_and_refusals() {
     let Ctx { state, _guard, .. } = skip_without_db!();
     // A fixed certificate, served for every host.
     let key = rcgen::KeyPair::generate().unwrap();
-    let cert = rcgen::CertificateParams::new(vec![BASE.to_owned()]).unwrap().self_signed(&key).unwrap();
+    let cert = rcgen::CertificateParams::new(vec![BASE.to_owned(), "127.0.0.1".to_owned()]).unwrap().self_signed(&key).unwrap();
     let (cert_file, key_file) = (_guard.dir.join("tls.pem"), _guard.dir.join("tls-key.pem"));
     std::fs::write(&cert_file, cert.pem()).unwrap();
     std::fs::write(&key_file, key.serialize_pem()).unwrap();
@@ -4897,6 +4897,9 @@ async fn builtin_tls_serving_and_refusals() {
     let r = tls_get(addr, BASE, &[b"http/1.1"], roots.clone(), "other.example.org", "/healthz").await.unwrap();
     assert_eq!(r.status, 421);
     let r = tls_get(addr, BASE, &[b"http/1.1"], roots.clone(), &format!("{BASE}:443"), "/healthz").await.unwrap();
+    assert_eq!(r.status, 200);
+    // A client connecting by address sends no SNI: the Host alone routes it.
+    let r = tls_get(addr, "127.0.0.1", &[b"http/1.1"], roots.clone(), BASE, "/healthz").await.unwrap();
     assert_eq!(r.status, 200);
     // Without a Host, the request is for the name in SNI.
     {

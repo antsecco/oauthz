@@ -88,6 +88,13 @@ mod tests {
     fn conflicts_are_put_in_the_callers_words() {
         let reworded = conflict_as(String::new)(sqlx::Error::Database(Box::new(UniqueViolation)));
         assert!(matches!(reworded, StoreError::Conflict(m) if m.is_empty()));
+        // The stand-in behaves as sqlx expects of a database error.
+        let mut e = UniqueViolation;
+        assert_eq!(e.to_string(), "duplicate key");
+        assert!(matches!(sqlx::error::DatabaseError::kind(&e), sqlx::error::ErrorKind::UniqueViolation));
+        assert_eq!(sqlx::error::DatabaseError::as_error(&e).to_string(), "duplicate key");
+        assert_eq!(sqlx::error::DatabaseError::as_error_mut(&mut e).to_string(), "duplicate key");
+        assert_eq!(sqlx::error::DatabaseError::into_error(Box::new(e)).to_string(), "duplicate key");
     }
 
     #[test]
