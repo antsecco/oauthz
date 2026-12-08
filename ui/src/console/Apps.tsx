@@ -285,7 +285,7 @@ function AppForm({ app, onSaved }: { app: any; onSaved: () => void }) {
               )}
             </select>
           </Field>
-          <Field label="Client public keys (JWK set)" hint={'For private_key_jwt: {"keys": [...]} with a kid on every key.'}>
+          <Field label="Client public keys (JWK set)" hint={'For private_key_jwt: {"keys": [...]} of public ML-DSA keys ({"kty": "AKP", "alg": "ML-DSA-65", "pub": ..., "kid": ...}); RSA, EC and Ed25519 keys are refused.'}>
             <textarea rows={4} value={f.jwks} onChange={(e) => setF({ ...f, jwks: e.target.value })} spellCheck={false} />
           </Field>
         </div>

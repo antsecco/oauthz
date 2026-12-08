@@ -50,24 +50,39 @@ pub struct Validation<'a> {
 /// Verifies a compact JWS against a JWK set and validates `iss`, `exp`, `nbf`.
 /// Returns the claims.
 pub fn verify(token: &str, jwks: &[Value], v: &Validation<'_>) -> Result<Value, JwtError> {
+    verify_by(token, v, &|header, signing_input, sig| {
+        let alg = header.get("alg").and_then(Value::as_str).and_then(Alg::parse).ok_or(JwtError::Algorithm)?;
+        let jwk = find_key(header, jwks)?;
+        let sig = B64.decode(sig).map_err(|_| JwtError::Malformed)?;
+        verify_with_jwk(jwk, alg, signing_input, &sig).then_some(()).ok_or(JwtError::Signature)
+    })
+}
+
+/// The key of `jwks` that the header's `kid` names.
+pub(crate) fn find_key<'k>(header: &Value, jwks: &'k [Value]) -> Result<&'k Value, JwtError> {
+    let kid = header.get("kid").and_then(Value::as_str).ok_or(JwtError::UnknownKey)?;
+    jwks.iter().find(|k| k.get("kid").and_then(Value::as_str) == Some(kid)).ok_or(JwtError::UnknownKey)
+}
+
+/// Checks a JWS signature, given the header, the signing input and the
+/// base64url signature.
+pub(crate) type SignatureCheck<'a> = &'a dyn Fn(&Value, &[u8], &str) -> Result<(), JwtError>;
+
+/// Verifies a compact JWS whose signature `check` accepts (given the
+/// header, the signing input and the base64url signature), then validates
+/// `typ`, `iss`, `exp` and `nbf`. Returns the claims.
+pub(crate) fn verify_by(token: &str, v: &Validation<'_>, check: SignatureCheck<'_>) -> Result<Value, JwtError> {
     let mut parts = token.split('.');
     let (Some(h), Some(p), Some(s), None) = (parts.next(), parts.next(), parts.next(), parts.next()) else {
         return Err(JwtError::Malformed);
     };
     let header: Value = B64.decode(h).ok().and_then(|b| serde_json::from_slice(&b).ok()).ok_or(JwtError::Malformed)?;
-    let alg = header.get("alg").and_then(Value::as_str).and_then(Alg::parse).ok_or(JwtError::Algorithm)?;
+    check(&header, &token.as_bytes()[..h.len() + 1 + p.len()], s)?;
     if let Some(want) = v.typ {
         let typ = header.get("typ").and_then(Value::as_str).unwrap_or_default();
         if !typ.eq_ignore_ascii_case(want) {
             return Err(JwtError::Type);
         }
-    }
-    let kid = header.get("kid").and_then(Value::as_str).ok_or(JwtError::UnknownKey)?;
-    let jwk = jwks.iter().find(|k| k.get("kid").and_then(Value::as_str) == Some(kid)).ok_or(JwtError::UnknownKey)?;
-    let sig = B64.decode(s).map_err(|_| JwtError::Malformed)?;
-    let signing_input = &token[..h.len() + 1 + p.len()];
-    if !verify_with_jwk(jwk, alg, signing_input.as_bytes(), &sig) {
-        return Err(JwtError::Signature);
     }
     let claims: Value = B64.decode(p).ok().and_then(|b| serde_json::from_slice(&b).ok()).ok_or(JwtError::Malformed)?;
     if claims.get("iss").and_then(Value::as_str) != Some(v.issuer) {

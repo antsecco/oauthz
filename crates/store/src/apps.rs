@@ -120,7 +120,8 @@ fn check_grant_types(confidential: bool, grant_types: &[String]) -> Result<()> {
 }
 
 /// Client authentication settings: the method must suit the client type,
-/// and `private_key_jwt` needs a JWK set of public keys, each with a `kid`.
+/// and `private_key_jwt` needs a JWK set of public ML-DSA keys, each with a
+/// `kid` (classical keys are refused: see `oauthz_oidc::pq`).
 pub fn check_auth(confidential: bool, method: Option<&str>, jwks: Option<&serde_json::Value>) -> Result<()> {
     if let Some(m) = method {
         if !AUTH_METHODS.contains(&m) {
@@ -144,12 +145,10 @@ pub fn check_auth(confidential: bool, method: Option<&str>, jwks: Option<&serde_
             return Err(StoreError::Invalid("jwks must hold 1 to 10 keys".into()));
         }
         for k in keys {
-            if k.get("kid").and_then(serde_json::Value::as_str).is_none_or(str::is_empty) || k.get("kty").and_then(serde_json::Value::as_str).is_none() {
-                return Err(StoreError::Invalid("every key needs kty and kid".into()));
+            if k.get("kid").and_then(serde_json::Value::as_str).is_none_or(str::is_empty) {
+                return Err(StoreError::Invalid("every key needs a kid".into()));
             }
-            if ["d", "p", "q", "dp", "dq", "qi", "k", "oth"].iter().any(|m| k.get(m).is_some()) {
-                return Err(StoreError::Invalid("jwks must hold public keys only".into()));
-            }
+            oauthz_oidc::pq::check_public_jwk(k).map_err(|e| StoreError::Invalid(format!("jwks: {e}")))?;
         }
     }
     Ok(())

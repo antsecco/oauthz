@@ -25,7 +25,14 @@ async fn registration_and_update_rules() {
     let (_, p) = su(Method::POST, "/api/v1/projects".into(), Some(json!({"org_id": alpha, "slug": "p", "name": "P"}))).await;
     let apps = format!("/api/v1/projects/{}/apps", p["id"].as_str().unwrap());
     let cb = json!(["https://app.example/cb"]);
-    let key = json!({"kty": "OKP", "crv": "Ed25519", "x": "11qYAYKxCrfVS_7TyWQHOg7hcvPapiMlrwIaaPcHURo", "kid": "k1"});
+    let key = oauthz_oidc::pq::PqSigningKey::generate(oauthz_oidc::pq::PqAlg::MlDsa65).unwrap().public_jwk().clone();
+    let pkj =
+        |keys: Value| json!({"name": "x", "app_type": "web", "redirect_uris": cb, "token_endpoint_auth_method": "private_key_jwt", "jwks": {"keys": keys}});
+    let with = |f: &dyn Fn(&mut Value)| {
+        let mut k = key.clone();
+        f(&mut k);
+        json!([k])
+    };
 
     // Refused at registration.
     for (body, why) in [
@@ -38,10 +45,15 @@ async fn registration_and_update_rules() {
             json!({"name": "x", "app_type": "web", "redirect_uris": cb, "token_endpoint_auth_method": "private_key_jwt", "jwks": {"keys": vec![key.clone(); 11]}}),
             "1 to 10 keys",
         ),
-        (
-            json!({"name": "x", "app_type": "web", "redirect_uris": cb, "token_endpoint_auth_method": "private_key_jwt", "jwks": {"keys": [{"kty": "OKP"}]}}),
-            "kty and kid",
-        ),
+        (pkj(json!([{"kty": "AKP"}])), "needs a kid"),
+        // Only public ML-DSA keys: classical keys are refused, whatever their size.
+        (pkj(json!([{"kty": "OKP", "crv": "Ed25519", "x": "11qYAYKxCrfVS_7TyWQHOg7hcvPapiMlrwIaaPcHURo", "kid": "k1"}])), "only ML-DSA keys"),
+        (pkj(json!([{"kty": "EC", "crv": "P-256", "x": "AQ", "y": "AQ", "kid": "k1"}])), "only ML-DSA keys"),
+        (pkj(json!([{"kty": "RSA", "n": "AQ", "e": "AQAB", "kid": "k1"}])), "only ML-DSA keys"),
+        (pkj(json!([{"kty": "oct", "kid": "k1"}])), "only ML-DSA keys"),
+        (pkj(with(&|k| k["alg"] = json!("ES256"))), "alg must be ML-DSA"),
+        (pkj(with(&|k| k["alg"] = json!("ML-DSA-87"))), "2592 bytes"),
+        (pkj(with(&|k| k["priv"] = json!("AAAA"))), "private key material"),
         (json!({"name": " ", "app_type": "web", "redirect_uris": cb}), "name must be"),
         (json!({"name": "x", "app_type": "web"}), "requires at least one redirect URI"),
     ] {

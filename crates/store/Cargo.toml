@@ -9,6 +9,7 @@ publish.workspace = true
 [dependencies]
 base64 = "0.22"
 oauthz-logic = { workspace = true }
+oauthz-oidc = { workspace = true }
 oauthz-zid = { workspace = true }
 oauthz-domain = { workspace = true }
 oauthz-authz = { workspace = true }

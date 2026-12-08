@@ -17,6 +17,7 @@ mod harness;
 use harness::*;
 
 use axum::http::{Method, StatusCode};
+use oauthz_oidc::pq::{PqAlg, PqSigningKey};
 use oauthz_server::dns::StaticResolver;
 use oauthz_zid::{OrgId, TenantId};
 use serde_json::{Value, json};
@@ -3025,7 +3026,7 @@ fn unix_now() -> i64 {
 }
 
 /// A `private_key_jwt` client assertion.
-fn assertion(key: &oauthz_oidc::SigningKey, client_id: &str, aud: &str) -> String {
+fn assertion(key: &PqSigningKey, client_id: &str, aud: &str) -> String {
     let now = unix_now();
     oauthz_oidc::proof::sign_with_header(
         key,
@@ -3035,7 +3036,12 @@ fn assertion(key: &oauthz_oidc::SigningKey, client_id: &str, aud: &str) -> Strin
     .unwrap()
 }
 
-fn dpop(key: &oauthz_oidc::SigningKey, method: &str, path: &str, at: Option<&str>) -> String {
+fn b64(bytes: &[u8]) -> String {
+    use base64::Engine as _;
+    base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(bytes)
+}
+
+fn dpop(key: &PqSigningKey, method: &str, path: &str, at: Option<&str>) -> String {
     oauthz_oidc::proof::dpop_proof(key, method, &format!("https://{BASE}{path}"), at, unix_now()).unwrap()
 }
 
@@ -3072,7 +3078,7 @@ async fn advanced_oauth_protocols() {
     let (s, _) = call(&app, Method::POST, BASE, &format!("/api/v1/orgs/{org_id}/members"), su, Some(json!({"principal_id": alice_id}))).await;
     assert_eq!(s, StatusCode::NO_CONTENT);
 
-    let client_key = SigningKey::generate(Alg::ES256).unwrap();
+    let client_key = PqSigningKey::generate(PqAlg::MlDsa65).unwrap();
     let new_app = |body: Value| {
         let (app, tok, pid) = (app.clone(), super_token.clone(), pid.clone());
         async move { call(&app, Method::POST, BASE, &format!("/api/v1/projects/{pid}/apps"), Some(&tok), Some(body)).await }
@@ -3082,7 +3088,7 @@ async fn advanced_oauth_protocols() {
         new_app(json!({"name": "x", "app_type": "web", "redirect_uris": ["https://app.example/cb"], "token_endpoint_auth_method": "private_key_jwt"})).await;
     assert_eq!(s, StatusCode::BAD_REQUEST, "{b}");
     let mut private = client_key.public_jwk().clone();
-    private["d"] = json!("secret");
+    private["priv"] = json!("secret");
     let (s, _) = new_app(json!({"name": "x", "app_type": "web", "redirect_uris": ["https://app.example/cb"], "token_endpoint_auth_method": "private_key_jwt", "jwks": {"keys": [private]}})).await;
     assert_eq!(s, StatusCode::BAD_REQUEST);
     let (s, _) = new_app(json!({"name": "x", "app_type": "spa", "redirect_uris": ["https://app.example/cb"], "grant_types": ["urn:ietf:params:oauth:grant-type:token-exchange"]})).await;
@@ -3114,7 +3120,16 @@ async fn advanced_oauth_protocols() {
     assert_eq!(d["device_authorization_endpoint"], format!("https://{BASE}/oauth/device_authorization"));
     assert!(d["grant_types_supported"].as_array().unwrap().contains(&json!(DEVICE_GRANT)));
     assert_eq!(d["frontchannel_logout_supported"], true);
-    assert!(d["dpop_signing_alg_values_supported"].as_array().unwrap().contains(&json!("ES256")));
+    // Clients sign with ML-DSA only.
+    let ml_dsa = json!(["ML-DSA-44", "ML-DSA-65", "ML-DSA-87"]);
+    for k in [
+        "dpop_signing_alg_values_supported",
+        "token_endpoint_auth_signing_alg_values_supported",
+        "revocation_endpoint_auth_signing_alg_values_supported",
+        "introspection_endpoint_auth_signing_alg_values_supported",
+    ] {
+        assert_eq!(d[k], ml_dsa, "{k}");
+    }
 
     // --- private_key_jwt -------------------------------------------------
     let a = assertion(&client_key, &pkj_id, &token_url);
@@ -3137,9 +3152,25 @@ async fn advanced_oauth_protocols() {
     assert_eq!(r.json()["error"], "invalid_client", "an assertion is single-use");
     let r = cc(assertion(&client_key, &pkj_id, "https://elsewhere.example/token"), vec![]).await;
     assert_eq!(r.json()["error"], "invalid_client", "wrong audience");
-    let stranger = SigningKey::generate(Alg::ES256).unwrap();
+    let stranger = PqSigningKey::generate(PqAlg::MlDsa65).unwrap();
     let r = cc(assertion(&stranger, &pkj_id, &token_url), vec![]).await;
     assert_eq!(r.json()["error"], "invalid_client", "unregistered key");
+    // A classical signature is refused, even with the client's id and audience.
+    let classical = |alg: Alg, header: Value, claims: Value| {
+        let key = SigningKey::generate(alg).unwrap();
+        let header = if header.get("jwk").is_some() { json!({"typ": "dpop+jwt", "alg": alg.as_str(), "jwk": key.public_jwk()}) } else { header };
+        let input = format!("{}.{}", b64(&serde_json::to_vec(&header).unwrap()), b64(&serde_json::to_vec(&claims).unwrap()));
+        format!("{input}.{}", b64(&key.sign(input.as_bytes()).unwrap()))
+    };
+    for alg in Alg::ALL {
+        let now = unix_now();
+        let claims = json!({"iss": pkj_id, "sub": pkj_id, "aud": token_url, "jti": format!("c{}", alg.as_str()), "iat": now, "exp": now + 60});
+        let r = cc(classical(alg, json!({"alg": alg.as_str(), "kid": "k"}), claims), vec![]).await;
+        assert_eq!(r.json()["error"], "invalid_client", "{alg:?} assertion");
+        let proof = classical(alg, json!({"jwk": true}), json!({"jti": format!("d{}", alg.as_str()), "htm": "POST", "htu": token_url, "iat": now}));
+        let r = cc(assertion(&client_key, &pkj_id, &token_url), vec![("dpop", proof)]).await;
+        assert_eq!(r.json()["error"], "invalid_dpop_proof", "{alg:?} DPoP proof");
+    }
     let r = cc(assertion(&client_key, "not-a-client-id", &token_url), vec![]).await;
     assert_eq!(r.json()["error"], "invalid_client", "a subject that is no client id");
     let r = token_req(&app, basic(&pkj_id, &pkj_secret), &[("grant_type", "client_credentials")]).await;
@@ -3148,12 +3179,8 @@ async fn advanced_oauth_protocols() {
     assert_eq!(r.json()["error"], "invalid_request", "only one authentication method");
 
     // --- DPoP on the token endpoint ---------------------------------------
-    let dkey = SigningKey::generate(Alg::ES256).unwrap();
-    let jkt = oauthz_oidc::keys::thumbprint(&{
-        let mut j = dkey.public_jwk().clone();
-        j.as_object_mut().unwrap().retain(|k, _| !["kid", "use", "alg"].contains(&k.as_str()));
-        j
-    });
+    let dkey = PqSigningKey::generate(PqAlg::MlDsa65).unwrap();
+    let jkt = oauthz_oidc::pq::thumbprint(dkey.public_jwk());
     let r = cc(assertion(&client_key, &pkj_id, &token_url), vec![("dpop", dpop(&dkey, "POST", "/oauth/token", None))]).await;
     assert_eq!(r.status, StatusCode::OK, "{}", String::from_utf8_lossy(&r.body));
     assert_eq!(r.json()["token_type"], "DPoP");
@@ -3213,7 +3240,11 @@ async fn advanced_oauth_protocols() {
             raw(&app, Method::GET, "/oauth/userinfo", &h, None).await
         }
     };
-    assert_eq!(userinfo("Bearer", None).await.status, StatusCode::UNAUTHORIZED, "a bound token is not a bearer token");
+    let r = userinfo("Bearer", None).await;
+    assert_eq!(r.status, StatusCode::UNAUTHORIZED, "a bound token is not a bearer token");
+    // The challenge offers only the algorithms a proof is accepted with.
+    let challenge = r.headers["www-authenticate"].to_str().unwrap();
+    assert!(challenge.ends_with(r#"DPoP algs="ML-DSA-44 ML-DSA-65 ML-DSA-87""#), "{challenge}");
     assert_eq!(userinfo("DPoP", None).await.status, StatusCode::UNAUTHORIZED, "a proof is required");
     assert_eq!(userinfo("DPoP", Some(dpop(&dkey, "GET", "/oauth/userinfo", None))).await.status, StatusCode::UNAUTHORIZED, "ath is required");
     assert_eq!(userinfo("DPoP", Some(dpop(&stranger, "GET", "/oauth/userinfo", Some(&at)))).await.status, StatusCode::UNAUTHORIZED, "another key");
@@ -3388,9 +3419,9 @@ async fn advanced_oauth_protocols() {
     assert_eq!(r.status, StatusCode::BAD_REQUEST, "a request_uri is single-use");
 
     // dpop_jkt (RFC 9449 §10): a proof on the pushed request binds the code.
-    let code_key = SigningKey::generate(Alg::ES256).unwrap();
+    let code_key = PqSigningKey::generate(PqAlg::MlDsa65).unwrap();
     let jkt = oauthz_oidc::keys::thumbprint(code_key.public_jwk());
-    let par_with = |pairs: Vec<(&'static str, String)>, key: Option<&SigningKey>| {
+    let par_with = |pairs: Vec<(&'static str, String)>, key: Option<&PqSigningKey>| {
         let app = app.clone();
         let mut all = with_assertion(pairs);
         all.push(("client_id", pkj_id.clone()));
@@ -3409,7 +3440,7 @@ async fn advanced_oauth_protocols() {
     let r =
         raw(&app, Method::GET, &format!("/oauth/authorize?client_id={pkj_id}&request_uri={}", urlencoding(&uri)), &[("cookie", session.clone())], None).await;
     let code = query(&r.location(), "code").expect("code");
-    let redeem = |key: Option<&SigningKey>| {
+    let redeem = |key: Option<&PqSigningKey>| {
         let app = app.clone();
         let pairs = with_assertion(vec![
             ("grant_type", "authorization_code".into()),
@@ -3459,12 +3490,12 @@ async fn advanced_oauth_protocols() {
     let user_code = dv["user_code"].as_str().unwrap().to_owned();
     assert_eq!(user_code.len(), 9);
     assert_eq!(dv["verification_uri"], format!("https://{BASE}/ui/device"));
-    let poll = |key: Option<&SigningKey>| {
+    let poll = |key: Option<&PqSigningKey>| {
         let (app, tv_id, device_code) = (app.clone(), tv_id.clone(), device_code.clone());
         let h: Vec<(&'static str, String)> = key.map(|k| vec![("dpop", dpop(k, "POST", "/oauth/token", None))]).unwrap_or_default();
         async move { form_post(&app, "/oauth/token", &h, &[("grant_type", DEVICE_GRANT), ("device_code", &device_code), ("client_id", &tv_id)]).await }
     };
-    let tv_key = SigningKey::generate(Alg::EdDSA).unwrap();
+    let tv_key = PqSigningKey::generate(PqAlg::MlDsa44).unwrap();
     assert_eq!(poll(None).await.json()["error"], "invalid_dpop_proof", "this client requires DPoP");
     assert_eq!(poll(Some(&tv_key)).await.json()["error"], "authorization_pending");
     assert_eq!(poll(Some(&tv_key)).await.json()["error"], "slow_down");
@@ -3492,7 +3523,7 @@ async fn advanced_oauth_protocols() {
     assert_eq!(poll(Some(&tv_key)).await.json()["error"], "invalid_grant", "the device code is spent");
     // A public client's refresh token is bound to its key.
     let tv_rt = tokens["refresh_token"].as_str().unwrap().to_owned();
-    let refresh = |key: &SigningKey| {
+    let refresh = |key: &PqSigningKey| {
         let (app, tv_id, rt) = (app.clone(), tv_id.clone(), tv_rt.clone());
         let proof = dpop(key, "POST", "/oauth/token", None);
         async move { form_post(&app, "/oauth/token", &[("dpop", proof)], &[("grant_type", "refresh_token"), ("refresh_token", &rt), ("client_id", &tv_id)]).await }
@@ -4217,7 +4248,7 @@ async fn dpop_server_nonces() {
     let (res, _) = sign_in(&app, &client, &org_id, "nina", "correct horse battery").await;
     let code = code_from(&res);
 
-    let key = oauthz_oidc::SigningKey::generate(oauthz_oidc::Alg::ES256).unwrap();
+    let key = PqSigningKey::generate(PqAlg::MlDsa65).unwrap();
     let proof = |method: &str, path: &str, at: Option<&str>, nonce: Option<&str>| {
         oauthz_oidc::proof::dpop_proof_with_nonce(&key, method, &format!("https://{BASE}{path}"), at, unix_now(), nonce).unwrap()
     };

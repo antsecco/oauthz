@@ -260,7 +260,11 @@ Implemented in `crates/authz`. Zanzibar-style:
   scoped to `/login`. Only its hash is stored.
 - Client authentication: `client_secret_basic`, `client_secret_post`,
   `private_key_jwt` (assertions verified against the app's registered JWK
-  set, single-use `jti`) or `none`; an app may pin one method.
+  set, single-use `jti`) or `none`; an app may pin one method. Client keys
+  are post-quantum: registration accepts only ML-DSA (FIPS 204) public keys
+  (`kty` `AKP`), and assertions and DPoP proofs signed with anything else
+  are refused (`oauthz_oidc::pq`). oauthz's own token signing keys stay
+  classical (RS256, ES256, EdDSA) until client libraries can verify ML-DSA.
 - DPoP (RFC 9449): a proof at the token endpoint binds the access token
   (`cnf.jkt`, `token_type: DPoP`) and a public client's refresh token to the
   proof key. UserInfo and the management API then require the `DPoP` scheme

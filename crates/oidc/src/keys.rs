@@ -72,6 +72,7 @@ pub fn thumbprint(jwk: &Value) -> String {
     let canonical = match s("kty").as_str() {
         "RSA" => format!(r#"{{"e":"{}","kty":"RSA","n":"{}"}}"#, s("e"), s("n")),
         "EC" => format!(r#"{{"crv":"{}","kty":"EC","x":"{}","y":"{}"}}"#, s("crv"), s("x"), s("y")),
+        "AKP" => return crate::pq::thumbprint(jwk),
         _ => format!(r#"{{"crv":"{}","kty":"OKP","x":"{}"}}"#, s("crv"), s("x")),
     };
     B64.encode(Sha256::digest(canonical.as_bytes()))
@@ -227,6 +228,12 @@ mod tests {
             "kid": "2011-04-29"
         });
         assert_eq!(thumbprint(&jwk), "NzbLsXh8uDCcd-6MNwXF4W_7noWXFZAfHkxZsRGC9Xs");
+    }
+
+    #[test]
+    fn ml_dsa_thumbprints_cover_alg_and_pub() {
+        let k = crate::pq::PqSigningKey::generate(crate::pq::PqAlg::MlDsa44).unwrap();
+        assert_eq!(thumbprint(k.public_jwk()), k.kid);
     }
 
     #[test]
