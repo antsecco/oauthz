@@ -231,6 +231,17 @@ mod tests {
     }
 
     #[test]
+    fn alg_names_round_trip() {
+        for alg in Alg::ALL {
+            assert_eq!(Alg::parse(alg.as_str()), Some(alg));
+        }
+        // Names are case-sensitive, and ML-DSA is not a token signing alg.
+        for name in ["rs256", "ML-DSA-65", "none", ""] {
+            assert_eq!(Alg::parse(name), None, "{name}");
+        }
+    }
+
+    #[test]
     fn ml_dsa_thumbprints_cover_alg_and_pub() {
         let k = crate::pq::PqSigningKey::generate(crate::pq::PqAlg::MlDsa44).unwrap();
         assert_eq!(thumbprint(k.public_jwk()), k.kid);
