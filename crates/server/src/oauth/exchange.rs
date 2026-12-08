@@ -18,13 +18,13 @@
 
 use oauthz_domain::UserState;
 use oauthz_oidc::{OAuthError, OAuthErrorCode, scope};
-use oauthz_store::apps::{self, AppRecord, is_confidential};
+use oauthz_store::apps::{self, AppRecord};
 use oauthz_store::{AuditCtx, AuditedTx};
 use oauthz_zid::{AppId, UserId};
 use serde_json::{Value, json};
 
 use super::issue::{Grant, issue};
-use super::token::access_token_live;
+use super::token::{access_token_live, client_lookup, db_error};
 use crate::state::AppState;
 use crate::tenancy::Tenancy;
 
@@ -41,15 +41,9 @@ pub struct Request<'a> {
     pub scope: Option<&'a str>,
 }
 
-fn server_error(e: impl std::fmt::Display) -> OAuthError {
-    tracing::error!(error = %e, "token exchange failed");
-    OAuthError::server_error("internal error")
-}
-
 pub async fn exchange(s: &AppState, t: &Tenancy, ctx: AuditCtx, app: &AppRecord, r: &Request<'_>, dpop: Option<&str>) -> Result<Value, OAuthError> {
-    if !is_confidential(app.app.app_type) {
-        return Err(OAuthError::new(OAuthErrorCode::UnauthorizedClient, "token exchange requires a confidential client"));
-    }
+    // Public clients never get here: `apps::may_use_grant` keeps token
+    // exchange to confidential clients.
     if r.actor_token.is_some() != r.actor_token_type.is_some() {
         return Err(OAuthError::invalid_request("actor_token and actor_token_type go together"));
     }
@@ -109,11 +103,14 @@ pub async fn exchange(s: &AppState, t: &Tenancy, ctx: AuditCtx, app: &AppRecord,
         }
     };
     let uid: UserId = str_claim("sub").and_then(|s| s.parse().ok()).ok_or_else(|| OAuthError::invalid_grant("only user tokens can be exchanged"))?;
-    let user = oauthz_store::users::get(&s.db, t.tenant_id, uid)
-        .await
-        .ok()
-        .filter(|u| u.state == UserState::Active)
-        .ok_or_else(|| OAuthError::invalid_grant("user is no longer active"))?;
+    // Gone and inactive users are refused; a storage failure is a server error.
+    let user = match oauthz_store::users::get(&s.db, t.tenant_id, uid).await {
+        Ok(u) => Some(u),
+        Err(oauthz_store::StoreError::NotFound) => None,
+        Err(e) => return Err(db_error(e)),
+    }
+    .filter(|u| u.state == UserState::Active)
+    .ok_or_else(|| OAuthError::invalid_grant("user is no longer active"))?;
     let held = scope::parse(str_claim("scope").unwrap_or_default()).unwrap_or_default();
     let requested = match r.scope {
         Some(sc) => scope::parse(sc).map_err(OAuthError::invalid_scope)?,
@@ -127,8 +124,9 @@ pub async fn exchange(s: &AppState, t: &Tenancy, ctx: AuditCtx, app: &AppRecord,
     let audience = match r.audience {
         None => super::token::resource_audience(s, t, r.resource).await?,
         Some(a) => {
-            let id: AppId = a.parse().map_err(|_| OAuthError::new(OAuthErrorCode::InvalidTarget, "audience must be an app of this tenant"))?;
-            apps::get(&s.db, t.tenant_id, id).await.map_err(|_| OAuthError::new(OAuthErrorCode::InvalidTarget, "audience must be an app of this tenant"))?;
+            let unknown = || OAuthError::new(OAuthErrorCode::InvalidTarget, "audience must be an app of this tenant");
+            let id: AppId = a.parse().map_err(|_| unknown())?;
+            apps::get(&s.db, t.tenant_id, id).await.map_err(|e| client_lookup(e, unknown()))?;
             Some(a.to_owned())
         }
     };
@@ -142,16 +140,15 @@ pub async fn exchange(s: &AppState, t: &Tenancy, ctx: AuditCtx, app: &AppRecord,
         Some(ac) => {
             let mut a = serde_json::Map::new();
             a.insert("sub".into(), ac.get("sub").cloned().unwrap_or(Value::Null));
-            if let Some(c) = ac.get("client_id") {
-                a.insert("client_id".into(), c.clone());
-            }
+            // Every access token names its client.
+            a.extend(ac.get("client_id").map(|c| ("client_id".to_owned(), c.clone())));
             if let Some(prior) = claims.get("act") {
                 a.insert("act".into(), prior.clone());
             }
             Some(Value::Object(a))
         }
     };
-    let mut tx = AuditedTx::begin(&s.db, ctx).await.map_err(server_error)?;
+    let mut tx = AuditedTx::begin(&s.db, ctx).await.map_err(db_error)?;
     let issued = issue(
         s,
         t,
@@ -174,7 +171,7 @@ pub async fn exchange(s: &AppState, t: &Tenancy, ctx: AuditCtx, app: &AppRecord,
         },
     )
     .await?;
-    tx.commit().await.map_err(server_error)?;
+    tx.commit().await.map_err(db_error)?;
     let mut body = issued.body;
     body["issued_token_type"] = json!(ACCESS_TOKEN_TYPE);
     Ok(body)

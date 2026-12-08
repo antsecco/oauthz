@@ -390,3 +390,92 @@ async fn scim_groups_and_org_bound_tokens() {
 fn urlencoding(s: &str) -> String {
     url::form_urlencoded::byte_serialize(s.as_bytes()).collect()
 }
+
+/// Requests the SCIM endpoints take as they come: an unknown host, a
+/// lower-case bearer scheme, a PATCH that changes one name part or the
+/// locale alone, and an account with neither username nor email.
+#[tokio::test]
+async fn scim_requests_at_the_edges() {
+    let Ctx { app, state, super_token, _guard: _g, .. } = skip_without_db!();
+    let token = scim_token(&app, &super_token, None).await;
+    let c = Scim { app: &app, token: token.clone() };
+
+    let auth = |scheme: &str| vec![("authorization", format!("{scheme} {token}"))];
+    // A host that resolves to no tenant (here: there is no default one).
+    let default: String = sqlx::query_scalar("SELECT id FROM tenants WHERE is_default").fetch_one(&state.db).await.unwrap();
+    sqlx::query("UPDATE tenants SET is_default = false").execute(&state.db).await.unwrap();
+    assert_eq!(hraw(&app, Method::GET, "nowhere.example", "/scim/v2/Users", &auth("Bearer"), None).await.status, StatusCode::NOT_FOUND);
+    sqlx::query("UPDATE tenants SET is_default = true WHERE id = $1").bind(default).execute(&state.db).await.unwrap();
+    assert_eq!(hraw(&app, Method::GET, BASE, "/scim/v2/Users", &auth("bearer"), None).await.status, StatusCode::OK);
+
+    let (s, u) = c
+        .req(
+            Method::POST,
+            "/Users",
+            Some(json!({"schemas": ["urn:ietf:params:scim:schemas:core:2.0:User"], "userName": "zed", "name": {"givenName": "Zed", "familyName": "Old"}})),
+        )
+        .await;
+    assert_eq!(s, StatusCode::CREATED, "{u}");
+    let p = format!("/Users/{}", u["id"].as_str().unwrap());
+    let (s, u) = c.patch(&p, json!([{"op": "replace", "path": "name.familyName", "value": "New"}])).await;
+    assert_eq!(s, StatusCode::OK, "{u}");
+    assert_eq!(u["name"], json!({"givenName": "Zed", "familyName": "New"}));
+    let (s, u) = c.patch(&p, json!([{"op": "replace", "path": "locale", "value": "de"}])).await;
+    assert_eq!(s, StatusCode::OK, "{u}");
+    assert_eq!((u["locale"].as_str(), u["name"]["familyName"].as_str()), (Some("de"), Some("New")));
+
+    // The user name falls back to the email, then to the ID.
+    sqlx::query("UPDATE users SET username = NULL, email = 'zed@example.com' WHERE username = 'zed'").execute(&state.db).await.unwrap();
+    assert_eq!(c.get(&p).await.1["userName"], "zed@example.com");
+    sqlx::query("UPDATE users SET email = NULL WHERE email = 'zed@example.com'").execute(&state.db).await.unwrap();
+    let (_, u) = c.get(&p).await;
+    assert_eq!(u["userName"], u["id"]);
+}
+
+/// An org-bound token's confinement check walks every relationship of the
+/// user: a userset reached along two paths and two relations on one object
+/// are followed once and still confine; a user with more relationships than
+/// the walk follows is treated as not confined.
+#[tokio::test]
+async fn confinement_walks_the_relationship_graph() {
+    let Ctx { app, state, super_token, _guard: _g, .. } = skip_without_db!();
+    let su = super_token.as_str();
+    let eu = org(&app, su, "eu").await;
+    let c = Scim { app: &app, token: scim_token(&app, su, Some(&eu)).await };
+    let (s, u) = c.req(Method::POST, "/Users", Some(json!({"userName": "walker"}))).await;
+    assert_eq!(s, StatusCode::CREATED, "{u}");
+    let uid = u["id"].as_str().unwrap().to_owned();
+    let mut teams = vec![];
+    for slug in ["a", "b"] {
+        let (s, t) = call(&app, Method::POST, BASE, "/api/v1/teams", Some(su), Some(json!({"org_id": eu, "slug": slug, "name": slug}))).await;
+        assert_eq!(s, StatusCode::CREATED, "{t}");
+        teams.push(t["id"].as_str().unwrap().to_owned());
+    }
+    let (a, b) = (&teams[0], &teams[1]);
+    let writes = json!({"writes": [
+        format!("org:{eu}#admin@user:{uid}"),
+        format!("team:{a}#member@user:{uid}"),
+        format!("team:{b}#member@user:{uid}"),
+        format!("team:{b}#member@team:{a}#member"),
+    ]});
+    let (s, e) = call(&app, Method::POST, BASE, "/api/v1/authz/tuples", Some(su), Some(writes)).await;
+    assert_eq!(s, StatusCode::OK, "{e}");
+    let rename = |given: &'static str| json!([{"op": "replace", "path": "name.givenName", "value": given}]);
+    let (s, e) = c.patch(&format!("/Users/{uid}"), rename("Wanda")).await;
+    assert_eq!(s, StatusCode::OK, "still confined to eu: {e}");
+    assert_eq!(e["name"]["givenName"], "Wanda");
+
+    sqlx::query(
+        "INSERT INTO relation_tuples (tenant_id, object_type, object_id, relation, subject_type, subject_id, subject_relation)
+         SELECT t.id, 'org', $1, 'r' || g, 'user', $2, '' FROM tenants t, generate_series(1, 2001) g WHERE t.is_default",
+    )
+    .bind(&eu)
+    .bind(&uid)
+    .execute(&state.db)
+    .await
+    .unwrap();
+    let (s, e) = c.patch(&format!("/Users/{uid}"), rename("Walter")).await;
+    assert!(s.is_client_error(), "too many relationships to prove confinement: {s} {e}");
+    let (_, u) = c.get(&format!("/Users/{uid}")).await;
+    assert_eq!(u["name"]["givenName"], "Wanda");
+}

@@ -173,3 +173,30 @@ impl<T> Pager<T> {
         (self.out, self.next)
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn page_limits_parse_from_numbers_and_strings() {
+        let page = |v: serde_json::Value| serde_json::from_value::<Page>(v);
+        assert_eq!(page(serde_json::json!({"limit": 5})).unwrap().limit, Some(5));
+        assert_eq!(page(serde_json::json!({"limit": "7"})).unwrap().limit, Some(7));
+        assert_eq!(page(serde_json::json!({"limit": ""})).unwrap().limit, None);
+        assert_eq!(page(serde_json::json!({"limit": null})).unwrap().limit, None);
+        assert_eq!(page(serde_json::json!({})).unwrap().limit, None);
+        assert!(page(serde_json::json!({"limit": "lots"})).unwrap_err().to_string().contains("limit must be a number"));
+    }
+
+    #[test]
+    fn a_complete_page_takes_no_more_rows() {
+        let mut p = Page { after: None, limit: Some(1) }.pager::<u8>();
+        assert!(p.push("a".into(), 1, false), "hidden rows move the cursor only");
+        assert!(p.push("b".into(), 2, true));
+        assert!(!p.push("c".into(), 3, true), "the page is full");
+        assert!(!p.more());
+        assert!(!p.push("d".into(), 4, true), "and stays full");
+        assert_eq!(p.finish(), (vec![2], Some("b".into())));
+    }
+}

@@ -8,6 +8,7 @@ use sqlx::PgPool;
 
 use crate::config::Config;
 use crate::dns::TxtResolver;
+use crate::error::Internal as _;
 
 #[derive(Clone)]
 pub struct AppState {
@@ -18,6 +19,9 @@ pub struct AppState {
     /// Outbound TLS material (`OAUTHZ_CLIENT_TLS_*`) for connections that
     /// do not go through `http`: SMTP, LDAP, audit sinks.
     pub client_tls: Arc<crate::client_tls::ClientTls>,
+    /// The TLS relay `db` connects through, when the database is reached
+    /// over TLS; it stops when the last clone of the state drops.
+    pub db_relay: Option<Arc<oauthz_tls::postgres::Relay>>,
     pub schema: Arc<Schema>,
     pub dns: Arc<dyn TxtResolver>,
     /// Messages "sent" through the `log` email/SMS provider (development
@@ -42,8 +46,8 @@ pub struct Outgoing {
 impl AppState {
     /// Hashes a password on the blocking pool, within the hashing budget.
     pub async fn hash_password(&self, password: String) -> Result<String, crate::error::ApiError> {
-        let _permit = self.hash_permits.acquire().await.map_err(|e| crate::error::ApiError::internal(e.to_string()))?;
-        tokio::task::spawn_blocking(move || oauthz_authn::password::hash(&password)).await.map_err(|e| crate::error::ApiError::internal(e.to_string()))
+        let _permit = self.hash_permits.acquire().await.internal()?;
+        tokio::task::spawn_blocking(move || oauthz_authn::password::hash(&password)).await.internal()
     }
 
     /// Verifies a password (or does the same work against a dummy hash when

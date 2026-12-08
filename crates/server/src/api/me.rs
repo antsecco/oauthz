@@ -26,6 +26,7 @@ use serde_json::{Value, json};
 use crate::auth::Auth;
 use crate::credentials as creds;
 use crate::error::ApiError;
+use crate::error::Internal as _;
 use crate::state::AppState;
 
 /// Sensitive changes need a sign-in step younger than this (session auth).
@@ -73,10 +74,12 @@ pub(crate) async fn require_recent_auth(s: &AppState, auth: &Auth) -> Result<(),
         }
     };
     let mut conn = s.db.acquire().await?;
-    let sess = oauthz_store::oauth::live_session(&mut conn, auth.tenancy.tenant_id, sid).await?.ok_or_else(|| ApiError::unauthorized("session expired"))?;
-    let newest = sess.auth_events.iter().map(|e| e.at).max();
+    // A session that ended since this request was authenticated has no
+    // recent sign-in either.
+    let events = oauthz_store::oauth::live_session(&mut conn, auth.tenancy.tenant_id, sid).await?.map(|s| s.auth_events).unwrap_or_default();
+    let newest = events.iter().map(|e| e.at).max();
     let fresh = newest.is_some_and(|t| (time::OffsetDateTime::now_utc() - t).whole_seconds() <= RECENT_AUTH_SECS);
-    if fresh { Ok(()) } else { Err(ApiError::new(StatusCode::UNAUTHORIZED, "reauthentication_required", "sign in again to make this change")) }
+    if fresh { Ok(()) } else { Err(stale()) }
 }
 
 fn credential_json(auth: &Auth) -> Value {
@@ -313,8 +316,7 @@ async fn passkey_finish(State(s): State<AppState>, auth: Auth, Path(id): Path<Cr
     if c.user_id != uid || c.kind != Kind::Passkey || c.confirmed {
         return Err(ApiError::not_found("no pending passkey registration"));
     }
-    let state: PasskeyRegistration =
-        serde_json::from_value(c.data.get("registration").cloned().unwrap_or_default()).map_err(|e| ApiError::internal(format!("registration state: {e}")))?;
+    let state: PasskeyRegistration = serde_json::from_value(c.data.get("registration").cloned().unwrap_or_default()).internal_ctx("registration state")?;
     let svc = creds::passkey_service(&s, &auth.tenancy).await?;
     let pk = svc.finish_registration(&req.credential, &state).map_err(|e| ApiError::bad_request(e.to_string()))?;
     let lookup = creds::passkey_lookup(pk.cred_id());

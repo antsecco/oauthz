@@ -284,3 +284,20 @@ pub async fn issue(s: &AppState, t: &Tenancy, tx: &mut AuditedTx, g: Grant<'_>) 
     })));
     Ok(Issued { body, access_jti: jti })
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn ev(method: AuthMethod) -> AuthEvent {
+        AuthEvent { method, idp_id: None, at: OffsetDateTime::UNIX_EPOCH }
+    }
+
+    #[test]
+    fn amr_names_each_method_once_and_adds_mfa() {
+        assert_eq!(amr(&[ev(AuthMethod::Passkey)]), ["hwk"]);
+        assert_eq!(amr(&[ev(AuthMethod::Password), ev(AuthMethod::SmsOtp), ev(AuthMethod::SmsOtp)]), ["pwd", "sms", "mfa"]);
+        assert_eq!(amr(&[ev(AuthMethod::Federated), ev(AuthMethod::Totp), ev(AuthMethod::EmailOtp)]), ["fed", "otp", "mfa"]);
+        assert!(amr(&[]).is_empty());
+    }
+}

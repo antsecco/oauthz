@@ -39,14 +39,14 @@ impl IntoResponse for OAuthReply {
     }
 }
 
-fn db_error(e: impl std::fmt::Display) -> OAuthError {
+pub(super) fn db_error(e: impl std::fmt::Display) -> OAuthError {
     tracing::error!(error = %e, "token endpoint storage error");
     OAuthError::server_error("internal error")
 }
 
 /// An unknown client fails authentication; a client that could not be read
 /// is the server's fault, not the client's.
-fn client_lookup(e: oauthz_store::StoreError, unknown: OAuthError) -> OAuthError {
+pub(super) fn client_lookup(e: oauthz_store::StoreError, unknown: OAuthError) -> OAuthError {
     match e {
         oauthz_store::StoreError::NotFound => unknown,
         e => db_error(e),
@@ -134,7 +134,8 @@ pub async fn authenticate_client(s: &AppState, t: &Tenancy, headers: &HeaderMap,
             tracing::debug!(error = %e, "client assertion refused");
             unknown()
         })?;
-        let exp = time::OffsetDateTime::from_unix_timestamp(verified.exp).map_err(|_| unknown())?;
+        // `exp` is within minutes of now (verify_client_assertion).
+        let exp = time::OffsetDateTime::from_unix_timestamp(verified.exp).ok().ok_or_else(unknown)?;
         if !store::use_jti(&s.db, &hash(&format!("client_assertion:{claimed}:{}", verified.jti)), exp).await.map_err(db_error)? {
             return Err(OAuthError::invalid_client("client assertion already used"));
         }

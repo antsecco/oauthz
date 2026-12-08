@@ -55,7 +55,8 @@ pub fn verify_client_assertion(token: &str, jwks: &[Value], client_id: &str, aud
     let jti = claims.get("jti").and_then(Value::as_str).filter(|j| !j.is_empty() && j.len() <= 256).ok_or(ProofError::Claim("jti"))?;
     let exp = claims.get("exp").and_then(Value::as_i64).ok_or(ProofError::Claim("exp"))?;
     let start = claims.get("iat").and_then(Value::as_i64).unwrap_or(now);
-    if exp - start > MAX_PROOF_AGE_SECS || exp - now > MAX_PROOF_AGE_SECS {
+    // The times are the client's: saturate rather than overflow.
+    if exp.saturating_sub(start) > MAX_PROOF_AGE_SECS || exp.saturating_sub(now) > MAX_PROOF_AGE_SECS {
         return Err(ProofError::Lifetime);
     }
     Ok(Assertion { jti: jti.to_owned(), exp })
@@ -113,7 +114,8 @@ pub fn verify_dpop(proof: &str, method: &str, url: &str, access_token: Option<&s
         return Err(ProofError::Claim("htu"));
     }
     let iat = claims.get("iat").and_then(Value::as_i64).ok_or(ProofError::Claim("iat"))?;
-    if (now - iat).abs() > MAX_PROOF_AGE_SECS {
+    // `iat` is the client's: `abs_diff` cannot overflow, as `now - iat` can.
+    if now.abs_diff(iat) > MAX_PROOF_AGE_SECS.unsigned_abs() {
         return Err(ProofError::Lifetime);
     }
     if let Some(at) = access_token
@@ -140,10 +142,9 @@ pub fn dpop_proof(key: &SigningKey, method: &str, url: &str, access_token: Optio
 
 /// A DPoP proof carrying a server-provided nonce (for clients and tests).
 pub fn dpop_proof_with_nonce(key: &SigningKey, method: &str, url: &str, access_token: Option<&str>, iat: i64, nonce: Option<&str>) -> Result<String, KeyError> {
-    let mut jwk = key.public_jwk().clone();
-    if let Some(m) = jwk.as_object_mut() {
-        m.retain(|k, _| !["kid", "use", "alg"].contains(&k.as_str()));
-    }
+    // A public JWK is a JSON object; the proof carries it without kid, use and alg.
+    let mut jwk = key.public_jwk().as_object().cloned().unwrap_or_default();
+    jwk.retain(|k, _| !["kid", "use", "alg"].contains(&k.as_str()));
     let header = serde_json::json!({"typ": "dpop+jwt", "alg": key.alg.as_str(), "jwk": jwk});
     let mut claims = serde_json::json!({"jti": uuid_like(), "htm": method, "htu": url, "iat": iat});
     if let Some(at) = access_token {
@@ -185,6 +186,13 @@ mod tests {
         let long = mk(json!({"iss": "c1", "sub": "c1", "aud": "https://a", "jti": "j", "iat": 1000, "exp": 100_000}));
         assert_eq!(verify_client_assertion(&long, &jwks, "c1", &aud, 1010).unwrap_err(), ProofError::Lifetime);
         assert!(verify_client_assertion(&ok, &jwks, "c1", &aud, 2000).is_err(), "expired");
+        // An extreme iat is refused, not an overflow.
+        let ancient = mk(json!({"iss": "c1", "sub": "c1", "aud": "https://a", "jti": "j", "iat": i64::MIN, "exp": 1060}));
+        assert_eq!(verify_client_assertion(&ancient, &jwks, "c1", &aud, 1010).unwrap_err(), ProofError::Lifetime);
+        let other_sub = mk(json!({"iss": "c1", "sub": "c2", "aud": "https://a", "jti": "j", "iat": 1000, "exp": 1060}));
+        assert_eq!(verify_client_assertion(&other_sub, &jwks, "c1", &aud, 1010).unwrap_err(), ProofError::Claim("sub"));
+        let odd_aud = mk(json!({"iss": "c1", "sub": "c1", "aud": 7, "jti": "j", "iat": 1000, "exp": 1060}));
+        assert_eq!(verify_client_assertion(&odd_aud, &jwks, "c1", &aud, 1010).unwrap_err(), ProofError::Claim("aud"));
     }
 
     #[test]
@@ -197,6 +205,12 @@ mod tests {
         assert_eq!(verify_dpop(&p, "GET", url, None, 1010).unwrap_err(), ProofError::Claim("htm"));
         assert_eq!(verify_dpop(&p, "POST", "https://b/oauth/token", None, 1010).unwrap_err(), ProofError::Claim("htu"));
         assert_eq!(verify_dpop(&p, "POST", url, None, 5000).unwrap_err(), ProofError::Lifetime);
+        // Extreme times, whose difference from now does not fit an i64, are
+        // refused rather than wrapping into the window.
+        for (iat, now) in [(i64::MIN, 1010), (i64::MIN + 1010, 1010), (i64::MAX, -1010)] {
+            let p = dpop_proof(&k, "POST", url, None, iat).unwrap();
+            assert_eq!(verify_dpop(&p, "POST", url, None, now).unwrap_err(), ProofError::Lifetime, "iat {iat}");
+        }
         assert_eq!(verify_dpop(&p, "POST", url, Some("at"), 1010).unwrap_err(), ProofError::Claim("ath"));
         let bound = dpop_proof(&k, "GET", "https://a/oauth/userinfo", Some("at"), 1000).unwrap();
         assert!(verify_dpop(&bound, "GET", "https://a/oauth/userinfo", Some("at"), 1000).is_ok());
@@ -214,5 +228,8 @@ mod tests {
         )
         .unwrap();
         assert!(verify_dpop(&swapped, "POST", url, None, 1000).is_err(), "signed by another key than the header's");
+        assert_eq!(verify_dpop("a.b", "POST", url, None, 1000).unwrap_err(), ProofError::from(JwtError::Malformed));
+        let plain = sign_with_header(&k, &json!({"typ": "JWT", "alg": "ES256", "jwk": k.public_jwk()}), &json!({"jti": "j"})).unwrap();
+        assert_eq!(verify_dpop(&plain, "POST", url, None, 1000).unwrap_err(), ProofError::from(JwtError::Type));
     }
 }

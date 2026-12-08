@@ -62,26 +62,11 @@ impl<S: TupleStore> Engine<S> {
         Self { schema, store, max_depth: DEFAULT_MAX_DEPTH }
     }
 
-    pub fn with_max_depth(mut self, d: u32) -> Self {
-        self.max_depth = d;
-        self
-    }
-
-    pub fn schema(&self) -> &Schema {
-        &self.schema
-    }
-    pub fn store(&self) -> &S {
-        &self.store
-    }
-
     /// Validates a tuple against the schema: the relation must exist and
     /// directly allow the subject's type (and relation / wildcard form).
     pub fn validate_tuple(&self, t: &Tuple) -> Result<(), AuthzError> {
         let invalid = |reason: String| AuthzError::InvalidTuple { tuple: t.to_string(), reason };
-        let rw = self
-            .schema
-            .relation(&t.object.object_type, &t.relation)
-            .ok_or_else(|| AuthzError::UnknownRelation { object_type: t.object.object_type.clone(), relation: t.relation.clone() })?;
+        let rw = self.schema.rewrite(&t.object.object_type, &t.relation)?;
         let allowed = rw.direct_allowed();
         if allowed.is_empty() {
             return Err(invalid(format!("{}#{} is not directly assignable", t.object.object_type, t.relation)));
@@ -121,9 +106,7 @@ impl<S: TupleStore> Engine<S> {
     /// exclusions. The cost is proportional to what the subject can reach,
     /// not to the number of objects.
     pub async fn list_objects(&self, object_type: &str, relation: &str, subject: &SubjectRef) -> Result<Vec<ObjectRef>, AuthzError> {
-        if self.schema.relation(object_type, relation).is_none() {
-            return Err(AuthzError::UnknownRelation { object_type: object_type.to_owned(), relation: relation.to_owned() });
-        }
+        self.schema.rewrite(object_type, relation)?;
         let mut reach: BTreeSet<(ObjectRef, String)> = BTreeSet::new();
         let mut queue: VecDeque<(ObjectRef, String)> = VecDeque::new();
         fn add(o: ObjectRef, r: String, reach: &mut BTreeSet<(ObjectRef, String)>, queue: &mut VecDeque<(ObjectRef, String)>) {
@@ -229,10 +212,7 @@ impl<S: TupleStore> Engine<S> {
             if path.is_some_and(|p| p.contains(object, relation)) {
                 return Ok(false);
             }
-            let rw = self
-                .schema
-                .relation(&object.object_type, relation)
-                .ok_or_else(|| AuthzError::UnknownRelation { object_type: object.object_type.clone(), relation: relation.to_owned() })?;
+            let rw = self.schema.rewrite(&object.object_type, relation)?;
             let here = Path { object, relation, prev: path };
             self.eval(rw, object, relation, subject, depth, &here).await
         })

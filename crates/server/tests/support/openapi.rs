@@ -111,7 +111,7 @@ pub fn observe(method: &str, path: &str, status: u16, body: &[u8]) {
     let Some(t) = template(path) else { return };
     let m = method.to_ascii_lowercase();
     if let Ok(file) = std::env::var("OAUTHZ_RECORD_RESPONSES") {
-        let _g = RECORD.lock().unwrap_or_else(|e| e.into_inner());
+        let _g = RECORD.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
         let line = serde_json::json!({"method": m, "path": t, "status": status, "body": v});
         if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(file) {
             let _ = writeln!(f, "{line}");

@@ -74,7 +74,7 @@ async fn usernameless_passkey_sign_in() {
     let su = Some(super_token.as_str());
     settings(&app, su, json!({"passkey": true})).await;
     let ann = user(&app, su, "ann", json!({})).await;
-    user(&app, su, "bo", json!({})).await;
+    let bo = user(&app, su, "bo", json!({})).await;
     let mut pk = register(&app, "ann").await;
     let mut bo_pk = register(&app, "bo").await;
 
@@ -112,6 +112,15 @@ async fn usernameless_passkey_sign_in() {
     let r = step(&app, &flow, &fc, "passkey", json!({"credential": pk.authenticate(&o, ORIGIN)})).await;
     assert!(r.status.is_success(), "{}", String::from_utf8_lossy(&r.body));
     session_cookie(&r);
+    // An authenticator without a counter signs in too (nothing to update).
+    bo_pk.counterless = true;
+    bo_pk.counter = 0;
+    let (flow, fc) = local_flow(&app, &[]).await;
+    let o = options(&app, &flow, &fc).await;
+    let r = step(&app, &flow, &fc, "passkey", json!({"credential": bo_pk.authenticate(&o, ORIGIN)})).await;
+    assert!(r.status.is_success(), "{}", String::from_utf8_lossy(&r.body));
+    let me = ui_call(&app, BASE, Method::GET, "/api/v1/me", &session_cookie(&r), None).await.json();
+    assert_eq!(me["user"]["id"], bo.as_str(), "the session is bo's: {me}");
 
     // A disabled account cannot sign in with its passkey.
     call(&app, Method::PUT, BASE, &format!("/api/v1/users/{ann}/state"), su, Some(json!({"state": "disabled"}))).await;
@@ -249,6 +258,26 @@ async fn password_and_code_refusals() {
     let r = step(&app, &flow, &fc, "password", json!({"password": "gil's long password"})).await;
     assert!(r.status.is_success(), "{}", String::from_utf8_lossy(&r.body));
 
+    // Methods the flow cannot use: switched off, or not offered to this
+    // user at this step; codes go only to verified addresses.
+    let ida = user(&app, su, "ida", json!({"email_verified": false})).await;
+    let (flow, fc) = local_flow(&app, &[]).await;
+    let r = step(&app, &flow, &fc, "otp/send", json!({"channel": "email", "login": "ida"})).await;
+    assert_eq!(r.status, StatusCode::OK, "answered as if sent: {}", String::from_utf8_lossy(&r.body));
+    assert!(!state.outbox.lock().unwrap().iter().any(|m| m.to == "ida@example.com"), "nothing goes to an unverified address");
+    let (flow, fc) = local_flow(&app, &[]).await;
+    let r = step(&app, &flow, &fc, "password", json!({"username": "ida", "password": "ida's long password"})).await;
+    assert!(r.status.is_success(), "{}", String::from_utf8_lossy(&r.body));
+    let r = step(&app, &flow, &fc, "otp/send", json!({"channel": "email"})).await;
+    assert_eq!(r.status, StatusCode::BAD_REQUEST, "{}", String::from_utf8_lossy(&r.body));
+    assert!(r.json()["type"].as_str().unwrap().ends_with("method_not_offered"), "{}", r.json());
+    call(&app, Method::DELETE, BASE, &format!("/api/v1/users/{ida}"), su, None).await;
+    settings(&app, su, json!({"sms_otp": false})).await;
+    let (flow, fc) = local_flow(&app, &[]).await;
+    let r = step(&app, &flow, &fc, "otp/send", json!({"channel": "sms", "login": "eve"})).await;
+    assert_eq!(r.status, StatusCode::BAD_REQUEST);
+    assert!(r.json()["type"].as_str().unwrap().ends_with("method_disabled"), "{}", r.json());
+
     // A reset code does not help an account disabled after it was sent.
     let (flow, fc) = local_flow(&app, &[]).await;
     let hal = user(&app, su, "hal", json!({})).await;
@@ -355,4 +384,58 @@ fn totp_code_unix(secret_b32: &str, at: i64) -> String {
         skew: 1,
     };
     t.code_at(at as u64)
+}
+
+/// Enrolling an authenticator during an app's sign-in hands out the
+/// recovery codes with the step that follows (here: consent).
+#[tokio::test]
+async fn enrollment_recovery_codes_before_consent() {
+    let Ctx { app, state, super_token, _guard: _g, .. } = skip_without_db!();
+    let su = Some(super_token.as_str());
+    user(&app, su, "gus", json!({"email_verified": false})).await;
+    settings(&app, su, json!({"mfa": "required"})).await;
+    let (_, org) = call(&app, Method::POST, BASE, "/api/v1/orgs", su, Some(json!({"slug": "o", "name": "O"}))).await;
+    let (_, p) = call(&app, Method::POST, BASE, "/api/v1/projects", su, Some(json!({"org_id": org["id"], "slug": "p", "name": "P"}))).await;
+    let (s, web) = call(
+        &app,
+        Method::POST,
+        BASE,
+        &format!("/api/v1/projects/{}/apps", p["id"].as_str().unwrap()),
+        su,
+        Some(json!({"name": "Web", "app_type": "web", "redirect_uris": ["https://app.example/cb"]})),
+    )
+    .await;
+    assert_eq!(s, StatusCode::CREATED, "{web}");
+    let url = format!(
+        "/oauth/authorize?response_type=code&client_id={}&redirect_uri=https%3A%2F%2Fapp.example%2Fcb&scope=openid&state=s&prompt=consent\
+         &code_challenge=E9Melhoa2OwvFrEMTJguCHaoeK1t8URWbuGJSstw-cM&code_challenge_method=S256",
+        web["client_id"].as_str().unwrap()
+    );
+    let r = raw(&app, Method::GET, &url, &[], None).await;
+    let flow = query(&r.location(), "flow").unwrap_or_else(|| panic!("{}", r.location()));
+    let fc = r.cookies().into_iter().find(|c| c.starts_with("__Secure-oauthz_flow_")).unwrap();
+    let r = step(&app, &flow, &fc, "password", json!({"username": "gus", "password": "gus's long password"})).await;
+    assert_eq!(r.json()["flow"]["stage"], "enroll_totp", "{}", r.json());
+    let secret = step(&app, &flow, &fc, "totp/enroll", json!({})).await.json()["secret"].as_str().unwrap().to_owned();
+    away_from_window_edge().await;
+    let r = step(&app, &flow, &fc, "totp", json!({"code": totp_code(&secret)})).await;
+    let f = r.json();
+    assert_eq!((f["status"].as_str(), f["flow"]["stage"].as_str()), (Some("continue"), Some("consent")), "{f}");
+    assert!(f["flow"]["extra"]["recovery_codes"].as_array().is_some_and(|c| !c.is_empty()), "{f}");
+
+    // With recovery codes switched off, enrolling hands out none.
+    settings(&app, su, json!({"recovery_codes": false})).await;
+    user(&app, su, "hap", json!({"email_verified": false})).await;
+    let r = raw(&app, Method::GET, &url, &[], None).await;
+    let flow = query(&r.location(), "flow").unwrap_or_else(|| panic!("{}", r.location()));
+    let fc = r.cookies().into_iter().find(|c| c.starts_with("__Secure-oauthz_flow_")).unwrap();
+    let r = step(&app, &flow, &fc, "password", json!({"username": "hap", "password": "hap's long password"})).await;
+    assert_eq!(r.json()["flow"]["stage"], "enroll_totp", "{}", r.json());
+    let secret = step(&app, &flow, &fc, "totp/enroll", json!({})).await.json()["secret"].as_str().unwrap().to_owned();
+    away_from_window_edge().await;
+    let f = step(&app, &flow, &fc, "totp", json!({"code": totp_code(&secret)})).await.json();
+    assert_eq!(f["flow"]["stage"], "consent", "{f}");
+    assert!(f["flow"]["extra"].get("recovery_codes").is_none_or(Value::is_null), "{f}");
+    let held: i64 = sqlx::query_scalar("SELECT count(*) FROM credentials WHERE kind = 'recovery_codes'").fetch_one(&state.db).await.unwrap();
+    assert_eq!(held, 1, "only gus's");
 }

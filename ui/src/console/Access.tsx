@@ -199,7 +199,26 @@ export function SaDetail() {
 // ---------------------------------------------------------------------------
 // Identity providers
 
-const IDP_KINDS: [string, string][] = [["google", "Google"], ["microsoft", "Microsoft Entra ID"], ["github", "GitHub"], ["gitlab", "GitLab"], ["apple", "Sign in with Apple"], ["oidc", "OpenID Connect (generic)"], ["oauth2", "OAuth 2.0 (generic)"], ["saml", "SAML 2.0"], ["ldap", "LDAP / Active Directory"]];
+const IDP_KINDS: [string, string][] = [
+  ["google", "Google"], ["microsoft", "Microsoft Entra ID"], ["apple", "Sign in with Apple"], ["github", "GitHub"], ["gitlab", "GitLab"],
+  ["facebook", "Facebook"], ["x", "X (Twitter)"], ["linkedin", "LinkedIn"], ["discord", "Discord"], ["slack", "Slack"], ["twitch", "Twitch"],
+  ["amazon", "Login with Amazon"], ["spotify", "Spotify"], ["reddit", "Reddit"], ["zoom", "Zoom"], ["paypal", "PayPal"], ["atlassian", "Atlassian"],
+  ["bitbucket", "Bitbucket"], ["dropbox", "Dropbox"], ["salesforce", "Salesforce"], ["yahoo", "Yahoo"], ["huggingface", "Hugging Face"],
+  ["line", "LINE"], ["kakao", "Kakao"], ["naver", "NAVER"],
+  ["okta", "Okta"], ["auth0", "Auth0"], ["onelogin", "OneLogin"], ["zitadel", "ZITADEL"], ["keycloak", "Keycloak"], ["cognito", "Amazon Cognito"],
+  ["oidc", "OpenID Connect (generic)"], ["oauth2", "OAuth 2.0 (generic)"], ["saml", "SAML 2.0"], ["ldap", "LDAP / Active Directory"],
+];
+/** Hosted identity services found by their domain. */
+const DOMAIN_KINDS: Record<string, string> = { okta: "example.okta.com", auth0: "example.us.auth0.com", onelogin: "example.onelogin.com", zitadel: "example.zitadel.cloud" };
+/** Kinds whose issuer must or may be set, with a hint. */
+const ISSUER_KINDS: Record<string, string> = {
+  oidc: "Endpoints are discovered from the issuer.",
+  keycloak: "The realm URL, e.g. https://sso.example.com/realms/main.",
+  cognito: "https://cognito-idp.REGION.amazonaws.com/USER_POOL_ID.",
+  gitlab: "Self-managed GitLab: your instance URL.",
+  salesforce: "Optional: a My Domain or sandbox (https://test.salesforce.com) URL.",
+  okta: "Optional: a custom authorization server, e.g. https://example.okta.com/oauth2/default.",
+};
 
 /** PEM blocks (or bare base64 certificates, one per paragraph). */
 const certs = (s: string) => s.split(/(?<=-----END CERTIFICATE-----)|\n\s*\n/).map((x) => x.trim()).filter(Boolean);
@@ -212,6 +231,7 @@ function IdpForm({ idp, orgId, onDone }: { idp?: any; orgId?: string; onDone: ()
     client_id: c.client_id ?? "",
     client_secret: "",
     issuer: c.issuer ?? "",
+    domain: c.domain ?? "",
     authorization_endpoint: c.authorization_endpoint ?? "",
     token_endpoint: c.token_endpoint ?? "",
     userinfo_endpoint: c.userinfo_endpoint ?? "",
@@ -251,6 +271,7 @@ function IdpForm({ idp, orgId, onDone }: { idp?: any; orgId?: string; onDone: ()
         ...c,
         client_id: f.client_id,
         issuer: nul(f.issuer),
+        domain: nul(f.domain),
         authorization_endpoint: nul(f.authorization_endpoint),
         token_endpoint: nul(f.token_endpoint),
         userinfo_endpoint: nul(f.userinfo_endpoint),
@@ -344,7 +365,8 @@ function IdpForm({ idp, orgId, onDone }: { idp?: any; orgId?: string; onDone: ()
         </div>
       ) : null}
       {f.kind === "microsoft" ? <Field label="Directory (tenant) ID" hint="Or common / organizations."><input value={f.microsoft_tenant} onChange={set("microsoft_tenant")} /></Field> : null}
-      {generic || f.kind === "gitlab" ? <Field label="Issuer URL" hint={f.kind === "oidc" ? "Endpoints are discovered from the issuer." : "Self-managed GitLab: your instance URL."}><input type="url" value={f.issuer} onChange={set("issuer")} /></Field> : null}
+      {f.kind in DOMAIN_KINDS ? <Field label="Domain" hint="Your tenant's host name."><input value={f.domain} onChange={set("domain")} placeholder={DOMAIN_KINDS[f.kind]} /></Field> : null}
+      {generic || f.kind in ISSUER_KINDS ? <Field label="Issuer URL" hint={ISSUER_KINDS[f.kind] ?? "Endpoints are discovered from the issuer."}><input type="url" required={f.kind === "keycloak" || f.kind === "cognito"} value={f.issuer} onChange={set("issuer")} /></Field> : null}
       {f.kind === "oauth2" ? (
         <div className="grid2">
           <Field label="Authorization endpoint"><input type="url" value={f.authorization_endpoint} onChange={set("authorization_endpoint")} /></Field>
@@ -357,6 +379,7 @@ function IdpForm({ idp, orgId, onDone }: { idp?: any; orgId?: string; onDone: ()
         {!ldap ? <Field label="Button label"><input value={f.button_label} onChange={set("button_label")} placeholder={`Continue with ${f.name || "…"}`} /></Field> : null}
       </div>
       {!ldap ? <Field label="Email domains" hint="Home-realm discovery: users with these domains are sent to this provider. One per line."><textarea rows={2} value={f.email_domains} onChange={set("email_domains")} /></Field> : null}
+      {!saml && !ldap ? <Check label="The provider only releases verified email addresses (e.g. Facebook, Amazon)" checked={f.trust_email} onChange={(v) => setF({ ...f, trust_email: v })} /> : null}
       <Check label="Create users on first sign-in" checked={f.jit_users} onChange={(v) => setF({ ...f, jit_users: v })} />
       <Check label="Link to existing users with the same verified email" checked={f.link_by_email} onChange={(v) => setF({ ...f, link_by_email: v })} />
       <Check label="Enabled" checked={f.enabled} onChange={(v) => setF({ ...f, enabled: v })} />

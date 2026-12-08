@@ -2,7 +2,7 @@
 
 use oauthz_domain::token::{NewSecret, PersonalAccessToken, SecretKind, generate_secret, hash_secret};
 use oauthz_domain::{Principal, ServiceAccount};
-use oauthz_zid::{OrgId, PatId, ServiceAccountId, TenantId, Zid};
+use oauthz_zid::{OrgId, PatId, ServiceAccountId, TenantId};
 use serde_json::json;
 use sqlx::PgPool;
 use time::OffsetDateTime;
@@ -110,15 +110,6 @@ pub struct PatAuth {
     pub owner: Principal,
     pub scopes: Vec<String>,
     pub org_id: Option<OrgId>,
-}
-
-impl PatAuth {
-    pub fn owner_zid(&self) -> Zid {
-        match self.owner {
-            Principal::User(u) => u.into(),
-            Principal::ServiceAccount(s) => s.into(),
-        }
-    }
 }
 
 /// (id, tenant_id, owner_type, owner_id, scopes, org_id)
@@ -287,4 +278,21 @@ pub async fn revoke_pat(tx: &mut AuditedTx, owner: Principal, pat_id: PatId) -> 
     let org: Option<OrgId> = org.as_deref().map(id).transpose()?;
     tx.record(Event::new(EventType::PatRevoked).resource(pat_id).org_opt(org).data(json!({"owner": owner_id})));
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn principal_types_round_trip() {
+        let _ = oauthz_zid::init_region("test1");
+        let u = Principal::User(oauthz_zid::UserId::generate());
+        let sa = Principal::ServiceAccount(ServiceAccountId::generate());
+        for p in [u, sa] {
+            let (kind, pid) = principal_parts(p);
+            assert_eq!(principal_from(kind, &pid).unwrap(), p);
+        }
+        assert!(matches!(principal_from("team", "x"), Err(StoreError::Corrupt(_))));
+    }
 }

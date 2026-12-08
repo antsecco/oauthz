@@ -29,6 +29,7 @@ use super::FlowCtx;
 use super::federation::{Idp, get_idp, saml_err, saml_sp};
 use crate::auth::Meta;
 use crate::error::ApiError;
+use crate::error::Internal as _;
 use crate::oauth::{SESSION_COOKIE, hash, now, random_token, set_cookie};
 use crate::state::AppState;
 use crate::tenancy::Tenancy;
@@ -49,13 +50,16 @@ pub async fn sp_key(s: &AppState, t: &Tenancy, idp: IdpId) -> Result<saml::SpKey
             .bind(idp.to_string())
             .bind(t.tenant_id.to_string())
     };
-    let row = select().fetch_optional(&s.db).await?.ok_or_else(|| ApiError::not_found("identity provider not found"))?;
+    // Callers have loaded the IdP; a row deleted since is a plain not found.
+    let row = select().fetch_one(&s.db).await.map_err(oauthz_store::StoreError::from)?;
     let (sealed, cert) = match row {
         (Some(k), Some(c)) => (k, c),
         _ => {
+            // RSA key generation is CPU-bound. A blocking task fails to join
+            // only if it panicked, so that panic propagates.
             let g = tokio::task::spawn_blocking(move || saml::SpKey::generate(&format!("oauthz SAML SP {idp}"), now()))
                 .await
-                .map_err(|e| ApiError::internal(e.to_string()))?
+                .expect("SP key generation panicked")
                 .map_err(saml_err)?;
             let sealed = s.sealer.seal(&sp_key_context(idp), &g.pkcs8);
             // Whoever stores a key first wins; a concurrent loser reads it.
@@ -75,8 +79,8 @@ pub async fn sp_key(s: &AppState, t: &Tenancy, idp: IdpId) -> Result<saml::SpKey
             }
         }
     };
-    let pkcs8 = s.sealer.open(&sp_key_context(idp), &sealed).map_err(|e| ApiError::internal(e.to_string()))?;
-    let cert = STANDARD.decode(cert).map_err(|_| ApiError::internal("stored SP certificate is not base64"))?;
+    let pkcs8 = s.sealer.open(&sp_key_context(idp), &sealed).internal()?;
+    let cert = STANDARD.decode(cert).or_internal("stored SP certificate is not base64")?;
     saml::SpKey::from_parts(&pkcs8, cert).map_err(saml_err)
 }
 
@@ -121,7 +125,7 @@ pub async fn logout_start(s: &AppState, t: &Tenancy, session_id: SessionId, next
     .flatten();
     let (idp_id, name_id, format, index) = row?;
     let r = async {
-        let idp = get_idp(s, t.tenant_id, idp_id.parse().map_err(|_| ApiError::internal("bad idp id"))?).await?;
+        let idp = get_idp(s, t.tenant_id, idp_id.parse().or_internal("bad idp id")?).await?;
         let Some(dest) = idp.config.saml_slo_url.clone().filter(|_| idp.enabled && idp.kind == "saml") else { return Ok(None) };
         let key = sp_key(s, t, idp.id).await?;
         let relay = random_token();
@@ -207,16 +211,14 @@ pub async fn slo(State(s): State<AppState>, t: Tenancy, Meta(meta): Meta, header
     let current = crate::oauth::authorize::current_session(&s, &t, &headers).await.map(|c| c.id);
     let (mut frames, mut partial, mut clear) = (Vec::new(), false, false);
     for sid in sids.iter().filter_map(|x| x.parse::<SessionId>().ok()) {
-        let sess = match s.db.acquire().await {
-            Ok(mut c) => oauthz_store::oauth::live_session(&mut c, t.tenant_id, sid).await.ok().flatten(),
-            Err(_) => None,
-        };
+        let sess = async { oauthz_store::oauth::live_session(&mut *s.db.acquire().await.ok()?, t.tenant_id, sid).await.ok().flatten() }.await;
         let Some(sess) = sess else { continue };
         frames.extend(crate::oauth::userinfo::frontchannel_frames(&s, &t, &sess).await);
-        if crate::oauth::end_session(&s, &t, &sess, &meta).await.is_err() {
-            partial = true;
+        // The browser's cookie is cleared only when its session really ended.
+        match crate::oauth::end_session(&s, &t, &sess, &meta).await {
+            Ok(()) => clear |= current == Some(sid),
+            Err(_) => partial = true,
         }
-        clear |= current == Some(sid);
     }
     let cookie = if clear { set_cookie(&s, SESSION_COOKIE, "", "/", 0) } else { String::new() };
     let status = if partial { slo::PARTIAL_LOGOUT } else { "urn:oasis:names:tc:SAML:2.0:status:Success" };

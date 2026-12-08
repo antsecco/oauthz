@@ -14,6 +14,8 @@ use serde_json::{Value, json};
 
 const VERIFIER: &str = "dBjftJeZ4CVP-mB92K27uhbUJU1p1r_wW1gFWFOEjXk";
 const CHALLENGE: &str = "E9Melhoa2OwvFrEMTJguCHaoeK1t8URWbuGJSstw-cM";
+const TOKEN_EXCHANGE: &str = "urn:ietf:params:oauth:grant-type:token-exchange";
+const ACCESS_TOKEN: &str = "urn:ietf:params:oauth:token-type:access_token";
 
 struct World {
     app: axum::Router,
@@ -44,7 +46,7 @@ impl World {
             )
         };
         let creds = |a: Value| (a["client_id"].as_str().unwrap().to_owned(), a["client_secret"].as_str().unwrap().to_owned());
-        let web = creds(mk("Web", json!(["authorization_code", "refresh_token", "client_credentials"])).await);
+        let web = creds(mk("Web", json!(["authorization_code", "refresh_token", "client_credentials", TOKEN_EXCHANGE])).await);
         let other = creds(mk("Other", json!(["authorization_code", "refresh_token"])).await);
         World { app: app.clone(), su: su.to_owned(), org, web, other }
     }
@@ -117,6 +119,16 @@ async fn client_authentication_and_grants() {
     let w = World::new(&app, &super_token).await;
     let (web, _) = w.web.clone();
 
+    // A client id of the right form that names no client.
+    let ghost = oauthz_zid::AppId::generate().to_string();
+    let r = w.token(&(ghost.clone(), "secret".into()), &[("grant_type", "client_credentials")]).await;
+    assert_eq!(oauth_error(&r), (StatusCode::UNAUTHORIZED, "invalid_client".into()), "basic");
+    let jwt_bearer = "urn:ietf:params:oauth:client-assertion-type:jwt-bearer";
+    let r = w
+        .post("/oauth/token", &[], &[("grant_type", "client_credentials"), ("client_assertion", &assertion(&ghost)), ("client_assertion_type", jwt_bearer)])
+        .await;
+    assert_eq!(oauth_error(&r), (StatusCode::UNAUTHORIZED, "invalid_client".into()), "assertion");
+
     // Basic credentials for one client, client_id for another.
     let r = w.post("/oauth/token", &[basic(&w.web.0, &w.web.1)], &[("grant_type", "client_credentials"), ("client_id", &w.other.0)]).await;
     assert_eq!(oauth_error(&r), (StatusCode::UNAUTHORIZED, "invalid_client".into()));
@@ -125,7 +137,6 @@ async fn client_authentication_and_grants() {
     let a = assertion(&web);
     let r = w.post("/oauth/token", &[], &[("grant_type", "client_credentials"), ("client_assertion", &a), ("client_assertion_type", "jwt")]).await;
     assert_eq!(oauth_error(&r), (StatusCode::UNAUTHORIZED, "invalid_client".into()));
-    let jwt_bearer = "urn:ietf:params:oauth:client-assertion-type:jwt-bearer";
     let r = w
         .post(
             "/oauth/token",
@@ -189,6 +200,14 @@ async fn codes_and_refresh_tokens_outlive_nothing() {
     let r = w.redeem(&code).await;
     assert!(r.json()["error_description"].as_str().unwrap().contains("no longer a member"), "{}", r.json());
 
+    // A code whose user was disabled behind the session's back.
+    let (code, _) = w.code("alice").await;
+    sqlx::query("UPDATE users SET state = 'disabled' WHERE id = $1").bind(&alice).execute(&state.db).await.unwrap();
+    let r = w.redeem(&code).await;
+    sqlx::query("UPDATE users SET state = 'active' WHERE id = $1").bind(&alice).execute(&state.db).await.unwrap();
+    assert_eq!(oauth_error(&r), (StatusCode::BAD_REQUEST, "invalid_grant".into()));
+    assert!(r.json()["error_description"].as_str().unwrap().contains("no longer active"), "{}", r.json());
+
     // Refresh tokens: introspected only by their client, unknown ones are
     // nothing, and refreshing without `scope` keeps the grant.
     let (code, _) = w.code("alice").await;
@@ -217,6 +236,18 @@ async fn codes_and_refresh_tokens_outlive_nothing() {
     assert_eq!(r["active"], false, "revoked by its client");
     let r = w.token(&w.web, &[("grant_type", "refresh_token"), ("refresh_token", "not-a-refresh-token")]).await;
     assert_eq!(oauth_error(&r), (StatusCode::BAD_REQUEST, "invalid_grant".into()));
+
+    // A refresh token whose user no longer exists.
+    let (code, _) = w.code("alice").await;
+    let orphan = w.redeem(&code).await.json()["refresh_token"].as_str().unwrap().to_owned();
+    sqlx::query("UPDATE refresh_tokens SET subject_id = $1 WHERE subject_id = $2")
+        .bind(oauthz_zid::UserId::generate().to_string())
+        .bind(&alice)
+        .execute(&state.db)
+        .await
+        .unwrap();
+    let r = w.token(&w.web, &[("grant_type", "refresh_token"), ("refresh_token", &orphan)]).await;
+    assert_eq!(oauth_error(&r), (StatusCode::BAD_REQUEST, "invalid_grant".into()), "{}", r.json());
 
     // Storage failures are server errors, never a token.
     sqlx::query("ALTER TABLE refresh_tokens RENAME TO refresh_tokens_gone").execute(&state.db).await.unwrap();
@@ -284,4 +315,133 @@ async fn storage_failures_are_server_errors() {
     let r = w.post("/oauth/revoke", &[basic(&w.web.0, &w.web.1)], &[("token", &unknown_kid)]).await;
     assert_eq!(oauth_error(&r), (StatusCode::INTERNAL_SERVER_ERROR, "server_error".into()));
     sqlx::query("ALTER TABLE signing_keys_gone RENAME TO signing_keys").execute(&state.db).await.unwrap();
+
+    // Issuance that can't sign, read the tenant's token lifetimes or store
+    // the refresh token is a server error.
+    let cc = [("grant_type", "client_credentials"), ("scope", "orders:read")];
+    sqlx::query("ALTER TABLE signing_keys RENAME TO signing_keys_gone").execute(&state.db).await.unwrap();
+    assert_eq!(oauth_error(&w.token(&w.web, &cc).await), (StatusCode::INTERNAL_SERVER_ERROR, "server_error".into()), "signing key");
+    sqlx::query("ALTER TABLE signing_keys_gone RENAME TO signing_keys").execute(&state.db).await.unwrap();
+    sqlx::query("ALTER TABLE tenants RENAME COLUMN settings TO settings_gone").execute(&state.db).await.unwrap();
+    assert_eq!(oauth_error(&w.token(&w.web, &cc).await), (StatusCode::INTERNAL_SERVER_ERROR, "server_error".into()), "settings");
+    sqlx::query("ALTER TABLE tenants RENAME COLUMN settings_gone TO settings").execute(&state.db).await.unwrap();
+    let (code, _) = w.code("alice").await;
+    sqlx::query("ALTER TABLE refresh_tokens RENAME TO refresh_tokens_gone").execute(&state.db).await.unwrap();
+    assert_eq!(oauth_error(&w.redeem(&code).await), (StatusCode::INTERNAL_SERVER_ERROR, "server_error".into()), "refresh token");
+    sqlx::query("ALTER TABLE refresh_tokens_gone RENAME TO refresh_tokens").execute(&state.db).await.unwrap();
+    assert_eq!(w.token(&w.web, &cc).await.status, StatusCode::OK);
+}
+
+#[tokio::test]
+async fn token_exchange_refusals() {
+    let Ctx { app, state, super_token, _guard: _g, .. } = skip_without_db!();
+    let w = World::new(&app, &super_token).await;
+    w.member("alice").await;
+    let (code, _) = w.code("alice").await;
+    let at = w.redeem(&code).await.json()["access_token"].as_str().unwrap().to_owned();
+    let exchange = |subject: String, extra: Vec<(&'static str, String)>| {
+        let w = &w;
+        async move {
+            let mut pairs = vec![("grant_type", TOKEN_EXCHANGE.to_owned()), ("subject_token", subject), ("subject_token_type", ACCESS_TOKEN.to_owned())];
+            pairs.extend(extra);
+            let p: Vec<(&str, &str)> = pairs.iter().map(|(k, v)| (*k, v.as_str())).collect();
+            w.token(&w.web, &p).await
+        }
+    };
+    let refused = |r: &Raw, code: &str, why: &str| assert_eq!(oauth_error(r), (StatusCode::BAD_REQUEST, code.to_owned()), "{why}: {}", r.json());
+    let cc = || w.token(&w.web, &[("grant_type", "client_credentials")]);
+    let actor = cc().await.json()["access_token"].as_str().unwrap().to_owned();
+
+    // Only access tokens go in and come out.
+    let r = exchange(at.clone(), vec![("requested_token_type", "urn:ietf:params:oauth:token-type:id_token".into())]).await;
+    refused(&r, "invalid_request", "an ID token was requested");
+    let r = w
+        .token(&w.web, &[("grant_type", TOKEN_EXCHANGE), ("subject_token", &at), ("subject_token_type", "urn:ietf:params:oauth:token-type:refresh_token")])
+        .await;
+    refused(&r, "invalid_request", "a refresh token as subject");
+    let r = w.token(&w.web, &[("grant_type", TOKEN_EXCHANGE), ("subject_token_type", ACCESS_TOKEN)]).await;
+    refused(&r, "invalid_request", "no subject token");
+    // A user token whose user has since been deleted.
+    w.member("bob").await;
+    let (code, _) = w.code("bob").await;
+    let bobs = w.redeem(&code).await.json()["access_token"].as_str().unwrap().to_owned();
+    let bob = jwt_claims(&bobs)["sub"].as_str().unwrap().to_owned();
+    // Gone while its session lingers (deleting through the API ends it first).
+    sqlx::query("ALTER TABLE sessions DROP CONSTRAINT sessions_user_id_fkey").execute(&state.db).await.unwrap();
+    sqlx::query("DELETE FROM users WHERE id = $1").bind(&bob).execute(&state.db).await.unwrap();
+    refused(&exchange(bobs, vec![]).await, "invalid_grant", "a deleted user's token");
+    // A client's own token (no user) cannot be exchanged.
+    refused(&exchange(actor.clone(), vec![]).await, "invalid_grant", "a client token as subject");
+    // Tokens that don't verify, or were revoked, are invalid grants.
+    refused(&exchange("not-a-token".into(), vec![]).await, "invalid_grant", "an unverifiable subject token");
+    let as_actor = |t: &str| vec![("actor_token", t.to_owned()), ("actor_token_type", ACCESS_TOKEN.to_owned())];
+    refused(&exchange(at.clone(), as_actor("not-a-token")).await, "invalid_grant", "an unverifiable actor token");
+    let revoked_actor = cc().await.json()["access_token"].as_str().unwrap().to_owned();
+    let r = w.post("/oauth/revoke", &[basic(&w.web.0, &w.web.1)], &[("token", &revoked_actor)]).await;
+    assert_eq!(r.status, StatusCode::OK);
+    refused(&exchange(at.clone(), as_actor(&revoked_actor)).await, "invalid_grant", "a revoked actor token");
+    // A DPoP-bound actor token is refused like a bound subject token.
+    let key = oauthz_oidc::SigningKey::generate(oauthz_oidc::Alg::ES256).unwrap();
+    let proof =
+        oauthz_oidc::proof::dpop_proof(&key, "POST", &format!("https://{BASE}/oauth/token"), None, time::OffsetDateTime::now_utc().unix_timestamp()).unwrap();
+    let r = raw(
+        &app,
+        Method::POST,
+        "/oauth/token",
+        &[("content-type", FORM.into()), basic(&w.web.0, &w.web.1), ("dpop", proof)],
+        Some(enc(&[("grant_type", "client_credentials")])),
+    )
+    .await;
+    assert_eq!(r.json()["token_type"], "DPoP", "{}", r.json());
+    let bound = r.json()["access_token"].as_str().unwrap().to_owned();
+    refused(&exchange(at.clone(), as_actor(&bound)).await, "invalid_grant", "a DPoP-bound actor token");
+
+    // A delegated token exchanged again keeps the earlier delegation nested
+    // under the new actor.
+    let r = exchange(at.clone(), as_actor(&actor)).await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.json());
+    let delegated = r.json()["access_token"].as_str().unwrap().to_owned();
+    let r = exchange(delegated, as_actor(&actor)).await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.json());
+    let claims = jwt_claims(r.json()["access_token"].as_str().unwrap());
+    assert_eq!(claims["act"]["sub"], w.web.0.as_str(), "{claims}");
+    assert_eq!(claims["act"]["client_id"], w.web.0.as_str(), "{claims}");
+    assert_eq!(claims["act"]["act"]["sub"], w.web.0.as_str(), "the earlier actor stays named: {claims}");
+
+    // Storage failures are server errors, not refusals.
+    sqlx::query("ALTER TABLE users RENAME TO users_gone").execute(&state.db).await.unwrap();
+    let r = exchange(at.clone(), vec![]).await;
+    assert_eq!(oauth_error(&r), (StatusCode::INTERNAL_SERVER_ERROR, "server_error".into()), "user lookup");
+    sqlx::query("ALTER TABLE users_gone RENAME TO users").execute(&state.db).await.unwrap();
+    sqlx::query("ALTER TABLE apps DROP CONSTRAINT apps_app_type_check").execute(&state.db).await.unwrap();
+    sqlx::query("UPDATE apps SET app_type = 'unreadable' WHERE id = $1").bind(&w.other.0).execute(&state.db).await.unwrap();
+    let r = exchange(at.clone(), vec![("audience", w.other.0.clone())]).await;
+    assert_eq!(oauth_error(&r), (StatusCode::INTERNAL_SERVER_ERROR, "server_error".into()), "audience lookup: {}", r.json());
+    sqlx::query("UPDATE apps SET app_type = 'web' WHERE id = $1").bind(&w.other.0).execute(&state.db).await.unwrap();
+
+    // A user disabled behind the token's back (its session still live).
+    sqlx::query("UPDATE users SET state = 'disabled' WHERE username = 'alice'").execute(&state.db).await.unwrap();
+    refused(&exchange(at.clone(), vec![]).await, "invalid_grant", "an inactive user");
+    sqlx::query("UPDATE users SET state = 'active' WHERE username = 'alice'").execute(&state.db).await.unwrap();
+    // A revoked subject token.
+    let r = w.post("/oauth/revoke", &[basic(&w.web.0, &w.web.1)], &[("token", &at)]).await;
+    assert_eq!(r.status, StatusCode::OK);
+    refused(&exchange(at.clone(), vec![]).await, "invalid_grant", "a revoked subject token");
+
+    // Public clients may not exchange, even one registered before the rule.
+    sqlx::query("UPDATE apps SET app_type = 'spa', token_endpoint_auth_method = 'none', client_secret_hash = NULL, grant_types = $2 WHERE id = $1")
+        .bind(&w.other.0)
+        .bind(vec![TOKEN_EXCHANGE])
+        .execute(&state.db)
+        .await
+        .unwrap();
+    let r = raw(
+        &app,
+        Method::POST,
+        "/oauth/token",
+        &[("content-type", FORM.into())],
+        Some(enc(&[("grant_type", TOKEN_EXCHANGE), ("client_id", &w.other.0), ("subject_token", &actor), ("subject_token_type", ACCESS_TOKEN)])),
+    )
+    .await;
+    assert_eq!(oauth_error(&r), (StatusCode::BAD_REQUEST, "unauthorized_client".into()), "{}", r.json());
 }

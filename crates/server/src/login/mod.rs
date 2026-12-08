@@ -25,6 +25,7 @@ pub mod ldap;
 mod page;
 mod register;
 pub mod saml_sp;
+pub mod social;
 
 use axum::Router;
 use axum::extract::{Path, Query, State};
@@ -45,6 +46,7 @@ use serde_json::{Value, json};
 
 use crate::auth::Meta;
 use crate::error::ApiError;
+use crate::error::Internal as _;
 use crate::oauth::authorize::{Finish, error_redirect, finish};
 use crate::oauth::{AuthRequest, FLOW_TTL_SECS, MAX_FLOW_ATTEMPTS, SESSION_COOKIE, cookie, hash, now, random_token, set_cookie};
 use crate::state::AppState;
@@ -204,7 +206,7 @@ pub async fn load(s: &AppState, t: &Tenancy, headers: &HeaderMap, id: &str) -> R
         let rt = flow.request.get("return_to").and_then(Value::as_str).and_then(safe_return_to).unwrap_or_else(|| s.config.routes.public("/ui/account"));
         Target::Local { return_to: rt }
     } else {
-        Target::Authorize(Box::new(serde_json::from_value(flow.request.clone()).map_err(|e| ApiError::internal(e.to_string()))?))
+        Target::Authorize(Box::new(serde_json::from_value(flow.request.clone()).internal()?))
     };
     let settings = oauthz_store::tenants::settings(&s.db, t.tenant_id).await?;
     let user = match flow.user_id {
@@ -385,8 +387,8 @@ pub async fn assess(s: &AppState, t: &Tenancy, ctx: &FlowCtx, meta: &RequestMeta
         policy_step_up: !step_up_reasons.is_empty(),
     };
     match oauthz_logic::login::stage(facts) {
-        Stage::Identify => unreachable!("identified"),
-        Stage::Denied => {
+        // `Identify` cannot follow an identified user; fail closed.
+        Stage::Identify | Stage::Denied => {
             let detail = serde_json::to_string(&reasons).unwrap_or_default();
             Ok(Assessment {
                 stage: StageName::Denied,
@@ -414,18 +416,20 @@ pub async fn assess(s: &AppState, t: &Tenancy, ctx: &FlowCtx, meta: &RequestMeta
                 offer |= mfa::completing(methods_done, available);
             }
             for r in &step_up_reasons {
-                match r {
-                    Unmet::Method { allowed } => {
-                        offer |= available & allowed.iter().fold(0, |a, m| a | m.mfa_bit());
-                    }
-                    Unmet::Reauthenticate { sso: false, .. } => offer |= available,
-                    Unmet::Sso { idps: only } => {
-                        idps = federation::offered(s, t, ctx.target.org_id(), only.as_deref()).await?;
-                    }
-                    Unmet::Reauthenticate { sso: true, .. } => {
-                        idps = federation::offered(s, t, ctx.target.org_id(), None).await?;
-                    }
-                    _ => {}
+                // Each step-up reason offers methods or providers (Mfa is
+                // handled above; the others are not step-up reasons).
+                offer |= match r {
+                    Unmet::Method { allowed } => available & allowed.iter().fold(0, |a, m| a | m.mfa_bit()),
+                    Unmet::Reauthenticate { sso: false, .. } => available,
+                    _ => 0,
+                };
+                let sso = match r {
+                    Unmet::Sso { idps: only } => Some(only.as_deref()),
+                    Unmet::Reauthenticate { sso: true, .. } => Some(None),
+                    _ => None,
+                };
+                if let Some(only) = sso {
+                    idps = federation::offered(s, t, ctx.target.org_id(), only).await?;
                 }
             }
             let methods = methods_of(offer);
@@ -610,11 +614,9 @@ fn redirect_reply(reply: Reply, url: &str, cookies: Vec<String>, extra: Option<V
 
 /// Ends a flow the user cannot complete: back to the client with an error.
 async fn deny(s: &AppState, t: &Tenancy, ctx: &FlowCtx, reply: Reply, message: &str) -> Response {
-    let mut conn = match s.db.acquire().await {
-        Ok(c) => c,
-        Err(e) => return ApiError::from(e).into_response(),
-    };
-    let _ = store::complete_flow(&mut conn, ctx.flow.id).await;
+    // Best effort: the user is sent back either way, and a flow left open
+    // is denied again (and expires).
+    let _: Result<_, oauthz_store::StoreError> = async { store::complete_flow(&mut *s.db.acquire().await?, ctx.flow.id).await }.await;
     let clear = set_cookie(s, &flow_cookie_name(&ctx.id()), "", s.config.routes.get("login"), 0);
     match &ctx.target {
         Target::Authorize(req) => {

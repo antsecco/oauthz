@@ -98,12 +98,6 @@ pub struct SubjectRef {
     pub relation: Option<String>,
 }
 
-impl SubjectRef {
-    pub fn is_userset(&self) -> bool {
-        self.relation.is_some()
-    }
-}
-
 impl From<ObjectRef> for SubjectRef {
     fn from(o: ObjectRef) -> Self {
         o.subject()
@@ -205,7 +199,18 @@ mod tests {
         let w: Tuple = "document:readme#viewer@user:*".parse().unwrap();
         assert!(w.subject.object.is_wildcard());
 
-        for bad in ["doc:a#viewer", "doc:a@user:b", "doc#viewer@user:b", "doc:*#viewer@user:b", "doc:a#viewer@user:*#member", "Doc:a#v@user:b"] {
+        for bad in [
+            "doc:a#viewer",
+            "doc:a@user:b",
+            "doc#viewer@user:b",
+            "doc:*#viewer@user:b",
+            "doc:a#viewer@user:*#member",
+            "Doc:a#v@user:b",
+            // Ids may not be empty or hold separators; relation names are identifiers.
+            "doc:#viewer@user:b",
+            "doc:a#Viewer@user:b",
+            "doc:a#viewer@team:x#Member",
+        ] {
             assert!(bad.parse::<Tuple>().is_err(), "{bad}");
         }
     }

@@ -207,10 +207,13 @@ Implemented in `crates/authz`. Zanzibar-style:
   - Passkeys (`webauthn-rs`): registration, login, and usernameless login
     with conditional UI. The relying party is the sign-in host, so each
     custom domain is its own RP.
-  - Delivery: SMTP (lettre), Twilio, and a generic signed-HTTP provider for
-    email and SMS (any vendor), plus a log provider for development.
-- **Social / SSO**: generic OIDC and OAuth2 connectors, presets for common
-  providers, a SAML 2.0 SP (`oauthz_authn::saml`: a narrow XML-DSig
+  - Delivery: SMTP (lettre), the HTTP APIs of common email services
+    (`sender::api`; SES requests are signed with AWS SigV4), Twilio, and a
+    generic signed-HTTP provider for email and SMS (any vendor), plus a log
+    provider for development.
+- **Social / SSO**: generic OIDC and OAuth2 connectors, a table of presets
+  for well-known providers (`login/social.rs`: issuer or endpoints, scopes,
+  client authentication, claim paths), a SAML 2.0 SP (`oauthz_authn::saml`: a narrow XML-DSig
   verifier with its own exclusive C14N over `roxmltree`, so no libxml2/xmlsec
   dependency; XML Encryption for encrypted assertions, RSA-OAEP and AES-GCM/CBC
   on aws-lc-rs; HTTP-Redirect signing; Single Logout in both directions). Each
@@ -358,6 +361,7 @@ Implemented in `crates/authz`. Zanzibar-style:
 | `oauthz-domain`  | entities, policies, domain logic (storage-agnostic)   |
 | `oauthz-store`   | Postgres repositories, audited transactions, outbox   |
 | `oauthz-authn`   | TOTP, OTP, CAPTCHA, passkeys, email/SMS delivery      |
+| `oauthz-tls`     | the TLS policy (TLS 1.3 only, ML-KEM key exchange, strict or loose), the process-wide rustls provider, the Postgres TLS relay |
 | `oauthz-logic`   | dependency-free security decisions, Kani-verified     |
 | `oauthz-oidc`    | keys/JWKS (aws-lc-rs), JWS/JWT, PKCE, redirect/scope, client assertions and DPoP proofs |
 | `oauthz-server`  | axum HTTP server, OIDC endpoints, API, SCIM 2.0, SAML/LDAP sign-in, config; the `oauthz` binary (`serve`, `healthcheck`, `rekey`, `version`) |
@@ -382,6 +386,14 @@ Implemented in `crates/authz`. Zanzibar-style:
 - Observability: Prometheus metrics, JSON logs, and OpenTelemetry traces
   configured only by the standard `OTEL_*` variables (OTLP/HTTP, W3C trace
   context in and out). Spans never record query strings.
+- TLS: one policy (`oauthz-tls`) for every connection, installed as the
+  process-wide rustls provider so libraries that build their own
+  configurations (lettre, ldap3, instant-acme, the OTLP exporter) follow it.
+  The provider holds only TLS 1.3 suites, so nothing can negotiate TLS 1.2.
+  Post-quantum strict by default: key exchange is where "record now, decrypt
+  later" bites, so it moves first; certificates stay classical until CAs and
+  clients support ML-DSA. sqlx takes no TLS configuration, so it is built
+  without TLS and Postgres TLS goes through a relay on a private Unix socket.
 - Token exchange is limited to downscoping, audience changes and delegation
   of tokens the client already holds; impersonation by exchange is
   deliberately not offered (impersonation starts from a reviewed browser

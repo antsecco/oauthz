@@ -14,6 +14,17 @@ use time::OffsetDateTime;
 
 use super::SamlError;
 
+/// Maps a failed key operation (no randomness, say) to a configuration
+/// error naming it.
+fn failed(what: &'static str) -> impl FnOnce(aws_lc_rs::error::Unspecified) -> SamlError {
+    move |_| SamlError::config(what)
+}
+
+/// Maps a stored key that does not load.
+fn rejected(_: aws_lc_rs::error::KeyRejected) -> SamlError {
+    SamlError::config("stored SP key is invalid")
+}
+
 /// How long a generated SP certificate is valid. SAML peers pin the
 /// certificate rather than check its dates, so this is long.
 pub const CERT_VALIDITY_DAYS: i64 = 3650;
@@ -42,9 +53,9 @@ impl SpKey {
     /// Generates a key and a self-signed certificate whose subject CN is
     /// `common_name` (truncated to 64 characters).
     pub fn generate(common_name: &str, now: OffsetDateTime) -> Result<Generated, SamlError> {
-        let pair = RsaKeyPair::generate(KeySize::Rsa2048).map_err(|_| SamlError::config("could not generate the SP key"))?;
-        let pkcs8 = pair.as_der().map_err(|_| SamlError::config("could not encode the SP key"))?.as_ref().to_vec();
-        let spki = pair.public_key().as_der().map_err(|_| SamlError::config("could not encode the SP public key"))?.as_ref().to_vec();
+        let pair = RsaKeyPair::generate(KeySize::Rsa2048).map_err(failed("could not generate the SP key"))?;
+        let pkcs8 = pair.as_der().map_err(failed("could not encode the SP key"))?.as_ref().to_vec();
+        let spki = pair.public_key().as_der().map_err(failed("could not encode the SP public key"))?.as_ref().to_vec();
         let cn: String = common_name.chars().take(64).collect();
         let certificate = self_signed(&pair, &spki, &cn, now)?;
         Ok(Generated { pkcs8, certificate })
@@ -52,9 +63,9 @@ impl SpKey {
 
     /// Loads a stored key and its certificate.
     pub fn from_parts(pkcs8: &[u8], certificate: Vec<u8>) -> Result<Self, SamlError> {
-        let sign = RsaKeyPair::from_pkcs8(pkcs8).map_err(|_| SamlError::config("stored SP key is invalid"))?;
-        let dk = PrivateDecryptingKey::from_pkcs8(pkcs8).map_err(|_| SamlError::config("stored SP key is invalid"))?;
-        let decrypt = OaepPrivateDecryptingKey::new(dk).map_err(|_| SamlError::config("stored SP key is invalid"))?;
+        let sign = RsaKeyPair::from_pkcs8(pkcs8).map_err(rejected)?;
+        let dk = PrivateDecryptingKey::from_pkcs8(pkcs8).map_err(rejected)?;
+        let decrypt = OaepPrivateDecryptingKey::new(dk).map_err(failed("stored SP key is invalid"))?;
         Ok(Self { sign, decrypt, certificate })
     }
 
@@ -66,7 +77,7 @@ impl SpKey {
     /// RSA-SHA256 signature over `data`.
     pub fn sign(&self, data: &[u8]) -> Result<Vec<u8>, SamlError> {
         let mut sig = vec![0u8; self.sign.public_modulus_len()];
-        self.sign.sign(&RSA_PKCS1_SHA256, &SystemRandom::new(), data, &mut sig).map_err(|_| SamlError::config("signing failed"))?;
+        self.sign.sign(&RSA_PKCS1_SHA256, &SystemRandom::new(), data, &mut sig).map_err(failed("signing failed"))?;
         Ok(sig)
     }
 
@@ -121,7 +132,7 @@ fn der_time(t: OffsetDateTime) -> Vec<u8> {
 
 fn self_signed(pair: &RsaKeyPair, spki: &[u8], cn: &str, now: OffsetDateTime) -> Result<Vec<u8>, SamlError> {
     let mut serial = [0u8; 16];
-    SystemRandom::new().fill(&mut serial).map_err(|_| SamlError::config("no randomness"))?;
+    SystemRandom::new().fill(&mut serial).map_err(failed("no randomness"))?;
     serial[0] &= 0x7f;
     serial[0] |= 0x01;
     let start = now - time::Duration::minutes(5);
@@ -135,7 +146,7 @@ fn self_signed(pair: &RsaKeyPair, spki: &[u8], cn: &str, now: OffsetDateTime) ->
         spki.to_vec(),
     ]);
     let mut sig = vec![0u8; pair.public_modulus_len()];
-    pair.sign(&RSA_PKCS1_SHA256, &SystemRandom::new(), &tbs, &mut sig).map_err(|_| SamlError::config("signing failed"))?;
+    pair.sign(&RSA_PKCS1_SHA256, &SystemRandom::new(), &tbs, &mut sig).map_err(failed("signing failed"))?;
     let mut bits = vec![0u8];
     bits.extend(sig);
     Ok(seq(&[tbs, sig_alg(), tlv(0x03, &bits)]))
@@ -161,6 +172,31 @@ mod tests {
         let pk = super::super::key_from_certificate(&key.certificate_b64()).unwrap();
         super::super::dsig::verify_raw(super::super::dsig::RSA_SHA256, b"hello", &sig, std::slice::from_ref(&pk)).unwrap();
         assert!(super::super::dsig::verify_raw(super::super::dsig::RSA_SHA256, b"hellO", &sig, &[pk]).is_err());
+    }
+
+    #[test]
+    fn key_failures_are_configuration_errors() {
+        assert_eq!(failed("no randomness")(aws_lc_rs::error::Unspecified), SamlError::config("no randomness"));
+        let err = SpKey::from_parts(b"not a key", vec![]).unwrap_err();
+        assert_eq!(err, SamlError::config("stored SP key is invalid"));
+    }
+
+    #[test]
+    fn debug_hides_the_key() {
+        let g = SpKey::generate("dbg", OffsetDateTime::now_utc()).unwrap();
+        assert_eq!(format!("{:?}", SpKey::from_parts(&g.pkcs8, g.certificate).unwrap()), "SpKey { .. }");
+    }
+
+    #[test]
+    fn times_from_2050_are_generalized() {
+        let t = |s| OffsetDateTime::parse(s, &time::format_description::well_known::Rfc3339).unwrap();
+        assert_eq!(der_time(t("2049-12-31T23:59:59Z")), tlv(0x17, b"491231235959Z"));
+        assert_eq!(der_time(t("2050-01-01T00:00:00Z")), tlv(0x18, b"20500101000000Z"));
+        assert_eq!(der_time(t("1949-06-01T01:02:03+01:00")), tlv(0x18, b"19490601000203Z"));
+        // A certificate made in 2045 is valid into 2055, and still parses.
+        let g = SpKey::generate("late", t("2045-01-01T00:00:00Z")).unwrap();
+        let (_, cert) = x509_parser::parse_x509_certificate(&g.certificate).unwrap();
+        assert_eq!(cert.validity().not_after.to_datetime().year(), 2054);
     }
 
     #[test]

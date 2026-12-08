@@ -163,7 +163,7 @@ mod tests {
 
     async fn mock() -> String {
         // token → response
-        let app = Router::new().route(
+        let app = Router::new().route("/text", post(|| async { "not json" })).route(
             "/siteverify",
             post(|Form(f): Form<HashMap<String, String>>| async move {
                 assert_eq!(f["secret"], "s3cret");
@@ -181,11 +181,19 @@ mod tests {
         format!("http://{addr}/siteverify")
     }
 
+    #[test]
+    fn recaptcha_v3_score_defaults_to_one_half() {
+        let c: CaptchaConfig = serde_json::from_str(r#"{"provider":"recaptcha_v3","site_key":"k","secret":"s"}"#).unwrap();
+        assert!(matches!(c, CaptchaConfig::RecaptchaV3 { min_score, .. } if min_score == 0.5));
+        let c: CaptchaConfig = serde_json::from_str(r#"{"provider":"recaptcha_v3","site_key":"k","secret":"s","min_score":0.7}"#).unwrap();
+        assert!(matches!(c, CaptchaConfig::RecaptchaV3 { min_score, .. } if min_score == 0.7));
+    }
+
     #[tokio::test]
     async fn providers() {
         let url = mock().await;
         let http = reqwest::Client::new();
-        let exp = Expectation { hostname: Some("login.acme.com"), action: Some("login"), remote_ip: None };
+        let exp = Expectation { hostname: Some("login.acme.com"), action: Some("login"), remote_ip: Some("192.0.2.7".parse().unwrap()) };
 
         let v3 = CaptchaVerifier::new(CaptchaConfig::RecaptchaV3 { site_key: "k".into(), secret: "s3cret".into(), min_score: 0.5 }, http.clone())
             .with_endpoint(&url);
@@ -202,5 +210,8 @@ mod tests {
 
         let down = CaptchaVerifier::new(CaptchaConfig::Hcaptcha { site_key: "k".into(), secret: "s3cret".into() }, http).with_endpoint("http://127.0.0.1:9/x");
         assert!(matches!(down.verify("good", &exp).await, Err(CaptchaError::Unavailable(_))));
+        let garbled = CaptchaVerifier::new(CaptchaConfig::Hcaptcha { site_key: "k".into(), secret: "s3cret".into() }, reqwest::Client::new())
+            .with_endpoint(url.replace("/siteverify", "/text"));
+        assert!(matches!(garbled.verify("good", &exp).await, Err(CaptchaError::Unavailable(_))), "an unreadable answer is no answer");
     }
 }

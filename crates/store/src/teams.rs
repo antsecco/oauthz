@@ -3,7 +3,7 @@
 
 use oauthz_authz::{ObjectRef, SubjectRef, Tuple};
 use oauthz_domain::Principal;
-use oauthz_zid::{OrgId, TeamId, TenantId, Zid};
+use oauthz_zid::{OrgId, TeamId, TenantId, UserId, Zid};
 use serde::Serialize;
 use serde_json::json;
 use sqlx::PgPool;
@@ -83,15 +83,6 @@ pub async fn get(pool: &PgPool, tenant_id: TenantId, team_id: TeamId) -> Result<
         .fetch_one(pool)
         .await?;
     team(r)
-}
-
-pub async fn by_external_id(pool: &PgPool, tenant_id: TenantId, external_id: &str) -> Result<Option<Team>> {
-    let r: Option<Row> = sqlx::query_as(sqlx::AssertSqlSafe(format!("SELECT {COLS} FROM teams WHERE tenant_id = $1 AND external_id = $2")))
-        .bind(tenant_id.to_string())
-        .bind(external_id)
-        .fetch_optional(pool)
-        .await?;
-    r.map(team).transpose()
 }
 
 /// Teams of an org (or of the whole tenant), optionally filtered by a
@@ -223,42 +214,27 @@ pub async fn members(pool: &PgPool, tenant_id: TenantId, team_id: TeamId) -> Res
 }
 
 /// Replaces a team's user membership with exactly `users` (SCIM group PUT).
-pub async fn set_members(tx: &mut AuditedTx, team: &Team, users: &[Principal]) -> Result<()> {
-    let current = members_in_tx(tx, team.id).await?;
-    let wanted: std::collections::HashSet<String> = users
-        .iter()
-        .map(|p| match p {
-            Principal::User(u) => u.to_string(),
-            Principal::ServiceAccount(s) => s.to_string(),
-        })
-        .collect();
-    for (pid, kind) in &current {
-        if !wanted.contains(pid) {
-            let p = if kind == "user" { Principal::User(id(pid)?) } else { Principal::ServiceAccount(id(pid)?) };
-            remove_member(tx, team, p).await?;
+/// Service accounts are not managed by SCIM: their memberships stay.
+pub async fn set_members(tx: &mut AuditedTx, team: &Team, users: &[UserId]) -> Result<()> {
+    let current: Vec<(String,)> = sqlx::query_as(
+        "SELECT DISTINCT subject_id FROM relation_tuples
+          WHERE tenant_id = $1 AND object_type = 'team' AND object_id = $2 AND relation IN ('member', 'maintainer')
+            AND subject_type = 'user' AND subject_relation = ''",
+    )
+    .bind(tx.ctx().tenant_id.to_string())
+    .bind(team.id.to_string())
+    .fetch_all(tx.conn())
+    .await?;
+    let current: Vec<UserId> = current.iter().map(|(u,)| id(u)).collect::<Result<_>>()?;
+    for u in &current {
+        if !users.contains(u) {
+            remove_member(tx, team, Principal::User(*u)).await?;
         }
     }
-    let have: std::collections::HashSet<&String> = current.iter().map(|(p, _)| p).collect();
-    for p in users {
-        let s = match p {
-            Principal::User(u) => u.to_string(),
-            Principal::ServiceAccount(s) => s.to_string(),
-        };
-        if !have.contains(&s) {
-            add_member(tx, team, *p, "member").await?;
+    for u in users {
+        if !current.contains(u) {
+            add_member(tx, team, Principal::User(*u), "member").await?;
         }
     }
     Ok(())
-}
-
-async fn members_in_tx(tx: &mut AuditedTx, team_id: TeamId) -> Result<Vec<(String, String)>> {
-    Ok(sqlx::query_as(
-        "SELECT DISTINCT subject_id, subject_type FROM relation_tuples
-          WHERE tenant_id = $1 AND object_type = 'team' AND object_id = $2 AND relation IN ('member', 'maintainer')
-            AND subject_relation = ''",
-    )
-    .bind(tx.ctx().tenant_id.to_string())
-    .bind(team_id.to_string())
-    .fetch_all(tx.conn())
-    .await?)
 }

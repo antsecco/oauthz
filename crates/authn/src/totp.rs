@@ -160,5 +160,10 @@ mod tests {
         let t = Totp { secret: b"12345678901234567890".to_vec(), ..Totp::generate() };
         let u = t.provisioning_uri("Acme", "alice@acme.com");
         assert!(u.starts_with("otpauth://totp/Acme%3Aalice%40acme.com?secret=GEZDGNBVGY3TQOJQGEZDGNBVGY3TQOJQ&issuer=Acme"), "{u}");
+        assert!(u.contains("&algorithm=SHA1&"), "{u}");
+        for (alg, name) in [(Algorithm::Sha256, "SHA256"), (Algorithm::Sha512, "SHA512")] {
+            let u = Totp { algorithm: alg, ..t.clone() }.provisioning_uri("Acme", "alice@acme.com");
+            assert!(u.contains(&format!("&algorithm={name}&")), "{u}");
+        }
     }
 }

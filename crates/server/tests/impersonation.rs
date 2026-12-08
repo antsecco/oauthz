@@ -314,6 +314,28 @@ async fn tickets_restore_and_expiry() {
     let r = w.redeem(BASE, &start, None).await;
     assert_eq!(r.status, StatusCode::GONE);
 
+    // Revoked while its ticket was being redeemed: the revocation stands,
+    // and the impersonation is not ended (or recorded) a second time.
+    sqlx::raw_sql(
+        "CREATE FUNCTION revoke_on_redeem() RETURNS trigger LANGUAGE plpgsql AS $$
+         BEGIN UPDATE impersonations SET ended_at = now(), end_reason = 'revoked' WHERE id = NEW.id; RETURN NULL; END $$;
+         CREATE TRIGGER revoke_on_redeem AFTER UPDATE ON impersonations FOR EACH ROW
+             WHEN (OLD.ticket_hash IS NOT NULL AND NEW.ticket_hash IS NULL AND NEW.ended_at IS NULL) EXECUTE FUNCTION revoke_on_redeem();",
+    )
+    .execute(&state.db)
+    .await
+    .unwrap();
+    let start = w.start(&sup, &alice, json!({"reason": "ticket 2b"})).await.json();
+    w.set_state(&alice, "disabled").await;
+    let r = w.redeem(BASE, &start, None).await;
+    assert_eq!(r.status, StatusCode::FORBIDDEN, "{}", String::from_utf8_lossy(&r.body));
+    sqlx::raw_sql("DROP TRIGGER revoke_on_redeem ON impersonations").execute(&state.db).await.unwrap();
+    w.set_state(&alice, "active").await;
+    let id = start["impersonation"]["id"].as_str().unwrap();
+    let (_, list) = w.su(Method::GET, &format!("/api/v1/impersonations?target_user_id={alice}"), None).await;
+    let row = list["impersonations"].as_array().unwrap().iter().find(|i| i["id"] == id).cloned().unwrap();
+    assert_eq!(row["end_reason"], "revoked", "{row}");
+
     // Stopping without the impersonator's session kept aside clears the cookie.
     // A return path inside the hosted UI is kept; anything else is replaced.
     let start = w.start(&sup, &alice, json!({"reason": "ticket 3", "return_to": "https://evil.example/ui/"})).await.json();
@@ -328,6 +350,13 @@ async fn tickets_restore_and_expiry() {
     assert_eq!(r.status, StatusCode::OK, "{}", String::from_utf8_lossy(&r.body));
     assert_eq!(r.json()["redirect"], format!("https://{BASE}/ui/console/audit"));
     assert_eq!(named_cookie(&r, "__Host-oauthz_session").as_deref(), Some("__Host-oauthz_session="));
+    // One stored without a return address goes back to the hosted UI.
+    let start = w.start(&sup, &alice, json!({"reason": "ticket 4"})).await.json();
+    let r = w.redeem(BASE, &start, None).await;
+    let imp = named_cookie(&r, "__Host-oauthz_session").unwrap();
+    sqlx::query("UPDATE impersonations SET return_url = NULL WHERE ended_at IS NULL").execute(&state.db).await.unwrap();
+    let r = w.ui(&imp, Method::DELETE, "/api/v1/me/impersonation", None).await;
+    assert_eq!(r.json()["redirect"], "/ui/", "{}", String::from_utf8_lossy(&r.body));
     let r = w.ui(&sup, Method::DELETE, "/api/v1/me/impersonation", None).await;
     assert_eq!(r.status, StatusCode::BAD_REQUEST, "not impersonating");
 
@@ -356,7 +385,18 @@ async fn tickets_restore_and_expiry() {
         );
         async move { raw(&app, Method::GET, &path, &[("cookie", cookie)], None).await }
     };
-    // `oauthz:api` always asks for consent, which only the user can give.
+    // `oauthz:api` always asks for consent, which only the user can give:
+    // not while impersonating them …
+    let start = w.start(&sup, &alice, json!({"reason": "ticket 5"})).await.json();
+    let imp = named_cookie(&w.redeem(BASE, &start, None).await, "__Host-oauthz_session").unwrap();
+    let r = authorize(imp.clone()).await;
+    let flow = query(&r.location(), "flow").expect("consent flow");
+    let fc = r.cookies().into_iter().find(|c| c.starts_with("__Secure-oauthz_flow_")).unwrap();
+    let r = step(&app, &flow, &format!("{fc}; {imp}"), "consent", json!({"approve": true})).await;
+    assert_eq!(r.status, StatusCode::FORBIDDEN, "{}", String::from_utf8_lossy(&r.body));
+    assert!(r.json()["type"].as_str().unwrap().ends_with("impersonation_restricted"), "{}", r.json());
+    assert!(w.ui(&imp, Method::DELETE, "/api/v1/me/impersonation", None).await.status.is_success());
+    // … but by the user.
     let al = w.sign_in("alice").await;
     let r = authorize(al.clone()).await;
     let flow = query(&r.location(), "flow").expect("consent flow");
@@ -381,6 +421,24 @@ async fn tickets_restore_and_expiry() {
     let (s, e) = call(&app, Method::DELETE, BASE, "/api/v1/me/impersonation", Some(&access), None).await;
     assert_eq!(s, StatusCode::BAD_REQUEST, "{e}");
     assert!(e["detail"].as_str().unwrap().contains("browser session"), "{e}");
+    // The token stops working once its impersonation is over, even while
+    // the session behind it lives on.
+    let iid = jwt_claims(&access)["act"]["impersonation_id"].as_str().expect("impersonation act").to_owned();
+    let set_ended = |ended: bool| {
+        let (db, iid) = (state.db.clone(), iid.clone());
+        async move {
+            sqlx::query("UPDATE impersonations SET ended_at = CASE WHEN $2 THEN now() END WHERE id = $1").bind(iid).bind(ended).execute(&db).await.unwrap();
+        }
+    };
+    set_ended(true).await;
+    let (s, e) = call(&app, Method::GET, BASE, "/api/v1/me", Some(&access), None).await;
+    assert_eq!(s, StatusCode::UNAUTHORIZED, "{e}");
+    assert!(e["type"].as_str().unwrap_or_default().ends_with("impersonation_ended"), "{e}");
+    // So does the browser session it was redeemed into.
+    let r = w.ui(&imp, Method::GET, "/api/v1/me", None).await;
+    assert_eq!(r.status, StatusCode::UNAUTHORIZED);
+    assert!(r.json()["type"].as_str().unwrap_or_default().ends_with("impersonation_ended"), "{}", r.json());
+    set_ended(false).await;
     let r = w.ui(&imp, Method::DELETE, "/api/v1/me/impersonation", None).await;
     assert_eq!(r.status, StatusCode::OK);
 

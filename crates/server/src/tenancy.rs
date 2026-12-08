@@ -91,7 +91,7 @@ impl Tenancy {
         let cfg = &state.config;
         let base = cfg.base_domain();
         let scheme = cfg.public_url.scheme();
-        let port = cfg.public_url.port().map(|p| format!(":{p}")).unwrap_or_default();
+        let port = port_suffix(&cfg.public_url);
         let host = raw_host.and_then(normalize_hostname);
         let db = &state.db;
 
@@ -158,8 +158,13 @@ pub fn tenant_base_url(cfg: &crate::config::Config, slug: &str, is_default: bool
     if is_default {
         return cfg.public_url.as_str().trim_end_matches('/').to_owned();
     }
-    let port = cfg.public_url.port().map(|p| format!(":{p}")).unwrap_or_default();
+    let port = port_suffix(&cfg.public_url);
     format!("{}://{slug}.{}{port}", cfg.public_url.scheme(), cfg.base_domain())
+}
+
+/// `:port` when the public URL names one, else nothing.
+pub(crate) fn port_suffix(url: &url::Url) -> String {
+    url.port().map(|p| format!(":{p}")).unwrap_or_default()
 }
 
 async fn tenant_by_slug(db: &PgPool, slug: &str) -> Result<Option<TenantRow>, sqlx::Error> {

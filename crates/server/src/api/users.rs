@@ -14,6 +14,7 @@ use serde_json::{Value, json};
 
 use crate::auth::Auth;
 use crate::error::ApiError;
+use crate::error::Internal as _;
 use crate::state::AppState;
 
 pub fn router() -> Router<AppState> {
@@ -156,7 +157,7 @@ async fn get_one(State(s): State<AppState>, auth: Auth, Path(id): Path<UserId>) 
     }
     let user = users::get(&s.db, auth.tenancy.tenant_id, id).await?;
     let (failed, locked_until) = users::lockout_state(&s.db, id).await?;
-    let mut v = serde_json::to_value(&user).map_err(|e| ApiError::internal(e.to_string()))?;
+    let mut v = serde_json::to_value(&user).internal()?;
     v["failed_logins"] = json!(failed);
     v["locked_until"] = json!(locked_until.and_then(|t| t.format(&time::format_description::well_known::Rfc3339).ok()));
     v["mfa"] = json!(credentials::kinds(&s.db, id).await?);

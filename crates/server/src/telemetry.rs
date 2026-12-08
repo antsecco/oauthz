@@ -92,3 +92,21 @@ pub fn inject(headers: &mut reqwest::header::HeaderMap) {
     let cx = tracing::Span::current().context();
     opentelemetry::global::get_text_map_propagator(|p| p.inject_context(&cx, &mut HeaderInjector(headers)));
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn header_extractor_reads_headers() {
+        let mut h = HeaderMap::new();
+        h.insert("traceparent", "00-0af7651916cd43dd8448eb211c80319c-b7ad6b7169203331-01".parse().unwrap());
+        h.insert("x-bin", axum::http::HeaderValue::from_bytes(b"\xff").unwrap());
+        let e = HeaderExtractor(&h);
+        assert!(e.get("traceparent").is_some_and(|v| v.starts_with("00-")));
+        assert_eq!(e.get("x-bin"), None, "a value that is not text is no value");
+        let mut keys = e.keys();
+        keys.sort_unstable();
+        assert_eq!(keys, ["traceparent", "x-bin"]);
+    }
+}

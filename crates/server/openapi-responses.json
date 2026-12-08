@@ -1216,7 +1216,10 @@
       "type": "object",
       "properties": {
        "actor_email": {
-        "type": "string"
+        "type": [
+         "string",
+         "null"
+        ]
        },
        "actor_id": {
         "type": "string"
@@ -6542,7 +6545,10 @@
      ],
      "properties": {
       "actor_email": {
-       "type": "string"
+       "type": [
+        "string",
+        "null"
+       ]
       },
       "actor_id": {
        "type": "string"
@@ -6812,7 +6818,10 @@
      ],
      "properties": {
       "actor_email": {
-       "type": "string"
+       "type": [
+        "string",
+        "null"
+       ]
       },
       "actor_id": {
        "type": "string"

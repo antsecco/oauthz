@@ -1,8 +1,11 @@
 //! Delivery of emails and SMS (one-time codes, verification, invitations).
 //!
-//! Providers are configured per tenant. Besides SMTP and Twilio, an `http`
-//! provider POSTs a signed JSON message to any endpoint (same signature
-//! scheme as Actions), so any email/SMS vendor can be plugged in.
+//! Providers are configured per tenant. Besides SMTP, Twilio and the HTTP
+//! APIs of well-known email services ([`api`]), an `http` provider POSTs a
+//! signed JSON message to any endpoint (same signature scheme as Actions),
+//! so any email/SMS vendor can be plugged in.
+
+pub mod api;
 
 use lettre::message::{MultiPart, header::ContentType};
 use lettre::transport::smtp::authentication::Credentials;
@@ -22,17 +25,16 @@ pub struct SmtpTls {
 }
 
 impl SmtpTls {
-    fn parameters(&self, host: &str) -> Result<Option<lettre::transport::smtp::client::TlsParameters>, SendError> {
-        use lettre::transport::smtp::client::{Certificate, Identity, TlsParameters};
+    /// TLS 1.3 only (the provider is the process default: the TLS policy
+    /// the server installs), the public roots and these.
+    fn parameters(&self, host: &str) -> Result<lettre::transport::smtp::client::TlsParameters, SendError> {
+        use lettre::transport::smtp::client::{Certificate, Identity, TlsParameters, TlsVersion};
         use rustls_pki_types::{
             CertificateDer,
             pem::{self, PemObject},
         };
-        if self.roots_pem.is_none() && self.identity.is_none() {
-            return Ok(None);
-        }
         let tls = |e: lettre::transport::smtp::Error| SendError::Provider(format!("SMTP TLS: {e}"));
-        let mut b = TlsParameters::builder(host.to_owned());
+        let mut b = TlsParameters::builder(host.to_owned()).set_min_tls_version(TlsVersion::Tlsv13);
         if let Some(pem) = &self.roots_pem {
             b = b.add_root_certificate(Certificate::from_pem(pem).map_err(tls)?);
         }
@@ -43,7 +45,7 @@ impl SmtpTls {
             let leaf = leaf.map_err(|e| SendError::Provider(format!("SMTP TLS: client certificate: {e}")))?;
             b = b.identify_with(Identity::from_pem(&leaf, key).map_err(tls)?);
         }
-        b.build_rustls().map(Some).map_err(tls)
+        b.build_rustls().map_err(tls)
     }
 }
 
@@ -81,7 +83,7 @@ pub enum SmtpSecurity {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(tag = "provider", rename_all = "snake_case")]
+#[serde(remote = "Self", tag = "provider", rename_all = "snake_case")]
 pub enum EmailProvider {
     Smtp {
         host: String,
@@ -97,6 +99,32 @@ pub enum EmailProvider {
     },
     /// Logs messages instead of sending them (development only).
     Log,
+    /// The HTTP API of a well-known service (`sendgrid`, `mailgun`, …).
+    #[serde(skip)]
+    Api(api::EmailApi),
+}
+
+// The services' configurations carry their own `provider` tag; choosing by
+// the tag keeps serde's errors precise ("missing field `port`").
+impl Serialize for EmailProvider {
+    fn serialize<S: serde::Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
+        match self {
+            Self::Api(a) => a.serialize(s),
+            other => Self::serialize(other, s),
+        }
+    }
+}
+
+impl<'de> Deserialize<'de> for EmailProvider {
+    fn deserialize<D: serde::Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+        use serde::de::Error;
+        let v = serde_json::Value::deserialize(d)?;
+        if v.get("provider").and_then(serde_json::Value::as_str).is_some_and(|p| api::NAMES.contains(&p)) {
+            api::EmailApi::deserialize(v).map(Self::Api).map_err(D::Error::custom)
+        } else {
+            Self::deserialize(v).map_err(D::Error::custom)
+        }
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -119,7 +147,7 @@ pub enum SmsProvider {
 }
 
 async fn post_signed(http: &reqwest::Client, endpoint: &str, key: &str, kind: &str, body: serde_json::Value) -> Result<(), SendError> {
-    let bytes = serde_json::to_vec(&body).map_err(|e| SendError::Invalid(e.to_string()))?;
+    let bytes = body.to_string().into_bytes();
     let ts = time::OffsetDateTime::now_utc().unix_timestamp();
     http.post(endpoint)
         .timeout(std::time::Duration::from_secs(15))
@@ -142,39 +170,38 @@ impl EmailProvider {
                     .from(from.parse().map_err(|e| SendError::Invalid(format!("from: {e}")))?)
                     .to(msg.to.parse().map_err(|e| SendError::Invalid(format!("to: {e}")))?)
                     .subject(&msg.subject);
+                // A build fails only without From or To, both set above.
                 let email = match &msg.html {
                     Some(html) => builder.multipart(MultiPart::alternative_plain_html(msg.text.clone(), html.clone())),
                     None => builder.header(ContentType::TEXT_PLAIN).body(msg.text.clone()),
                 }
-                .map_err(|e| SendError::Invalid(e.to_string()))?;
-                let mut t = match security {
-                    SmtpSecurity::Tls => AsyncSmtpTransport::<Tokio1Executor>::relay(host),
-                    SmtpSecurity::StartTls => AsyncSmtpTransport::<Tokio1Executor>::starttls_relay(host),
-                    SmtpSecurity::None => Ok(AsyncSmtpTransport::<Tokio1Executor>::builder_dangerous(host)),
-                }
-                .map_err(|e| SendError::Provider(e.to_string()))?
-                .port(*port);
-                if let Some(p) = smtp_tls.parameters(host)? {
-                    use lettre::transport::smtp::client::Tls;
-                    match security {
-                        SmtpSecurity::Tls => t = t.tls(Tls::Wrapper(p)),
-                        SmtpSecurity::StartTls => t = t.tls(Tls::Required(p)),
-                        SmtpSecurity::None => {}
-                    }
+                .expect("a message with From and To builds");
+                use lettre::transport::smtp::client::Tls;
+                let mut t = AsyncSmtpTransport::<Tokio1Executor>::builder_dangerous(host).port(*port);
+                match security {
+                    SmtpSecurity::Tls => t = t.tls(Tls::Wrapper(smtp_tls.parameters(host)?)),
+                    SmtpSecurity::StartTls => t = t.tls(Tls::Required(smtp_tls.parameters(host)?)),
+                    SmtpSecurity::None => {}
                 }
                 if let (Some(u), Some(p)) = (username, password) {
                     t = t.credentials(Credentials::new(u.clone(), p.clone()));
                 }
-                t.build().send(email).await.map_err(|e| SendError::Provider(e.to_string()))?;
+                t.build().send(email).await.map_err(smtp_failed)?;
                 Ok(())
             }
             Self::Http { endpoint, signing_key } => post_signed(http, endpoint, signing_key, "email", json!(msg)).await,
+            Self::Api(a) => a.send(http, msg).await,
             Self::Log => {
                 tracing::info!(to = %msg.to, subject = %msg.subject, body = %msg.text, "email (log provider)");
                 Ok(())
             }
         }
     }
+}
+
+/// The SMTP server, or the TLS set-up for it, failed.
+fn smtp_failed(e: lettre::transport::smtp::Error) -> SendError {
+    SendError::Provider(e.to_string())
 }
 
 impl SmsProvider {
@@ -356,11 +383,23 @@ mod tests {
                 _ => assert!(matches!(r, Err(SendError::Provider(_))), "{security:?}: {r:?}"),
             }
         }
+        let unnamed = EmailProvider::Smtp {
+            host: "not a host name".into(),
+            port,
+            security: SmtpSecurity::Tls,
+            username: None,
+            password: None,
+            from: "no-reply@example.com".into(),
+        };
+        assert!(matches!(unnamed.send(&http, &none, &msg("a@example.com", None)).await, Err(SendError::Provider(_))), "TLS needs a valid server name");
+        // Unusable TLS material fails a TLS send; a plaintext relay never reads it.
+        let starttls = smtp(SmtpSecurity::StartTls, "no-reply@example.com");
         let bad = SmtpTls { roots_pem: Some(b"not a certificate".to_vec()), identity: None };
-        assert!(matches!(plain.send(&http, &bad, &msg("a@example.com", None)).await, Err(SendError::Provider(_))));
+        assert!(matches!(starttls.send(&http, &bad, &msg("a@example.com", None)).await, Err(SendError::Provider(_))));
+        plain.send(&http, &bad, &msg("a@example.com", None)).await.unwrap();
         for identity in [(b"x".to_vec(), b"y".to_vec()), (ca.cert.pem().into_bytes(), b"no key".to_vec())] {
             let bad = SmtpTls { roots_pem: None, identity: Some(identity) };
-            assert!(matches!(plain.send(&http, &bad, &msg("a@example.com", None)).await, Err(SendError::Provider(_))));
+            assert!(matches!(starttls.send(&http, &bad, &msg("a@example.com", None)).await, Err(SendError::Provider(_))));
         }
 
         // The log providers and the signed HTTP provider for SMS.
@@ -417,5 +456,25 @@ mod tests {
         // Without the certificate the relay refuses the connection.
         let anonymous = SmtpTls { roots_pem: tls.roots_pem.clone(), identity: None };
         assert!(matches!(smtp.send(&http, &anonymous, &msg).await, Err(SendError::Provider(_))));
+
+        // A relay that offers only TLS 1.2 is refused: SMTP is TLS 1.3 only.
+        let tls12 = rustls::ServerConfig::builder_with_provider(Arc::new(rustls::crypto::aws_lc_rs::default_provider()))
+            .with_protocol_versions(&[&rustls::version::TLS12])
+            .unwrap()
+            .with_no_client_auth()
+            .with_single_cert(vec![server_cert.der().clone()], PrivateKeyDer::Pkcs8(server_key.serialize_der().into()))
+            .unwrap();
+        let (old_port, old_seen) = smtp_mock(Some(Arc::new(tls12))).await;
+        let old = EmailProvider::Smtp {
+            host: "127.0.0.1".into(),
+            port: old_port,
+            security: SmtpSecurity::Tls,
+            username: None,
+            password: None,
+            from: "no-reply@example.com".into(),
+        };
+        let r = old.send(&http, &anonymous, &msg).await;
+        assert!(matches!(&r, Err(SendError::Provider(e)) if e.contains("ProtocolVersion")), "{r:?}");
+        assert!(old_seen.lock().unwrap().is_empty());
     }
 }

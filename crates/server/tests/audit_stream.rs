@@ -84,7 +84,9 @@ async fn workers_ship_and_retry() {
         {"name": "nowhere", "type": "file", "path": dir.join("missing/dir/audit.jsonl")},
         {"name": "out", "type": "stdout", "event_types": ["org.*"]},
         {"name": "hangup", "type": "tcp", "address": hangup.to_string(), "batch_size": 1, "poll_interval_ms": 50},
-        {"name": "broken", "type": "tcp", "address": "localhost:1", "tls": true, "ca_file": dir.join("no-such-ca.pem")}
+        {"name": "broken", "type": "tcp", "address": "localhost:1", "tls": true, "ca_file": dir.join("no-such-ca.pem")},
+        // TLS without server_name: the address's host (an IPv6 literal) is the name.
+        {"name": "literal", "type": "tcp", "address": "[::1]:1", "tls": true, "ca_file": ca, "poll_interval_ms": 50}
     ]);
     let parsed = oauthz_server::audit_stream::parse(&sinks.to_string()).unwrap();
     let Some(Ctx { app, state, super_token, _guard: _g, .. }) = setup_with(move |c| c.audit_sinks = parsed).await else {
@@ -111,7 +113,7 @@ async fn workers_ship_and_retry() {
         assert!(std::time::Instant::now() < deadline, "stdout sink did not drain");
         tokio::time::sleep(std::time::Duration::from_millis(50)).await;
     }
-    for sink in ["siem", "nowhere"] {
+    for sink in ["siem", "nowhere", "literal"] {
         assert!(oauthz_store::audit::stream::backlog(&state.db, sink).await.unwrap() > 0, "{sink}");
     }
     // Failures are counted once a delivery attempt returns: the refusing
@@ -140,4 +142,29 @@ async fn workers_ship_and_retry() {
         tokio::time::timeout(std::time::Duration::from_secs(5), w).await.expect("worker stopped").unwrap();
     }
     let _ = std::fs::remove_dir_all(dir);
+}
+
+/// A worker whose queue cannot be read keeps retrying: it neither ships
+/// nor samples a backlog, the events stay queued and it still stops with
+/// the server.
+#[tokio::test]
+async fn workers_survive_an_unreadable_queue() {
+    let parsed = oauthz_server::audit_stream::parse(&json!([{"name": "out", "type": "stdout", "poll_interval_ms": 50}]).to_string()).unwrap();
+    let Some(Ctx { app, state, super_token, _guard: _g, .. }) = setup_with(move |c| c.audit_sinks = parsed).await else {
+        return;
+    };
+    assert_eq!(call(&app, Method::POST, BASE, "/api/v1/orgs", Some(&super_token), Some(json!({"slug": "q", "name": "Q"}))).await.0, StatusCode::CREATED);
+    sqlx::query("ALTER TABLE audit_sink_queue RENAME TO audit_sink_queue_gone").execute(&state.db).await.unwrap();
+    let (stop, stopped) = tokio::sync::watch::channel(false);
+    let workers = oauthz_server::audit_stream::spawn_workers(state.clone(), stopped);
+    tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+    let m = raw(&app, Method::GET, "/metrics", &[], None).await;
+    let text = String::from_utf8_lossy(&m.body).into_owned();
+    assert!(!text.contains(r#"oauthz_audit_sink_backlog{sink="out"}"#), "no backlog could be sampled: {text}");
+    stop.send(true).unwrap();
+    for w in workers {
+        tokio::time::timeout(std::time::Duration::from_secs(5), w).await.expect("worker stopped").unwrap();
+    }
+    sqlx::query("ALTER TABLE audit_sink_queue_gone RENAME TO audit_sink_queue").execute(&state.db).await.unwrap();
+    assert!(oauthz_store::audit::stream::backlog(&state.db, "out").await.unwrap() > 0, "the events wait for the next start");
 }

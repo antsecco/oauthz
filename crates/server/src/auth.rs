@@ -22,6 +22,7 @@ use oauthz_store::{Actor, ActorKind, AuditCtx, AuditedTx, RequestMeta};
 use oauthz_zid::{OrgId, Zid};
 
 use crate::error::ApiError;
+use crate::error::Internal as _;
 use crate::state::AppState;
 use crate::tenancy::Tenancy;
 
@@ -170,7 +171,7 @@ impl Auth {
     }
 
     pub async fn begin(&self, state: &AppState) -> Result<AuditedTx, ApiError> {
-        self.checks.lock().unwrap_or_else(|e| e.into_inner()).clear();
+        self.checks.lock().unwrap_or_else(std::sync::PoisonError::into_inner).clear();
         Ok(AuditedTx::begin(&state.db, self.audit.clone()).await?)
     }
 
@@ -183,12 +184,12 @@ impl Auth {
             return Ok(false);
         }
         let key = (object.clone(), relation.to_owned());
-        let cached = self.checks.lock().unwrap_or_else(|e| e.into_inner()).get(&key).copied();
+        let cached = self.checks.lock().unwrap_or_else(std::sync::PoisonError::into_inner).get(&key).copied();
         let allowed = match cached {
             Some(v) => v,
             None => {
                 let v = state.authz(self.tenancy.tenant_id).check(object, relation, &self.subject()).await?;
-                self.checks.lock().unwrap_or_else(|e| e.into_inner()).insert(key, v);
+                self.checks.lock().unwrap_or_else(std::sync::PoisonError::into_inner).insert(key, v);
                 v
             }
         };
@@ -211,12 +212,12 @@ impl Auth {
     async fn require_org_policy(&self, state: &AppState, object: &ObjectRef) -> Result<(), ApiError> {
         let Principal::User(uid) = self.principal else { return Ok(()) };
         let Some(org) = crate::confine::owner_org(state, self.tenancy.tenant_id, object).await? else { return Ok(()) };
-        let cached = self.policy_checked.lock().unwrap_or_else(|e| e.into_inner()).get(&org).copied();
+        let cached = self.policy_checked.lock().unwrap_or_else(std::sync::PoisonError::into_inner).get(&org).copied();
         let ok = match cached {
             Some(ok) => ok,
             None => {
                 let ok = self.org_policy_met(state, uid, org).await?;
-                self.policy_checked.lock().unwrap_or_else(|e| e.into_inner()).insert(org, ok);
+                self.policy_checked.lock().unwrap_or_else(std::sync::PoisonError::into_inner).insert(org, ok);
                 ok
             }
         };
@@ -242,7 +243,7 @@ impl Auth {
         }
         let session_events = |sid: Option<oauthz_zid::SessionId>| async move {
             let Some(sid) = sid else { return Ok::<_, ApiError>(Vec::new()) };
-            let mut conn = state.db.acquire().await.map_err(|e| ApiError::internal(e.to_string()))?;
+            let mut conn = state.db.acquire().await.internal()?;
             Ok(oauthz_store::oauth::live_session(&mut conn, self.tenancy.tenant_id, sid).await?.map(|s| s.auth_events).unwrap_or_default())
         };
         let (events, step_up_exempt) = match &self.cred {

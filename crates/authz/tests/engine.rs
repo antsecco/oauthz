@@ -261,3 +261,42 @@ async fn list_objects_matches_brute_force() {
     }
     assert!(found > 500, "the random tuples grant something: {found}");
 }
+
+/// Refusals and edge cases of the engine and the in-memory store.
+#[tokio::test]
+async fn limits_and_edges() {
+    // A chain of usersets longer than the depth limit is refused, not followed forever.
+    let schema = Schema::parse("type user\ntype group\n  relation member: [user, group#member]").unwrap();
+    let depth = oauthz_authz::engine::DEFAULT_MAX_DEPTH as usize + 2;
+    let chain: Vec<String> = (0..depth).map(|i| format!("group:g{i}#member@group:g{}#member", i + 1)).collect();
+    let refs: Vec<&str> = chain.iter().map(String::as_str).collect();
+    let e = engine(schema.clone(), &refs).await;
+    let err = e.check(&o("group:g0"), "member", &s("user:x")).await.unwrap_err();
+    assert!(matches!(err, oauthz_authz::AuthzError::DepthExceeded(_)), "{err:?}");
+
+    // Listing an unknown relation is refused.
+    let err = e.list_objects("group", "nope", &s("user:x")).await.unwrap_err();
+    assert!(matches!(err, oauthz_authz::AuthzError::UnknownRelation { .. }), "{err:?}");
+
+    // A subject reaching more than the listing limit is refused instead of listed.
+    let wide: Vec<Tuple> = (0..=oauthz_authz::engine::MAX_LIST_REACH).map(|i| t(&format!("group:w{i}#member@user:x"))).collect();
+    let big = Engine::new(Arc::new(schema), MemoryStore::new());
+    big.write(&wide, &[]).await.unwrap();
+    let err = big.list_objects("group", "member", &s("user:x")).await.unwrap_err();
+    assert!(matches!(err, oauthz_authz::AuthzError::TooBroad(_)), "{err:?}");
+
+    // A tupleset that admits a type without the computed relation skips those objects.
+    let schema = Schema::parse(
+        "type user\ntype box\ntype folder\n  relation viewer: [user]\ntype doc\n  relation parent: [folder, box]\n  relation viewer: viewer from parent",
+    )
+    .unwrap();
+    let e = engine(schema, &["doc:d#parent@box:b", "doc:d#parent@folder:f", "folder:f#viewer@user:x"]).await;
+    assert!(e.check(&o("doc:d"), "viewer", &s("user:x")).await.unwrap());
+    assert!(!e.check(&o("doc:d"), "viewer", &s("user:y")).await.unwrap());
+
+    // Deleting one subject of a relation keeps the others.
+    let e = engine(platform_schema(), &["org:a#member@user:x", "org:a#member@user:y"]).await;
+    e.write(&[], &[t("org:a#member@user:x")]).await.unwrap();
+    assert!(!e.check(&o("org:a"), "member", &s("user:x")).await.unwrap());
+    assert!(e.check(&o("org:a"), "member", &s("user:y")).await.unwrap());
+}

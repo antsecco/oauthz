@@ -120,7 +120,8 @@ fn decrypt_content(alg: &str, key: &[u8], mut data: Vec<u8>) -> Option<Vec<u8>> 
             body.truncate(n);
             Some(body)
         }
-        AES128_CBC | AES192_CBC | AES256_CBC => {
+        // The caller admits only the GCM and CBC algorithms.
+        _ => {
             let a = match alg {
                 AES128_CBC => &AES_128,
                 AES192_CBC => &AES_192,
@@ -143,12 +144,13 @@ fn decrypt_content(alg: &str, key: &[u8], mut data: Vec<u8>) -> Option<Vec<u8>> 
             body.truncate(body.len() - pad);
             Some(body)
         }
-        _ => None,
     }
 }
 
 /// Decrypts an `EncryptedAssertion` and returns the assertion's XML text.
-pub fn decrypt_assertion(container: Node<'_, '_>, key: &SpKey) -> Result<String, SamlError> {
+/// `aes256_only`: refuse content keys shorter than 256 bits (the
+/// post-quantum strict policy: AES-128 keeps only 64 bits against Grover).
+pub fn decrypt_assertion(container: Node<'_, '_>, key: &SpKey, aes256_only: bool) -> Result<String, SamlError> {
     let mut datas = children(container, XENC_NS, "EncryptedData");
     let data = datas.next().ok_or_else(|| SamlError::malformed("EncryptedAssertion without EncryptedData"))?;
     if datas.next().is_some() {
@@ -164,6 +166,9 @@ pub fn decrypt_assertion(container: Node<'_, '_>, key: &SpKey) -> Result<String,
         AES256_GCM | AES256_CBC => 32,
         _ => return Err(SamlError::malformed("unsupported content encryption algorithm (use AES-GCM or AES-CBC)")),
     };
+    if aes256_only && key_len != 32 {
+        return Err(SamlError::malformed("the post-quantum strict policy needs 256-bit content encryption (aes256-gcm or aes256-cbc)"));
+    }
     let candidates = encrypted_keys(container, data);
     if candidates.is_empty() {
         return Err(SamlError::malformed("no EncryptedKey for the encrypted assertion"));

@@ -123,14 +123,84 @@ certificate:
 
 They apply to identity providers (OIDC, SAML metadata), Actions webhooks,
 CAPTCHA, SMS and email APIs, SMTP, LDAP and the audit sinks (a sink's own
-`ca_file` adds to them). With them set, LDAP uses the public roots plus the CA
-instead of the system store. Postgres takes its own in `DATABASE_URL`
+`ca_file` adds to them). LDAP uses the public roots plus that CA, not the
+system store. Postgres takes its own in `DATABASE_URL`
 (`sslmode=verify-full&sslrootcert=…&sslcert=…&sslkey=…`); the ACME directory
 has `OAUTHZ_ACME_CA_FILE`. A certificate and key that do not match stop the
 server at start-up. SMTP relays are shown only the end-entity certificate, not
 the rest of the chain (a limit of the SMTP library), so a relay must trust the
 certificate's issuer directly. The chart mounts them from `clients.ca`, `.cert` and
 `.key` at `/etc/oauthz/tls/client/{ca.crt,tls.crt,tls.key}`.
+
+### Post-quantum TLS
+
+Every TLS connection oauthz accepts or opens (built-in HTTPS and mutual TLS,
+the ACME challenge, identity providers, webhooks, CAPTCHA, SMS and email
+APIs, SMTP, LDAP, ACME, OTLP, the audit sinks and Postgres) takes its
+settings from one place, the `oauthz-tls` crate, and is **TLS 1.3 only**,
+whatever the settings below say: no TLS 1.2 cipher suite is in the crypto
+provider, so neither oauthz nor a library it uses can negotiate TLS 1.2.
+
+| Variable | |
+|---|---|
+| `OAUTHZ_PQC_ENABLED` | `true` (default) or `false`. |
+| `OAUTHZ_PQC_MODE` | `strict` (default) or `loose`. Anything else is an error. |
+
+| | Key exchange (in order) | Ciphers |
+|---|---|---|
+| `strict` | ML-KEM only (FIPS 203): `X25519MLKEM768`, `SECP256R1MLKEM768`, `MLKEM1024`, `MLKEM768` | `TLS13_AES_256_GCM_SHA384`, `TLS13_CHACHA20_POLY1305_SHA256` |
+| `loose` | The same, then `X25519`, `secp256r1`, `secp384r1` | The same, then `TLS13_AES_128_GCM_SHA256` |
+| disabled | rustls's defaults (`X25519MLKEM768` first, classical after) | All three |
+
+In strict mode a peer that offers no ML-KEM group or only AES-128 fails the
+handshake. Current browsers (Chrome, Edge and Firefox since 2024, Safari since
+2025), Go 1.24+, OpenSSL 3.5+ and rustls offer `X25519MLKEM768`;
+older clients, load balancers that re-encrypt, SMTP relays, LDAP directories
+and webhook receivers on older TLS stacks do not: test them before you deploy,
+and use `loose` while they cannot. The start-up log line `TLS policy` names
+what this instance negotiates.
+
+**Postgres.** sqlx cannot take a TLS configuration, so oauthz builds it
+without TLS and, when the database is reached over TLS, relays each
+connection through a Unix socket in a private directory (mode 0700) that
+opens the TLS connection under this policy. `sslmode` keeps libpq's meaning:
+`require` encrypts without checking the certificate, `verify-ca` checks the
+chain, `verify-full` also the name; `sslrootcert` replaces the public roots,
+`sslcert` and `sslkey` present a client certificate. In strict mode a
+database that is not on this host (a Unix socket or loopback address) must
+use `require`, `verify-ca` or `verify-full`: `disable`, `allow` and `prefer`
+(sqlx's default) stop the server at start-up. The server must offer ML-KEM:
+PostgreSQL 18 built with OpenSSL 3.5 does with
+`ssl_groups = 'X25519MLKEM768:X25519'`; also set
+`ssl_min_protocol_version = 'TLSv1.3'` there so other clients cannot fall
+back. Managed services generally do not offer ML-KEM yet: run `loose` with
+them, which still prefers it. The Compose examples and the chart's bundled
+Postgres serve no TLS and set `loose`.
+
+**Data at rest.** Secrets stored in the database (signing keys, IdP and
+provider secrets, TOTP seeds, ACME and TLS keys) are sealed with AES-256-GCM
+under the master key, which keeps a 128-bit margin against Grover's
+algorithm; tokens and codes are stored as SHA-256 hashes or HMACs, and
+passwords with Argon2id. None of these relies on RSA or elliptic curves, so
+they need no change. Encrypting the database's own files is the database's
+or the disk's job.
+
+**SAML.** In strict mode encrypted assertions must use 256-bit content
+encryption (`aes256-gcm` or `aes256-cbc`), and the SP metadata stops offering
+`aes128-gcm`. The content key itself is wrapped with RSA-OAEP: XML Encryption
+has no post-quantum key transport yet. An IdP that signs but does not encrypt
+assertions leaves them protected by TLS alone, from the IdP to the browser and
+from the browser to oauthz.
+
+**What stays classical.** Certificates and signatures: X.509 certificates
+(RSA, ECDSA, Ed25519), JWT signatures (RS256, ES256, EdDSA) and SAML
+signatures. Public CAs, browsers and JOSE libraries do not issue or verify
+ML-DSA yet; a signature needs to resist forgery only while it is checked,
+whereas key exchange protects recorded traffic for as long as it is kept.
+TOTP uses HMAC-SHA-1 because authenticator apps require it, and the
+breached-password check sends a SHA-1 prefix because that API defines it;
+neither encrypts anything. Redis is reached without TLS (`rediss://` is not
+supported): keep it on a private network.
 
 ## Routes
 
@@ -192,7 +262,11 @@ OAUTHZ_ROUTES='{"api": "/manage/v1", "login": "/auth"}'   # merged; OAUTHZ_ROUTE
       the password's SHA-1 to `OAUTHZ_BREACH_RANGE_URL` (default: the Pwned Passwords
       range API) and allows the password if that service cannot be reached.
 - [ ] `OAUTHZ_REGION` chosen once; it is part of every identifier.
-- [ ] Postgres over TLS (`sslmode=verify-full`), point-in-time recovery enabled.
+- [ ] Postgres over TLS (`sslmode=verify-full`), point-in-time recovery enabled. With the
+      default `OAUTHZ_PQC_MODE=strict` the server must offer ML-KEM key exchange
+      (see "Post-quantum TLS"); otherwise set `loose`.
+- [ ] Clients, proxies, SMTP relays, LDAP directories and webhook receivers tested
+      against TLS 1.3 with `X25519MLKEM768`, or `OAUTHZ_PQC_MODE=loose`.
 - [ ] A real email provider (SMTP or HTTP), and SMS if SMS codes are enabled. Never `log`
       (it is refused on https unless `OAUTHZ_ALLOW_LOG_PROVIDER=true`).
 - [ ] `OAUTHZ_METRICS_TOKEN` set, or `/metrics` blocked at the proxy.
@@ -255,6 +329,69 @@ OAUTHZ_ROUTES='{"api": "/manage/v1", "login": "/auth"}'   # merged; OAUTHZ_ROUTE
      database backups taken before step 2 have expired (they still need it).
   OTP and recovery-code hashes do not depend on the master key: they use a
   derivation secret stored (sealed) in the database, which `rekey` re-seals too.
+
+## Social and enterprise sign-in presets
+
+*Console → Identity providers → Add provider* lists presets for well-known
+providers. Register oauthz as an application with the provider, using the
+redirect URI shown on that page (`https://<issuer>/login/callback`), then enter
+the client ID and secret it gives you; endpoints, scopes and claim names come
+from the preset.
+
+| Kind | Protocol | Also needed |
+|---|---|---|
+| `google`, `linkedin`, `slack`, `twitch`, `yahoo`, `line`, `kakao`, `dropbox`, `huggingface` | OpenID Connect | — |
+| `gitlab`, `salesforce` | OpenID Connect | optional `issuer`: a self-managed GitLab, a Salesforce My Domain or sandbox |
+| `microsoft` | OpenID Connect | optional `microsoft_tenant` (default `common`) and `issuer` (national clouds) |
+| `apple` | OpenID Connect | `apple_team_id`, `apple_key_id`, the `.p8` key as the secret |
+| `okta`, `auth0`, `onelogin`, `zitadel` | OpenID Connect | `domain`, e.g. `example.okta.com` (or an `issuer`, e.g. an Okta custom authorization server) |
+| `keycloak`, `cognito` | OpenID Connect | `issuer`: the realm URL, or `https://cognito-idp.<region>.amazonaws.com/<pool>` |
+| `github`, `facebook`, `x`, `discord`, `amazon`, `spotify`, `bitbucket`, `reddit`, `zoom`, `paypal`, `atlassian`, `naver` | OAuth 2.0 | — (endpoints can point at GitHub Enterprise Server or a sandbox) |
+
+Any other provider works as `oidc` (with its issuer) or `oauth2` (with its
+endpoints and a claim mapping, whose names may be paths such as `data.id`).
+
+* `scopes` replaces the preset's scopes; X needs the app's OAuth 2.0 client
+  (confidential) with `users.read tweet.read`, and Twitch, Zoom and Atlassian need
+  the scopes listed by the preset enabled on the app.
+* X and Reddit do not share an address, so JIT users from them get a
+  `<kind>_<id>` username. Facebook and Amazon share addresses without saying they
+  are verified: tick *The provider only releases verified email addresses*
+  (`trust_email`) only if you accept that, since verified addresses drive account
+  linking and email-domain rules.
+
+## Email delivery
+
+Email (one-time codes, verification, invitations, resets) goes through the
+tenant's provider (*Console → Email, SMS & CAPTCHA*) or the deployment default,
+`OAUTHZ_EMAIL_PROVIDER`, a JSON object chosen by `provider`:
+
+| `provider` | Fields |
+|---|---|
+| `sendgrid` | `api_key`, `from` |
+| `mailgun` | `api_key`, `domain`, `from`, `region` (`us` or `eu`) |
+| `postmark` | `server_token`, `from`, `message_stream` (default `outbound`) |
+| `ses` | `region`, `access_key_id`, `secret_access_key`, `from`, `configuration_set` |
+| `resend` | `api_key`, `from` |
+| `brevo` (or `sendinblue`) | `api_key`, `from` |
+| `sparkpost` | `api_key`, `from`, `region` (`us` or `eu`) |
+| `mailjet` | `api_key`, `secret_key`, `from` |
+| `mandrill` (or `mailchimp`) | `api_key`, `from` |
+| `smtp` | `host`, `port`, `security` (`starttls`, `tls`, `none`), `username`, `password`, `from` |
+| `http` | `endpoint`, `signing_key`: a signed JSON POST for anything else |
+
+`from` is an address or `Name <address>` and must be a sender the service has
+verified. Each API provider also takes `api_base` to reach another host of the
+service (a regional or private endpoint). Examples:
+
+```bash
+OAUTHZ_EMAIL_PROVIDER={"provider":"postmark","server_token":"...","from":"Example <login@example.com>"}
+OAUTHZ_EMAIL_PROVIDER={"provider":"ses","region":"eu-west-1","access_key_id":"AKIA...","secret_access_key":"...","from":"login@example.com"}
+```
+
+The SES key needs only `ses:SendEmail`. A refusal by the service (an unverified
+sender, a bad key) fails the request with `delivery_failed` and the service's
+message; *Send test* on the console shows it.
 
 ## SAML identity providers
 

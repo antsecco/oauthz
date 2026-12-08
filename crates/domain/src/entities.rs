@@ -38,10 +38,6 @@ pub struct Org {
 }
 
 impl Org {
-    pub fn depth(&self) -> usize {
-        self.ancestors.len()
-    }
-
     pub fn is_descendant_of(&self, other: OrgId) -> bool {
         self.ancestors.contains(&other)
     }

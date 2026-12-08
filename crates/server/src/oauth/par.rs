@@ -36,14 +36,20 @@ pub async fn push(State(s): State<AppState>, t: Tenancy, headers: HeaderMap, bod
 }
 
 async fn push_inner(s: &AppState, t: &Tenancy, headers: &HeaderMap, body: &[u8]) -> Result<Value, OAuthError> {
-    let pairs: Vec<(String, String)> = serde_urlencoded::from_bytes(body).map_err(|_| OAuthError::invalid_request("malformed form body"))?;
     let mut params: HashMap<String, String> = HashMap::new();
-    for (k, v) in pairs {
+    for (k, v) in url::form_urlencoded::parse(body).into_owned() {
         if params.insert(k.clone(), v).is_some() {
             return Err(OAuthError::invalid_request(format!("parameter {k} is repeated")));
         }
     }
-    let form: TokenForm = serde_urlencoded::from_bytes(body).map_err(|_| OAuthError::invalid_request("malformed form body"))?;
+    // Client authentication reads only these.
+    let form = TokenForm {
+        client_id: params.get("client_id").cloned(),
+        client_secret: params.get("client_secret").cloned(),
+        client_assertion_type: params.get("client_assertion_type").cloned(),
+        client_assertion: params.get("client_assertion").cloned(),
+        ..TokenForm::default()
+    };
     let app = authenticate_client(s, t, headers, &form).await?;
     if params.contains_key("request_uri") {
         return Err(OAuthError::invalid_request("request_uri cannot be pushed"));
@@ -73,10 +79,8 @@ async fn push_inner(s: &AppState, t: &Tenancy, headers: &HeaderMap, body: &[u8])
     if !params.get("redirect_uri").is_some_and(|r| redirect::matches_any(app.app.redirect_uris.iter().map(String::as_str), r)) {
         return Err(OAuthError::invalid_request("redirect_uri is missing or not registered for this client"));
     }
-    // Everything else is checked by /oauth/authorize, as for any request;
-    // here only that the parameters are ones it understands.
+    // Everything else is checked by /oauth/authorize, as for any request.
     let stored = json!(params);
-    serde_json::from_value::<AuthorizeParams>(stored.clone()).map_err(|_| OAuthError::invalid_request("invalid authorization parameters"))?;
     let request_uri = format!("{REQUEST_URI_PREFIX}{}", random_token());
     let expires_at = now() + time::Duration::seconds(PAR_TTL_SECS);
     oauthz_store::device::push_request(&s.db, t.tenant_id, &hash(&request_uri), &app.app.id.to_string(), &stored, expires_at).await.map_err(|e| {

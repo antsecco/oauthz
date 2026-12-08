@@ -19,6 +19,8 @@ pub struct SoftPasskey {
     pub flags: u8,
     /// Signature counter: 0 at registration, raised by each assertion.
     pub counter: u32,
+    /// An authenticator without a counter: every assertion sends 0.
+    pub counterless: bool,
 }
 
 fn head(major: u8, n: usize) -> Vec<u8> {
@@ -73,7 +75,7 @@ impl SoftPasskey {
         let key = EcdsaKeyPair::from_pkcs8(&ECDSA_P256_SHA256_ASN1_SIGNING, pkcs8.as_ref()).unwrap();
         let mut cred_id = vec![0u8; 16];
         aws_lc_rs::rand::fill(&mut cred_id).unwrap();
-        Self { key, cred_id, user_handle: None, flags: 0x05, counter: 0 }
+        Self { key, cred_id, user_handle: None, flags: 0x05, counter: 0, counterless: false }
     }
 
     fn client_data(kind: &str, options: &Value, origin: &str) -> Vec<u8> {
@@ -107,7 +109,9 @@ impl SoftPasskey {
     /// Answers authentication options (`navigator.credentials.get`).
     pub fn authenticate(&mut self, options: &Value, origin: &str) -> Value {
         let rp_id = public_key(options)["rpId"].as_str().expect("rpId");
-        self.counter += 1;
+        if !self.counterless {
+            self.counter += 1;
+        }
         let mut auth_data = sha256(rp_id.as_bytes());
         auth_data.push(self.flags);
         auth_data.extend_from_slice(&self.counter.to_be_bytes());

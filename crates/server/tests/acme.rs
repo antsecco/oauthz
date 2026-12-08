@@ -33,6 +33,8 @@ enum Mode {
     NoTlsAlpn,
     /// The order turns invalid after the challenge.
     OrderInvalid,
+    /// The order turns invalid after the challenge, with the CA's reason.
+    OrderRejected,
     /// New orders are answered after three seconds.
     Slow,
 }
@@ -150,6 +152,9 @@ fn order_json(ca: &Ca) -> Value {
         "authorizations": [format!("{}/authz", ca.base)],
         "finalize": format!("{}/finalize", ca.base),
     });
+    if ca.status == "invalid" && ca.mode == Mode::OrderRejected {
+        o["error"] = json!({"type": "urn:ietf:params:acme:error:rejectedIdentifier", "detail": "policy forbids this name"});
+    }
     if ca.chain.is_some() {
         o["certificate"] = json!(format!("{}/cert", ca.base));
     }
@@ -218,7 +223,7 @@ async fn handle(axum::extract::State(ca): axum::extract::State<Shared>, method: 
             };
             let mut ca = ca.lock().unwrap();
             ca.validated = validated;
-            ca.status = if mode == Mode::OrderInvalid || !validated { "invalid" } else { "ready" };
+            ca.status = if matches!(mode, Mode::OrderInvalid | Mode::OrderRejected) || !validated { "invalid" } else { "ready" };
             reply(StatusCode::OK, json!({"type": "tls-alpn-01", "url": format!("{base}/challenge"), "token": "dG9rZW4", "status": "processing"}), None)
         }
         (Method::POST, "/finalize") => {
@@ -321,6 +326,46 @@ async fn any_cert_status(addr: SocketAddr, name: &str) -> Result<(u16, Vec<u8>),
     Ok((status, leaf))
 }
 
+/// `GET path` over TLS with server name `name` and no Host header: the
+/// status and body.
+async fn no_host_get(addr: SocketAddr, name: &str, path: &str) -> Result<(u16, String), String> {
+    use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+    let cfg = rustls::ClientConfig::builder_with_provider(Arc::new(rustls::crypto::aws_lc_rs::default_provider()))
+        .with_safe_default_protocol_versions()
+        .unwrap()
+        .dangerous()
+        .with_custom_certificate_verifier(Arc::new(Keep(Mutex::new(None))))
+        .with_no_client_auth();
+    let tcp = tokio::net::TcpStream::connect(addr).await.map_err(|e| e.to_string())?;
+    let server = ServerName::try_from(name.to_owned()).map_err(|e| e.to_string())?;
+    let mut s = tokio_rustls::TlsConnector::from(Arc::new(cfg)).connect(server, tcp).await.map_err(|e| e.to_string())?;
+    s.write_all(format!("GET {path} HTTP/1.1\r\nConnection: close\r\n\r\n").as_bytes()).await.map_err(|e| e.to_string())?;
+    let mut buf = Vec::new();
+    s.read_to_end(&mut buf).await.map_err(|e| e.to_string())?;
+    let text = String::from_utf8_lossy(&buf).into_owned();
+    let status = text.get(9..12).and_then(|c| c.parse().ok()).ok_or_else(|| "no HTTP response".to_owned())?;
+    Ok((status, text.split_once("\r\n\r\n").map(|(_, b)| b.to_owned()).unwrap_or_default()))
+}
+
+/// The status of `GET /healthz` over TLS with SNI `name` and no Host
+/// header, trusting any certificate.
+async fn no_host_status(addr: SocketAddr, name: &str) -> Result<u16, String> {
+    use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+    let cfg = rustls::ClientConfig::builder_with_provider(Arc::new(rustls::crypto::aws_lc_rs::default_provider()))
+        .with_safe_default_protocol_versions()
+        .unwrap()
+        .dangerous()
+        .with_custom_certificate_verifier(Arc::new(Keep(Mutex::new(None))))
+        .with_no_client_auth();
+    let tcp = tokio::net::TcpStream::connect(addr).await.map_err(|e| e.to_string())?;
+    let server = ServerName::try_from(name.to_owned()).map_err(|e| e.to_string())?;
+    let mut s = tokio_rustls::TlsConnector::from(Arc::new(cfg)).connect(server, tcp).await.map_err(|e| e.to_string())?;
+    s.write_all(b"GET /healthz HTTP/1.1\r\nConnection: close\r\n\r\n").await.map_err(|e| e.to_string())?;
+    let mut buf = Vec::new();
+    s.read_to_end(&mut buf).await.map_err(|e| e.to_string())?;
+    String::from_utf8_lossy(&buf).get(9..12).and_then(|c| c.parse().ok()).ok_or_else(|| "no HTTP response".to_owned())
+}
+
 /// The status of `GET /healthz` over TLS, trusting `root`.
 async fn https_status(addr: SocketAddr, sni: &str, root: &str) -> Result<u16, String> {
     use rustls::pki_types::pem::PemObject as _;
@@ -360,7 +405,7 @@ async fn reset(state: &oauthz_server::AppState) {
 
 #[tokio::test]
 async fn acme_issuance_reuse_and_renewal() {
-    let Ctx { state, _guard, .. } = skip_without_db!();
+    let Ctx { app, state, super_token, _guard, .. } = skip_without_db!();
     let (ca, directory, root) = start_ca(&_guard.dir).await;
     let ca_pem = ca.lock().unwrap().issuer.pem();
     let source = CertSource::Acme { directory, contact: Some("ops@example.com".into()), ca_file: Some(root) };
@@ -475,6 +520,27 @@ async fn acme_issuance_reuse_and_renewal() {
     ca.lock().unwrap().mode = Mode::AuthzInvalid;
     assert_eq!(tls2.renew_due().await.unwrap(), (0, 0));
     ca.lock().unwrap().mode = Mode::Issue;
+    // When the host check itself fails (storage down), the certificate is
+    // neither renewed nor dropped, and no certificate is served for a new
+    // host.
+    sqlx::query("UPDATE tls_certificates SET not_after = now() + interval '60 days'").execute(&state.db).await.unwrap();
+    sqlx::query("INSERT INTO tls_certificates (host, chain_pem, key_sealed, not_after) VALUES ('kept.example.org', 'x', '\\x00', now() + interval '1 day')")
+        .execute(&state.db)
+        .await
+        .unwrap();
+    for t in ["domains", "tenants"] {
+        sqlx::query(sqlx::AssertSqlSafe(format!("ALTER TABLE {t} RENAME TO {t}_gone"))).execute(&state.db).await.unwrap();
+    }
+    let renewal = tls2.renew_due().await;
+    let handshake = any_cert_status(addr2, "new.example.org").await;
+    for t in ["domains", "tenants"] {
+        sqlx::query(sqlx::AssertSqlSafe(format!("ALTER TABLE {t}_gone RENAME TO {t}"))).execute(&state.db).await.unwrap();
+    }
+    assert_eq!(renewal.unwrap(), (0, 0));
+    assert!(handshake.is_err(), "no certificate without a host check");
+    let kept: i64 = sqlx::query_scalar("SELECT count(*) FROM tls_certificates WHERE host = 'kept.example.org'").fetch_one(&state.db).await.unwrap();
+    assert_eq!(kept, 1, "a failed check keeps the certificate");
+    sqlx::query("DELETE FROM tls_certificates WHERE host = 'kept.example.org'").execute(&state.db).await.unwrap();
     ca.lock().unwrap().listener = Some(addr);
 
     // An already valid authorization needs no challenge.
@@ -483,9 +549,12 @@ async fn acme_issuance_reuse_and_renewal() {
     assert!(tls.issue(BASE).await.unwrap());
 
     // The CA's refusals fail the order, which then backs off.
-    for (mode, why) in
-        [(Mode::AuthzInvalid, "authorization is Invalid"), (Mode::NoTlsAlpn, "no tls-alpn-01 challenge"), (Mode::OrderInvalid, "order is Invalid")]
-    {
+    for (mode, why) in [
+        (Mode::AuthzInvalid, "authorization is Invalid"),
+        (Mode::NoTlsAlpn, "no tls-alpn-01 challenge"),
+        (Mode::OrderInvalid, "order is Invalid"),
+        (Mode::OrderRejected, "policy forbids this name"),
+    ] {
         reset(&state).await;
         ca.lock().unwrap().mode = mode;
         let e = tls.issue(BASE).await.unwrap_err().to_string();
@@ -495,6 +564,17 @@ async fn acme_issuance_reuse_and_renewal() {
         assert!(!tls.issue(BASE).await.unwrap(), "{mode:?}: backing off");
     }
 
+    // On a handshake: the refusal is the answer, and while the order backs
+    // off the earlier failure is given at once.
+    reset(&state).await;
+    ca.lock().unwrap().mode = Mode::OrderRejected;
+    let fresh = Tls::new(state.clone(), TlsSettings { listen: addr, source: source.clone(), client_ca: None }).unwrap();
+    let e = fresh.certificate(Some(BASE)).await.err().unwrap().to_string();
+    assert!(e.contains("policy forbids this name"), "{e}");
+    let e = fresh.certificate(Some(BASE)).await.err().unwrap().to_string();
+    assert!(e.contains("failed recently") && e.contains("policy forbids this name"), "{e}");
+    ca.lock().unwrap().mode = Mode::Issue;
+
     // A fixed certificate never orders or renews.
     let key = rcgen::KeyPair::generate().unwrap();
     let cert = rcgen::CertificateParams::new(vec![BASE.to_owned()]).unwrap().self_signed(&key).unwrap();
@@ -503,17 +583,106 @@ async fn acme_issuance_reuse_and_renewal() {
     std::fs::write(&key_file, key.serialize_pem()).unwrap();
     let fixed = Tls::new(state.clone(), TlsSettings { listen: addr, source: CertSource::Files { cert: cert_file, key: key_file }, client_ca: None }).unwrap();
     assert!(!fixed.issue(BASE).await.unwrap());
+    // Unreadable or invalid files stop the listener at start, naming the file.
+    let dir = &_guard.dir;
+    let write = |name: &str, body: &str| {
+        let p = dir.join(name);
+        std::fs::write(&p, body).unwrap();
+        p
+    };
+    let bad_b64 = write("bad-b64.pem", "-----BEGIN CERTIFICATE-----\n!!!!\n-----END CERTIFICATE-----\n");
+    let bad_der = write("bad-der.pem", "-----BEGIN CERTIFICATE-----\naGVsbG8=\n-----END CERTIFICATE-----\n");
+    let not_key = write("not-key.pem", "not a key");
+    let (good_cert, good_key, missing) = (dir.join("fixed.pem"), dir.join("fixed-key.pem"), dir.join("missing.pem"));
+    let files = |cert: &std::path::Path, key: &std::path::Path| CertSource::Files { cert: cert.to_owned(), key: key.to_owned() };
+    for (source, client_ca, file) in [
+        (files(&missing, &good_key), None, "missing.pem"),
+        (files(&good_cert, &missing), None, "missing.pem"),
+        (files(&good_cert, &not_key), None, "not-key.pem"),
+        (files(&good_cert, &good_key), Some(missing.clone()), "missing.pem"),
+        (files(&good_cert, &good_key), Some(bad_b64), "bad-b64.pem"),
+        (files(&good_cert, &good_key), Some(bad_der), "bad-der.pem"),
+    ] {
+        let e = Tls::new(state.clone(), TlsSettings { listen: addr, source, client_ca }).map(|_| ()).unwrap_err().to_string();
+        assert!(e.contains(file), "{file}: {e}");
+    }
     assert_eq!(fixed.renew_due().await.unwrap(), (0, 0));
     // The renewal worker runs, then stops with the server; so does the
     // listener.
     let (stop, stopped) = tokio::sync::watch::channel(false);
     let worker = oauthz_server::tls::spawn_renewals(fixed.clone(), stopped.clone(), std::time::Duration::ZERO);
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let server = tokio::spawn(fixed.serve(listener, oauthz_server::app(state.clone()), stopped));
-    tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+    let at = listener.local_addr().unwrap();
+    let server = tokio::spawn(fixed.clone().serve(listener, oauthz_server::app(state.clone()), stopped));
+    fixed.set_handshake_timeout(std::time::Duration::from_millis(300));
+    // A request without a Host header is answered for the name in SNI: by
+    // the tenant that name belongs to, not the default one.
+    assert_eq!(no_host_status(at, BASE).await, Ok(200));
+    let (st, b) =
+        call(&app, axum::http::Method::POST, BASE, "/api/v1/system/tenants", Some(&super_token), Some(serde_json::json!({"slug": "sni", "name": "SNI"}))).await;
+    assert_eq!(st, axum::http::StatusCode::CREATED, "{b}");
+    let issuer = |name: &'static str| async move {
+        let (status, body) = no_host_get(at, name, "/.well-known/openid-configuration").await.unwrap();
+        assert_eq!(status, 200, "{body}");
+        serde_json::from_str::<serde_json::Value>(body.trim()).map(|v| v["issuer"].as_str().unwrap_or_default().to_owned()).unwrap_or(body)
+    };
+    assert_eq!(issuer("sni.auth.example.com").await, "https://sni.auth.example.com");
+    assert_eq!(issuer(BASE).await, format!("https://{BASE}"));
+    // A tls-alpn-01 handshake needs SNI to know which challenge to answer.
+    assert!(!challenge_has_identifier(at, "127.0.0.1").await);
+    // A client that stalls, before or after its ClientHello, is cut off.
+    let closed = |stream: tokio::net::TcpStream| async move {
+        use tokio::io::AsyncReadExt as _;
+        let mut stream = stream;
+        let mut buf = vec![0u8; 16 * 1024];
+        tokio::time::timeout(std::time::Duration::from_secs(5), async { while stream.read(&mut buf).await.is_ok_and(|n| n > 0) {} }).await.is_ok()
+    };
+    let silent = tokio::net::TcpStream::connect(at).await.unwrap();
+    assert!(closed(silent).await, "a silent client is cut off");
+    let mut hello = Vec::new();
+    let cfg = rustls::ClientConfig::builder_with_provider(Arc::new(rustls::crypto::aws_lc_rs::default_provider()))
+        .with_safe_default_protocol_versions()
+        .unwrap()
+        .dangerous()
+        .with_custom_certificate_verifier(Arc::new(Keep(Mutex::new(None))))
+        .with_no_client_auth();
+    rustls::ClientConnection::new(Arc::new(cfg), ServerName::try_from(BASE.to_owned()).unwrap()).unwrap().write_tls(&mut hello).unwrap();
+    let mut stalled = tokio::net::TcpStream::connect(at).await.unwrap();
+    tokio::io::AsyncWriteExt::write_all(&mut stalled, &hello).await.unwrap();
+    assert!(closed(stalled).await, "a client that stops after its ClientHello is cut off");
     stop.send(true).unwrap();
     worker.await.unwrap();
     server.await.unwrap();
+
+    // A request still running when serving stops is waited for only up to
+    // the drain limit.
+    let entered = Arc::new(tokio::sync::Notify::new());
+    let slow = {
+        let entered = entered.clone();
+        axum::Router::new().route(
+            "/slow",
+            axum::routing::get(move || {
+                let entered = entered.clone();
+                async move {
+                    entered.notify_one();
+                    tokio::time::sleep(std::time::Duration::from_secs(60)).await;
+                    "late"
+                }
+            }),
+        )
+    };
+    let (stop, stopped) = tokio::sync::watch::channel(false);
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let at = listener.local_addr().unwrap();
+    fixed.set_drain_timeout(std::time::Duration::from_millis(200));
+    let server = tokio::spawn(fixed.clone().serve(listener, slow, stopped));
+    let client = tokio::spawn(async move { no_host_get(at, BASE, "/slow").await });
+    tokio::time::timeout(std::time::Duration::from_secs(10), entered.notified()).await.expect("the slow request started");
+    let started = std::time::Instant::now();
+    stop.send(true).unwrap();
+    tokio::time::timeout(std::time::Duration::from_secs(5), server).await.expect("serving stopped within the drain limit").unwrap();
+    assert!(started.elapsed() >= std::time::Duration::from_millis(200), "{:?}", started.elapsed());
+    client.abort();
 }
 
 /// The plain listener needs a Host to redirect to.

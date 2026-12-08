@@ -153,6 +153,19 @@ async fn a_password_change_logs_out_the_other_sessions() {
     assert_ne!(part(&sent[0], 1)["sid"].as_str(), Some(live[0].0.as_str()), "the remaining session was not logged out");
 }
 
+/// Signing out without a session still clears the cookie.
+#[tokio::test]
+async fn signing_out_without_a_session() {
+    let Ctx { app, _guard: _g, .. } = skip_without_db!();
+    let r = raw(&app, Method::POST, "/login/logout", &[("x-oauthz-csrf", "1".into())], None).await;
+    assert_eq!(r.status, StatusCode::NO_CONTENT, "{}", String::from_utf8_lossy(&r.body));
+    assert!(r.cookies().iter().any(|c| c == "__Host-oauthz_session="), "{:?}", r.cookies());
+    // `cookies()` drops the attributes: the cleared cookie must also expire now.
+    let set: Vec<&str> = r.headers.get_all("set-cookie").iter().filter_map(|v| v.to_str().ok()).collect();
+    let cleared = set.iter().find(|c| c.starts_with("__Host-oauthz_session=;")).unwrap_or_else(|| panic!("{set:?}"));
+    assert!(cleared.contains("Max-Age=0") && cleared.contains("Path=/"), "{cleared}");
+}
+
 #[tokio::test]
 async fn refused_endpoints_get_nothing() {
     let Some(Ctx { app, state, super_token, _guard: _g, .. }) = setup_with(|c| c.allow_private_outbound = false).await else { return };

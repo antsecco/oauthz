@@ -177,3 +177,78 @@ async fn worker_delivers_on_notify() {
     tx.send(true).unwrap();
     tokio::time::timeout(std::time::Duration::from_secs(10), worker).await.expect("stops").unwrap();
 }
+
+/// A raw HTTP endpoint that answers `200` with a body shorter than its
+/// `Content-Length`, then hangs up.
+async fn truncated() -> String {
+    use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+    let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = l.local_addr().unwrap();
+    tokio::spawn(async move {
+        while let Ok((mut s, _)) = l.accept().await {
+            let mut buf = vec![0u8; 64 * 1024];
+            let _ = s.read(&mut buf).await;
+            let _ = s.write_all(b"HTTP/1.1 200 OK\r\ncontent-length: 100\r\n\r\nabc").await;
+        }
+    });
+    format!("http://{addr}/hook")
+}
+
+/// Delivery failures past the request: an endpoint refused when sending
+/// (it changed since it was registered), a response cut off mid-body, and
+/// an outcome that cannot be recorded. Each leaves the delivery to retry.
+#[tokio::test]
+async fn delivery_failures_are_retried() {
+    let Ctx { app, state, super_token, _guard: _g, .. } = skip_without_db!();
+    let su = |m: Method, path: &str, body: Option<Value>| {
+        let (app, tok, path) = (app.clone(), super_token.clone(), path.to_owned());
+        async move { call(&app, m, BASE, &path, Some(&tok), body).await }
+    };
+    let target = async |name: &str, url: String| {
+        let (s, t) = su(Method::POST, "/api/v1/actions/targets", Some(json!({"name": name, "target_type": "webhook", "endpoint": url}))).await;
+        assert_eq!(s, StatusCode::CREATED, "{t}");
+        t["id"].as_str().unwrap().to_owned()
+    };
+    // The endpoint that breaks the deliveries table while it is called.
+    let db = state.db.clone();
+    let breaker = axum::Router::new().fallback(move || {
+        let db = db.clone();
+        async move {
+            sqlx::query("ALTER TABLE action_deliveries RENAME TO action_deliveries_gone").execute(&db).await.unwrap();
+            StatusCode::OK
+        }
+    });
+    let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let breaker_url = format!("http://{}/hook", l.local_addr().unwrap());
+    tokio::spawn(async move { axum::serve(l, breaker).await.unwrap() });
+
+    let refused = target("refused", "https://hooks.example/x".into()).await;
+    let cut = target("cut", truncated().await).await;
+    let (s, e) = su(Method::PUT, "/api/v1/actions/executions", Some(json!({"condition": "event:user.*", "target_ids": [refused, cut]}))).await;
+    assert_eq!(s, StatusCode::NO_CONTENT, "{e}");
+    sqlx::query("UPDATE action_targets SET endpoint = 'ftp://hooks.example/x' WHERE id = $1").bind(&refused).execute(&state.db).await.unwrap();
+    assert_eq!(su(Method::POST, "/api/v1/users", Some(json!({"username": "ann"}))).await.0, StatusCode::CREATED);
+    assert_eq!(oauthz_server::actions_runtime::run_once(&state).await.unwrap(), 2);
+    let delivery = async |id: &str| su(Method::GET, &format!("/api/v1/actions/targets/{id}/deliveries"), None).await.1["deliveries"][0].clone();
+    let d = delivery(&refused).await;
+    assert_eq!(d["status"], "pending", "{d}");
+    assert!(d["last_status"].is_null() && d["last_error"].as_str().unwrap().contains("endpoint refused"), "{d}");
+    let d = delivery(&cut).await;
+    assert_eq!((d["status"].as_str(), d["last_status"].as_i64()), (Some("pending"), Some(200)), "a cut-off answer is no delivery: {d}");
+    // Both retries would come due again if the calls below took longer than
+    // the backoff; drop them so that the next run claims only the breaker's.
+    sqlx::query("DELETE FROM action_deliveries WHERE target_id = ANY($1)").bind([&refused, &cut]).execute(&state.db).await.unwrap();
+
+    // The outcome of a delivery that can't be recorded is logged; the
+    // delivery stays claimed and comes back when its lease runs out.
+    let (s, e) = su(Method::PUT, "/api/v1/actions/executions", Some(json!({"condition": "event:user.*", "target_ids": []}))).await;
+    assert_eq!(s, StatusCode::NO_CONTENT, "{e}");
+    let broken = target("breaker", breaker_url).await;
+    su(Method::PUT, "/api/v1/actions/executions", Some(json!({"condition": "event:org.*", "target_ids": [broken]}))).await;
+    assert_eq!(su(Method::POST, "/api/v1/orgs", Some(json!({"slug": "o", "name": "O"}))).await.0, StatusCode::CREATED);
+    assert_eq!(oauthz_server::actions_runtime::run_once(&state).await.unwrap(), 1);
+    sqlx::query("ALTER TABLE action_deliveries_gone RENAME TO action_deliveries").execute(&state.db).await.unwrap();
+    let d = delivery(&broken).await;
+    assert_ne!(d["status"], "succeeded", "{d}");
+    assert!(d["last_status"].is_null(), "{d}");
+}

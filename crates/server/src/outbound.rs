@@ -67,7 +67,8 @@ pub async fn check_url(config: &Config, url: &str) -> Result<(), ApiError> {
     if u.scheme() != "https" {
         return Err(ApiError::bad_request("outbound calls must use https (OAUTHZ_ALLOW_PRIVATE_OUTBOUND=true also allows http, for development)"));
     }
-    let host = u.host_str().ok_or_else(|| ApiError::bad_request("URL without host"))?;
+    // An https URL always has a host: the parser refuses one without.
+    let host = u.host_str().unwrap_or_default();
     let port = u.port_or_known_default().unwrap_or(443);
     check_host(config, host, port).await
 }
@@ -143,6 +144,8 @@ mod tests {
             assert!(detail(check_url(&c, private).await).contains("non-public"), "{private}");
         }
         assert!(detail(check_host(&c, "no-such-host.invalid", 443).await).contains("no-such-host.invalid"));
+        c.allow_private_outbound = true;
+        assert!(check_host(&c, "10.0.0.1", 389).await.is_ok(), "private hosts are allowed when configured");
     }
 
     #[tokio::test]

@@ -4,9 +4,9 @@
 //! CAPTCHA, SMS and email APIs), SMTP, LDAP and the audit sinks.
 
 use std::path::Path;
-use std::sync::Arc;
 
 use anyhow::Context;
+use oauthz_tls::rustls;
 use rustls::pki_types::pem::PemObject as _;
 use rustls::pki_types::{CertificateDer, PrivateKeyDer};
 
@@ -17,6 +17,8 @@ use crate::config::ClientTlsFiles;
 pub struct ClientTls {
     extra_roots: Vec<CertificateDer<'static>>,
     identity: Option<(Vec<CertificateDer<'static>>, PrivateKeyDer<'static>)>,
+    /// What every connection may negotiate.
+    policy: oauthz_tls::Policy,
     /// The same material for lettre's SMTP transport.
     pub smtp: oauthz_authn::sender::SmtpTls,
 }
@@ -29,8 +31,8 @@ fn certs(path: &Path) -> anyhow::Result<Vec<CertificateDer<'static>>> {
 }
 
 impl ClientTls {
-    pub fn load(files: &ClientTlsFiles) -> anyhow::Result<Self> {
-        let mut out = Self::default();
+    pub fn load(files: &ClientTlsFiles, policy: oauthz_tls::Policy) -> anyhow::Result<Self> {
+        let mut out = Self { policy, ..Self::default() };
         if let Some(ca) = &files.ca_file {
             out.extra_roots = certs(ca).context("OAUTHZ_CLIENT_TLS_CA_FILE")?;
             out.smtp.roots_pem = Some(std::fs::read(ca)?);
@@ -47,17 +49,11 @@ impl ClientTls {
         Ok(out)
     }
 
-    /// Whether anything beyond the defaults is configured.
-    pub fn is_configured(&self) -> bool {
-        !self.extra_roots.is_empty() || self.identity.is_some()
-    }
-
     /// A rustls client configuration: the public (webpki) roots, the
     /// configured CAs and `extra_ca` (a PEM file), with the client
     /// certificate if one is configured.
     pub fn config(&self, extra_ca: Option<&Path>) -> anyhow::Result<rustls::ClientConfig> {
-        let mut roots = rustls::RootCertStore::empty();
-        roots.extend(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
+        let mut roots = oauthz_tls::public_roots();
         for c in &self.extra_roots {
             roots.add(c.clone())?;
         }
@@ -66,9 +62,7 @@ impl ClientTls {
                 roots.add(c)?;
             }
         }
-        let builder = rustls::ClientConfig::builder_with_provider(Arc::new(rustls::crypto::aws_lc_rs::default_provider()))
-            .with_safe_default_protocol_versions()?
-            .with_root_certificates(roots);
+        let builder = self.policy.client_config().with_root_certificates(roots);
         Ok(match &self.identity {
             Some((chain, key)) => builder.with_client_auth_cert(chain.clone(), key.clone_key()).context("client certificate and key do not match")?,
             None => builder.with_no_client_auth(),

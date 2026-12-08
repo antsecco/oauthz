@@ -19,7 +19,10 @@ pub async fn ensure_default_tenant(db: &PgPool, cfg: &Config) -> anyhow::Result<
     if let Some((id,)) = sqlx::query_as::<_, (String,)>("SELECT id FROM tenants WHERE is_default").fetch_optional(db).await? {
         return Ok(id.parse()?);
     }
+    // The tenant and its creation event commit together: a tenant whose event
+    // failed would otherwise stay unaudited, as a restart only finds it.
     let id = TenantId::generate();
+    let mut tx = AuditedTx::begin(db, AuditCtx { tenant_id: id, actor: Actor::system(), meta: RequestMeta::default() }).await?;
     let inserted = sqlx::query(
         "INSERT INTO tenants (id, slug, name, is_default) VALUES ($1, $2, $3, TRUE)
          ON CONFLICT DO NOTHING",
@@ -27,20 +30,19 @@ pub async fn ensure_default_tenant(db: &PgPool, cfg: &Config) -> anyhow::Result<
     .bind(id.to_string())
     .bind(&cfg.default_tenant_slug)
     .bind("Default")
-    .execute(db)
+    .execute(tx.conn())
     .await?
     .rows_affected();
-    let (id,): (String,) = sqlx::query_as("SELECT id FROM tenants WHERE is_default").fetch_one(db).await?;
-    let tenant_id: TenantId = id.parse()?;
     if inserted == 1 {
-        let ctx = AuditCtx { tenant_id, actor: Actor::system(), meta: RequestMeta::default() };
-        oauthz_store::audit::record(
-            db,
-            ctx,
-            [Event::new(EventType::TenantCreated).resource(tenant_id).data(json!({"slug": cfg.default_tenant_slug, "default": true}))],
-        )
-        .await?;
+        tx.record(Event::new(EventType::TenantCreated).resource(id).data(json!({"slug": cfg.default_tenant_slug, "default": true})));
+        tx.commit().await?;
+    } else {
+        // A concurrent start created it. Roll back now, so that the read below
+        // can have the connection even when the pool holds only one.
+        drop(tx);
     }
+    let (found,): (String,) = sqlx::query_as("SELECT id FROM tenants WHERE is_default").fetch_one(db).await?;
+    let tenant_id: TenantId = found.parse()?;
     tracing::info!(tenant_id = %tenant_id, "default tenant ready");
     Ok(tenant_id)
 }

@@ -163,7 +163,7 @@ jobs:
       - name: Lint and render the chart
         run: |
           for v in "" ci/full-values.yaml ci/tls-values.yaml; do
-            args=(); [ -n "$v" ] && args=(-f "charts/oauthz/$v") || args=(--set mtls.enabled=false)
+            args=(); [ -n "$v" ] && args=(-f "charts/oauthz/$v") || args=(--set mtls.enabled=false --set pqc.mode=loose)
             helm lint --strict charts/oauthz "${args[@]}"
             helm template oauthz charts/oauthz "${args[@]}" > /dev/null
           done
@@ -176,6 +176,8 @@ jobs:
           refused --set mtls.enabled=false --set clients.cert.secretName=crt
           refused --set mtls.enabled=false --set postgresql.enabled=false
           refused --set mtls.enabled=false --set tls.enabled=true --set config.publicUrl=http://auth.example.com
+          refused --set mtls.enabled=false
+          refused --set mtls.enabled=false --set pqc.mode=lenient
       - uses: docker/setup-buildx-action@v3
       - name: Build the image
         uses: docker/build-push-action@v6
@@ -190,7 +192,7 @@ jobs:
       - name: Install with mTLS disabled and run the chart test
         run: |
           kind load docker-image oauthz:ci --name oauthz
-          helm install oauthz charts/oauthz --wait --timeout 10m --set mtls.enabled=false \
+          helm install oauthz charts/oauthz --wait --timeout 10m --set mtls.enabled=false --set pqc.mode=loose \
             --set image.repository=oauthz --set image.tag=ci --set image.pullPolicy=Never
           helm test oauthz --logs
           pat=$(kubectl exec deploy/oauthz -- oauthz bootstrap-token)
@@ -200,7 +202,7 @@ jobs:
           # Upgrades keep the generated master key and database password.
           helm upgrade oauthz charts/oauthz --wait --timeout 10m \
             --set image.repository=oauthz --set image.tag=ci --set image.pullPolicy=Never --set redis.enabled=true --set mtls.enabled=false \
-            --set routes.token=/connect/token \
+            --set pqc.mode=loose --set routes.token=/connect/token \
             --set 'auditSinks[0].name=stdout' --set 'auditSinks[0].type=stdout'
           [ "$key" = "$(kubectl get secret oauthz -o jsonpath='{.data.OAUTHZ_MASTER_KEYS}')" ]
           [ "$pw" = "$(kubectl get secret oauthz-postgresql -o jsonpath='{.data.password}')" ]
@@ -244,7 +246,7 @@ jobs:
           kubectl -n $ns create secret generic test-client --from-file=ca.crt --from-file=client.crt --from-file=client.key
           helm install oauthz "$GITHUB_WORKSPACE/charts/oauthz" -n $ns --wait --timeout 10m \
             --set image.repository=oauthz --set image.tag=ci --set image.pullPolicy=Never \
-            --set postgresql.persistence.enabled=false \
+            --set postgresql.persistence.enabled=false --set pqc.mode=loose \
             --set mtls.server.ca.secretName=mtls-ca --set mtls.server.ca.key=bundle.pem \
             --set mtls.server.cert.secretName=mtls-cert --set mtls.server.cert.key=server.pem \
             --set mtls.server.key.secretName=mtls-key --set mtls.server.key.key=server-key.pem \

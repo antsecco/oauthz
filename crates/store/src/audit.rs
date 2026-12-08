@@ -456,7 +456,8 @@ mod tests {
     fn catalog_is_consistent() {
         for e in EventType::ALL {
             assert_eq!(EventType::parse(e.as_str()), Some(*e));
-            assert!(e.as_str().contains('.'), "{e}");
+            assert!(e.as_str().contains('.'));
+            assert_eq!(e.to_string(), e.as_str());
             assert_eq!(serde_json::to_value(e).unwrap(), e.as_str());
         }
     }

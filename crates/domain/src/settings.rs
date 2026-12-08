@@ -163,5 +163,33 @@ mod tests {
         let mut bad = s.clone();
         bad.cors_origins = vec!["https://a.com/path".into()];
         assert!(bad.validate().is_err());
+        type Change = fn(&mut TenantSettings);
+        let cases: [(Change, &str); 8] = [
+            (|s| s.session_ttl_secs = 0, "session_ttl_secs"),
+            (|s| s.session_idle_timeout_secs = Some(s.session_ttl_secs + 1), "session_idle_timeout_secs"),
+            (|s| s.access_token_ttl_secs = 59, "access_token_ttl_secs"),
+            (|s| s.id_token_ttl_secs = 86_401, "id_token_ttl_secs"),
+            (|s| s.refresh_token_ttl_secs = 299, "refresh_token_ttl_secs"),
+            (|s| s.password_min_length = 7, "password_min_length"),
+            (|s| s.audit_retention_days = Some(0), "audit_retention_days"),
+            (
+                |s| {
+                    s.login.mfa = MfaMode::Required;
+                    s.login.totp = false;
+                    s.login.passkey = false;
+                },
+                "mfa=required",
+            ),
+        ];
+        for (change, field) in cases {
+            let mut bad = s.clone();
+            change(&mut bad);
+            let e = bad.validate().unwrap_err();
+            assert!(e.starts_with(field), "{field}: {e}");
+        }
+        let mut good = s.clone();
+        good.session_idle_timeout_secs = Some(good.session_ttl_secs);
+        good.cors_origins = vec!["https://a.com".into(), "http://localhost:5173".into()];
+        assert_eq!(good.validate(), Ok(()));
     }
 }

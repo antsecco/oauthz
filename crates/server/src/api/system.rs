@@ -56,11 +56,8 @@ async fn create(State(s): State<AppState>, auth: Auth, Json(req): Json<CreateTen
 }
 
 fn with_urls(s: &AppState, t: &Tenant) -> Value {
-    let u = &s.config.public_url;
-    let port = u.port().map(|p| format!(":{p}")).unwrap_or_default();
     let mut v = serde_json::to_value(t).unwrap_or_default();
-    let url = if t.is_default { u.as_str().trim_end_matches('/').to_owned() } else { format!("{}://{}.{}{port}", u.scheme(), t.slug, s.config.base_domain()) };
-    v["url"] = json!(url);
+    v["url"] = json!(crate::tenancy::tenant_base_url(&s.config, &t.slug, t.is_default));
     v
 }
 

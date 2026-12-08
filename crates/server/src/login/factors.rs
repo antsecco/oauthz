@@ -19,6 +19,7 @@ use super::{FlowCtx, Reply, StageName, advance, assess, begin_attempt, fail_step
 use crate::auth::Meta;
 use crate::credentials as creds;
 use crate::error::ApiError;
+use crate::error::Internal as _;
 use crate::state::AppState;
 use crate::tenancy::Tenancy;
 
@@ -108,7 +109,7 @@ pub async fn password(State(s): State<AppState>, t: Tenancy, Meta(meta): Meta, h
         other => {
             // LDAP directories offered on this flow, with the same password.
             let login = match &ctx.user {
-                Some(u) => u.username.clone().or_else(|| u.email.clone()).unwrap_or_default(),
+                Some(u) => u.username.as_deref().or(u.email.as_deref()).unwrap_or_default().to_owned(),
                 None => step.username.trim().to_owned(),
             };
             match ldap_sign_in(&s, &t, &ctx, &meta, &login, &step.password).await {
@@ -449,14 +450,14 @@ pub async fn passkey_options(State(s): State<AppState>, t: Tenancy, Meta(meta): 
     let mut state = ctx.flow.state.clone();
     let options = match &ctx.user {
         None => {
-            let (opts, st) = tri!(s, reply, id, svc.start_discoverable().map_err(|e| ApiError::internal(e.to_string())));
+            let (opts, st) = tri!(s, reply, id, svc.start_discoverable().internal());
             state["passkey_discoverable"] = serde_json::to_value(&st).unwrap_or_default();
             opts
         }
         Some(u) => {
             tri!(s, reply, id, offered(&s, &t, &ctx, &meta, super::Method::Passkey).await);
             let keys: Vec<_> = tri!(s, reply, id, creds::user_passkeys(&s, t.tenant_id, u.id).await).into_iter().map(|(_, p)| p).collect();
-            let (opts, st) = tri!(s, reply, id, svc.start_login(&keys).map_err(|e| ApiError::bad_request(e.to_string())));
+            let (opts, st) = tri!(s, reply, id, svc.start_login(&keys).internal());
             state["passkey"] = serde_json::to_value(&st).unwrap_or_default();
             opts
         }

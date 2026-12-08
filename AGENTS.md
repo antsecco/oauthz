@@ -23,6 +23,7 @@ quick start, links), so details belong in `docs/`.
 | `crates/authz` | ReBAC schema DSL and check engine |
 | `crates/domain` | entities, validation, the master-key `Sealer` |
 | `crates/store` | Postgres persistence; every write goes through an `AuditedTx` |
+| `crates/tls` | the TLS policy: TLS 1.3 only, post-quantum key exchange, the Postgres TLS relay |
 | `crates/authn` | passwords, TOTP, OTP, CAPTCHA, passkeys, email/SMS senders |
 | `crates/logic` | dependency-free security decisions, proved with Kani |
 | `crates/oidc` | keys, JWKS, JWT, PKCE, redirect and scope rules, OAuth errors |
@@ -110,6 +111,8 @@ HTML report to `coverage-html/`. On `main`, CI publishes the results to the
   a cookie path: use `s.config.routes` (`url`, `public`, `public_url`, `get`) so
   operator route mappings (`paths.rs`, `OAUTHZ_ROUTE_*`) are honoured. In the UI
   wrap internal paths with `pub()` from `ui/src/lib/routes.ts`.
+* **TLS** is configured only through `oauthz-tls` (`Policy`): never build a
+  rustls configuration or pick a crypto provider elsewhere.
 * **Outbound HTTP** goes through the SSRF-guarded client in the server state.
 * **Errors**: management API answers RFC 9457 problem JSON (`ApiError`);
   OAuth endpoints answer OAuth errors (`OAuthError`).

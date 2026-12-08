@@ -156,17 +156,6 @@ pub async fn get(pool: &PgPool, tenant_id: TenantId, user_id: UserId) -> Result<
         .try_into()
 }
 
-pub async fn list(pool: &PgPool, tenant_id: TenantId, limit: i64) -> Result<Vec<User>> {
-    sqlx::query_as::<_, Row>(sqlx::AssertSqlSafe(format!("SELECT {COLS} FROM users WHERE tenant_id = $1 ORDER BY created_at LIMIT $2")))
-        .bind(tenant_id.to_string())
-        .bind(limit.clamp(1, 1000))
-        .fetch_all(pool)
-        .await?
-        .into_iter()
-        .map(User::try_from)
-        .collect()
-}
-
 /// Finds a user by username, or by verified email, and returns it with its
 /// password hash (if it has one).
 pub async fn find_for_login(pool: &PgPool, tenant_id: TenantId, login: &str) -> Result<Option<(User, Option<String>)>> {
@@ -231,6 +220,7 @@ pub async fn update(tx: &mut AuditedTx, user_id: UserId, p: &UserPatch) -> Resul
         Some(v) => v.clone().filter(|s| !s.trim().is_empty()),
         None => cur.clone(),
     };
+    let metadata = p.metadata.clone().unwrap_or(cur.metadata.clone());
     let new = NewUser {
         username: pick(&p.username, &cur.username),
         email: pick(&p.email, &cur.email),
@@ -240,7 +230,7 @@ pub async fn update(tx: &mut AuditedTx, user_id: UserId, p: &UserPatch) -> Resul
         given_name: pick(&p.given_name, &cur.given_name),
         family_name: pick(&p.family_name, &cur.family_name),
         locale: pick(&p.locale, &cur.locale),
-        metadata: Some(p.metadata.clone().unwrap_or(cur.metadata.clone())),
+        metadata: Some(metadata.clone()),
     };
     validate(&new)?;
     // Changing the address un-verifies it unless the caller says otherwise.
@@ -269,7 +259,7 @@ pub async fn update(tx: &mut AuditedTx, user_id: UserId, p: &UserPatch) -> Resul
     .bind(&new.family_name)
     .bind(&new.locale)
     .bind(&picture)
-    .bind(new.metadata.clone().unwrap_or_else(|| json!({})))
+    .bind(&metadata)
     .fetch_one(tx.conn())
     .await?;
     let user = User::try_from(row)?;
@@ -510,4 +500,17 @@ pub async fn scim_query(
         .fetch_all(pool)
         .await?;
     Ok((rows.into_iter().map(User::try_from).collect::<Result<_>>()?, total))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn states_round_trip() {
+        for st in [UserState::Active, UserState::Locked, UserState::Disabled, UserState::Pending] {
+            assert_eq!(parse_state(state_str(st)).unwrap(), st);
+        }
+        assert!(matches!(parse_state("frozen"), Err(StoreError::Corrupt(_))));
+    }
 }

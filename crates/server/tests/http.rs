@@ -82,7 +82,9 @@ async fn host_routing_discovery_and_branding() {
     assert_eq!(c["org_id"], emea.as_str());
     assert_eq!(c["issuer"], "https://login.acme-emea.io");
 
-    for host in ["evil.com", "unverified.acme.io", "nope.auth.example.com", "x.y.z.auth.example.com"] {
+    for host in
+        ["evil.com", "unverified.acme.io", "nope.auth.example.com", "x.y.z.auth.example.com", "noorg.acme.auth.example.com", "corp.nosuch.auth.example.com"]
+    {
         let (_, d) = get(&app, host, "/.well-known/openid-configuration").await;
         assert_eq!(d["issuer"], "https://auth.example.com", "{host}");
     }
@@ -93,6 +95,17 @@ async fn host_routing_discovery_and_branding() {
     assert_eq!(b["logo_url"], "https://cdn/acme.svg");
     assert_eq!(b["theme"]["primary_color"], "#e00");
     assert_eq!(b["theme"]["font_family"], "Inter");
+
+    // CSS stored before the current rules is not served.
+    sqlx::query("UPDATE tenants SET branding = branding || '{\"custom_css\": \"body { background: url(https://evil.example/x) }\"}' WHERE id = $1")
+        .bind(&tenant)
+        .execute(&db)
+        .await
+        .unwrap();
+    let (s, b) = get(&app, "acme.auth.example.com", "/api/v1/branding").await;
+    assert_eq!(s, StatusCode::OK);
+    assert_eq!(b["custom_css"], Value::Null, "{b}");
+    assert_eq!(b["display_name"], "Acme");
 }
 
 #[tokio::test]
@@ -115,6 +128,15 @@ async fn management_audit_and_actions() {
     let admin = Some(admin_token.as_str());
     let (s, _) = call(&app, Method::POST, BASE, "/api/v1/system/tenants", su, Some(json!({"slug": "acme", "name": "Dup"}))).await;
     assert_eq!(s, StatusCode::CONFLICT);
+    // The tenant list pages, each tenant with its URL.
+    let (s, page) = call(&app, Method::GET, BASE, "/api/v1/system/tenants?limit=1", su, None).await;
+    assert_eq!(s, StatusCode::OK, "{page}");
+    let after = page["next"].as_str().expect("a second page").to_owned();
+    let (_, rest) = call(&app, Method::GET, BASE, &format!("/api/v1/system/tenants?after={after}"), su, None).await;
+    let mut urls: Vec<&str> =
+        page["tenants"].as_array().unwrap().iter().chain(rest["tenants"].as_array().unwrap()).map(|t| t["url"].as_str().unwrap()).collect();
+    urls.sort_unstable();
+    assert_eq!(urls, ["https://acme.auth.example.com", "https://auth.example.com"], "{page} {rest}");
 
     // Tokens are bound to their tenant's hosts; tenant admins are not super admins.
     assert_eq!(call(&app, Method::GET, BASE, "/api/v1/me", admin, None).await.0, StatusCode::UNAUTHORIZED);
@@ -193,6 +215,7 @@ async fn management_audit_and_actions() {
     // Still confined: no root orgs, no tenant-wide audit.
     assert_eq!(call(&app, Method::POST, acme, "/api/v1/orgs", bot, Some(json!({"slug": "r", "name": "R"}))).await.0, StatusCode::FORBIDDEN);
     assert_eq!(call(&app, Method::GET, acme, "/api/v1/audit", bot, None).await.0, StatusCode::FORBIDDEN);
+    assert_eq!(call(&app, Method::GET, acme, "/api/v1/audit?org_id=garbage", bot, None).await.0, StatusCode::BAD_REQUEST);
     let (s, scoped) = call(&app, Method::GET, acme, &format!("/api/v1/audit?org_id={corp_id}"), bot, None).await;
     assert_eq!(s, StatusCode::OK);
     assert!(scoped["events"].as_array().unwrap().iter().all(|e| e["org_id"] == corp_id.as_str()));
@@ -279,6 +302,28 @@ async fn management_audit_and_actions() {
     // Append-only at the database level.
     assert!(sqlx::query("UPDATE audit_events SET event_type = 'x'").execute(&state.db).await.is_err());
     assert!(sqlx::query("DELETE FROM audit_events").execute(&state.db).await.is_err());
+
+    // Events record the caller's request id and user agent; an overlong
+    // request id is replaced and the user agent cut to 512 characters.
+    let auth = ("authorization", format!("Bearer {admin_token}"));
+    let ua = "agent/".to_owned() + &"x".repeat(600);
+    for (slug, request_id) in [("ua-one", "req-audit-1".to_owned()), ("ua-two", "r".repeat(129))] {
+        let headers = [auth.clone(), ("x-request-id", request_id.clone()), ("user-agent", ua.clone())];
+        let r = hraw(&app, Method::POST, acme, "/api/v1/orgs", &headers, Some(json!({"slug": slug, "name": slug}))).await;
+        assert_eq!(r.status, StatusCode::CREATED, "{}", r.json());
+        let (rid, agent): (String, String) =
+            sqlx::query_as("SELECT request_id, user_agent FROM audit_events WHERE event_type = 'org.created' AND resource_id = $1")
+                .bind(r.json()["id"].as_str().unwrap())
+                .fetch_one(&state.db)
+                .await
+                .unwrap();
+        assert_eq!(agent, ua[..512], "the user agent is cut to 512 characters");
+        if request_id.len() <= 128 {
+            assert_eq!(rid, request_id);
+        } else {
+            assert!(uuid::Uuid::parse_str(&rid).is_ok(), "an overlong request id is replaced: {rid}");
+        }
+    }
 }
 
 #[tokio::test]
@@ -453,6 +498,23 @@ async fn oauth_authorization_code_flow_end_to_end() {
     .await;
     assert_eq!(bad.status, StatusCode::UNAUTHORIZED);
     assert_eq!(bad.json()["error"], "invalid_client");
+    // Malformed requests: each refused before the code is spent.
+    let lower = {
+        let (k, v) = basic(&client_id, &secret);
+        (k, v.replacen("Basic ", "basic ", 1))
+    };
+    let code_grant = [("grant_type", "authorization_code"), ("redirect_uri", "https://app.example/cb"), ("code_verifier", VERIFIER)];
+    for (why, auth, form, error, detail) in [
+        ("the scheme is case-insensitive; no grant_type", lower, vec![("code", code.as_str())], "invalid_request", "grant_type"),
+        ("credentials that are not base64", ("authorization", "Basic !!!".to_owned()), code_grant.to_vec(), "invalid_client", "malformed Basic"),
+        ("no client at all", ("x-none", String::new()), code_grant.to_vec(), "invalid_client", "client authentication required"),
+        ("no code", basic(&client_id, &secret), code_grant.to_vec(), "invalid_request", "code is required"),
+        ("no refresh token", basic(&client_id, &secret), vec![("grant_type", "refresh_token")], "invalid_request", "refresh_token is required"),
+    ] {
+        let r = token_req(&app, auth, &form).await;
+        assert_eq!(r.json()["error"], error, "{why}: {}", r.json());
+        assert!(r.json()["error_description"].as_str().unwrap_or_default().contains(detail), "{why}: {}", r.json());
+    }
 
     let t1 = token_req(
         &app,
@@ -923,6 +985,11 @@ async fn consent_and_self_registration() {
     let session = session_cookie(&r);
     let me = raw(&app, Method::GET, "/api/v1/me", &[("cookie", session.clone()), ("x-oauthz-csrf", "1".into())], None).await.json();
     assert_eq!(me["user"]["email_verified"], true, "{me}");
+    // The address is taken now.
+    let (flow2, fc2) = local_flow(&app, &[]).await;
+    let r = step(&app, &flow2, &fc2, "register", json!({"email": "Erin@acme.test", "password": "another long password"})).await;
+    assert_eq!(r.status, StatusCode::CONFLICT, "{}", String::from_utf8_lossy(&r.body));
+    assert!(r.json()["type"].as_str().unwrap().ends_with("account_exists"));
     let erin = me["user"]["id"].as_str().unwrap().to_owned();
     // Registration is not membership: the org denies until an admin adds her.
     let r = raw(&app, Method::GET, &authorize_url(&client_id, &org_id, ""), &[("cookie", session.clone())], None).await;
@@ -1280,6 +1347,8 @@ async fn org_restrictions_key_rotation_and_membership_revocation() {
     // 2. Key rotation: tokens signed by the previous key stay valid during the
     //    grace period, and the old key stays in the JWKS.
     let before = raw(&app, Method::GET, "/oauth/jwks", &[], None).await.json()["keys"].as_array().unwrap().len();
+    let (s, e) = req(Method::POST, "/api/v1/keys/rotate".into(), Some(json!({"alg": "HS256"}))).await;
+    assert_eq!(s, StatusCode::BAD_REQUEST, "only asymmetric algorithms: {e}");
     let (s, rot) = req(Method::POST, "/api/v1/keys/rotate".into(), Some(json!({}))).await;
     assert_eq!(s, StatusCode::OK, "{rot}");
     let after = raw(&app, Method::GET, "/oauth/jwks", &[], None).await.json()["keys"].as_array().unwrap().len();
@@ -1778,7 +1847,7 @@ impl MockIdp {
 #[tokio::test]
 async fn apple_sign_in() {
     use base64::Engine as _;
-    let Ctx { app, super_token, _guard: _g, .. } = skip_without_db!();
+    let Ctx { app, state, super_token, _guard: _g, .. } = skip_without_db!();
     let su = Some(super_token.as_str());
     let idp = mock_idp().await;
     let apple_key = oauthz_oidc::SigningKey::generate(oauthz_oidc::Alg::ES256).unwrap();
@@ -1787,7 +1856,11 @@ async fn apple_sign_in() {
     // The team and key IDs and a usable key are required.
     let mut no_team = config.clone();
     no_team["apple_team_id"] = Value::Null;
-    for (cfg, secret, want) in [(no_team, p8.as_str(), "apple_team_id"), (config.clone(), "not a key", "Apple key")] {
+    let ed25519 = oauthz_oidc::SigningKey::generate(oauthz_oidc::Alg::EdDSA).unwrap();
+    let ed25519 = format!("-----BEGIN PRIVATE KEY-----\n{}\n-----END PRIVATE KEY-----\n", base64::engine::general_purpose::STANDARD.encode(ed25519.pkcs8()));
+    for (cfg, secret, want) in
+        [(no_team, p8.as_str(), "apple_team_id"), (config.clone(), "not a key", "Apple key"), (config.clone(), ed25519.as_str(), "not a P-256 key")]
+    {
         let (s, b) =
             call(&app, Method::POST, BASE, "/api/v1/idps", su, Some(json!({"kind": "apple", "name": "Apple", "config": cfg, "client_secret": secret}))).await;
         assert_eq!(s, StatusCode::BAD_REQUEST, "{b}");
@@ -1835,6 +1908,15 @@ async fn apple_sign_in() {
     assert_eq!(claims["aud"], idp.issuer.as_str());
     let sig = base64::engine::general_purpose::URL_SAFE_NO_PAD.decode(parts[2]).unwrap();
     assert!(oauthz_oidc::keys::verify_with_jwk(apple_key.public_jwk(), oauthz_oidc::Alg::ES256, format!("{}.{}", parts[0], parts[1]).as_bytes(), &sig));
+
+    // A provider whose stored key has gone cannot finish a sign-in.
+    sqlx::query("UPDATE identity_providers SET client_secret_sealed = NULL WHERE id = $1").bind(&idp_id).execute(&state.db).await.unwrap();
+    let r = hraw(&app, Method::GET, BASE, "/login/start?return_to=%2Fui%2F", &[], None).await;
+    let flow = query(&r.location(), "flow").unwrap();
+    let fc = r.cookies().into_iter().find(|c| c.starts_with("__Secure-oauthz_flow_")).unwrap();
+    let to = raw(&app, Method::GET, &format!("/login/flows/{flow}/idp/{idp_id}"), &[("cookie", fc.clone())], None).await.location();
+    let r = raw(&app, Method::GET, &format!("/login/callback?state={}&code=c", query(&to, "state").unwrap()), &[("cookie", fc)], None).await;
+    assert!(login_error(&r).is_some_and(|e| e.contains("has no key")), "{:?}", login_error(&r));
 }
 
 /// Starts an authorization request for `client_id` in `org`; returns (flow, flow cookie).
@@ -2064,7 +2146,7 @@ async fn org_admins_cannot_take_over_accounts_outside_their_org() {
 
 #[tokio::test]
 async fn pat_scopes_and_code_send_throttling() {
-    let Ctx { app, super_token, _guard: _g, .. } = skip_without_db!();
+    let Ctx { app, state, super_token, _guard: _g, .. } = skip_without_db!();
     let su = Some(super_token.as_str());
     // --- PAT scopes: read-only tokens cannot change anything ------------------
     let (_, org) = call(&app, Method::POST, BASE, "/api/v1/orgs", su, Some(json!({"slug": "scoped", "name": "Scoped"}))).await;
@@ -2100,6 +2182,19 @@ async fn pat_scopes_and_code_send_throttling() {
     let (flow, fc) = local_flow(&app, &[]).await;
     let r = step(&app, &flow, &fc, "otp/send", json!({"channel": "email", "login": "THROTTLE@example.com"})).await;
     assert_eq!(r.status, StatusCode::TOO_MANY_REQUESTS, "{}", String::from_utf8_lossy(&r.body));
+    // … and a budget per window, however patiently the codes are asked for.
+    let age = || sqlx::query("UPDATE otp_challenges SET created_at = created_at - interval '60 seconds'").execute(&state.db);
+    for _ in 1..oauthz_server::credentials::MAX_CODES_PER_WINDOW {
+        age().await.unwrap();
+        let (flow, fc) = local_flow(&app, &[]).await;
+        let r = step(&app, &flow, &fc, "otp/send", json!({"channel": "email", "login": "throttle@example.com"})).await;
+        assert_eq!(r.status, StatusCode::OK, "{}", String::from_utf8_lossy(&r.body));
+    }
+    age().await.unwrap();
+    let (flow, fc) = local_flow(&app, &[]).await;
+    let r = step(&app, &flow, &fc, "otp/send", json!({"channel": "email", "login": "throttle@example.com"})).await;
+    assert_eq!(r.status, StatusCode::TOO_MANY_REQUESTS, "{}", String::from_utf8_lossy(&r.body));
+    assert!(r.json()["detail"].as_str().unwrap().contains("wait a few minutes"), "{}", r.json());
 }
 
 #[tokio::test]
@@ -2211,6 +2306,14 @@ async fn org_policy_applies_to_management_api() {
     let r = from("10.1.2.3").await;
     assert_eq!(r.status, StatusCode::OK, "{}", String::from_utf8_lossy(&r.body));
     assert_eq!(call(&app, Method::GET, BASE, &path, su, None).await.0, StatusCode::OK, "service accounts are not members");
+    // Tenant administrators are not held to an org's policy either.
+    let (_, t) = call(&app, Method::POST, BASE, "/api/v1/users", su, Some(json!({"username": "tess", "password": "tess's long password"}))).await;
+    let tenant = alpha_tenant(&app).await;
+    call(&app, Method::POST, BASE, "/api/v1/authz/tuples", su, Some(json!({"writes": [format!("tenant:{tenant}#admin@user:{}", t["id"].as_str().unwrap())]})))
+        .await;
+    let tess = browser_sign_in(&app, BASE, "tess", "tess's long password").await;
+    let r = hraw(&app, Method::GET, BASE, &path, &[("cookie", tess), ("x-oauthz-csrf", "1".into()), ("x-forwarded-for", "203.0.113.7".into())], None).await;
+    assert_eq!(r.status, StatusCode::OK, "{}", String::from_utf8_lossy(&r.body));
 
     // MFA: a password-only session, or an unscoped PAT, does not qualify; an
     // org-scoped PAT needs a qualifying session to be created.
@@ -2227,7 +2330,7 @@ async fn org_policy_applies_to_management_api() {
 
 #[tokio::test]
 async fn shared_passkey_rp_id_publishes_related_origins() {
-    let Ctx { app, super_token, _guard: _g, .. } = skip_without_db!();
+    let Ctx { app, state, super_token, _guard: _g, .. } = skip_without_db!();
     let su = Some(super_token.as_str());
     assert_eq!(get(&app, BASE, "/.well-known/webauthn").await.0, StatusCode::NOT_FOUND, "off by default");
     let (_, mut settings) = call(&app, Method::GET, BASE, "/api/v1/tenant/settings", su, None).await;
@@ -2239,6 +2342,34 @@ async fn shared_passkey_rp_id_publishes_related_origins() {
     let (s, w) = get(&app, BASE, "/.well-known/webauthn").await;
     assert_eq!(s, StatusCode::OK, "{w}");
     assert!(w["origins"].as_array().unwrap().iter().any(|o| o == &format!("https://{BASE}")), "{w}");
+
+    // Root orgs' hosts and verified custom domains are related origins;
+    // child orgs (served on their root's host) and unverified domains not.
+    let (_, root) = call(&app, Method::POST, BASE, "/api/v1/orgs", su, Some(json!({"slug": "acme", "name": "Acme"}))).await;
+    let (s, child) = call(&app, Method::POST, BASE, "/api/v1/orgs", su, Some(json!({"slug": "acme-eu", "name": "Acme EU", "parent_id": root["id"]}))).await;
+    assert_eq!(s, StatusCode::CREATED, "{child}");
+    let tenant = alpha_tenant(&app).await;
+    for (host, status) in [("login.acme.test", "verified"), ("pending.acme.test", "pending")] {
+        sqlx::query("INSERT INTO domains (id, tenant_id, org_id, hostname, status, verification_token) VALUES ($1, $2, $3, $4, $5, 'tok')")
+            .bind(oauthz_zid::DomainId::generate().to_string())
+            .bind(&tenant)
+            .bind(root["id"].as_str())
+            .bind(host)
+            .bind(status)
+            .execute(&state.db)
+            .await
+            .unwrap();
+    }
+    let (_, w) = get(&app, BASE, "/.well-known/webauthn").await;
+    let origins: Vec<&str> = w["origins"].as_array().unwrap().iter().filter_map(Value::as_str).collect();
+    assert!(origins.contains(&"https://login.acme.test"), "{w}");
+    assert!(origins.iter().any(|o| o.starts_with("https://acme.")), "{w}");
+    assert!(!origins.iter().any(|o| o.contains("acme-eu.") || o.contains("pending.")), "{w}");
+    // On a related origin, passkeys are for the shared RP ID.
+    let (flow, fc) = local_flow(&app, &[]).await;
+    let r = hraw(&app, Method::POST, "login.acme.test", &format!("/login/flows/{flow}/passkey/options"), &[("cookie", fc)], Some(json!({}))).await;
+    assert_eq!(r.status, StatusCode::OK, "{}", String::from_utf8_lossy(&r.body));
+    assert!(r.json().to_string().contains(&format!("\"rpId\":\"{BASE}\"")), "{}", r.json());
 }
 
 /// A stand-in for the breached-password range API, listing `listed`.
@@ -2350,6 +2481,13 @@ async fn password_policy_reset_and_invitations() {
         .await
         .unwrap();
     assert_eq!(accept(&third, "erin's newer password").await.0, StatusCode::BAD_REQUEST);
+    // An account disabled after its invitation was sent cannot accept it.
+    call(&app, Method::POST, BASE, &invite, su, None).await;
+    let fourth = token_of(last_message(&state, "erin@example.com").unwrap());
+    call(&app, Method::PUT, BASE, &format!("/api/v1/users/{erin_id}/state"), su, Some(json!({"state": "disabled"}))).await;
+    assert_eq!(accept(&fourth, "erin's newest password").await.0, StatusCode::BAD_REQUEST);
+    call(&app, Method::PUT, BASE, &format!("/api/v1/users/{erin_id}/state"), su, Some(json!({"state": "active"}))).await;
+    browser_sign_in(&app, BASE, "erin@example.com", "erin's long password").await;
     let (_, frank) = call(&app, Method::POST, BASE, "/api/v1/users", su, Some(json!({"username": "frank"}))).await;
     let (s, _) = call(&app, Method::POST, BASE, &format!("/api/v1/users/{}/invite", frank["id"].as_str().unwrap()), su, None).await;
     assert_eq!(s, StatusCode::BAD_REQUEST);
@@ -2475,6 +2613,22 @@ async fn master_key_rotation_reseals_secrets() {
     // A TOTP credential without its sealed secret stops the run.
     totp(None).await.unwrap();
     assert!(oauthz_server::rekey(&config).await.is_err());
+
+    // The database under the TLS policy: in strict mode a database off this
+    // host must be reached over TLS, and sslmode=require refuses a server
+    // that cannot do TLS 1.3 with ML-KEM (this one has no TLS, or a classical one).
+    let mut remote = config.clone();
+    remote.database_url = "postgres://oauthz@db.invalid/oauthz".into();
+    let e = oauthz_server::init(remote.clone(), None).await.err().unwrap().to_string();
+    assert!(e.contains("requires TLS to the database at db.invalid"), "{e}");
+    assert!(oauthz_server::rekey(&remote).await.unwrap_err().to_string().contains("requires TLS to the database"));
+    let mut require = config.clone();
+    let mut url = url::Url::parse(&config.database_url).unwrap();
+    url.query_pairs_mut().append_pair("sslmode", "require");
+    require.database_url = url.to_string();
+    let e = oauthz_server::init(require.clone(), None).await.err().unwrap().to_string();
+    assert!(e.starts_with("database TLS to localhost:") || e.starts_with("database TLS to 127.0.0.1:"), "{e}");
+    assert!(oauthz_server::rekey(&require).await.unwrap_err().to_string().starts_with("database TLS to "));
 }
 
 /// Follows `next` cursors; every row of a paginated list.
@@ -2540,6 +2694,72 @@ async fn list_endpoints_paginate_with_cursors() {
     assert_eq!(members.len(), 5);
     let (s, b) = call(&app, Method::GET, BASE, "/api/v1/orgs?limit=100000", su, None).await;
     assert_eq!(s, StatusCode::OK, "limits are clamped: {b}");
+
+    // Projects and apps page the same way.
+    let mut projects = Vec::new();
+    for i in 0..3 {
+        let (_, p) = call(&app, Method::POST, BASE, "/api/v1/projects", su, Some(json!({"org_id": ids[0], "slug": format!("p{i}"), "name": "P"}))).await;
+        projects.push(p["id"].as_str().unwrap().to_owned());
+    }
+    assert_eq!(all_pages(&app, &super_token, "/api/v1/projects", "projects", 2).await, projects);
+    let mut apps = Vec::new();
+    for i in 0..3 {
+        let body = json!({"name": format!("a{i}"), "app_type": "web", "redirect_uris": ["https://app.example/cb"]});
+        let (s, a) = call(&app, Method::POST, BASE, &format!("/api/v1/projects/{}/apps", projects[0]), su, Some(body)).await;
+        assert_eq!(s, StatusCode::CREATED, "{a}");
+        apps.push(a["id"].as_str().unwrap().to_owned());
+    }
+    assert_eq!(all_pages(&app, &super_token, "/api/v1/apps", "apps", 2).await, apps);
+}
+
+/// Edges of the API plumbing: a child org is removed with rights on its
+/// parent, metrics stay hidden unless enabled, CORS answers no origin for an
+/// unknown host or unreadable settings, and an export that fails mid-stream
+/// ends the body with an error instead of a silently short file.
+#[tokio::test]
+async fn api_plumbing_edges() {
+    use axum::{body::Body, http::Request};
+    use http_body_util::BodyExt;
+    use tower::ServiceExt;
+    let Some(Ctx { app, state, super_token, _guard: _g, .. }) = setup_with(|c| c.metrics = false).await else { return };
+    let su = Some(super_token.as_str());
+    let (_, parent) = call(&app, Method::POST, BASE, "/api/v1/orgs", su, Some(json!({"slug": "parent", "name": "Parent"}))).await;
+    let (_, child) = call(&app, Method::POST, BASE, "/api/v1/orgs", su, Some(json!({"slug": "child", "name": "Child", "parent_id": parent["id"]}))).await;
+    let (s, _) = call(&app, Method::DELETE, BASE, &format!("/api/v1/orgs/{}", child["id"].as_str().unwrap()), su, None).await;
+    assert_eq!(s, StatusCode::NO_CONTENT);
+    let (s, _) = call(&app, Method::GET, BASE, &format!("/api/v1/orgs/{}", child["id"].as_str().unwrap()), su, None).await;
+    assert_eq!(s, StatusCode::NOT_FOUND);
+
+    assert_eq!(raw(&app, Method::GET, "/metrics", &[], None).await.status, StatusCode::NOT_FOUND, "metrics can be turned off");
+
+    let preflight = |host: &'static str| {
+        Request::builder()
+            .method(Method::OPTIONS)
+            .uri("/api/v1/me")
+            .header("host", host)
+            .header("origin", "https://spa.example")
+            .header("access-control-request-method", "GET")
+            .body(Body::empty())
+            .unwrap()
+    };
+    let r = app.clone().oneshot(preflight("unknown.example.net")).await.unwrap();
+    assert!(r.headers().get("access-control-allow-origin").is_none(), "no tenant, no origin");
+    sqlx::query("UPDATE tenants SET settings = '{\"cors_origins\": 5}'").execute(&state.db).await.unwrap();
+    let r = app.clone().oneshot(preflight(BASE)).await.unwrap();
+    assert!(r.headers().get("access-control-allow-origin").is_none(), "unreadable settings allow no origin");
+    sqlx::query("UPDATE tenants SET settings = '{}'").execute(&state.db).await.unwrap();
+
+    sqlx::query("ALTER TABLE audit_events RENAME TO audit_events_gone").execute(&state.db).await.unwrap();
+    let req = Request::builder()
+        .uri("/api/v1/audit/export")
+        .header("host", BASE)
+        .header("authorization", format!("Bearer {super_token}"))
+        .body(Body::empty())
+        .unwrap();
+    let r = app.clone().oneshot(req).await.unwrap();
+    assert_eq!(r.status(), StatusCode::OK, "the stream starts before the first page is read");
+    assert!(r.into_body().collect().await.is_err(), "a failed page ends the body with an error");
+    sqlx::query("ALTER TABLE audit_events_gone RENAME TO audit_events").execute(&state.db).await.unwrap();
 }
 
 /// REQ-FED-002: an org whose policy enables JIT provisioning gains the
@@ -2562,6 +2782,9 @@ async fn federation_jit_membership() {
     .await;
     assert_eq!(s, StatusCode::CREATED, "{b}");
     let idp_id = b["id"].as_str().unwrap().to_owned();
+    let (_, listed) = call(&app, Method::GET, BASE, &format!("/api/v1/idps?org_id={org}"), su, None).await;
+    let ids: Vec<&str> = listed["idps"].as_array().unwrap().iter().map(|i| i["id"].as_str().unwrap()).collect();
+    assert_eq!(ids, [idp_id.as_str()], "only the org's providers: {listed}");
     let (_, p) = call(&app, Method::POST, BASE, "/api/v1/projects", su, Some(json!({"org_id": org, "slug": "jit", "name": "JIT"}))).await;
     let (_, a) = call(
         &app,
@@ -2592,6 +2815,12 @@ async fn federation_jit_membership() {
     assert_eq!(m.len(), 1, "{m:?}");
     assert_eq!(m[0]["source"], "jit");
     assert_eq!(m[0]["roles"], json!(["member"]));
+    // The account lists the identity it was created from.
+    let uid = m[0]["principal_id"].as_str().or(m[0]["id"].as_str()).unwrap().to_owned();
+    let (_, ids) = call(&app, Method::GET, BASE, &format!("/api/v1/users/{uid}/identities"), su, None).await;
+    assert_eq!(ids["identities"].as_array().map(Vec::len), Some(1), "{ids}");
+    assert_eq!((&ids["identities"][0]["idp_name"], &ids["identities"][0]["subject"]), (&json!("JIT SSO"), &json!("jit-2")), "{ids}");
+    assert!(ids["identities"][0]["linked_at"].is_string(), "{ids}");
     // A second sign-in does not add it again.
     let (flow, fc) = authorize_flow(&app, &client, &org).await;
     idp.sign_in(&app, &flow, &fc, &idp_id, "jit-2", "second@jit.example").await;
@@ -2610,6 +2839,16 @@ async fn federation_jit_membership() {
     let r = idp.sign_in(&app, &flow, &fc, b["id"].as_str().unwrap(), "jit-3", "third@jit.example").await;
     assert_eq!(login_error(&r).as_deref(), Some("access_denied"), "not a member of the org");
     assert_eq!(members().await.len(), 1, "not listed in sso_idps");
+    // Listing another provider is not enough; listing this one is.
+    let tenant_idp = b["id"].as_str().unwrap().to_owned();
+    for (listed, want) in [(idp_id.clone(), 1), (tenant_idp.clone(), 2)] {
+        let policy = json!({"policy": {"jit_provisioning": true, "sso_idps": [listed]}});
+        let (s, b) = call(&app, Method::PATCH, BASE, &format!("/api/v1/orgs/{org}"), su, Some(policy)).await;
+        assert_eq!(s, StatusCode::OK, "{b}");
+        let (flow, fc) = authorize_flow(&app, &client, &org).await;
+        idp.sign_in(&app, &flow, &fc, &tenant_idp, "jit-3", "third@jit.example").await;
+        assert_eq!(members().await.len(), want, "sso_idps = [{listed}]");
+    }
 }
 
 /// With Redis, replicas share one rate-limit budget per client.
@@ -2864,6 +3103,8 @@ async fn advanced_oauth_protocols() {
     let stranger = SigningKey::generate(Alg::ES256).unwrap();
     let r = cc(assertion(&stranger, &pkj_id, &token_url), vec![]).await;
     assert_eq!(r.json()["error"], "invalid_client", "unregistered key");
+    let r = cc(assertion(&client_key, "not-a-client-id", &token_url), vec![]).await;
+    assert_eq!(r.json()["error"], "invalid_client", "a subject that is no client id");
     let r = token_req(&app, basic(&pkj_id, &pkj_secret), &[("grant_type", "client_credentials")]).await;
     assert_eq!(r.json()["error"], "invalid_client", "the registered method is enforced");
     let r = cc(assertion(&client_key, &pkj_id, &token_url), vec![basic(&pkj_id, &pkj_secret)]).await;
@@ -2886,6 +3127,23 @@ async fn advanced_oauth_protocols() {
     assert_eq!(i.json()["token_type"], "DPoP");
     let r = cc(assertion(&client_key, &pkj_id, &token_url), vec![("dpop", dpop(&dkey, "POST", "/oauth/userinfo", None))]).await;
     assert_eq!(r.json()["error"], "invalid_dpop_proof", "htu must be the token endpoint");
+    let two = vec![("dpop", dpop(&dkey, "POST", "/oauth/token", None)), ("dpop", dpop(&dkey, "POST", "/oauth/token", None))];
+    let r = cc(assertion(&client_key, &pkj_id, &token_url), two).await;
+    assert_eq!(r.json()["error"], "invalid_dpop_proof", "one proof per request");
+    assert!(r.json()["error_description"].as_str().unwrap().contains("more than one"));
+    // A proof whose jti cannot be recorded is refused, never accepted unchecked.
+    sqlx::query("ALTER TABLE used_jtis RENAME TO used_jtis_gone").execute(&state.db).await.unwrap();
+    let r = raw(
+        &app,
+        Method::POST,
+        "/oauth/token",
+        &[("content-type", FORM.into()), basic(&other_id, &other_secret), ("dpop", dpop(&dkey, "POST", "/oauth/token", None))],
+        Some(enc(&[("grant_type", "client_credentials")])),
+    )
+    .await;
+    sqlx::query("ALTER TABLE used_jtis_gone RENAME TO used_jtis").execute(&state.db).await.unwrap();
+    assert_eq!(r.json()["error"], "invalid_dpop_proof");
+    assert_eq!(r.json()["error_description"], "DPoP proof could not be checked");
 
     // Authorization code with DPoP: bound access token for userinfo.
     let (res, session) = sign_in(&app, &pkj_id, &org_id, "alice", "correct horse battery").await;
@@ -3392,7 +3650,7 @@ async fn saml_post(app: &axum::Router, relay: &str, response: &str) -> Raw {
 
 #[tokio::test]
 async fn saml_sign_in() {
-    let Ctx { app, super_token, _guard: _g, .. } = skip_without_db!();
+    let Ctx { app, state, super_token, _guard: _g, .. } = skip_without_db!();
     let su = Some(super_token.as_str());
     let (_, o) = call(&app, Method::POST, BASE, "/api/v1/orgs", su, Some(json!({"slug": "samlco", "name": "SAML Co"}))).await;
     let org = o["id"].as_str().unwrap().to_owned();
@@ -3540,6 +3798,13 @@ async fn saml_sign_in() {
     enable(false).await;
     let r = raw(&app, Method::GET, &format!("{}?{}", cont.path(), cont.query().unwrap()), &[("cookie", fc)], None).await;
     assert_eq!(login_error(&r).as_deref(), Some("identity provider is disabled"));
+    enable(true).await;
+
+    // A stored provider that has lost its SSO URL cannot be started.
+    sqlx::query("UPDATE identity_providers SET config = config - 'saml_sso_url' WHERE id = $1").bind(&idp_id).execute(&state.db).await.unwrap();
+    let (flow, fc) = authorize_flow(&app, &client, &org).await;
+    let r = raw(&app, Method::GET, &format!("/login/flows/{flow}/idp/{idp_id}"), &[("cookie", fc)], None).await;
+    assert!(login_error(&r).is_some_and(|e| e.contains("saml_sso_url")), "{:?}", login_error(&r));
 }
 
 /// Wraps the assertion of a SAML response in an `EncryptedAssertion` for
@@ -3603,7 +3868,7 @@ fn saml_idp_redirect(key: &oauthz_oidc::SigningKey, param: &str, xml: &str, rela
 #[tokio::test]
 async fn saml_encryption_and_single_logout() {
     use oauthz_authn::saml::{self, slo};
-    let Ctx { app, super_token, _guard: _g, .. } = skip_without_db!();
+    let Ctx { app, state, super_token, _guard: _g, .. } = skip_without_db!();
     let su = Some(super_token.as_str());
     let (_, o) = call(&app, Method::POST, BASE, "/api/v1/orgs", su, Some(json!({"slug": "slo", "name": "SLO Co"}))).await;
     let org = o["id"].as_str().unwrap().to_owned();
@@ -3728,6 +3993,12 @@ async fn saml_encryption_and_single_logout() {
     let r = raw(&app, Method::GET, &format!("/login/saml/{idp_id}/slo?{q}"), &[], None).await;
     assert_eq!(r.status, StatusCode::BAD_REQUEST, "the pending sign-out is single use");
     drop(answer);
+    // RP-initiated logout (/oauth/logout) goes on to the IdP as well.
+    let session = sign_in_as("slo1", "_e2b").await;
+    let r = raw(&app, Method::GET, "/oauth/logout", &[("cookie", session.clone())], None).await;
+    assert_eq!(r.status, StatusCode::SEE_OTHER, "{}", String::from_utf8_lossy(&r.body));
+    assert!(r.location().as_str().starts_with("https://idp.saml.test/slo?SAMLRequest="), "{}", r.location());
+    assert_eq!(ui_call(&app, BASE, Method::GET, "/api/v1/me", &session, None).await.status, StatusCode::UNAUTHORIZED);
 
     // IdP-initiated: a signed LogoutRequest ends the user's sessions and is
     // answered with a signed LogoutResponse.
@@ -3766,6 +4037,122 @@ async fn saml_encryption_and_single_logout() {
     assert_eq!(ui_call(&app, BASE, Method::GET, "/api/v1/me", &other, None).await.status, StatusCode::OK, "other users stay signed in");
     // A replayed request is refused.
     assert_eq!(raw(&app, Method::GET, &format!("/login/saml/{idp_id}/slo?{q}"), &[], None).await.status, StatusCode::BAD_REQUEST);
+
+    let db = state.db.clone();
+    let sql = |q: String| {
+        let db = db.clone();
+        async move {
+            sqlx::query(sqlx::AssertSqlSafe(q.clone())).execute(&db).await.unwrap_or_else(|e| panic!("{q}: {e}"));
+        }
+    };
+    let slo_get = |q: String, cookie: Option<String>| {
+        let (app, idp_id) = (app.clone(), idp_id.clone());
+        async move { raw(&app, Method::GET, &format!("/login/saml/{idp_id}/slo?{q}"), &cookie.map(|c| vec![("cookie", c)]).unwrap_or_default(), None).await }
+    };
+    let logout = |session: String| {
+        let app = app.clone();
+        async move {
+            let h = [("cookie", session), ("content-type", FORM.to_owned()), ("sec-fetch-site", "same-origin".into()), ("origin", format!("https://{BASE}"))];
+            raw(&app, Method::POST, "/login/logout", &h, Some(String::new())).await
+        }
+    };
+    let strip = |q: String, drop: &[&str]| q.split('&').filter(|p| !drop.iter().any(|d| p.starts_with(d))).collect::<Vec<_>>().join("&");
+
+    // Unknown IdPs have no SLO endpoint.
+    assert_eq!(raw(&app, Method::GET, "/login/saml/not-an-id/slo", &[], None).await.status, StatusCode::NOT_FOUND);
+    // A LogoutResponse without RelayState can't be matched to a sign-out.
+    let q = strip(saml_idp_redirect(&key, "SAMLResponse", &answer2, "x"), &["Sig", "RelayState"]);
+    let r = slo_get(q, None).await;
+    assert_eq!(r.status, StatusCode::BAD_REQUEST);
+    assert!(String::from_utf8_lossy(&r.body).contains("missing RelayState"));
+
+    // The IdP answers a sign-out with a partial status: the local sign-out
+    // stands and the browser goes on.
+    let session = sign_in_as("slo6", "_e6").await;
+    let m = saml::read_redirect(logout(session).await.location().query().unwrap(), &sp_keys, true).unwrap();
+    let lr_id = roxmltree::Document::parse(&m.xml).unwrap().root_element().attribute("ID").unwrap().to_owned();
+    let partial = slo::logout_response("_idp-resp3", SAML_IDP, &slo_url, &lr_id, slo::PARTIAL_LOGOUT, time::OffsetDateTime::now_utc());
+    let r = slo_get(saml_idp_redirect(&key, "SAMLResponse", &partial, m.relay_state.as_deref().unwrap()), None).await;
+    assert_eq!(r.status, StatusCode::SEE_OTHER, "{}", String::from_utf8_lossy(&r.body));
+    assert_eq!(r.location().as_str(), format!("https://{BASE}/ui/"));
+
+    // Without the pending-logout table, SAML is skipped on sign-out and
+    // LogoutResponses fail; the local sign-out still happens.
+    let session = sign_in_as("slo7", "_e7").await;
+    sql("ALTER TABLE saml_logouts RENAME TO saml_logouts_gone".into()).await;
+    let r = logout(session.clone()).await;
+    assert!(!r.location().as_str().starts_with("https://idp.saml.test/"), "{}", r.location());
+    assert_eq!(ui_call(&app, BASE, Method::GET, "/api/v1/me", &session, None).await.status, StatusCode::UNAUTHORIZED);
+    assert_eq!(slo_get(saml_idp_redirect(&key, "SAMLResponse", &partial, "relay"), None).await.status, StatusCode::INTERNAL_SERVER_ERROR);
+    sql("ALTER TABLE saml_logouts_gone RENAME TO saml_logouts".into()).await;
+
+    // A LogoutRequest meant for another SP is refused.
+    let elsewhere = request("_lr2", "slo2").replace(&slo_url, "https://elsewhere.example/slo");
+    assert_eq!(slo_get(saml_idp_redirect(&key, "SAMLRequest", &elsewhere, "r"), None).await.status, StatusCode::BAD_REQUEST);
+    // Storage failures while handling a LogoutRequest answer 500.
+    sql("ALTER TABLE used_jtis RENAME TO used_jtis_gone".into()).await;
+    assert_eq!(slo_get(saml_idp_redirect(&key, "SAMLRequest", &request("_lr3", "slo2"), "r"), None).await.status, StatusCode::INTERNAL_SERVER_ERROR);
+    sql("ALTER TABLE used_jtis_gone RENAME TO used_jtis".into()).await;
+    sql("ALTER TABLE saml_sessions RENAME TO saml_sessions_gone".into()).await;
+    assert_eq!(slo_get(saml_idp_redirect(&key, "SAMLRequest", &request("_lr4", "slo2"), "r"), None).await.status, StatusCode::INTERNAL_SERVER_ERROR);
+    sql("ALTER TABLE saml_sessions_gone RENAME TO saml_sessions".into()).await;
+
+    // A session that can't be ended makes the answer a PartialLogout, and
+    // the browser keeps its cookie for the session that is still live.
+    let stuck = sign_in_as("slo8", "_e8").await;
+    sql("CREATE FUNCTION no_revoke() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN RAISE EXCEPTION 'no'; END $$".into()).await;
+    sql("CREATE TRIGGER no_revoke BEFORE UPDATE ON sessions FOR EACH ROW WHEN (NEW.revoked_at IS NOT NULL) EXECUTE FUNCTION no_revoke()".into()).await;
+    let r = slo_get(saml_idp_redirect(&key, "SAMLRequest", &request("_lr5", "slo8"), "r"), Some(stuck.clone())).await;
+    sql("DROP TRIGGER no_revoke ON sessions".into()).await;
+    assert_eq!(r.status, StatusCode::SEE_OTHER, "{}", String::from_utf8_lossy(&r.body));
+    assert!(r.cookies().iter().all(|c| c != "__Host-oauthz_session="), "{:?}", r.cookies());
+    let m = saml::read_redirect(r.location().query().unwrap(), &sp_keys, true).unwrap();
+    assert!(m.xml.contains(slo::PARTIAL_LOGOUT), "{}", m.xml);
+    assert_eq!(ui_call(&app, BASE, Method::GET, "/api/v1/me", &stuck, None).await.status, StatusCode::OK);
+
+    // Apps with front-channel logout get the front-channel page, which
+    // clears this browser's cookie only when its session ended.
+    let (s, b) = call(
+        &app,
+        Method::PATCH,
+        BASE,
+        &format!("/api/v1/apps/{}", a["id"].as_str().unwrap()),
+        su,
+        Some(json!({"frontchannel_logout_uri": "https://app.example/fc"})),
+    )
+    .await;
+    assert_eq!(s, StatusCode::OK, "{b}");
+    let mine = sign_in_as("slo9", "_e9").await;
+    sign_in_as("slo10", "_e10").await;
+    // (the app redeems its codes: that is what lists it on the sessions)
+    let app_id = a["id"].as_str().unwrap();
+    sql(format!("INSERT INTO session_clients (session_id, app_id) SELECT session_id, '{app_id}' FROM saml_sessions WHERE name_id IN ('slo9', 'slo10')")).await;
+    let r = slo_get(saml_idp_redirect(&key, "SAMLRequest", &request("_lr6", "slo9"), "r"), Some(mine)).await;
+    assert_eq!(r.status, StatusCode::OK, "{}", String::from_utf8_lossy(&r.body));
+    assert!(String::from_utf8_lossy(&r.body).contains("https://app.example/fc"));
+    assert!(r.cookies().iter().any(|c| c == "__Host-oauthz_session="));
+    let r = slo_get(saml_idp_redirect(&key, "SAMLRequest", &request("_lr7", "slo10"), "r"), None).await;
+    assert_eq!(r.status, StatusCode::OK, "{}", String::from_utf8_lossy(&r.body));
+    assert!(r.cookies().is_empty(), "{:?}", r.cookies());
+
+    // Misconfigured IdPs (as stored before validation existed, or edited by
+    // hand) fail cleanly.
+    let set = |patch: &str| format!("UPDATE identity_providers SET {patch} WHERE id = '{idp_id}'");
+    sql(set("config = config || '{\"saml_slo_response_url\": \"not a url\"}'")).await;
+    assert_eq!(slo_get(saml_idp_redirect(&key, "SAMLRequest", &request("_lr8", "nobody"), "r"), None).await.status, StatusCode::BAD_GATEWAY);
+    sql(set("config = config - 'saml_slo_response_url' - 'saml_slo_url'")).await;
+    let r = slo_get(saml_idp_redirect(&key, "SAMLRequest", &request("_lr9", "nobody"), "r"), None).await;
+    assert_eq!(r.status, StatusCode::OK, "with nowhere to answer, the user sees a signed-out page");
+    sql(set("config = config || '{\"saml_slo_url\": \"https://idp.saml.test/slo\"}', sp_key_sealed = '\\x00'")).await;
+    assert_eq!(slo_get(saml_idp_redirect(&key, "SAMLRequest", &request("_lr10", "nobody"), "r"), None).await.status, StatusCode::INTERNAL_SERVER_ERROR);
+    // An SP key that can't be stored.
+    sql(set("sp_key_sealed = NULL, sp_certificate = NULL")).await;
+    sql("CREATE FUNCTION keep_key() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN RETURN NULL; END $$".into()).await;
+    sql("CREATE TRIGGER keep_key BEFORE UPDATE ON identity_providers FOR EACH ROW EXECUTE FUNCTION keep_key()".into()).await;
+    assert_eq!(slo_get(saml_idp_redirect(&key, "SAMLRequest", &request("_lr11", "nobody"), "r"), None).await.status, StatusCode::INTERNAL_SERVER_ERROR);
+    sql("DROP TRIGGER keep_key ON identity_providers".into()).await;
+    sql(set("config = jsonb_set(config, '{saml_certificates}', '[\"garbage\"]')")).await;
+    assert_eq!(slo_get(saml_idp_redirect(&key, "SAMLRequest", &request("_lr12", "nobody"), "r"), None).await.status, StatusCode::BAD_GATEWAY);
 }
 
 #[tokio::test]
@@ -4159,6 +4546,8 @@ async fn mock_ldap() -> MockLdap {
     use ldap3_proto::proto::{LdapFilter, LdapPartialAttribute, LdapSearchResultEntry};
     use ldap3_proto::{LdapCodec, ServerOps};
     const PERSON: &str = "uid=lee,ou=people,dc=example,dc=com";
+    // Binds, but its entry cannot be read.
+    const GHOST: &str = "uid=ghost,ou=people,dc=example,dc=com";
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let url = format!("ldap://{}", listener.local_addr().unwrap());
     let binds = Arc::new(Mutex::new(Vec::new()));
@@ -4176,8 +4565,10 @@ async fn mock_ldap() -> MockLdap {
                     let replies = match ServerOps::try_from(msg) {
                         Ok(ServerOps::SimpleBind(sbr)) => {
                             b.lock().unwrap().push((sbr.dn.clone(), sbr.pw.clone()));
-                            let ok =
-                                matches!((sbr.dn.as_str(), sbr.pw.as_str()), ("cn=svc,dc=example,dc=com", "service secret") | (PERSON, "lee's directory pw"));
+                            let ok = matches!(
+                                (sbr.dn.as_str(), sbr.pw.as_str()),
+                                ("cn=svc,dc=example,dc=com", "service secret") | (PERSON, "lee's directory pw") | (GHOST, "ghost pw")
+                            );
                             vec![if ok { sbr.gen_success() } else { sbr.gen_invalid_cred() }]
                         }
                         Ok(ServerOps::Search(lsr)) => {
@@ -4230,6 +4621,8 @@ async fn ldap_sign_in() {
     // Settings are validated.
     for (cfg, want) in [
         (json!({"ldap_url": "http://x", "ldap_base_dn": "dc=example,dc=com"}), "ldap_url"),
+        (json!({"ldap_base_dn": "dc=example,dc=com"}), "need ldap_url"),
+        (json!({"ldap_url": "not a url", "ldap_base_dn": "dc=example,dc=com"}), "not a URL"),
         (json!({"ldap_url": dir.url}), "ldap_base_dn"),
         (json!({"ldap_url": dir.url, "ldap_user_dn_template": "uid=x,dc=example,dc=com"}), "{login}"),
         (json!({"ldap_url": dir.url, "ldap_base_dn": "dc=example,dc=com", "ldap_user_filter": "uid=x"}), "ldap_user_filter"),
@@ -4290,8 +4683,18 @@ async fn ldap_sign_in() {
     let r = ui_call(&app, BASE, Method::GET, "/api/v1/me", &lee, None).await;
     assert_eq!(r.json()["user"]["id"], users["users"][0]["id"], "the same account");
 
-    // DN-template mode: bind as the formatted DN, then read the entry.
     let idp_id = b["id"].as_str().unwrap();
+    // A service DN without its secret searches anonymously.
+    let anonymous = json!({"ldap_url": dir.url, "ldap_bind_dn": "cn=svc,dc=example,dc=com", "ldap_base_dn": "ou=people,dc=example,dc=com"});
+    let (s, b2) = call(&app, Method::PATCH, BASE, &format!("/api/v1/idps/{idp_id}"), su, Some(json!({"config": anonymous, "client_secret": ""}))).await;
+    assert_eq!(s, StatusCode::OK, "{b2}");
+    assert_eq!(b2["has_client_secret"], false, "{b2}");
+    let before = dir.binds.lock().unwrap().len();
+    browser_sign_in(&app, BASE, "lee", "lee's directory pw").await;
+    let binds = dir.binds.lock().unwrap()[before..].to_vec();
+    assert!(binds.iter().all(|(d, _)| d != "cn=svc,dc=example,dc=com"), "no service bind without its secret: {binds:?}");
+
+    // DN-template mode: bind as the formatted DN, then read the entry.
     let template = json!({"ldap_url": dir.url, "ldap_user_dn_template": "uid={login},ou=people,dc=example,dc=com", "jit_users": true, "trust_email": true});
     let (s, b2) = call(&app, Method::PATCH, BASE, &format!("/api/v1/idps/{idp_id}"), su, Some(json!({"config": template, "client_secret": ""}))).await;
     assert_eq!(s, StatusCode::OK, "{b2}");
@@ -4316,6 +4719,84 @@ async fn ldap_sign_in() {
     .await;
     assert_eq!(r.status, StatusCode::UNAUTHORIZED);
     assert!(dir.binds.lock().unwrap().iter().any(|(d, _)| d.starts_with("uid=lee\\,ou\\=people,")), "{:?}", dir.binds.lock().unwrap());
+}
+
+/// LDAP sign-in with outbound client TLS configured, an ID attribute the
+/// entry lacks (the DN identifies the account), and a stored URL that no
+/// longer parses (that directory signs nobody in).
+#[tokio::test]
+async fn ldap_sign_in_edges() {
+    let ca = std::env::temp_dir().join(format!("oauthz-ldap-ca-{}.crt", std::process::id()));
+    let mut p = rcgen::CertificateParams::new(Vec::<String>::new()).unwrap();
+    p.is_ca = rcgen::IsCa::Ca(rcgen::BasicConstraints::Unconstrained);
+    std::fs::write(&ca, p.self_signed(&rcgen::KeyPair::generate().unwrap()).unwrap().pem()).unwrap();
+    let ca_file = ca.clone();
+    let Some(Ctx { app, state, super_token, _guard: _g, .. }) =
+        setup_with(move |c| c.client_tls = oauthz_server::config::ClientTlsFiles { ca_file: Some(ca_file), cert_file: None, key_file: None }).await
+    else {
+        return;
+    };
+    let _ = std::fs::remove_file(&ca);
+    assert!(state.client_tls.config(None).is_ok());
+    let dir = mock_ldap().await;
+    let config = json!({
+        "ldap_url": dir.url, "ldap_user_dn_template": "uid={login},ou=people,dc=example,dc=com", "ldap_id_attribute": "employeeNumber",
+        "jit_users": true, "trust_email": true,
+    });
+    let (s, b) = call(&app, Method::POST, BASE, "/api/v1/idps", Some(&super_token), Some(json!({"kind": "ldap", "name": "Corp", "config": config}))).await;
+    assert_eq!(s, StatusCode::CREATED, "{b}");
+    let lee = browser_sign_in(&app, BASE, "lee", "lee's directory pw").await;
+    let r = ui_call(&app, BASE, Method::GET, "/api/v1/me", &lee, None).await;
+    assert_eq!(r.status, StatusCode::OK);
+    let subject: String = sqlx::query_scalar("SELECT external_sub FROM user_identities").fetch_one(&state.db).await.unwrap();
+    assert_eq!(subject, "uid=lee,ou=people,dc=example,dc=com", "without the ID attribute, the entry's DN is its identity");
+
+    let refused = |login: &'static str, password: &'static str| {
+        let app = app.clone();
+        async move {
+            let r = hraw(&app, Method::GET, BASE, "/login/start?return_to=%2Fui%2F", &[], None).await;
+            let flow = query(&r.location(), "flow").unwrap();
+            let fc = r.cookies().into_iter().find(|c| c.starts_with("__Secure-oauthz_flow_")).unwrap();
+            hraw(&app, Method::POST, BASE, &format!("/login/flows/{flow}/password"), &[("cookie", fc)], Some(json!({"username": login, "password": password})))
+                .await
+                .status
+        }
+    };
+    assert_eq!(refused("ghost", "ghost pw").await, StatusCode::UNAUTHORIZED, "a bind whose entry cannot be read signs nobody in");
+    // A service secret that no longer opens fails the step instead of skipping the directory.
+    sqlx::query("UPDATE identity_providers SET client_secret_sealed = '\\x00'").execute(&state.db).await.unwrap();
+    assert_eq!(refused("lee", "lee's directory pw").await, StatusCode::INTERNAL_SERVER_ERROR);
+    sqlx::query("UPDATE identity_providers SET client_secret_sealed = NULL").execute(&state.db).await.unwrap();
+
+    sqlx::query("UPDATE identity_providers SET config = jsonb_set(config, '{ldap_url}', '\"not a url\"')").execute(&state.db).await.unwrap();
+    // The right password: only the broken address keeps lee out.
+    assert_eq!(refused("lee", "lee's directory pw").await, StatusCode::UNAUTHORIZED, "a directory that cannot be reached signs nobody in");
+}
+
+/// Where private outbound targets are not allowed, a directory is used only
+/// over TLS (ldaps:// or StartTLS) and at a public address; any other is
+/// skipped at sign-in, so it signs nobody in.
+#[tokio::test]
+async fn ldap_directories_must_be_public_and_encrypted() {
+    let Some(Ctx { app, super_token, _guard: _g, .. }) = setup_with(|c| c.allow_private_outbound = false).await else { return };
+    let dir = mock_ldap().await;
+    let plain = dir.url.clone();
+    let tls = dir.url.replacen("ldap://", "ldaps://", 1);
+    for (url, start_tls) in [(plain.clone(), false), (tls, false), (plain, true)] {
+        let config =
+            json!({"ldap_url": url, "ldap_start_tls": start_tls, "ldap_user_dn_template": "uid={login},ou=people,dc=example,dc=com", "jit_users": true});
+        let (s, b) = call(&app, Method::POST, BASE, "/api/v1/idps", Some(&super_token), Some(json!({"kind": "ldap", "name": "Corp", "config": config}))).await;
+        assert_eq!(s, StatusCode::CREATED, "{b}");
+        let r = hraw(&app, Method::GET, BASE, "/login/start?return_to=%2Fui%2F", &[], None).await;
+        let flow = query(&r.location(), "flow").unwrap();
+        let fc = r.cookies().into_iter().find(|c| c.starts_with("__Secure-oauthz_flow_")).unwrap();
+        let body = json!({"username": "lee", "password": "lee's directory pw"});
+        let r = hraw(&app, Method::POST, BASE, &format!("/login/flows/{flow}/password"), &[("cookie", fc)], Some(body)).await;
+        assert_eq!(r.status, StatusCode::UNAUTHORIZED, "{url} (StartTLS {start_tls})");
+        let (s, _) = call(&app, Method::DELETE, BASE, &format!("/api/v1/idps/{}", b["id"].as_str().unwrap()), Some(&super_token), None).await;
+        assert!(s.is_success());
+    }
+    assert!(dir.binds.lock().unwrap().is_empty(), "the directory was never contacted: {:?}", dir.binds.lock().unwrap());
 }
 
 // --- Built-in TLS -------------------------------------------------------------
@@ -4415,7 +4896,7 @@ async fn builtin_tls_serving_and_refusals() {
     let Ctx { state, _guard, .. } = skip_without_db!();
     // A fixed certificate, served for every host.
     let key = rcgen::KeyPair::generate().unwrap();
-    let cert = rcgen::CertificateParams::new(vec![BASE.to_owned()]).unwrap().self_signed(&key).unwrap();
+    let cert = rcgen::CertificateParams::new(vec![BASE.to_owned(), "127.0.0.1".to_owned()]).unwrap().self_signed(&key).unwrap();
     let (cert_file, key_file) = (_guard.dir.join("tls.pem"), _guard.dir.join("tls-key.pem"));
     std::fs::write(&cert_file, cert.pem()).unwrap();
     std::fs::write(&key_file, key.serialize_pem()).unwrap();
@@ -4433,6 +4914,44 @@ async fn builtin_tls_serving_and_refusals() {
     assert_eq!(r.status, 421);
     let r = tls_get(addr, BASE, &[b"http/1.1"], roots.clone(), &format!("{BASE}:443"), "/healthz").await.unwrap();
     assert_eq!(r.status, 200);
+    // A client connecting by address sends no SNI: the Host alone routes it.
+    let r = tls_get(addr, "127.0.0.1", &[b"http/1.1"], roots.clone(), BASE, "/healthz").await.unwrap();
+    assert_eq!(r.status, 200);
+    // Without a Host, the request is for the name in SNI.
+    {
+        use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+        let mut s = tls_connect(addr, BASE, &[b"http/1.1"], roots.clone()).await.unwrap();
+        s.write_all(b"GET /.well-known/openid-configuration HTTP/1.0\r\n\r\n").await.unwrap();
+        let mut buf = Vec::new();
+        let _ = s.read_to_end(&mut buf).await;
+        let text = String::from_utf8_lossy(&buf);
+        assert!(text.starts_with("HTTP/1.0 200") && text.contains(&format!("\"issuer\":\"https://{BASE}\"")), "{text}");
+    }
+    // The post-quantum strict policy (the default): TLS 1.3 with ML-KEM key
+    // exchange and 256-bit ciphers; TLS 1.2 and classical-only clients are refused.
+    {
+        use rustls::crypto::aws_lc_rs as aws;
+        let client = |provider: rustls::crypto::CryptoProvider, versions: &[&'static rustls::SupportedProtocolVersion]| {
+            rustls::ClientConfig::builder_with_provider(Arc::new(provider))
+                .with_protocol_versions(versions)
+                .unwrap()
+                .with_root_certificates(roots.clone())
+                .with_no_client_auth()
+        };
+        let tcp = tokio::net::TcpStream::connect(addr).await.unwrap();
+        let name = rustls::pki_types::ServerName::try_from(BASE.to_owned()).unwrap();
+        let s = tokio_rustls::TlsConnector::from(Arc::new(client(aws::default_provider(), rustls::ALL_VERSIONS))).connect(name, tcp).await.unwrap();
+        let conn = s.get_ref().1;
+        assert_eq!(conn.protocol_version(), Some(rustls::ProtocolVersion::TLSv1_3));
+        assert_eq!(conn.negotiated_key_exchange_group().map(|g| g.name()), Some(rustls::NamedGroup::X25519MLKEM768));
+        assert_eq!(conn.negotiated_cipher_suite().map(|c| c.suite()), Some(rustls::CipherSuite::TLS13_AES_256_GCM_SHA384));
+        assert_eq!(tls_get_with(addr, client(aws::default_provider(), rustls::ALL_VERSIONS), BASE, "/healthz").await, Ok(200));
+        assert!(tls_get_with(addr, client(aws::default_provider(), &[&rustls::version::TLS12]), BASE, "/healthz").await.is_err());
+        let classical = rustls::crypto::CryptoProvider { kx_groups: vec![aws::kx_group::X25519, aws::kx_group::SECP256R1], ..aws::default_provider() };
+        assert!(tls_get_with(addr, client(classical, rustls::ALL_VERSIONS), BASE, "/healthz").await.is_err());
+        let aes128 = rustls::crypto::CryptoProvider { cipher_suites: vec![aws::cipher_suite::TLS13_AES_128_GCM_SHA256], ..aws::default_provider() };
+        assert!(tls_get_with(addr, client(aes128, rustls::ALL_VERSIONS), BASE, "/healthz").await.is_err());
+    }
 
     // ACME: hosts this server does not serve never reach the CA …
     let unreachable = CertSource::Acme { directory: "https://127.0.0.1:9/directory".into(), contact: None, ca_file: None };
@@ -4514,7 +5033,7 @@ async fn mtls_requires_a_client_certificate_from_the_ca() {
     let client = |cert: Option<(&std::path::PathBuf, &std::path::PathBuf)>| {
         let files =
             oauthz_server::config::ClientTlsFiles { ca_file: Some(ca_file.clone()), cert_file: cert.map(|c| c.0.clone()), key_file: cert.map(|c| c.1.clone()) };
-        oauthz_server::client_tls::ClientTls::load(&files).unwrap().config(None).unwrap()
+        oauthz_server::client_tls::ClientTls::load(&files, oauthz_tls::Policy::default()).unwrap().config(None).unwrap()
     };
     // The outbound configuration trusts the extra CA and presents its certificate.
     assert_eq!(tls_get_with(addr, client(Some((&client_crt, &client_key))), BASE, "/readyz").await, Ok(200));
@@ -4524,8 +5043,22 @@ async fn mtls_requires_a_client_certificate_from_the_ca() {
     let e = tls_get_with(addr, client(Some((&rogue_crt, &rogue_key))), BASE, "/readyz").await.unwrap_err();
     assert!(e.to_lowercase().contains("certificate") || e.contains("UnknownCA") || e.contains("BadCertificate"), "{e}");
     // A mismatched certificate and key are refused at start-up.
-    let mismatched = oauthz_server::config::ClientTlsFiles { ca_file: None, cert_file: Some(client_crt), key_file: Some(rogue_key) };
-    assert!(oauthz_server::client_tls::ClientTls::load(&mismatched).is_err());
+    let mismatched = oauthz_server::config::ClientTlsFiles { ca_file: None, cert_file: Some(client_crt.clone()), key_file: Some(rogue_key) };
+    assert!(oauthz_server::client_tls::ClientTls::load(&mismatched, oauthz_tls::Policy::default()).is_err());
+    // Unreadable or malformed files name the setting and the file.
+    let load_err = |files: oauthz_server::config::ClientTlsFiles| {
+        format!("{:#}", oauthz_server::client_tls::ClientTls::load(&files, oauthz_tls::Policy::default()).unwrap_err())
+    };
+    let (garbled, garbage) = (dir.join("garbled.crt"), dir.join("garbage.key"));
+    std::fs::write(&garbled, "-----BEGIN CERTIFICATE-----\n!!!\n-----END CERTIFICATE-----\n").unwrap();
+    std::fs::write(&garbage, "not a key").unwrap();
+    let e = load_err(oauthz_server::config::ClientTlsFiles { ca_file: Some(garbled.clone()), cert_file: None, key_file: None });
+    assert!(e.contains("OAUTHZ_CLIENT_TLS_CA_FILE") && e.contains("garbled.crt"), "{e}");
+    let pair = |key: std::path::PathBuf| oauthz_server::config::ClientTlsFiles { ca_file: None, cert_file: Some(client_crt.clone()), key_file: Some(key) };
+    let e = load_err(pair(dir.join("missing.key")));
+    assert!(e.contains("OAUTHZ_CLIENT_TLS_KEY_FILE: cannot read"), "{e}");
+    let e = load_err(pair(garbage));
+    assert!(e.contains("OAUTHZ_CLIENT_TLS_KEY_FILE") && e.contains("garbage.key"), "{e}");
 }
 
 /// A DNS server answering every A query with 127.0.0.1 (for Pebble).

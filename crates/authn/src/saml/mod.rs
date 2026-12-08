@@ -87,6 +87,8 @@ pub struct Expect<'a> {
     pub keys: &'a [Key],
     /// This SP's key, to decrypt encrypted assertions.
     pub sp_key: Option<&'a SpKey>,
+    /// Refuse assertions encrypted with keys shorter than 256 bits.
+    pub aes256_only: bool,
     pub now: OffsetDateTime,
 }
 
@@ -181,13 +183,12 @@ pub fn validate_response(xml: &str, e: &Expect<'_>) -> Result<Assertion, SamlErr
         dsig::verify(resp, sig, e.keys)?;
         outer_verified = true;
     }
-    let plain = xmlenc::decrypt_assertion(enc, key)?;
+    let plain = xmlenc::decrypt_assertion(enc, key, e.aes256_only)?;
     let plain = plain.trim();
     let range = enc.range();
+    // No larger than the response: the plaintext is shorter than the
+    // base64 ciphertext it was decrypted from.
     let spliced = format!("{}{}{}", &xml[..range.start], plain, &xml[range.end..]);
-    if spliced.len() > 2 * MAX_RESPONSE_BYTES {
-        return Err(SamlError::malformed("response too large"));
-    }
     let doc2 = parse(&spliced)?;
     // The plaintext must be exactly one element, standing where the
     // encrypted one stood: nothing may leak into the response around it.
@@ -368,10 +369,11 @@ pub fn authn_request(id: &str, sp_entity_id: &str, acs_url: &str, sso_url: &str,
     )
 }
 
-fn deflate(xml: &str) -> Result<Vec<u8>, SamlError> {
+fn deflate(xml: &str) -> Vec<u8> {
     let mut enc = flate2::write::DeflateEncoder::new(Vec::new(), flate2::Compression::default());
-    enc.write_all(xml.as_bytes()).map_err(|e| SamlError::config(e.to_string()))?;
-    enc.finish().map_err(|e| SamlError::config(e.to_string()))
+    // Compressing into memory cannot fail.
+    enc.write_all(xml.as_bytes()).expect("deflate into a Vec");
+    enc.finish().expect("deflate into a Vec")
 }
 
 fn form_encode(v: &str) -> String {
@@ -385,7 +387,7 @@ fn form_encode(v: &str) -> String {
 /// `param=..&RelayState=..&SigAlg=..` exactly as sent.
 pub fn redirect_url(endpoint: &str, param: &str, xml: &str, relay_state: Option<&str>, key: Option<&SpKey>) -> Result<String, SamlError> {
     let u = url::Url::parse(endpoint).map_err(|_| SamlError::config("invalid IdP endpoint URL"))?;
-    let mut q = format!("{param}={}", form_encode(&STANDARD.encode(deflate(xml)?)));
+    let mut q = format!("{param}={}", form_encode(&STANDARD.encode(deflate(xml))));
     if let Some(r) = relay_state {
         q.push_str(&format!("&RelayState={}", form_encode(r)));
     }
@@ -469,13 +471,15 @@ pub fn read_redirect(raw_query: &str, keys: &[Key], require_signature: bool) -> 
 
 /// SP metadata to give the IdP. With a certificate, it is published for
 /// signing and encryption, and AuthnRequests are declared signed; with a
-/// Single Logout URL, SLO is offered over HTTP-Redirect.
-pub fn sp_metadata(sp_entity_id: &str, acs_url: &str, certificate_b64: Option<&str>, slo_url: Option<&str>) -> String {
+/// Single Logout URL, SLO is offered over HTTP-Redirect. `aes256_only`
+/// leaves AES-128 out of the encryption methods offered.
+pub fn sp_metadata(sp_entity_id: &str, acs_url: &str, certificate_b64: Option<&str>, slo_url: Option<&str>, aes256_only: bool) -> String {
     let keys = certificate_b64
         .map(|c| {
             let ki = format!(r#"<ds:KeyInfo xmlns:ds="{}"><ds:X509Data><ds:X509Certificate>{}</ds:X509Certificate></ds:X509Data></ds:KeyInfo>"#, dsig::DSIG_NS, escape(c));
+            let aes128 = if aes256_only { "" } else { "<md:EncryptionMethod Algorithm=\"http://www.w3.org/2009/xmlenc11#aes128-gcm\"/>" };
             format!(
-                "\n    <md:KeyDescriptor use=\"signing\">{ki}</md:KeyDescriptor>\n    <md:KeyDescriptor use=\"encryption\">{ki}<md:EncryptionMethod Algorithm=\"http://www.w3.org/2009/xmlenc11#aes256-gcm\"/><md:EncryptionMethod Algorithm=\"http://www.w3.org/2009/xmlenc11#aes128-gcm\"/><md:EncryptionMethod Algorithm=\"http://www.w3.org/2001/04/xmlenc#aes256-cbc\"/><md:EncryptionMethod Algorithm=\"http://www.w3.org/2001/04/xmlenc#rsa-oaep-mgf1p\"/></md:KeyDescriptor>"
+                "\n    <md:KeyDescriptor use=\"signing\">{ki}</md:KeyDescriptor>\n    <md:KeyDescriptor use=\"encryption\">{ki}<md:EncryptionMethod Algorithm=\"http://www.w3.org/2009/xmlenc11#aes256-gcm\"/>{aes128}<md:EncryptionMethod Algorithm=\"http://www.w3.org/2001/04/xmlenc#aes256-cbc\"/><md:EncryptionMethod Algorithm=\"http://www.w3.org/2001/04/xmlenc#rsa-oaep-mgf1p\"/></md:KeyDescriptor>"
             )
         })
         .unwrap_or_default();

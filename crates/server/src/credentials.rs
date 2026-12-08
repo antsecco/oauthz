@@ -16,6 +16,7 @@ use rand::RngCore;
 use serde_json::{Value, json};
 
 use crate::error::ApiError;
+use crate::error::Internal as _;
 use crate::state::AppState;
 use crate::tenancy::Tenancy;
 
@@ -36,8 +37,8 @@ pub fn seal_totp(s: &AppState, user_id: UserId, totp: &Totp) -> Value {
 pub fn open_totp(s: &AppState, c: &Credential) -> Result<Totp, ApiError> {
     let sealed =
         c.data.get("sealed").and_then(Value::as_str).and_then(|b| STANDARD.decode(b).ok()).ok_or_else(|| ApiError::internal("totp credential without seed"))?;
-    let plain = s.sealer.open(&totp_context(c.user_id), &sealed).map_err(|e| ApiError::internal(e.to_string()))?;
-    serde_json::from_slice(&plain).map_err(|e| ApiError::internal(e.to_string()))
+    let plain = s.sealer.open(&totp_context(c.user_id), &sealed).internal()?;
+    serde_json::from_slice(&plain).internal()
 }
 
 /// Checks a TOTP code against a credential and records the step (replay
@@ -93,23 +94,23 @@ pub fn new_recovery_codes(s: &AppState, user_id: UserId) -> (Vec<String>, Value)
 
 /// The relying party for the host the user is on (its issuer origin).
 pub async fn passkey_service(s: &AppState, t: &Tenancy) -> Result<PasskeyService, ApiError> {
-    let origin = url::Url::parse(&t.issuer).map_err(|e| ApiError::internal(e.to_string()))?;
+    let origin = url::Url::parse(&t.issuer).internal()?;
     let host = origin.host_str().unwrap_or_default().to_owned();
-    let name = oauthz_store::tenants::get(&s.db, t.tenant_id).await.map(|t| t.name).unwrap_or_else(|_| "oauthz".into());
+    let name = oauthz_store::tenants::get(&s.db, t.tenant_id).await?.name;
     let shared = oauthz_store::tenants::settings(&s.db, t.tenant_id).await?.passkey_rp_id;
     match shared {
         // One RP ID across the tenant's hosts (related origins).
         Some(rp) if rp != host => PasskeyService::with_related_origin(&rp, &t.issuer, &name),
         _ => PasskeyService::new(&host, &t.issuer, &name),
     }
-    .map_err(|e| ApiError::internal(e.to_string()))
+    .internal()
 }
 
 /// Every origin a tenant is served on: its own host, its root orgs' hosts
 /// and its verified custom domains, as `(host, origin)`.
 pub async fn tenant_origins(s: &AppState, tenant_id: TenantId, tenant_slug: &str) -> Result<Vec<(String, String)>, ApiError> {
     let u = &s.config.public_url;
-    let port = u.port().map(|p| format!(":{p}")).unwrap_or_default();
+    let port = crate::tenancy::port_suffix(u);
     let base = s.config.base_domain();
     let host = format!("{tenant_slug}.{base}");
     let mut out = vec![(host.clone(), format!("{}://{host}{port}", u.scheme()))];
@@ -134,7 +135,7 @@ pub async fn tenant_origins(s: &AppState, tenant_id: TenantId, tenant_slug: &str
 }
 
 pub fn passkey_of(c: &Credential) -> Result<Passkey, ApiError> {
-    serde_json::from_value(c.data.get("passkey").cloned().unwrap_or_default()).map_err(|e| ApiError::internal(format!("stored passkey: {e}")))
+    serde_json::from_value(c.data.get("passkey").cloned().unwrap_or_default()).internal_ctx("stored passkey")
 }
 
 pub fn passkey_data(p: &Passkey) -> Value {
@@ -169,7 +170,6 @@ fn purpose_str(p: Purpose) -> &'static str {
         Purpose::VerifyEmail => "verify_email",
         Purpose::VerifyPhone => "verify_phone",
         Purpose::Recovery => "recovery",
-        Purpose::MfaSetup => "mfa_setup",
     }
 }
 
@@ -238,7 +238,7 @@ pub async fn send_code(
     }
     let brand = crate::routes::effective_branding(s, t).await.ok().and_then(|b| b.display_name).unwrap_or_else(|| "oauthz".into());
     let what = match purpose {
-        Purpose::Login | Purpose::MfaSetup => "sign-in",
+        Purpose::Login => "sign-in",
         Purpose::VerifyEmail | Purpose::VerifyPhone => "verification",
         Purpose::Recovery => "account recovery",
     };

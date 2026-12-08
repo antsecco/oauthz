@@ -35,9 +35,10 @@ use axum::body::Body;
 use axum::extract::ConnectInfo;
 use axum::http::{Request, Response, StatusCode};
 use instant_acme::{Account, AuthorizationStatus, ChallengeType, Identifier, NewAccount, NewOrder, OrderStatus, RetryPolicy};
+use oauthz_tls::{rustls, tokio_rustls};
 use rustls::pki_types::pem::PemObject as _;
 use rustls::server::danger::ClientCertVerifier;
-use rustls::server::{Acceptor, ClientHello, WebPkiClientVerifier};
+use rustls::server::{Acceptor, ClientHello};
 use rustls::sign::CertifiedKey;
 use rustls::{ServerConfig, pki_types::CertificateDer, pki_types::PrivateKeyDer};
 use time::OffsetDateTime;
@@ -57,6 +58,8 @@ const NEGATIVE_TTL: Duration = Duration::from_secs(60);
 /// At most this many hosts are remembered as not served.
 const NOT_SERVED_MAX: usize = 10_000;
 const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
+/// How long open connections may take to finish after the listener stops.
+const DRAIN_TIMEOUT: Duration = Duration::from_secs(10);
 /// How long the first connection to a new host waits for its certificate.
 const ISSUE_WAIT: Duration = Duration::from_secs(90);
 const LEASE: time::Duration = time::Duration::minutes(5);
@@ -117,6 +120,9 @@ pub struct Tls {
     orders: tokio::sync::Semaphore,
     /// How long a connection waits for a new certificate, in milliseconds.
     issue_wait_ms: std::sync::atomic::AtomicU64,
+    handshake_timeout_ms: std::sync::atomic::AtomicU64,
+    /// How long open connections may take to finish once serving stops.
+    drain_timeout_ms: std::sync::atomic::AtomicU64,
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -144,7 +150,7 @@ fn key_context(host: &str) -> String {
 }
 
 fn certified_key(chain: Vec<CertificateDer<'static>>, key: PrivateKeyDer<'static>) -> Result<Arc<CertifiedKey>, TlsError> {
-    let signer = rustls::crypto::aws_lc_rs::sign::any_supported_type(&key).map_err(cert_err)?;
+    let signer = oauthz_tls::signing_key(&key).map_err(cert_err)?;
     Ok(Arc::new(CertifiedKey::new(chain, signer)))
 }
 
@@ -161,10 +167,15 @@ fn not_after(leaf: &[u8]) -> Result<OffsetDateTime, TlsError> {
     OffsetDateTime::from_unix_timestamp(cert.validity().not_after.timestamp()).map_err(cert_err)
 }
 
-fn server_config(key: Arc<CertifiedKey>, alpn: Vec<Vec<u8>>, client_verifier: Option<Arc<dyn ClientCertVerifier>>) -> Arc<ServerConfig> {
-    let builder = ServerConfig::builder_with_provider(Arc::new(rustls::crypto::aws_lc_rs::default_provider()))
-        .with_safe_default_protocol_versions()
-        .expect("aws-lc-rs supports the default protocol versions");
+/// A configuration for one handshake, under the TLS policy (TLS 1.3, its
+/// key exchange groups and ciphers).
+fn server_config(
+    policy: &oauthz_tls::Policy,
+    key: Arc<CertifiedKey>,
+    alpn: Vec<Vec<u8>>,
+    client_verifier: Option<Arc<dyn ClientCertVerifier>>,
+) -> Arc<ServerConfig> {
+    let builder = policy.server_config();
     let builder = match client_verifier {
         Some(v) => builder.with_client_cert_verifier(v),
         None => builder.with_no_client_auth(),
@@ -185,18 +196,14 @@ impl rustls::server::ResolvesServerCert for Fixed {
 
 /// A verifier that requires a client certificate chaining to a CA in the
 /// PEM bundle at `path`.
-fn client_verifier(path: &std::path::Path) -> Result<Arc<dyn ClientCertVerifier>, TlsError> {
+fn client_verifier(policy: &oauthz_tls::Policy, path: &std::path::Path) -> Result<Arc<dyn ClientCertVerifier>, TlsError> {
     let pem = std::fs::read(path).map_err(|e| TlsError::Cert(format!("{}: {e}", path.display())))?;
     let mut roots = rustls::RootCertStore::empty();
     for c in CertificateDer::pem_slice_iter(&pem) {
         roots.add(c.map_err(|e| TlsError::Cert(format!("{}: {e}", path.display())))?).map_err(|e| TlsError::Cert(format!("{}: {e}", path.display())))?;
     }
-    if roots.is_empty() {
-        return Err(TlsError::Cert(format!("{}: no CA certificate", path.display())));
-    }
-    WebPkiClientVerifier::builder_with_provider(Arc::new(roots), Arc::new(rustls::crypto::aws_lc_rs::default_provider()))
-        .build()
-        .map_err(|e| TlsError::Cert(format!("{}: {e}", path.display())))
+    // An empty bundle is refused by the builder (no root trust anchors).
+    policy.client_verifier(roots).map_err(|e| TlsError::Cert(format!("{}: {e}", path.display())))
 }
 
 /// The TLS server name of a ClientHello, normalized; `None` without SNI.
@@ -206,9 +213,9 @@ fn server_name(hello: &ClientHello<'_>) -> Option<String> {
 
 impl Tls {
     pub fn new(state: AppState, settings: TlsSettings) -> Result<Arc<Self>, TlsError> {
-        // The ACME client's HTTPS uses the process-wide provider; several
-        // are compiled in, so name it (a no-op once one is installed).
-        let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
+        // The ACME client's HTTPS uses the process-wide provider.
+        let policy = state.config.tls_policy;
+        policy.install().map_err(|e| TlsError::Cert(e.to_string()))?;
         let fixed = match &settings.source {
             CertSource::Files { cert, key } => {
                 let pem = std::fs::read_to_string(cert).map_err(|e| TlsError::Cert(format!("{}: {e}", cert.display())))?;
@@ -219,7 +226,7 @@ impl Tls {
             CertSource::Acme { .. } => None,
         };
         let client_verifier = match &settings.client_ca {
-            Some(path) => Some(client_verifier(path)?),
+            Some(path) => Some(client_verifier(&policy, path)?),
             None => None,
         };
         Ok(Arc::new(Self {
@@ -232,6 +239,8 @@ impl Tls {
             account: tokio::sync::Mutex::new(None),
             orders: tokio::sync::Semaphore::new(2),
             issue_wait_ms: std::sync::atomic::AtomicU64::new(ISSUE_WAIT.as_millis() as u64),
+            handshake_timeout_ms: std::sync::atomic::AtomicU64::new(HANDSHAKE_TIMEOUT.as_millis() as u64),
+            drain_timeout_ms: std::sync::atomic::AtomicU64::new(DRAIN_TIMEOUT.as_millis() as u64),
         }))
     }
 
@@ -244,6 +253,23 @@ impl Tls {
 
     fn issue_wait(&self) -> Duration {
         Duration::from_millis(self.issue_wait_ms.load(std::sync::atomic::Ordering::Relaxed))
+    }
+
+    /// Changes how long a TLS handshake may take (10 seconds by default).
+    #[doc(hidden)]
+    pub fn set_handshake_timeout(&self, timeout: Duration) {
+        self.handshake_timeout_ms.store(timeout.as_millis() as u64, std::sync::atomic::Ordering::Relaxed);
+    }
+
+    /// Changes how long open connections may take to finish once serving
+    /// stops (10 seconds by default).
+    #[doc(hidden)]
+    pub fn set_drain_timeout(&self, timeout: Duration) {
+        self.drain_timeout_ms.store(timeout.as_millis() as u64, std::sync::atomic::Ordering::Relaxed);
+    }
+
+    fn handshake_timeout(&self) -> Duration {
+        Duration::from_millis(self.handshake_timeout_ms.load(std::sync::atomic::Ordering::Relaxed))
     }
 
     /// The ACME settings; `None` with a fixed certificate.
@@ -472,8 +498,9 @@ impl Tls {
         let retry = RetryPolicy::new().timeout(Duration::from_secs(60));
         let status = order.poll_ready(&retry).await.map_err(acme_err)?;
         if status != OrderStatus::Ready {
-            let why = order.state().error.as_ref().and_then(|p| p.detail.clone()).unwrap_or_default();
-            return Err(TlsError::Acme(format!("order is {status:?} {why}").trim().to_owned()));
+            // An order carrying the CA's error is already an Err from
+            // poll_ready, with the CA's detail.
+            return Err(TlsError::Acme(format!("order is {status:?}")));
         }
         let key = rcgen::KeyPair::generate().map_err(cert_err)?;
         let mut params = rcgen::CertificateParams::new(vec![host.to_owned()]).map_err(cert_err)?;
@@ -537,17 +564,11 @@ impl Tls {
     pub async fn serve(self: Arc<Self>, listener: TcpListener, app: axum::Router, mut shutdown: tokio::sync::watch::Receiver<bool>) {
         let graceful = hyper_util::server::graceful::GracefulShutdown::new();
         loop {
-            let (sock, peer) = tokio::select! {
-                r = listener.accept() => match r {
-                    Ok(x) => x,
-                    Err(e) => {
-                        tracing::debug!(error = %e, "accept failed");
-                        tokio::time::sleep(Duration::from_millis(50)).await;
-                        continue;
-                    }
-                },
+            let r = tokio::select! {
+                r = listener.accept() => r,
                 _ = shutdown.changed() => break,
             };
+            let Some((sock, peer)) = accepted(r).await else { continue };
             let tls = self.clone();
             let app = app.clone();
             let watcher = graceful.watcher();
@@ -557,7 +578,8 @@ impl Tls {
                 }
             });
         }
-        if tokio::time::timeout(Duration::from_secs(10), graceful.shutdown()).await.is_err() {
+        let limit = Duration::from_millis(self.drain_timeout_ms.load(std::sync::atomic::Ordering::Relaxed));
+        if tokio::time::timeout(limit, graceful.shutdown()).await.is_err() {
             tracing::warn!("open TLS connections did not finish in time");
         }
     }
@@ -569,7 +591,7 @@ impl Tls {
         app: axum::Router,
         watcher: hyper_util::server::graceful::Watcher,
     ) -> Result<(), TlsError> {
-        let start = tokio::time::timeout(HANDSHAKE_TIMEOUT, LazyConfigAcceptor::new(Acceptor::default(), sock))
+        let start = tokio::time::timeout(self.handshake_timeout(), LazyConfigAcceptor::new(Acceptor::default(), sock))
             .await
             .map_err(|_| TlsError::Refused("handshake timed out".into()))?
             .map_err(cert_err)?;
@@ -579,13 +601,13 @@ impl Tls {
         if acme {
             // RFC 8737: answer with the challenge certificate, then close.
             let host = sni.ok_or_else(|| TlsError::Refused("tls-alpn-01 without SNI".into()))?;
-            let cfg = server_config(self.challenge(&host).await?, vec![ACME_TLS_ALPN.to_vec()], None);
-            let _ = tokio::time::timeout(HANDSHAKE_TIMEOUT, start.into_stream(cfg)).await;
+            let cfg = server_config(&self.state.config.tls_policy, self.challenge(&host).await?, vec![ACME_TLS_ALPN.to_vec()], None);
+            let _ = tokio::time::timeout(self.handshake_timeout(), start.into_stream(cfg)).await;
             return Ok(());
         }
         let key = self.certificate(sni.as_deref()).await?;
-        let cfg = server_config(key, vec![b"h2".to_vec(), b"http/1.1".to_vec()], self.client_verifier.clone());
-        let stream = tokio::time::timeout(HANDSHAKE_TIMEOUT, start.into_stream(cfg))
+        let cfg = server_config(&self.state.config.tls_policy, key, vec![b"h2".to_vec(), b"http/1.1".to_vec()], self.client_verifier.clone());
+        let stream = tokio::time::timeout(self.handshake_timeout(), start.into_stream(cfg))
             .await
             .map_err(|_| TlsError::Refused("handshake timed out".into()))?
             .map_err(cert_err)?;
@@ -596,10 +618,21 @@ impl Tls {
                 if let Some(sni) = &sni {
                     let host = req.headers().get(axum::http::header::HOST).and_then(|h| h.to_str().ok()).or_else(|| req.uri().host());
                     let host = host.map(|h| h.rsplit_once(':').filter(|(_, p)| p.chars().all(|c| c.is_ascii_digit())).map_or(h, |(h, _)| h));
-                    if host.is_some_and(|h| !h.eq_ignore_ascii_case(sni)) {
-                        let mut r = Response::new(Body::from("misdirected request"));
-                        *r.status_mut() = StatusCode::MISDIRECTED_REQUEST;
-                        return Ok::<_, std::convert::Infallible>(r);
+                    match host {
+                        Some(h) if !h.eq_ignore_ascii_case(sni) => {
+                            let mut r = Response::new(Body::from("misdirected request"));
+                            *r.status_mut() = StatusCode::MISDIRECTED_REQUEST;
+                            return Ok::<_, std::convert::Infallible>(r);
+                        }
+                        Some(_) => {}
+                        // Without a Host the request is for the name the
+                        // client asked for in the handshake: route it to
+                        // that tenant, not to the default one.
+                        None => {
+                            if let Ok(v) = axum::http::HeaderValue::from_str(sni) {
+                                req.headers_mut().insert(axum::http::header::HOST, v);
+                            }
+                        }
                     }
                 }
                 req.extensions_mut().insert(ConnectInfo(peer));
@@ -679,9 +712,30 @@ pub async fn redirect_to_https(
     r
 }
 
+/// An accepted connection; after a failed accept (out of file descriptors,
+/// say), a short pause and `None`, so the loop tries again without spinning.
+async fn accepted<T>(r: std::io::Result<T>) -> Option<T> {
+    match r {
+        Ok(x) => Some(x),
+        Err(e) => {
+            tracing::debug!(error = %e, "accept failed");
+            tokio::time::sleep(Duration::from_millis(50)).await;
+            None
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn failed_accepts_pause_and_retry() {
+        assert_eq!(accepted::<u8>(Ok(7)).await, Some(7));
+        let started = std::time::Instant::now();
+        assert_eq!(accepted::<u8>(Err(std::io::Error::other("too many open files"))).await, None);
+        assert!(started.elapsed() >= Duration::from_millis(50));
+    }
 
     #[test]
     fn challenge_certificate_carries_the_acme_identifier() {
@@ -700,9 +754,13 @@ mod tests {
     #[test]
     fn refusals_of_files_and_bounds() {
         assert!(parse_chain("").unwrap_err().to_string().contains("no certificate"));
+        let key = rcgen::KeyPair::generate().unwrap();
+        let cert = rcgen::CertificateParams::new(vec!["a.example.com".to_owned()]).unwrap().self_signed(&key).unwrap();
+        assert_eq!(parse_chain(&cert.pem()).unwrap().len(), 1);
         let empty = std::env::temp_dir().join(format!("oauthz-empty-ca-{}.pem", std::process::id()));
         std::fs::write(&empty, "").unwrap();
-        assert!(client_verifier(&empty).err().unwrap().to_string().contains("no CA certificate"));
+        let e = client_verifier(&oauthz_tls::Policy::default(), &empty).err().unwrap().to_string();
+        assert!(e.contains("oauthz-empty-ca") && e.contains("root trust anchors"), "{e}");
         std::fs::remove_file(&empty).unwrap();
         // The not-served memory is bounded.
         let mut ns = HashMap::new();

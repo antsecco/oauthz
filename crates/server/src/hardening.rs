@@ -110,7 +110,10 @@ impl Limiter {
 
     /// Counts a hit; returns the count in the current window.
     async fn hit(&self, b: &'static str, ip: IpAddr) -> u32 {
-        let minute = Self::minute();
+        self.hit_at(b, ip, Self::minute()).await
+    }
+
+    async fn hit_at(&self, b: &'static str, ip: IpAddr, minute: u64) -> u32 {
         if let Some(r) = &self.redis {
             let key = format!("oauthz:rl:{b}:{ip}:{minute}");
             let mut c = r.clone();
@@ -121,7 +124,7 @@ impl Limiter {
                 Err(e) => tracing::warn!(error = %e, "redis rate limiter unavailable; using local limits"),
             }
         }
-        let mut w = self.windows.lock().unwrap_or_else(|p| p.into_inner());
+        let mut w = self.windows.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
         if w.len() > 100_000 {
             w.retain(|_, (m, _)| *m == minute);
         }
@@ -135,8 +138,11 @@ impl Limiter {
 
     /// Drops expired windows (called by the housekeeping worker).
     pub fn sweep(&self) {
-        let minute = Self::minute();
-        self.windows.lock().unwrap_or_else(|p| p.into_inner()).retain(|_, (m, _)| *m == minute);
+        self.sweep_at(Self::minute());
+    }
+
+    fn sweep_at(&self, minute: u64) {
+        self.windows.lock().unwrap_or_else(std::sync::PoisonError::into_inner).retain(|_, (m, _)| *m == minute);
     }
 }
 
@@ -262,7 +268,7 @@ impl Metrics {
         let _ = writeln!(o, "# TYPE oauthz_uptime_seconds gauge");
         let up = self.started.get_or_init(Instant::now).elapsed().as_secs();
         let _ = writeln!(o, "oauthz_uptime_seconds {up}");
-        let sinks = self.audit_sinks.lock().unwrap_or_else(|e| e.into_inner()).clone();
+        let sinks = self.audit_sinks.lock().unwrap_or_else(std::sync::PoisonError::into_inner).clone();
         if !sinks.is_empty() {
             let _ = writeln!(o, "# HELP oauthz_audit_sink_events_total Audit events taken from a sink's queue, by outcome.");
             let _ = writeln!(o, "# TYPE oauthz_audit_sink_events_total counter");
@@ -289,7 +295,7 @@ impl Metrics {
 
     /// Updates the delivery counters of an audit sink.
     pub fn audit_sink(&self, name: &str, f: impl FnOnce(&mut crate::audit_stream::SinkStats)) {
-        let mut m = self.audit_sinks.lock().unwrap_or_else(|e| e.into_inner());
+        let mut m = self.audit_sinks.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
         f(m.entry(name.to_owned()).or_default());
     }
 
@@ -442,6 +448,99 @@ mod tests {
         assert_eq!(bucket("/api/v1/me", &Method::GET).map(|b| b.0), Some("api"));
         assert_eq!(bucket("/healthz", &Method::GET), None);
         assert_eq!(bucket("/ui/assets/a.js", &Method::GET), None);
+    }
+
+    /// The local limiter counts per bucket and address, drops stale windows
+    /// once it holds too many, and sweeps windows of past minutes. The minute
+    /// is fixed so that a clock rollover mid-test cannot change the counts.
+    #[tokio::test]
+    async fn local_windows_are_pruned_and_swept() {
+        let l = Limiter { windows: Mutex::default(), redis: None };
+        let ip: IpAddr = "203.0.113.1".parse().unwrap();
+        let now = 1_000;
+        assert_eq!((l.hit_at("login", ip, now).await, l.hit_at("login", ip, now).await, l.hit_at("token", ip, now).await), (1, 2, 1));
+        {
+            let mut w = l.windows.lock().unwrap();
+            for i in 0..100_001u32 {
+                w.insert(("login", IpAddr::from(i.to_be_bytes())), (now - 1, 1));
+            }
+        }
+        assert_eq!(l.hit_at("login", ip, now).await, 3, "the current window survives pruning");
+        assert_eq!(l.windows.lock().unwrap().len(), 2, "windows of past minutes are dropped");
+        l.windows.lock().unwrap().insert(("api", ip), (now - 1, 9));
+        assert_eq!(l.hit_at("api", ip, now).await, 1, "a window from a past minute starts over");
+        l.windows.lock().unwrap().insert(("api", ip), (now - 1, 9));
+        l.sweep_at(now);
+        assert_eq!(l.windows.lock().unwrap().len(), 2);
+        // On the real clock every window above is long past.
+        assert_eq!(l.hit("api", ip).await, 1);
+        l.windows.lock().unwrap().insert(("token", ip), (now, 5));
+        l.sweep();
+        // The `api` window may be swept too if the minute just turned: assert
+        // only what holds either way.
+        let w = l.windows.lock().unwrap();
+        assert!(!w.contains_key(&("token", ip)), "a window of a past minute is swept");
+        assert!(w.len() <= 1, "only a window of the current minute can be kept");
+    }
+
+    /// Answers every RESP command with an error: the connection opens (the
+    /// client ignores errors to its CLIENT SETINFO greeting) but no count
+    /// can be kept.
+    async fn failing_redis() -> String {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("redis://{}", l.local_addr().unwrap());
+        tokio::spawn(async move {
+            loop {
+                let (mut c, _) = l.accept().await.unwrap();
+                tokio::spawn(async move {
+                    let (mut buf, mut chunk) = (Vec::new(), [0u8; 4096]);
+                    // Until the client hangs up (a read of 0 bytes or an error).
+                    while let Ok(n @ 1..) = c.read(&mut chunk).await {
+                        buf.extend_from_slice(&chunk[..n]);
+                        let mut replies = Vec::new();
+                        while let Some(used) = resp_frame(&buf) {
+                            buf.drain(..used);
+                            replies.extend_from_slice(b"-ERR fake\r\n");
+                        }
+                        let _ = c.write_all(&replies).await;
+                    }
+                });
+            }
+        });
+        url
+    }
+
+    /// The length of the first complete `*N` array of bulk strings in `b`.
+    fn resp_frame(b: &[u8]) -> Option<usize> {
+        let line = |at: usize| b.get(at..)?.windows(2).position(|w| w == b"\r\n").map(|p| (std::str::from_utf8(&b[at + 1..at + p]).ok(), at + p + 2));
+        let (n, mut at) = line(0)?;
+        for _ in 0..n?.parse::<usize>().ok()? {
+            let (len, next) = line(at)?;
+            at = next + len?.parse::<usize>().ok()? + 2;
+        }
+        (at <= b.len()).then_some(at)
+    }
+
+    /// Redis is an optimisation: when it fails, hits are counted locally.
+    #[tokio::test]
+    async fn redis_failures_fall_back_to_local_counts() {
+        let l = Limiter::new(Some(&failing_redis().await)).await.unwrap();
+        assert!(l.has_redis());
+        let ip: IpAddr = "203.0.113.2".parse().unwrap();
+        assert_eq!((l.hit_at("login", ip, 7).await, l.hit_at("login", ip, 7).await), (1, 2));
+        assert_eq!(l.windows.lock().unwrap().len(), 1);
+    }
+
+    /// With a working Redis, the shared count is the one used.
+    #[tokio::test]
+    async fn redis_keeps_the_shared_count() {
+        let Ok(url) = std::env::var("OAUTHZ_TEST_REDIS_URL") else { return };
+        let l = Limiter::new(Some(&url)).await.unwrap();
+        let ip: IpAddr = "203.0.113.3".parse().unwrap();
+        let minute = rand::random::<u32>() as u64;
+        assert_eq!((l.hit_at("login", ip, minute).await, l.hit_at("login", ip, minute).await), (1, 2));
+        assert!(l.windows.lock().unwrap().is_empty(), "nothing counted locally");
     }
 
     #[test]

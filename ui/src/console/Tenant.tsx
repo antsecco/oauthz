@@ -132,6 +132,15 @@ function SettingsForm({ value, onSaved }: { value: any; onSaved: () => void }) {
 const PROVIDER_FIELDS: Record<string, Record<string, [string, string, string?][]>> = {
   email: {
     smtp: [["host", "SMTP host"], ["port", "Port", "number"], ["security", "Security (starttls, tls, none)"], ["username", "Username"], ["password", "Password", "password"], ["from", "From address"]],
+    sendgrid: [["api_key", "API key", "password"], ["from", "From address"]],
+    mailgun: [["api_key", "API key", "password"], ["domain", "Sending domain"], ["region", "Region (us, eu)"], ["from", "From address"]],
+    postmark: [["server_token", "Server token", "password"], ["message_stream", "Message stream (default outbound)"], ["from", "From address"]],
+    ses: [["region", "AWS region"], ["access_key_id", "Access key ID"], ["secret_access_key", "Secret access key", "password"], ["configuration_set", "Configuration set (optional)"], ["from", "From address"]],
+    resend: [["api_key", "API key", "password"], ["from", "From address"]],
+    brevo: [["api_key", "API key", "password"], ["from", "From address"]],
+    sparkpost: [["api_key", "API key", "password"], ["region", "Region (us, eu)"], ["from", "From address"]],
+    mailjet: [["api_key", "API key", "password"], ["secret_key", "Secret key", "password"], ["from", "From address"]],
+    mandrill: [["api_key", "API key (Mailchimp Transactional)", "password"], ["from", "From address"]],
     http: [["endpoint", "Endpoint URL"], ["signing_key", "Signing key", "password"]],
     log: [],
   },

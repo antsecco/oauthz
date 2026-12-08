@@ -41,6 +41,7 @@ use serde_json::{Value, json};
 
 use crate::auth::{Auth, Meta, SYSTEM_OBJECT};
 use crate::error::ApiError;
+use crate::error::Internal as _;
 use crate::oauth::{SESSION_COOKIE, cookie, hash, now, random_token, set_cookie};
 use crate::state::AppState;
 use crate::tenancy::{Tenancy, tenant_base_url};
@@ -319,7 +320,7 @@ async fn issue_ticket(
     )
     .await?;
     tx.commit().await?;
-    let mut url = url::Url::parse(&s.config.routes.public_url(target_base, "/login/impersonate")).map_err(|e| ApiError::internal(e.to_string()))?;
+    let mut url = url::Url::parse(&s.config.routes.public_url(target_base, "/login/impersonate")).internal()?;
     url.query_pairs_mut().append_pair("ticket", &ticket);
     Ok(json!({
         "impersonation": i,
@@ -597,7 +598,7 @@ async fn redeem_inner(s: &AppState, t: &Tenancy, meta: &RequestMeta, headers: &H
     let i = store::redeem_ticket(&mut conn, t.tenant_id, &hash(ticket)).await?.ok_or_else(gone)?;
     drop(conn);
     let target = oauthz_store::users::get(&s.db, t.tenant_id, i.target_user_id).await?;
-    let actor_zid: Zid = i.actor_id.parse().map_err(|_| ApiError::internal("corrupt actor id"))?;
+    let actor_zid: Zid = i.actor_id.parse().or_internal("corrupt actor id")?;
     let ctx = AuditCtx {
         tenant_id: t.tenant_id,
         actor: Actor { kind: ActorKind::User, id: Some(target.id.into()), cred_id: None, impersonator: Some(actor_zid) },

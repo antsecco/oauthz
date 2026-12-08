@@ -7,6 +7,56 @@ automatically on start).
 
 ## Unreleased
 
+- Added: sign-in presets for well-known providers, configured with a client ID
+  and secret: LinkedIn, Slack, Twitch, Salesforce, Yahoo, LINE, Kakao, Dropbox,
+  Hugging Face, Facebook, X, Discord, Amazon, Spotify, Bitbucket, Reddit, Zoom,
+  PayPal, Atlassian and NAVER, and Okta, Auth0, OneLogin and ZITADEL by their
+  `domain`, Keycloak and Amazon Cognito by their issuer.
+- Added: generic OAuth 2.0 claim mappings may name nested claims
+  (`data.id`, `images.0.url`), and `trust_email` applies to OAuth 2.0 and
+  OpenID Connect providers too.
+- Added: email through the APIs of SendGrid, Mailgun, Postmark, Amazon SES,
+  Resend, Brevo, SparkPost, Mailjet and Mailchimp Transactional, configured with
+  an API key and sender (tenant console or `OAUTHZ_EMAIL_PROVIDER`).
+- Added: post-quantum TLS. `OAUTHZ_PQC_ENABLED` (default true) and
+  `OAUTHZ_PQC_MODE` (`strict`, the default, or `loose`; Helm `pqc.enabled`,
+  `pqc.mode`) set what every TLS connection may negotiate, from one place,
+  the new `oauthz-tls` crate. Strict allows only ML-KEM key exchange
+  (`X25519MLKEM768` and others) and 256-bit ciphers; loose prefers them.
+- Changed: every TLS connection, inbound and outbound, is TLS 1.3 only;
+  TLS 1.2 peers are refused.
+- Changed: Postgres TLS follows the same policy through a local relay
+  (sqlx is built without TLS). In strict mode a database off the host must
+  use `sslmode=require`, `verify-ca` or `verify-full`; the Compose examples
+  and the chart's bundled Postgres set `OAUTHZ_PQC_MODE=loose`, and the chart
+  refuses strict mode with the bundled Postgres.
+- Changed: in strict mode SAML encrypted assertions need 256-bit content
+  encryption, and SP metadata no longer offers `aes128-gcm`.
+- Changed: LDAP always trusts the public roots plus
+  `OAUTHZ_CLIENT_TLS_CA_FILE`, not the system store; SMTP builds its TLS
+  settings only for `tls` and `starttls`.
+
+- Fixed: replacing a SCIM group's members also removed the team's
+  service-account members, which SCIM does not manage; they are now kept.
+- Fixed: on first start, if the default tenant's creation event could not
+  be recorded, the tenant stayed without it and later starts never
+  recorded it; the tenant and its event are now committed together.
+- Security: serde_json is updated to 1.0.157 (RUSTSEC-2026-0649,
+  RUSTSEC-2026-0650: unchecked `RawValue` input and stack overflow on
+  deeply nested JSON).
+- Fixed: the OpenAPI document described an impersonation's `actor_email`
+  as always a string; it is `null` when the impersonator has no email
+  address.
+- Fixed: with built-in HTTPS, a request without a `Host` header was
+  answered by the default tenant instead of the tenant named in the TLS
+  server name it connected with.
+- Fixed: a DPoP proof or `private_key_jwt` client assertion with an
+  extreme `iat` overflowed the freshness check: debug builds panicked,
+  and release builds let such a DPoP proof through to a later check
+  that happened to refuse it. Both checks now refuse it.
+- Fixed: a SAML Single Logout request that could not end the browser's
+  session answered PartialLogout but still cleared its session cookie;
+  the cookie now stays until the session has really ended.
 - Changing your password now sends a back-channel logout to the apps of
   the other sessions it ends.
 - Fixed: token, introspection and revocation requests answered
@@ -14,6 +64,9 @@ automatically on start).
   fault (and `invalid_grant` when the user could not be), and revoking an access token answered 200 without revoking it
   when the signing keys could not be loaded; both now answer 500
   `server_error`.
+- Fixed: a token exchange answered `invalid_grant` or `invalid_target`
+  when the subject's user or the audience app could not be looked up for a
+  storage fault; it now answers 500 `server_error`.
 - Fixed: starting a one-minute impersonation reported a 120-second ticket
   (`ticket_expires_in`); the ticket lasts only as long as the
   impersonation, and the response now says 60.

@@ -11,6 +11,7 @@ use serde_json::{Value, json};
 
 use crate::auth::Auth;
 use crate::error::ApiError;
+use crate::error::Internal as _;
 use crate::state::AppState;
 
 pub fn router() -> Router<AppState> {
@@ -104,7 +105,7 @@ async fn put_provider(State(s): State<AppState>, auth: Auth, Path(kind): Path<St
         return Err(ApiError::bad_request("the log provider writes codes to the server log and is disabled on this deployment"));
     }
     let provider = crate::providers::validate(&kind, &config)?;
-    let plain = serde_json::to_vec(&config).map_err(|e| ApiError::internal(e.to_string()))?;
+    let plain = serde_json::to_vec(&config).internal()?;
     let sealed = s.sealer.seal(&providers::seal_context(auth.tenancy.tenant_id, &kind), &plain);
     let mut tx = auth.begin(&s).await?;
     providers::put(&mut tx, &kind, &sealed, &provider).await?;

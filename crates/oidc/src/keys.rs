@@ -91,11 +91,9 @@ fn public_parts(alg: Alg, pkcs8: &[u8]) -> Result<Value, KeyError> {
         }
         Alg::ES256 => {
             let kp = EcdsaKeyPair::from_pkcs8(&ECDSA_P256_SHA256_FIXED_SIGNING, pkcs8).map_err(|e| inv(&e))?;
-            let point = kp.public_key().as_ref(); // 0x04 || x || y
-            if point.len() != 65 {
-                return Err(KeyError::Invalid("unexpected EC point".into()));
-            }
-            json!({"kty": "EC", "crv": "P-256", "x": B64.encode(&point[1..33]), "y": B64.encode(&point[33..])})
+            // ring encodes P-256 public keys uncompressed: 0x04 || x (32) || y (32).
+            let (x, y) = kp.public_key().as_ref()[1..].split_at(32);
+            json!({"kty": "EC", "crv": "P-256", "x": B64.encode(x), "y": B64.encode(y)})
         }
         Alg::EdDSA => {
             let kp = Ed25519KeyPair::from_pkcs8(pkcs8).map_err(|e| inv(&e))?;
@@ -212,6 +210,13 @@ mod tests {
     }
 
     #[test]
+    fn malformed_pkcs8_is_invalid_for_every_alg() {
+        for alg in Alg::ALL {
+            assert!(matches!(SigningKey::from_pkcs8(alg, b"not a key".to_vec()), Err(KeyError::Invalid(_))), "{alg:?}");
+        }
+    }
+
+    #[test]
     fn rfc7638_thumbprint_example() {
         // RFC 7638 §3.1.
         let jwk = json!({
@@ -222,5 +227,24 @@ mod tests {
             "kid": "2011-04-29"
         });
         assert_eq!(thumbprint(&jwk), "NzbLsXh8uDCcd-6MNwXF4W_7noWXFZAfHkxZsRGC9Xs");
+    }
+
+    #[test]
+    fn mismatched_jwks_verify_nothing() {
+        let k = SigningKey::generate(Alg::ES256).unwrap();
+        let sig = k.sign(b"m").unwrap();
+        let bare = |f: &dyn Fn(&mut Value)| {
+            let mut j = k.public_jwk().clone();
+            j.as_object_mut().unwrap().remove("alg");
+            f(&mut j);
+            j
+        };
+        assert!(verify_with_jwk(&bare(&|_| {}), Alg::ES256, b"m", &sig), "a JWK without alg still verifies");
+        assert!(!verify_with_jwk(&bare(&|j| j["crv"] = json!("P-384")), Alg::ES256, b"m", &sig), "another curve");
+        assert!(!verify_with_jwk(&bare(&|j| j["x"] = json!("AQ")), Alg::ES256, b"m", &sig), "a short coordinate");
+        assert!(!verify_with_jwk(&bare(&|_| {}), Alg::RS256, b"m", &sig), "an EC key for RS256");
+        // Debug output names the key, never its secret.
+        let d = format!("{k:?}");
+        assert!(d.contains(&k.kid) && !d.contains("pkcs8"), "{d}");
     }
 }

@@ -11,7 +11,10 @@ helm install oauthz oci://ghcr.io/antsecco/charts/oauthz --version 0.1.0-alpha.1
 
 Mutual TLS is required by default, so an install names the Secrets with the
 server's CA, certificate and key ([Mutual TLS](#mutual-tls)), or turns it off
-explicitly for a trial: `--set mtls.enabled=false`. Nothing else is needed.
+explicitly for a trial: `--set mtls.enabled=false`. The bundled Postgres does
+not serve post-quantum TLS, so with it set `--set pqc.mode=loose` (the chart
+refuses the default `strict` there; use `externalDatabase` with
+`sslmode=verify-full` for strict). Nothing else is needed.
 The defaults give one replica, a bundled Postgres (StatefulSet with an 8Gi
 volume), a generated master key and database password (kept across
 upgrades), and a ClusterIP service. Then:

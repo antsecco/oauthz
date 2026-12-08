@@ -44,16 +44,16 @@ fn cer(e: impl std::fmt::Display) -> PasskeyError {
     PasskeyError::Ceremony(e.to_string())
 }
 
+fn config(e: impl std::fmt::Display) -> PasskeyError {
+    PasskeyError::Config(e.to_string())
+}
+
 impl PasskeyService {
     /// `origin` is the full origin the login page is served from
     /// (e.g. `https://login.acme.com`); `rp_id` is normally its host.
     pub fn new(rp_id: &str, origin: &str, rp_name: &str) -> Result<Self, PasskeyError> {
-        let origin = Url::parse(origin).map_err(|e| PasskeyError::Config(e.to_string()))?;
-        let webauthn = WebauthnBuilder::new(rp_id, &origin)
-            .map_err(|e| PasskeyError::Config(e.to_string()))?
-            .rp_name(rp_name)
-            .build()
-            .map_err(|e| PasskeyError::Config(e.to_string()))?;
+        let origin = Url::parse(origin).map_err(config)?;
+        let webauthn = WebauthnBuilder::new(rp_id, &origin).map_err(config)?.rp_name(rp_name).build().map_err(config)?;
         Ok(Self { webauthn })
     }
 
@@ -61,14 +61,9 @@ impl PasskeyService {
     /// `rp_id` is a host the passkeys bind to, `origin` the page's origin,
     /// which may be on another domain listed in `https://{rp_id}/.well-known/webauthn`.
     pub fn with_related_origin(rp_id: &str, origin: &str, rp_name: &str) -> Result<Self, PasskeyError> {
-        let rp_origin = Url::parse(&format!("https://{rp_id}")).map_err(|e| PasskeyError::Config(e.to_string()))?;
-        let origin = Url::parse(origin).map_err(|e| PasskeyError::Config(e.to_string()))?;
-        let webauthn = WebauthnBuilder::new(rp_id, &rp_origin)
-            .map_err(|e| PasskeyError::Config(e.to_string()))?
-            .append_allowed_origin(&origin)
-            .rp_name(rp_name)
-            .build()
-            .map_err(|e| PasskeyError::Config(e.to_string()))?;
+        let rp_origin = Url::parse(&format!("https://{rp_id}")).map_err(config)?;
+        let origin = Url::parse(origin).map_err(config)?;
+        let webauthn = WebauthnBuilder::new(rp_id, &rp_origin).map_err(config)?.append_allowed_origin(&origin).rp_name(rp_name).build().map_err(config)?;
         Ok(Self { webauthn })
     }
 
@@ -84,11 +79,10 @@ impl PasskeyService {
         // Ask for a discoverable credential, so the usernameless "Sign in
         // with a passkey" works. Preferred, not required: security keys
         // without free slots still register (and work once identified).
-        let mut v = serde_json::to_value(&ccr).map_err(|e| PasskeyError::Config(e.to_string()))?;
-        if let Some(sel) = v.pointer_mut("/publicKey/authenticatorSelection").and_then(serde_json::Value::as_object_mut) {
-            sel.insert("residentKey".into(), serde_json::json!("preferred"));
+        let mut ccr = ccr;
+        if let Some(sel) = ccr.public_key.authenticator_selection.as_mut() {
+            sel.resident_key = Some(webauthn_rs_proto::ResidentKeyRequirement::Preferred);
         }
-        let ccr = serde_json::from_value(v).map_err(|e| PasskeyError::Config(e.to_string()))?;
         Ok((ccr, state))
     }
 
@@ -154,5 +148,10 @@ mod tests {
         assert!(PasskeyService::new("acme.com", "https://login.acme.com", "Acme").is_ok(), "parent domain RP");
         assert!(PasskeyService::new("evil.com", "https://login.acme.com", "Acme").is_err());
         assert!(PasskeyService::new("acme.com", "not a url", "Acme").is_err());
+        assert!(PasskeyService::with_related_origin("acme.com", "https://login.example.com", "Acme").is_ok());
+        for (rp, origin) in [("bad host", "https://acme.com"), ("acme.com", "not a url")] {
+            let err = PasskeyService::with_related_origin(rp, origin, "Acme").map(|_| ()).unwrap_err();
+            assert!(matches!(err, PasskeyError::Config(_)), "{rp} {origin}: {err}");
+        }
     }
 }

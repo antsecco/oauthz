@@ -19,6 +19,7 @@
 //! ```
 
 use crate::client_tls::ClientTls;
+use oauthz_tls::{rustls, tokio_rustls};
 use std::collections::BTreeMap;
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -312,7 +313,7 @@ impl Transport {
                     c.flush().await
                 })
                 .await
-                .unwrap_or_else(|_| Err(std::io::Error::new(std::io::ErrorKind::TimedOut, "write timed out")));
+                .unwrap_or_else(write_timed_out);
                 // A broken or stalled connection is dropped; the next batch reconnects.
                 if wrote.is_err() {
                     *conn = None;
@@ -483,10 +484,21 @@ async fn run(s: AppState, sink: Sink, mut shutdown: tokio::sync::watch::Receiver
 /// For `/metrics`: a snapshot of the per-sink counters.
 pub type StatsMap = BTreeMap<String, SinkStats>;
 
+/// A stalled sink: the write did not finish in time.
+fn write_timed_out(_: tokio::time::error::Elapsed) -> std::io::Result<()> {
+    Err(std::io::Error::new(std::io::ErrorKind::TimedOut, "write timed out"))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[tokio::test]
+    async fn a_stalled_write_times_out() {
+        let elapsed = tokio::time::timeout(std::time::Duration::ZERO, std::future::pending::<()>()).await.unwrap_err();
+        assert_eq!(write_timed_out(elapsed).unwrap_err().kind(), std::io::ErrorKind::TimedOut);
+    }
 
     #[test]
     fn parses_sinks_and_refuses_mistakes() {
@@ -519,9 +531,15 @@ mod tests {
             r#"[{"name":"a","type":"tcp","address":"vector:9000","tls":"yes"}]"#,
             r#"[{"name":"a","type":"tcp","address":":9000"}]"#,
             r#"[{"name":"a","type":"tcp","address":"vector:http"}]"#,
+            r#"[{"name":"a","type":"stdout","event_types":[7]}]"#,
+            r#"[{"name":"a","type":"http","url":"https://x","headers":{"X-Token":7}}]"#,
+            r#"[{"name":"a","type":"http","url":"https://x","headers":{"X-Token":"a\nb"}}]"#,
         ] {
             assert!(parse(bad).is_err(), "{bad}");
         }
+        // Headers and flags are optional.
+        let plain = parse(r#"[{"name":"plain","type":"http","url":"https://siem.example.com"}]"#).unwrap();
+        assert_eq!(plain[0].target.kind(), "http");
         let kinds: Vec<&str> = sinks.iter().map(|s| s.target.kind()).collect();
         assert_eq!(kinds, ["http", "tcp", "file", "stdout"]);
     }
@@ -539,5 +557,6 @@ mod tests {
         assert_eq!(line["kind"], KIND);
         assert!(line.get("ip").is_none());
         assert_eq!(line["id"], "e");
+        assert_eq!(s.line(json!("not an object")), "\"not an object\"", "only objects are shaped");
     }
 }

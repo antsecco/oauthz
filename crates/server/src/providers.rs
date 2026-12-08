@@ -36,7 +36,9 @@ pub fn validate(kind: &str, config: &Value) -> Result<String, ApiError> {
     let bad = |e: serde_json::Error| ApiError::bad_request(format!("invalid {kind} provider: {e}"));
     match kind {
         "email" => {
-            serde_json::from_value::<EmailProvider>(config.clone()).map_err(bad)?;
+            if let EmailProvider::Api(a) = serde_json::from_value::<EmailProvider>(config.clone()).map_err(bad)? {
+                a.url().map_err(|e| ApiError::bad_request(format!("invalid {kind} provider: {e}")))?;
+            }
         }
         "sms" => {
             serde_json::from_value::<SmsProvider>(config.clone()).map_err(bad)?;
@@ -51,7 +53,7 @@ pub fn validate(kind: &str, config: &Value) -> Result<String, ApiError> {
 
 /// A provider configuration with every secret replaced by `"***"`.
 pub fn redact(config: &Value) -> Value {
-    const SECRET_KEYS: [&str; 5] = ["secret", "password", "auth_token", "signing_key", "api_key"];
+    const SECRET_KEYS: [&str; 8] = ["secret", "password", "auth_token", "signing_key", "api_key", "server_token", "secret_key", "secret_access_key"];
     match config {
         Value::Object(m) => Value::Object(
             m.iter()
@@ -89,10 +91,13 @@ pub async fn send_email(s: &AppState, tenant_id: TenantId, msg: &EmailMessage) -
         to_outbox(s, crate::state::Outgoing { to: msg.to.clone(), subject: Some(msg.subject.clone()), text: msg.text.clone() });
         return Ok(());
     }
-    if let EmailProvider::Http { endpoint, .. } = &p {
-        check_url(&s.config, endpoint).await?;
+    let failed = |e: oauthz_authn::sender::SendError| ApiError::new(axum::http::StatusCode::BAD_GATEWAY, "delivery_failed", e.to_string());
+    match &p {
+        EmailProvider::Http { endpoint, .. } => check_url(&s.config, endpoint).await?,
+        EmailProvider::Api(a) => check_url(&s.config, &a.url().map_err(failed)?).await?,
+        _ => {}
     }
-    p.send(&s.http, &s.client_tls.smtp, msg).await.map_err(|e| ApiError::new(axum::http::StatusCode::BAD_GATEWAY, "delivery_failed", e.to_string()))
+    p.send(&s.http, &s.client_tls.smtp, msg).await.map_err(failed)
 }
 
 pub async fn send_sms(s: &AppState, tenant_id: TenantId, msg: &SmsMessage) -> Result<(), ApiError> {

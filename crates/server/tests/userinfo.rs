@@ -1,6 +1,7 @@
 //! UserInfo and RP-initiated logout edge cases (`oauth/userinfo.rs`):
 //! tokens without `openid`, claims changed by a
-//! `pre_userinfo` function, and logout requests that name their client
+//! `pre_userinfo` function, claims changed by token functions, phone
+//! claims, and logout requests that name their client
 //! by ID token, by a bad client ID or not at all.
 
 #[path = "support/openapi.rs"]
@@ -110,6 +111,50 @@ async fn userinfo_and_logout_edges() {
     let broken = target("broken", endpoint(500, "").await).await;
     su(Method::PUT, "/api/v1/actions/executions".into(), Some(json!({"condition": "function:pre_userinfo", "target_ids": [broken]}))).await;
     assert_eq!(userinfo(at(&full)).await.status, StatusCode::INTERNAL_SERVER_ERROR);
+    // An answer without a claims object changes nothing, for UserInfo and tokens.
+    let silent = target("silent", endpoint(200, r#"{"note": "nothing to change"}"#).await).await;
+    su(Method::PUT, "/api/v1/actions/executions".into(), Some(json!({"condition": "function:pre_userinfo", "target_ids": [silent]}))).await;
+    let info = userinfo(at(&full)).await.json();
+    assert_eq!((&info["sub"], &info["email"]), (&u["id"], &u["email"]), "{info}");
+    su(Method::PUT, "/api/v1/actions/executions".into(), Some(json!({"condition": "function:pre_access_token", "target_ids": [silent]}))).await;
+    let ac = jwt_claims(tokens("openid").await["access_token"].as_str().unwrap());
+    assert_eq!(ac["sub"], u["id"], "{ac}");
+    assert!(ac.get("note").is_none(), "{ac}");
+    su(Method::PUT, "/api/v1/actions/executions".into(), Some(json!({"condition": "function:pre_access_token", "target_ids": []}))).await;
+    su(Method::PUT, "/api/v1/actions/executions".into(), Some(json!({"condition": "function:pre_userinfo", "target_ids": []}))).await;
+
+    // Token functions: pre_access_token and pre_id_token replace the
+    // non-protected claims (dropping those left out) and cannot change the
+    // protected ones; a failing function that interrupts fails issuance.
+    let set = |cond: &'static str, ids: Vec<Value>| su(Method::PUT, "/api/v1/actions/executions".into(), Some(json!({"condition": cond, "target_ids": ids})));
+    let at_fn = target("at", endpoint(200, r#"{"claims": {"sub": "x", "client_id": "x", "plan": "gold"}}"#).await).await;
+    let it_fn = target("it", endpoint(200, r#"{"claims": {"aud": "x", "nonce": "x", "nickname": "Al"}}"#).await).await;
+    set("function:pre_access_token", vec![at_fn]).await;
+    set("function:pre_id_token", vec![it_fn]).await;
+    let t = tokens("openid%20profile%20email").await;
+    let ac = jwt_claims(t["access_token"].as_str().unwrap());
+    assert_eq!((&ac["sub"], &ac["client_id"], &ac["plan"]), (&u["id"], &json!(cid), &json!("gold")), "{ac}");
+    assert!(ac.get("scope").is_some(), "protected claims stay: {ac}");
+    let it = jwt_claims(t["id_token"].as_str().unwrap());
+    assert_eq!((&it["aud"], &it["sub"], &it["nickname"]), (&json!(cid), &u["id"], &json!("Al")), "{it}");
+    assert!(it.get("email").is_none() && it.get("name").is_none(), "claims the function left out are gone: {it}");
+    set("function:pre_id_token", vec![broken.clone()]).await;
+    let path = format!(
+        "/oauth/authorize?response_type=code&client_id={cid}&redirect_uri=https%3A%2F%2Fapp.example%2Fcb&scope=openid&state=s\
+         &code_challenge={CHALLENGE}&code_challenge_method=S256&org_id={alpha}"
+    );
+    let r = raw(&app, Method::GET, &path, &[("cookie", session.clone())], None).await;
+    let code = query(&r.location(), "code").unwrap();
+    let form = enc(&[("grant_type", "authorization_code"), ("code", &code), ("redirect_uri", "https://app.example/cb"), ("code_verifier", VERIFIER)]);
+    let r = raw(&app, Method::POST, "/oauth/token", &[("content-type", FORM.into()), basic(&cid, &secret)], Some(form)).await;
+    assert_eq!((r.status, r.json()["error"].as_str()), (StatusCode::INTERNAL_SERVER_ERROR, Some("server_error")));
+    set("function:pre_id_token", vec![]).await;
+    set("function:pre_access_token", vec![]).await;
+
+    // The phone scope adds the phone claims of a user who has a phone.
+    su(Method::PATCH, format!("/api/v1/users/{}", u["id"].as_str().unwrap()), Some(json!({"phone": "+15555550142", "phone_verified": true}))).await;
+    let it = jwt_claims(tokens("openid%20phone").await["id_token"].as_str().unwrap());
+    assert_eq!((&it["phone_number"], &it["phone_number_verified"]), (&json!("+15555550142"), &json!(true)), "{it}");
 
     // Logout: the client named by an ID token, a bad hint, a bad client
     // ID, no client at all, and no session or redirect.

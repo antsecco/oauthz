@@ -139,6 +139,14 @@ mod tests {
     }
 
     #[test]
+    fn half_hashes() {
+        // The left half of the digest: 16 bytes for SHA-256, 32 for SHA-512 (EdDSA).
+        assert_eq!(B64.decode(half_hash(Alg::ES256, "at")).unwrap().len(), 16);
+        let ed = B64.decode(half_hash(Alg::EdDSA, "at")).unwrap();
+        assert_eq!(ed, sha2::Sha512::digest(b"at")[..32]);
+    }
+
+    #[test]
     fn at_hash_matches_oidc_example() {
         // OIDC Core A.3: access token "jHkWEdUXMU1BwAsC4vtUsZwnNvTIxEl0z9K3vx5KF0Y" → at_hash "77QmUPtjPfzWtF2AnpK9RQ".
         assert_eq!(half_hash(Alg::RS256, "jHkWEdUXMU1BwAsC4vtUsZwnNvTIxEl0z9K3vx5KF0Y"), "77QmUPtjPfzWtF2AnpK9RQ");

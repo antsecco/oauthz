@@ -126,10 +126,10 @@ pub fn verify(signed: Node<'_, '_>, sig: Node<'_, '_>, keys: &[Key]) -> Result<(
     }
     let id = signed.attribute("ID").ok_or_else(|| SamlError::signature("the signed element has no ID"))?;
     only_children(sig, &["SignedInfo", "SignatureValue", "KeyInfo", "Object"])?;
-    if ds_children(sig, "SignedInfo").count() != 1 || ds_children(sig, "SignatureValue").count() != 1 {
+    let (mut sis, mut values) = (ds_children(sig, "SignedInfo"), ds_children(sig, "SignatureValue"));
+    let (Some(si), None, Some(value), None) = (sis.next(), sis.next(), values.next(), values.next()) else {
         return Err(SamlError::signature("a signature needs exactly one SignedInfo and SignatureValue"));
-    }
-    let si = ds_child(sig, "SignedInfo").ok_or_else(|| SamlError::signature("missing SignedInfo"))?;
+    };
     only_children(si, &["CanonicalizationMethod", "SignatureMethod", "Reference"])?;
     let cm = ds_child(si, "CanonicalizationMethod").ok_or_else(|| SamlError::signature("missing CanonicalizationMethod"))?;
     if algorithm(cm)? != EXC_C14N {
@@ -173,7 +173,7 @@ pub fn verify(signed: Node<'_, '_>, sig: Node<'_, '_>, keys: &[Key]) -> Result<(
         return Err(SamlError::signature("unsupported signature algorithm (SHA-1 is refused)"));
     }
     let signed_info = c14n::canonicalize(si, None, &inclusive_prefixes(cm));
-    let value = b64(ds_child(sig, "SignatureValue").and_then(|v| v.text()).unwrap_or_default())?;
+    let value = b64(value.text().unwrap_or_default())?;
     verify_raw(sm, signed_info.as_bytes(), &value, keys)
 }
 

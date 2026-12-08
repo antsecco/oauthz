@@ -20,7 +20,7 @@ use ldap3::{LdapConnAsync, LdapConnSettings, Scope, SearchEntry};
 use serde_json::{Value, json};
 
 use super::federation::{External, Idp, IdpConfig};
-use crate::error::ApiError;
+use crate::error::{ApiError, Internal as _};
 use crate::state::AppState;
 
 const TIMEOUT: Duration = Duration::from_secs(10);
@@ -118,10 +118,9 @@ pub async fn authenticate(s: &AppState, idp: &Idp, service_password: Option<&str
     let url = check_target(s, cfg).await?;
     let unavailable = |e: ldap3::LdapError| ApiError::new(axum::http::StatusCode::BAD_GATEWAY, "idp_unavailable", format!("LDAP: {e}"));
     let mut settings = LdapConnSettings::new().set_conn_timeout(TIMEOUT).set_starttls(cfg.ldap_start_tls && url.starts_with("ldap://"));
-    // Without OAUTHZ_CLIENT_TLS_* ldap3 keeps the system trust store.
-    if s.client_tls.is_configured() {
-        settings = settings.set_config(std::sync::Arc::new(s.client_tls.config(None).map_err(|e| ApiError::internal(format!("{e:#}")))?));
-    }
+    // The TLS policy, the public roots and OAUTHZ_CLIENT_TLS_*; loading
+    // the material already built this configuration once.
+    settings = settings.set_config(std::sync::Arc::new(s.client_tls.config(None).internal()?));
     let (conn, mut ldap) = LdapConnAsync::with_settings(settings, &url).await.map_err(unavailable)?;
     ldap3::drive!(conn);
     let id_attr = cfg.ldap_id_attribute.clone().unwrap_or_else(|| DEFAULT_ID_ATTRIBUTE.into());
@@ -214,5 +213,6 @@ mod tests {
         assert_eq!(escape_dn("a,b=c+d"), "a\\,b\\=c\\+d");
         assert_eq!(escape_dn(" #lead "), "\\ #lead\\ ");
         assert_eq!(escape_dn("#x"), "\\#x");
+        assert_eq!(escape_dn("a\0b"), "a\\00b");
     }
 }

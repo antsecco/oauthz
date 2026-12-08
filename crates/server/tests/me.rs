@@ -278,7 +278,7 @@ async fn sessions_consents_and_identities() {
 /// `auth_time` is recent.
 #[tokio::test]
 async fn access_tokens_carry_their_sign_in_time() {
-    let Ctx { app, super_token, _guard: _g, .. } = skip_without_db!();
+    let Ctx { app, state, super_token, _guard: _g, .. } = skip_without_db!();
     let su = Some(super_token.as_str());
     let uid = user(&app, su, "fi", json!({})).await;
     let (_, o) = call(&app, Method::POST, BASE, "/api/v1/orgs", su, Some(json!({"slug": "fi", "name": "Fi"}))).await;
@@ -297,30 +297,66 @@ async fn access_tokens_carry_their_sign_in_time() {
     assert_eq!(s, StatusCode::CREATED, "{a}");
     let (client, secret) = (a["client_id"].as_str().unwrap(), a["client_secret"].as_str().unwrap());
     let me = Me::sign_in(&app, "fi", "fi's long password").await;
-    let url = format!(
-        "/oauth/authorize?response_type=code&client_id={client}&redirect_uri=https%3A%2F%2Fapp.example%2Fcb&scope=openid%20oauthz%3Aapi\
-         &state=s&code_challenge=E9Melhoa2OwvFrEMTJguCHaoeK1t8URWbuGJSstw-cM&code_challenge_method=S256&org_id={org}"
-    );
-    let r = raw(&app, Method::GET, &url, &[("cookie", me.cookie.clone())], None).await;
-    let flow = query(&r.location(), "flow").expect("consent flow");
-    let fc = r.cookies().into_iter().find(|c| c.starts_with("__Secure-oauthz_flow_")).unwrap();
-    let r = step(&app, &flow, &fc, "consent", json!({"approve": true})).await;
-    let to = r.json()["redirect_to"].as_str().map(str::to_owned).unwrap_or_else(|| r.location().to_string());
-    let code = query(&url::Url::parse(&to).unwrap(), "code").expect("code");
-    let r = raw(
-        &app,
-        Method::POST,
-        "/oauth/token",
-        &[("content-type", FORM.into()), basic(client, secret)],
-        Some(enc(&[
-            ("grant_type", "authorization_code"),
-            ("code", &code),
-            ("redirect_uri", "https://app.example/cb"),
-            ("code_verifier", "dBjftJeZ4CVP-mB92K27uhbUJU1p1r_wW1gFWFOEjXk"),
-        ])),
-    )
-    .await;
-    let at = r.json()["access_token"].as_str().expect("access token").to_owned();
+    // A token for the browser session `cookie`.
+    let token_for = |cookie: String| {
+        let (app, org) = (app.clone(), org.clone());
+        async move {
+            let url = format!(
+                "/oauth/authorize?response_type=code&client_id={client}&redirect_uri=https%3A%2F%2Fapp.example%2Fcb&scope=openid%20oauthz%3Aapi\
+                 &state=s&code_challenge=E9Melhoa2OwvFrEMTJguCHaoeK1t8URWbuGJSstw-cM&code_challenge_method=S256&org_id={org}"
+            );
+            let r = raw(&app, Method::GET, &url, &[("cookie", cookie)], None).await;
+            // Consent is asked once; later requests go straight back with a code.
+            let code = match query(&r.location(), "flow") {
+                Some(flow) => {
+                    let fc = r.cookies().into_iter().find(|c| c.starts_with("__Secure-oauthz_flow_")).unwrap();
+                    let r = step(&app, &flow, &fc, "consent", json!({"approve": true})).await;
+                    let to = r.json()["redirect_to"].as_str().map(str::to_owned).unwrap_or_else(|| r.location().to_string());
+                    query(&url::Url::parse(&to).unwrap(), "code")
+                }
+                None => query(&r.location(), "code"),
+            }
+            .expect("code");
+            let r = raw(
+                &app,
+                Method::POST,
+                "/oauth/token",
+                &[("content-type", FORM.into()), basic(client, secret)],
+                Some(enc(&[
+                    ("grant_type", "authorization_code"),
+                    ("code", &code),
+                    ("redirect_uri", "https://app.example/cb"),
+                    ("code_verifier", "dBjftJeZ4CVP-mB92K27uhbUJU1p1r_wW1gFWFOEjXk"),
+                ])),
+            )
+            .await;
+            r.json()["access_token"].as_str().expect("access token").to_owned()
+        }
+    };
+    let at = token_for(me.cookie.clone()).await;
+
+    // Only Bearer and DPoP are understood.
+    let r = hraw(&app, Method::GET, BASE, "/api/v1/me", &[("authorization", format!("Basic {at}"))], None).await;
+    assert_eq!(r.status, StatusCode::UNAUTHORIZED);
+    // The org's policy is judged by the token's session too.
+    let org_path = format!("/api/v1/orgs/{org}");
+    assert_eq!(call(&app, Method::GET, BASE, &org_path, Some(&at), None).await.0, StatusCode::OK);
+    call(&app, Method::PATCH, BASE, &org_path, su, Some(json!({"policy": {"ip_allowlist": ["10.0.0.0/8"]}}))).await;
+    let r = hraw(&app, Method::GET, BASE, &org_path, &[("authorization", format!("Bearer {at}")), ("x-forwarded-for", "203.0.113.7".into())], None).await;
+    assert_eq!(r.status, StatusCode::FORBIDDEN, "{}", String::from_utf8_lossy(&r.body));
+    call(&app, Method::PATCH, BASE, &org_path, su, Some(json!({"policy": {}}))).await;
+    // A disabled account's tokens and sessions stop working, whatever
+    // revoked (or did not revoke) them.
+    let disable = |st: &'static str| {
+        let (db, uid) = (state.db.clone(), uid.clone());
+        async move { sqlx::query("UPDATE users SET state = $1 WHERE id = $2").bind(st).bind(uid).execute(&db).await.unwrap() }
+    };
+    disable("disabled").await;
+    assert_eq!(call(&app, Method::GET, BASE, "/api/v1/me", Some(&at), None).await.0, StatusCode::UNAUTHORIZED);
+    assert_eq!(ui_call(&app, BASE, Method::GET, "/api/v1/me", &me.cookie, None).await.status, StatusCode::UNAUTHORIZED);
+    disable("active").await;
+    assert_eq!(call(&app, Method::GET, BASE, "/api/v1/me", Some(&at), None).await.0, StatusCode::OK);
+
     let (s, b) = call(
         &app,
         Method::PUT,
@@ -331,4 +367,52 @@ async fn access_tokens_carry_their_sign_in_time() {
     )
     .await;
     assert_eq!(s, StatusCode::NO_CONTENT, "{b}");
+    // A revoked access token is refused, though its session is live (the
+    // password change ended the earlier one).
+    let me = Me::sign_in(&app, "fi", "fi's newer long password").await;
+    let at = token_for(me.cookie.clone()).await;
+    assert_eq!(call(&app, Method::GET, BASE, "/api/v1/me", Some(&at), None).await.0, StatusCode::OK);
+    let r = raw(&app, Method::POST, "/oauth/revoke", &[("content-type", FORM.into()), basic(client, secret)], Some(enc(&[("token", &at)]))).await;
+    assert_eq!(r.status, StatusCode::OK);
+    assert_eq!(call(&app, Method::GET, BASE, "/api/v1/me", Some(&at), None).await.0, StatusCode::UNAUTHORIZED);
+    assert_eq!(me.status(Method::GET, "", None).await, StatusCode::OK, "the session itself stays signed in");
+
+    // A token issued for a session whose sign-in is old carries that sign-in
+    // time, and is no recent sign-in.
+    let old = (time::OffsetDateTime::now_utc() - time::Duration::hours(2)).format(&time::format_description::well_known::Rfc3339).unwrap();
+    sqlx::query("UPDATE sessions SET auth_events = $1").bind(json!([{"method": "password", "idp_id": null, "at": old}])).execute(&state.db).await.unwrap();
+    let at = token_for(me.cookie.clone()).await;
+    let (s, b) = call(&app, Method::PUT, BASE, "/api/v1/me/password", Some(&at), Some(json!({"new_password": "fi's newest long password"}))).await;
+    assert_eq!(s, StatusCode::UNAUTHORIZED, "{b}");
+    assert!(b["type"].as_str().unwrap_or_default().ends_with("reauthentication_required"), "{b}");
+}
+
+/// Credential enrolment refuses a wrong code, and registers a passkey for an
+/// account with neither email nor username under its ID, but not for one
+/// whose display name is empty.
+#[tokio::test]
+async fn credential_enrolment_refusals() {
+    let Ctx { app, state, super_token, _guard: _g, .. } = skip_without_db!();
+    let uid = user(&app, Some(&super_token), "gil", json!({})).await;
+    let me = Me::sign_in(&app, "gil", "gil's long password").await;
+
+    let enroll = me.ok(Method::POST, "/totp", Some(json!({}))).await;
+    let r = me.req(Method::POST, &format!("/totp/{}/confirm", enroll["id"].as_str().unwrap()), Some(json!({"code": "not a code"}))).await;
+    assert_eq!(r.status, StatusCode::BAD_REQUEST);
+    assert!(r.json()["type"].as_str().unwrap_or_default().ends_with("bad_code"), "{}", r.json());
+    // A stored authenticator without its seed is a server error.
+    sqlx::query("UPDATE credentials SET data = data - 'sealed' WHERE id = $1").bind(enroll["id"].as_str().unwrap()).execute(&state.db).await.unwrap();
+    let r = me.req(Method::POST, &format!("/totp/{}/confirm", enroll["id"].as_str().unwrap()), Some(json!({"code": "123456"}))).await;
+    assert_eq!(r.status, StatusCode::INTERNAL_SERVER_ERROR);
+
+    let set = |q: &'static str| {
+        let (db, uid) = (state.db.clone(), uid.clone());
+        async move { sqlx::query(q).bind(uid).execute(&db).await.unwrap() }
+    };
+    set("UPDATE users SET display_name = '' WHERE id = $1").await;
+    assert_eq!(me.status(Method::POST, "/passkeys", None).await, StatusCode::BAD_REQUEST);
+    set("UPDATE users SET display_name = NULL, email = NULL, username = NULL WHERE id = $1").await;
+    let start = me.ok(Method::POST, "/passkeys", None).await;
+    assert_eq!(start["options"]["publicKey"]["user"]["name"], uid.as_str(), "{start}");
+    assert_eq!(start["options"]["publicKey"]["user"]["displayName"], uid.as_str(), "{start}");
 }

@@ -19,7 +19,6 @@
 use std::collections::BTreeMap;
 
 use anyhow::bail;
-use serde::Serialize;
 
 /// Whether a route is one path or a subtree.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -79,15 +78,6 @@ fn under(path: &str, base: &str, kind: Kind) -> Option<usize> {
 pub struct Routes {
     /// Only the routes whose public path differs from the internal one.
     overrides: BTreeMap<&'static str, String>,
-}
-
-#[derive(Serialize)]
-pub struct Described {
-    pub name: &'static str,
-    pub path: String,
-    pub internal: &'static str,
-    pub prefix: bool,
-    pub description: &'static str,
 }
 
 impl Routes {
@@ -205,20 +195,6 @@ impl Routes {
         under(path, r.internal, r.kind).is_some() || under(path, self.get(name), r.kind).is_some()
     }
 
-    /// Every route with its public path.
-    pub fn describe(&self) -> Vec<Described> {
-        ROUTES
-            .iter()
-            .map(|r| Described {
-                name: r.name,
-                path: self.get(r.name).to_owned(),
-                internal: r.internal,
-                prefix: r.kind == Kind::Prefix,
-                description: r.description,
-            })
-            .collect()
-    }
-
     /// The public paths the hosted UI needs, as JSON.
     pub fn for_ui(&self) -> serde_json::Value {
         serde_json::json!({
@@ -240,16 +216,19 @@ pub async fn rewrite(
             Some(q) => format!("{internal}?{q}"),
             None => internal,
         };
-        let mut parts = original.clone().into_parts();
-        if let Ok(p) = pq.parse() {
-            parts.path_and_query = Some(p);
-            if let Ok(uri) = axum::http::Uri::from_parts(parts) {
-                req.extensions_mut().insert(axum::extract::OriginalUri(original));
-                *req.uri_mut() = uri;
-            }
+        if let Some(uri) = with_path(&original, &pq) {
+            req.extensions_mut().insert(axum::extract::OriginalUri(original));
+            *req.uri_mut() = uri;
         }
     }
     next.run(req).await
+}
+
+/// `uri` with its path and query replaced; None if the result is no URI.
+fn with_path(uri: &axum::http::Uri, path_and_query: &str) -> Option<axum::http::Uri> {
+    let mut parts = uri.clone().into_parts();
+    parts.path_and_query = Some(path_and_query.parse().ok()?);
+    axum::http::Uri::from_parts(parts).ok()
 }
 
 #[cfg(test)]
@@ -258,6 +237,20 @@ mod tests {
 
     fn routes(pairs: &[(&str, &str)]) -> anyhow::Result<Routes> {
         Routes::new(pairs.iter().map(|(a, b)| ((*a).to_owned(), (*b).to_owned())))
+    }
+
+    #[test]
+    fn with_path_keeps_scheme_and_authority() {
+        let u: axum::http::Uri = "https://auth.example.com/public/x?a=1".parse().unwrap();
+        assert_eq!(with_path(&u, "/internal/x?a=1").unwrap().to_string(), "https://auth.example.com/internal/x?a=1");
+        assert_eq!(with_path(&"/p".parse().unwrap(), "/q").unwrap().to_string(), "/q");
+        assert!(with_path(&u, "/not a path").is_none());
+    }
+
+    #[test]
+    #[should_panic(expected = "unknown route nope")]
+    fn an_unknown_route_name_is_a_bug() {
+        let _ = Routes::default().get("nope");
     }
 
     #[test]
@@ -311,13 +304,13 @@ mod tests {
 
     #[test]
     fn reads_the_environment() {
-        let env = |k: &str| match k {
-            "OAUTHZ_ROUTES" => Some(r#"{"token": "/t", "jwks": "/keys"}"#.to_owned()),
-            "OAUTHZ_ROUTE_TOKEN" => Some("/token".to_owned()),
-            _ => None,
+        let from = |vars: &[(&str, &str)]| {
+            let map: BTreeMap<String, String> = vars.iter().map(|(k, v)| ((*k).to_owned(), (*v).to_owned())).collect();
+            Routes::from_env(|k: &str| map.get(k).cloned())
         };
-        let r = Routes::from_env(env).unwrap();
+        let r = from(&[("OAUTHZ_ROUTES", r#"{"token": "/t", "jwks": "/keys"}"#), ("OAUTHZ_ROUTE_TOKEN", "/token")]).unwrap();
         assert_eq!((r.get("token"), r.get("jwks")), ("/token", "/keys"));
-        assert!(Routes::from_env(|k| (k == "OAUTHZ_ROUTES").then(|| "[]".to_owned())).is_err());
+        assert_eq!(from(&[("OAUTHZ_ROUTE_JWKS", "/keys")]).unwrap().get("jwks"), "/keys", "OAUTHZ_ROUTE_<NAME> alone");
+        assert!(from(&[("OAUTHZ_ROUTES", "[]")]).is_err());
     }
 }

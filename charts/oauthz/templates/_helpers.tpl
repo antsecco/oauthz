@@ -143,6 +143,12 @@ http://{{ include "oauthz.fullname" . }}.{{ .Release.Namespace }}.svc.cluster.lo
 {{- if and (not .Values.postgresql.enabled) (not .Values.externalDatabase.url) (not .Values.externalDatabase.existingSecret) -}}
 {{- fail "postgresql.enabled is false: set externalDatabase.url or externalDatabase.existingSecret" -}}
 {{- end -}}
+{{- if not (has .Values.pqc.mode (list "strict" "loose")) -}}
+{{- fail (printf "pqc.mode must be strict or loose, not %q" .Values.pqc.mode) -}}
+{{- end -}}
+{{- if and .Values.postgresql.enabled .Values.pqc.enabled (eq .Values.pqc.mode "strict") -}}
+{{- fail "pqc.mode=strict needs TLS 1.3 with ML-KEM to the database, which the bundled PostgreSQL does not serve: use externalDatabase with sslmode=verify-full, or set pqc.mode=loose" -}}
+{{- end -}}
 {{- if and (include "oauthz.tlsEnabled" .) (not (hasPrefix "https://" (include "oauthz.publicUrl" .))) -}}
 {{- fail "tls.enabled and mtls.enabled need an https config.publicUrl" -}}
 {{- end -}}
