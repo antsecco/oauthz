@@ -113,8 +113,13 @@ jobs:
         run: |
           # The runtime stages only copy files (no RUN), so arm64 needs no
           # emulation. The Dockerfile is main's, so fixes to the runtime image
-          # reach patch releases too.
+          # reach patch releases too. Releases before the static build carry
+          # no oauthz.runtime label and need the glibc base.
+          runtime=$(docker buildx imagetools inspect "$IMAGE:$OLD" --format '{{json .Image}}' \
+            | jq -r '[.. | objects | .config?.Labels?["oauthz.runtime"]? // empty][0] // "glibc"')
+          echo "runtime base for $OLD: $runtime"
           docker buildx build --platform linux/amd64,linux/arm64 --pull \
+            --build-arg "RUNTIME=$runtime" \
             --build-context "app=docker-image://$IMAGE:$OLD" \
             --label "org.opencontainers.image.version=$NEW" \
             --provenance mode=max --sbom true \

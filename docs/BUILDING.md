@@ -41,9 +41,9 @@ hot reload, proxying the API to `:8080`.
 
 The image build needs no local toolchain: `docker build -t oauthz .` (behind a
 Docker Hub rate limit add `--build-arg BASE_REGISTRY=mirror.gcr.io/library`).
-It compiles the UI and the server in build stages and copies them into a
-distroless runtime image (`base-nossl` plus libgcc: the server needs no
-OpenSSL).
+It compiles the UI and a static (musl) server binary in build stages and copies
+them into a distroless `static` runtime image, which has no libc, libgcc or
+OpenSSL to patch.
 
 The binary takes a subcommand: `serve` (default), `healthcheck`, `rekey`,
 `bootstrap-token` and `version`.

@@ -7,6 +7,13 @@ automatically on start).
 
 ## Unreleased
 
+- Changed: the container image runs a static (musl) binary on distroless
+  `static-debian13` instead of glibc on `base-nossl-debian12` plus libgcc.
+  The image no longer contains libc, libgcc or gcc-12-base, which accounted
+  for 44 of the 48 scanner findings in the last image; the rest (CA
+  certificates, time zone data) are fixed by base image refreshes.
+- Fixed: multi-architecture image builds on `main` could fail when amd64 and
+  arm64 unpacked the same crate into a shared Cargo cache at once.
 - Added: `OAUTHZ_CONFIG_FILE`, a YAML file of settings under the same names
   as the environment variables (which win over it). `oauthz.yaml` lists every
   setting with its default; `docs/CONFIGURATION.md` explains them and

@@ -289,7 +289,8 @@ OAUTHZ_ROUTES='{"api": "/manage/v1", "login": "/auth"}'   # merged; OAUTHZ_ROUTE
 
 ## The container
 
-* `gcr.io/distroless/cc-debian12:nonroot`, user 65532, no shell.
+* `gcr.io/distroless/static-debian13:nonroot` with a static oauthz binary: no
+  libc, no shell, user 65532.
 * Writable paths: `/var/lib/oauthz` (bootstrap token on first start) and `/tmp`.
   Run with a read-only root filesystem and all capabilities dropped.
 * `oauthz healthcheck` checks `/readyz` locally (for `HEALTHCHECK` and exec probes).
