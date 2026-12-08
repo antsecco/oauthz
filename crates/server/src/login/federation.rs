@@ -1023,7 +1023,13 @@ pub async fn saml_metadata(State(s): State<AppState>, t: Tenancy, Path(idp_id): 
         }
         let (entity, acs) = saml_sp(&s, &t, idp.id);
         let key = super::saml_sp::sp_key(&s, &t, idp.id).await?;
-        Ok::<_, ApiError>(saml::sp_metadata(&entity, &acs, Some(&key.certificate_b64()), Some(&super::saml_sp::slo_url(&s, &t, idp.id))))
+        Ok::<_, ApiError>(saml::sp_metadata(
+            &entity,
+            &acs,
+            Some(&key.certificate_b64()),
+            Some(&super::saml_sp::slo_url(&s, &t, idp.id)),
+            s.config.tls_policy.strict(),
+        ))
     }
     .await;
     match r {
@@ -1121,6 +1127,7 @@ pub async fn saml_acs(State(s): State<AppState>, t: Tenancy, Form(f): Form<AcsFo
             request_id: &request_id,
             keys: &keys,
             sp_key: Some(&sp_key),
+            aes256_only: s.config.tls_policy.strict(),
             now: now(),
         };
         let assertion = saml::validate_response(&xml, &expect).map_err(saml_err)?;

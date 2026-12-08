@@ -24,6 +24,7 @@ fn check_with(name: &str, f: impl FnOnce(&mut Expect<'_>)) -> Result<Assertion, 
         request_id: "_req123",
         keys: &keys,
         sp_key: None,
+        aes256_only: false,
         now: at("2026-01-01T00:01:00Z"),
     };
     f(&mut e);
@@ -139,8 +140,11 @@ fn authn_request_round_trips_through_redirect_binding() {
     flate2::read::DeflateDecoder::new(STANDARD.decode(q["SAMLRequest"].as_bytes()).unwrap().as_slice()).read_to_string(&mut out).unwrap();
     assert_eq!(out, xml);
     roxmltree::Document::parse(&xml).unwrap();
-    roxmltree::Document::parse(&sp_metadata("https://sp/x?a&b", "https://sp/acs", None, None)).unwrap();
-    let md = sp_metadata("https://sp/x", "https://sp/acs", Some("MIIB"), Some("https://sp/slo?a&b"));
+    roxmltree::Document::parse(&sp_metadata("https://sp/x?a&b", "https://sp/acs", None, None, false)).unwrap();
+    let md = sp_metadata("https://sp/x", "https://sp/acs", Some("MIIB"), Some("https://sp/slo?a&b"), false);
+    assert!(md.contains("xmlenc11#aes128-gcm") && md.contains("xmlenc11#aes256-gcm"));
+    let strict = sp_metadata("https://sp/x", "https://sp/acs", Some("MIIB"), None, true);
+    assert!(!strict.contains("aes128") && strict.contains("xmlenc11#aes256-gcm") && strict.contains("xmlenc#aes256-cbc"));
     let doc = roxmltree::Document::parse(&md).unwrap();
     assert!(md.contains(r#"AuthnRequestsSigned="true""#));
     assert_eq!(doc.descendants().filter(|n| n.tag_name().name() == "KeyDescriptor").count(), 2);
@@ -193,6 +197,7 @@ fn check_enc(name: &str) -> Result<Assertion, SamlError> {
         request_id: "_req123",
         keys: &keys,
         sp_key: Some(&key),
+        aes256_only: false,
         now: at("2026-01-01T00:01:00Z"),
     };
     validate_response(&fixture(name), &e)
@@ -357,8 +362,16 @@ fn signed_with(from: &str, to: &str) -> String {
 fn built_with(xml: &str, f: impl FnOnce(&mut Expect<'_>)) -> Result<Assertion, SamlError> {
     let keys = sp_cert_keys();
     let key = sp_key();
-    let mut e =
-        Expect { idp_entity_id: IDP, sp_entity_id: SP, acs_url: ACS, request_id: "_req123", keys: &keys, sp_key: Some(&key), now: at("2026-01-01T00:01:00Z") };
+    let mut e = Expect {
+        idp_entity_id: IDP,
+        sp_entity_id: SP,
+        acs_url: ACS,
+        request_id: "_req123",
+        keys: &keys,
+        sp_key: Some(&key),
+        aes256_only: false,
+        now: at("2026-01-01T00:01:00Z"),
+    };
     f(&mut e);
     validate_response(xml, &e)
 }
@@ -630,6 +643,27 @@ fn every_content_algorithm_decrypts() {
         let cipher = if gcm_mode { gcm(&cek, plain.as_bytes()) } else { cbc(&cek, &pad(plain.as_bytes())) };
         let a = built(&with_key(alg, &cipher, &wrap_key(&OAEP_SHA1_MGF1SHA1, &cek)));
         assert_eq!(a.map(|a| a.name_id), Ok("alice@example.test".to_owned()), "{alg}");
+    }
+}
+
+#[test]
+fn strict_policy_accepts_only_256_bit_content_keys() {
+    use aws_lc_rs::rsa::OAEP_SHA1_MGF1SHA1;
+    let plain = signed_assertion();
+    for (alg, len, gcm_mode, ok) in [
+        ("http://www.w3.org/2009/xmlenc11#aes128-gcm", 16, true, false),
+        ("http://www.w3.org/2001/04/xmlenc#aes128-cbc", 16, false, false),
+        ("http://www.w3.org/2001/04/xmlenc#aes192-cbc", 24, false, false),
+        ("http://www.w3.org/2009/xmlenc11#aes256-gcm", 32, true, true),
+        ("http://www.w3.org/2001/04/xmlenc#aes256-cbc", 32, false, true),
+    ] {
+        let cek = vec![7u8; len];
+        let cipher = if gcm_mode { gcm(&cek, plain.as_bytes()) } else { cbc(&cek, &pad(plain.as_bytes())) };
+        let r = built_with(&with_key(alg, &cipher, &wrap_key(&OAEP_SHA1_MGF1SHA1, &cek)), |e| e.aes256_only = true);
+        match r {
+            Ok(a) => assert!(ok && a.name_id == "alice@example.test", "{alg}"),
+            Err(e) => assert!(!ok && e.to_string().contains("needs 256-bit content encryption"), "{alg}: {e}"),
+        }
     }
 }
 

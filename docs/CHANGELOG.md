@@ -7,6 +7,24 @@ automatically on start).
 
 ## Unreleased
 
+- Added: post-quantum TLS. `OAUTHZ_PQC_ENABLED` (default true) and
+  `OAUTHZ_PQC_MODE` (`strict`, the default, or `loose`; Helm `pqc.enabled`,
+  `pqc.mode`) set what every TLS connection may negotiate, from one place,
+  the new `oauthz-tls` crate. Strict allows only ML-KEM key exchange
+  (`X25519MLKEM768` and others) and 256-bit ciphers; loose prefers them.
+- Changed: every TLS connection, inbound and outbound, is TLS 1.3 only;
+  TLS 1.2 peers are refused.
+- Changed: Postgres TLS follows the same policy through a local relay
+  (sqlx is built without TLS). In strict mode a database off the host must
+  use `sslmode=require`, `verify-ca` or `verify-full`; the Compose examples
+  and the chart's bundled Postgres set `OAUTHZ_PQC_MODE=loose`, and the chart
+  refuses strict mode with the bundled Postgres.
+- Changed: in strict mode SAML encrypted assertions need 256-bit content
+  encryption, and SP metadata no longer offers `aes128-gcm`.
+- Changed: LDAP always trusts the public roots plus
+  `OAUTHZ_CLIENT_TLS_CA_FILE`, not the system store; SMTP builds its TLS
+  settings only for `tls` and `starttls`.
+
 - Fixed: replacing a SCIM group's members also removed the team's
   service-account members, which SCIM does not manage; they are now kept.
 - Fixed: on first start, if the default tenant's creation event could not

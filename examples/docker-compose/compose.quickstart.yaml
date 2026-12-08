@@ -26,6 +26,8 @@ services:
       OAUTHZ_PUBLIC_URL: http://localhost:8080
       # Local development only: production requires mutual TLS.
       OAUTHZ_MTLS: disabled
+      # The compose Postgres serves no TLS: strict PQC would refuse it.
+      OAUTHZ_PQC_MODE: loose
       DATABASE_URL: postgres://oauthz:oauthz@postgres:5432/oauthz
       OAUTHZ_MASTER_KEY: ${OAUTHZ_MASTER_KEY:?export OAUTHZ_MASTER_KEY=$(openssl rand -base64 32)}
       OAUTHZ_EMAIL_PROVIDER: '{"provider":"log"}'

@@ -117,10 +117,10 @@ package: release ui ## Tarball of the binary, UI and examples in dist/
 
 .PHONY: helm-lint
 helm-lint: ## Lint the chart and render it with and without values
-	$(HELM) lint $(CHART)
+	$(HELM) lint $(CHART) --set mtls.enabled=false --set pqc.mode=loose
 	$(HELM) lint $(CHART) -f $(CHART)/ci/full-values.yaml
 	$(HELM) lint $(CHART) -f $(CHART)/ci/tls-values.yaml
-	$(HELM) template oauthz $(CHART) > /dev/null
+	$(HELM) template oauthz $(CHART) --set mtls.enabled=false --set pqc.mode=loose > /dev/null
 	$(HELM) template oauthz $(CHART) -f $(CHART)/ci/full-values.yaml > /dev/null
 
 .PHONY: helm-package

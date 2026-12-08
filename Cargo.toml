@@ -18,6 +18,7 @@ oauthz-store = { path = "crates/store" }
 oauthz-logic = { path = "crates/logic" }
 oauthz-oidc = { path = "crates/oidc" }
 oauthz-authn = { path = "crates/authn" }
+oauthz-tls = { path = "crates/tls" }
 reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls"] }
 hmac = "0.12"
 sha2 = "0.10"
@@ -33,7 +34,7 @@ tokio = { version = "1", features = ["full"] }
 axum = "0.8"
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter", "json"] }
-sqlx = { version = "0.9", default-features = false, features = ["runtime-tokio", "tls-rustls", "postgres", "macros", "migrate", "time", "json", "uuid", "ipnet"] }
+sqlx = { version = "0.9", default-features = false, features = ["runtime-tokio", "postgres", "macros", "migrate", "time", "json", "uuid", "ipnet"] }
 
 [profile.dev.package.aws-lc-sys]
 opt-level = 3

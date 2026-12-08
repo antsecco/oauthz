@@ -2613,6 +2613,22 @@ async fn master_key_rotation_reseals_secrets() {
     // A TOTP credential without its sealed secret stops the run.
     totp(None).await.unwrap();
     assert!(oauthz_server::rekey(&config).await.is_err());
+
+    // The database under the TLS policy: in strict mode a database off this
+    // host must be reached over TLS, and sslmode=require refuses a server
+    // that cannot do TLS 1.3 with ML-KEM (this one has no TLS, or a classical one).
+    let mut remote = config.clone();
+    remote.database_url = "postgres://oauthz@db.invalid/oauthz".into();
+    let e = oauthz_server::init(remote.clone(), None).await.err().unwrap().to_string();
+    assert!(e.contains("requires TLS to the database at db.invalid"), "{e}");
+    assert!(oauthz_server::rekey(&remote).await.unwrap_err().to_string().contains("requires TLS to the database"));
+    let mut require = config.clone();
+    let mut url = url::Url::parse(&config.database_url).unwrap();
+    url.query_pairs_mut().append_pair("sslmode", "require");
+    require.database_url = url.to_string();
+    let e = oauthz_server::init(require.clone(), None).await.err().unwrap().to_string();
+    assert!(e.starts_with("database TLS to localhost:") || e.starts_with("database TLS to 127.0.0.1:"), "{e}");
+    assert!(oauthz_server::rekey(&require).await.unwrap_err().to_string().starts_with("database TLS to "));
 }
 
 /// Follows `next` cursors; every row of a paginated list.
@@ -4721,7 +4737,7 @@ async fn ldap_sign_in_edges() {
         return;
     };
     let _ = std::fs::remove_file(&ca);
-    assert!(state.client_tls.is_configured());
+    assert!(state.client_tls.config(None).is_ok());
     let dir = mock_ldap().await;
     let config = json!({
         "ldap_url": dir.url, "ldap_user_dn_template": "uid={login},ou=people,dc=example,dc=com", "ldap_id_attribute": "employeeNumber",
@@ -4911,6 +4927,31 @@ async fn builtin_tls_serving_and_refusals() {
         let text = String::from_utf8_lossy(&buf);
         assert!(text.starts_with("HTTP/1.0 200") && text.contains(&format!("\"issuer\":\"https://{BASE}\"")), "{text}");
     }
+    // The post-quantum strict policy (the default): TLS 1.3 with ML-KEM key
+    // exchange and 256-bit ciphers; TLS 1.2 and classical-only clients are refused.
+    {
+        use rustls::crypto::aws_lc_rs as aws;
+        let client = |provider: rustls::crypto::CryptoProvider, versions: &[&'static rustls::SupportedProtocolVersion]| {
+            rustls::ClientConfig::builder_with_provider(Arc::new(provider))
+                .with_protocol_versions(versions)
+                .unwrap()
+                .with_root_certificates(roots.clone())
+                .with_no_client_auth()
+        };
+        let tcp = tokio::net::TcpStream::connect(addr).await.unwrap();
+        let name = rustls::pki_types::ServerName::try_from(BASE.to_owned()).unwrap();
+        let s = tokio_rustls::TlsConnector::from(Arc::new(client(aws::default_provider(), rustls::ALL_VERSIONS))).connect(name, tcp).await.unwrap();
+        let conn = s.get_ref().1;
+        assert_eq!(conn.protocol_version(), Some(rustls::ProtocolVersion::TLSv1_3));
+        assert_eq!(conn.negotiated_key_exchange_group().map(|g| g.name()), Some(rustls::NamedGroup::X25519MLKEM768));
+        assert_eq!(conn.negotiated_cipher_suite().map(|c| c.suite()), Some(rustls::CipherSuite::TLS13_AES_256_GCM_SHA384));
+        assert_eq!(tls_get_with(addr, client(aws::default_provider(), rustls::ALL_VERSIONS), BASE, "/healthz").await, Ok(200));
+        assert!(tls_get_with(addr, client(aws::default_provider(), &[&rustls::version::TLS12]), BASE, "/healthz").await.is_err());
+        let classical = rustls::crypto::CryptoProvider { kx_groups: vec![aws::kx_group::X25519, aws::kx_group::SECP256R1], ..aws::default_provider() };
+        assert!(tls_get_with(addr, client(classical, rustls::ALL_VERSIONS), BASE, "/healthz").await.is_err());
+        let aes128 = rustls::crypto::CryptoProvider { cipher_suites: vec![aws::cipher_suite::TLS13_AES_128_GCM_SHA256], ..aws::default_provider() };
+        assert!(tls_get_with(addr, client(aes128, rustls::ALL_VERSIONS), BASE, "/healthz").await.is_err());
+    }
 
     // ACME: hosts this server does not serve never reach the CA …
     let unreachable = CertSource::Acme { directory: "https://127.0.0.1:9/directory".into(), contact: None, ca_file: None };
@@ -4992,7 +5033,7 @@ async fn mtls_requires_a_client_certificate_from_the_ca() {
     let client = |cert: Option<(&std::path::PathBuf, &std::path::PathBuf)>| {
         let files =
             oauthz_server::config::ClientTlsFiles { ca_file: Some(ca_file.clone()), cert_file: cert.map(|c| c.0.clone()), key_file: cert.map(|c| c.1.clone()) };
-        oauthz_server::client_tls::ClientTls::load(&files).unwrap().config(None).unwrap()
+        oauthz_server::client_tls::ClientTls::load(&files, oauthz_tls::Policy::default()).unwrap().config(None).unwrap()
     };
     // The outbound configuration trusts the extra CA and presents its certificate.
     assert_eq!(tls_get_with(addr, client(Some((&client_crt, &client_key))), BASE, "/readyz").await, Ok(200));
@@ -5003,9 +5044,11 @@ async fn mtls_requires_a_client_certificate_from_the_ca() {
     assert!(e.to_lowercase().contains("certificate") || e.contains("UnknownCA") || e.contains("BadCertificate"), "{e}");
     // A mismatched certificate and key are refused at start-up.
     let mismatched = oauthz_server::config::ClientTlsFiles { ca_file: None, cert_file: Some(client_crt.clone()), key_file: Some(rogue_key) };
-    assert!(oauthz_server::client_tls::ClientTls::load(&mismatched).is_err());
+    assert!(oauthz_server::client_tls::ClientTls::load(&mismatched, oauthz_tls::Policy::default()).is_err());
     // Unreadable or malformed files name the setting and the file.
-    let load_err = |files: oauthz_server::config::ClientTlsFiles| format!("{:#}", oauthz_server::client_tls::ClientTls::load(&files).unwrap_err());
+    let load_err = |files: oauthz_server::config::ClientTlsFiles| {
+        format!("{:#}", oauthz_server::client_tls::ClientTls::load(&files, oauthz_tls::Policy::default()).unwrap_err())
+    };
     let (garbled, garbage) = (dir.join("garbled.crt"), dir.join("garbage.key"));
     std::fs::write(&garbled, "-----BEGIN CERTIFICATE-----\n!!!\n-----END CERTIFICATE-----\n").unwrap();
     std::fs::write(&garbage, "not a key").unwrap();

@@ -102,6 +102,10 @@ pub struct Config {
     /// `OAUTHZ_AUDIT_SINKS` (JSON array, or `_FILE`): where audit events are
     /// streamed as JSON Lines besides being stored; see `audit_stream`.
     pub audit_sinks: Vec<crate::audit_stream::Sink>,
+    /// `OAUTHZ_PQC_ENABLED` (default true) and `OAUTHZ_PQC_MODE` (`strict`,
+    /// the default, or `loose`): what every TLS connection, the database's
+    /// included, may negotiate; always TLS 1.3. See `oauthz_tls`.
+    pub tls_policy: oauthz_tls::Policy,
 }
 
 /// Files for outbound TLS: extra trusted CAs (added to the public roots)
@@ -248,6 +252,7 @@ impl Config {
                 Some(j) => crate::audit_stream::parse(&j)?,
                 None => Vec::new(),
             },
+            tls_policy: oauthz_tls::Policy::from_vars(var)?,
         })
     }
 
@@ -287,6 +292,7 @@ impl Config {
             client_tls: ClientTlsFiles::default(),
             routes: crate::paths::Routes::default(),
             audit_sinks: Vec::new(),
+            tls_policy: oauthz_tls::Policy::default(),
         }
     }
 
@@ -399,6 +405,7 @@ mod env_tests {
         assert_eq!((c.listen.port(), c.trusted_proxy_hops, c.cache_ttl_secs, c.rate_limit_per_minute), (8080, 1, 10, 300));
         assert!(c.run_workers && c.metrics && c.http_redirect && !c.trust_proxy_headers && c.tls.is_none());
         assert!(c.audit_sinks.is_empty() && c.email_provider.is_none() && c.redis_url.is_none());
+        assert!(c.tls_policy.strict(), "post-quantum strict by default");
 
         let dir = std::env::temp_dir().join(format!("oauthz-config-{}", uuid::Uuid::new_v4()));
         std::fs::create_dir_all(&dir).unwrap();
@@ -438,6 +445,8 @@ mod env_tests {
             ("OAUTHZ_ACME_EMAIL", "ops@example.com"),
             ("OAUTHZ_ACME_CA_FILE", "/acme/ca.pem"),
             ("OAUTHZ_HTTP_REDIRECT", "true"),
+            ("OAUTHZ_PQC_ENABLED", "true"),
+            ("OAUTHZ_PQC_MODE", "loose"),
         ])
         .unwrap();
         assert_eq!(c.database_url, "postgres://file/db", "a _FILE secret is read and trimmed");
@@ -446,6 +455,7 @@ mod env_tests {
         assert!(c.trust_proxy_headers && c.allow_log_provider && !c.run_workers && c.log_json && c.dpop_nonce && !c.metrics);
         assert!(c.email_provider.is_some() && c.sms_provider.is_some() && c.ui_dir.is_some() && c.metrics_token.is_some());
         assert_eq!(c.audit_sinks.len(), 1);
+        assert_eq!(c.tls_policy, oauthz_tls::Policy { pqc: true, mode: oauthz_tls::Mode::Loose });
         let Some(crate::tls::CertSource::Acme { directory, contact, ca_file }) = c.tls.map(|t| t.source) else { panic!("ACME expected") };
         assert_eq!(directory, crate::tls::LETS_ENCRYPT);
         assert_eq!(contact.as_deref(), Some("ops@example.com"));
@@ -465,5 +475,7 @@ mod env_tests {
         assert!(err(&[("OAUTHZ_TLS_LISTEN", "0.0.0.0:8443")]).contains("needs an https OAUTHZ_PUBLIC_URL"));
         let half = [("OAUTHZ_PUBLIC_URL", "https://auth.example.com"), ("OAUTHZ_TLS_LISTEN", "0.0.0.0:8443"), ("OAUTHZ_TLS_CERT_FILE", "/tls.crt")];
         assert!(err(&half).contains("or neither (ACME)"));
+        assert!(err(&[("OAUTHZ_PQC_ENABLED", "maybe")]).contains("OAUTHZ_PQC_ENABLED must be true or false"));
+        assert!(err(&[("OAUTHZ_PQC_MODE", "off")]).contains("OAUTHZ_PQC_MODE must be strict or loose"));
     }
 }

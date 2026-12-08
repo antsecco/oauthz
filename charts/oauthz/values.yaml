@@ -53,6 +53,17 @@ config:
   emailProvider: ""
   smsProvider: ""
 
+# Post-quantum TLS (OAUTHZ_PQC_ENABLED, OAUTHZ_PQC_MODE). Every connection,
+# inbound and outbound, the database's included, is TLS 1.3 only.
+# strict: key exchange only through ML-KEM (X25519MLKEM768 and others) and
+# 256-bit ciphers; peers without them are refused, and a database off the
+# pod must be reached over TLS (sslmode=verify-full). The bundled PostgreSQL
+# cannot, so strict needs externalDatabase. loose: ML-KEM preferred,
+# classical key exchange accepted. enabled=false: rustls defaults, TLS 1.3.
+pqc:
+  enabled: true
+  mode: strict
+
 # Serve well-known routes under other public paths (OAUTHZ_ROUTE_<NAME>).
 # Names: authorize, token, par, device_authorization, device, introspect,
 # revoke, userinfo, end_session, jwks, login, api, scim, ui, healthz, readyz,
@@ -121,8 +132,8 @@ metrics:
 # Database
 # ---------------------------------------------------------------------------
 
-# Bundled single-instance Postgres (StatefulSet). Disable it and set
-# externalDatabase for production.
+# Bundled single-instance Postgres (StatefulSet), without TLS: it needs
+# pqc.mode=loose. Disable it and set externalDatabase for production.
 postgresql:
   enabled: true
   image:

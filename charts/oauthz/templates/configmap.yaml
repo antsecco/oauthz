@@ -23,6 +23,8 @@ data:
   OAUTHZ_ALLOW_PRIVATE_OUTBOUND: {{ .Values.config.allowPrivateOutbound | quote }}
   OAUTHZ_RUN_WORKERS: {{ .Values.config.runWorkers | quote }}
   OAUTHZ_METRICS: {{ .Values.metrics.enabled | quote }}
+  OAUTHZ_PQC_ENABLED: {{ .Values.pqc.enabled | quote }}
+  OAUTHZ_PQC_MODE: {{ .Values.pqc.mode | quote }}
   {{- range $name, $path := .Values.routes }}
   OAUTHZ_ROUTE_{{ upper $name }}: {{ $path | quote }}
   {{- end }}

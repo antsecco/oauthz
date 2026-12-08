@@ -19,6 +19,9 @@ pub struct AppState {
     /// Outbound TLS material (`OAUTHZ_CLIENT_TLS_*`) for connections that
     /// do not go through `http`: SMTP, LDAP, audit sinks.
     pub client_tls: Arc<crate::client_tls::ClientTls>,
+    /// The TLS relay `db` connects through, when the database is reached
+    /// over TLS; it stops when the last clone of the state drops.
+    pub db_relay: Option<Arc<oauthz_tls::postgres::Relay>>,
     pub schema: Arc<Schema>,
     pub dns: Arc<dyn TxtResolver>,
     /// Messages "sent" through the `log` email/SMS provider (development

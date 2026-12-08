@@ -10,7 +10,9 @@ async fn main() -> anyhow::Result<()> {
         Some("healthcheck") => return healthcheck().await,
         Some("rekey") => {
             tracing_subscriber::fmt().with_env_filter(EnvFilter::new("warn")).init();
-            let report = oauthz_server::rekey(&oauthz_server::Config::from_env()?).await?;
+            let config = oauthz_server::Config::from_env()?;
+            config.tls_policy.install()?;
+            let report = oauthz_server::rekey(&config).await?;
             println!("{}", serde_json::to_string_pretty(&report)?);
             return Ok(());
         }
@@ -30,6 +32,8 @@ async fn main() -> anyhow::Result<()> {
         Some(other) => anyhow::bail!("unknown command {other:?} (expected: serve, healthcheck, rekey, bootstrap-token, version)"),
     }
     let config = oauthz_server::Config::from_env()?;
+    // Before anything sets up TLS (the OTLP exporter below included).
+    config.tls_policy.install()?;
     let filter = EnvFilter::try_from_default_env().unwrap_or_else(|_| "info,sqlx=warn,tower_http=info".into());
     let otel = oauthz_server::telemetry::provider()?;
     let fmt = if config.log_json {
@@ -41,6 +45,7 @@ async fn main() -> anyhow::Result<()> {
     if otel.is_some() {
         tracing::info!("exporting traces over OTLP");
     }
+    tracing::info!(policy = %config.tls_policy.describe(), "TLS policy");
 
     let listen = config.listen;
     let state = oauthz_server::init(config, None).await?;

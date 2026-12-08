@@ -163,7 +163,7 @@ jobs:
       - name: Lint and render the chart
         run: |
           for v in "" ci/full-values.yaml ci/tls-values.yaml; do
-            args=(); [ -n "$v" ] && args=(-f "charts/oauthz/$v") || args=(--set mtls.enabled=false)
+            args=(); [ -n "$v" ] && args=(-f "charts/oauthz/$v") || args=(--set mtls.enabled=false --set pqc.mode=loose)
             helm lint --strict charts/oauthz "${args[@]}"
             helm template oauthz charts/oauthz "${args[@]}" > /dev/null
           done
@@ -176,6 +176,8 @@ jobs:
           refused --set mtls.enabled=false --set clients.cert.secretName=crt
           refused --set mtls.enabled=false --set postgresql.enabled=false
           refused --set mtls.enabled=false --set tls.enabled=true --set config.publicUrl=http://auth.example.com
+          refused --set mtls.enabled=false
+          refused --set mtls.enabled=false --set pqc.mode=lenient
       - uses: docker/setup-buildx-action@v3
       - name: Build the image
         uses: docker/build-push-action@v6
@@ -190,7 +192,7 @@ jobs:
       - name: Install with mTLS disabled and run the chart test
         run: |
           kind load docker-image oauthz:ci --name oauthz
-          helm install oauthz charts/oauthz --wait --timeout 10m --set mtls.enabled=false \
+          helm install oauthz charts/oauthz --wait --timeout 10m --set mtls.enabled=false --set pqc.mode=loose \
             --set image.repository=oauthz --set image.tag=ci --set image.pullPolicy=Never
           helm test oauthz --logs
           pat=$(kubectl exec deploy/oauthz -- oauthz bootstrap-token)

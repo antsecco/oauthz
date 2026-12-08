@@ -35,9 +35,10 @@ use axum::body::Body;
 use axum::extract::ConnectInfo;
 use axum::http::{Request, Response, StatusCode};
 use instant_acme::{Account, AuthorizationStatus, ChallengeType, Identifier, NewAccount, NewOrder, OrderStatus, RetryPolicy};
+use oauthz_tls::{rustls, tokio_rustls};
 use rustls::pki_types::pem::PemObject as _;
 use rustls::server::danger::ClientCertVerifier;
-use rustls::server::{Acceptor, ClientHello, WebPkiClientVerifier};
+use rustls::server::{Acceptor, ClientHello};
 use rustls::sign::CertifiedKey;
 use rustls::{ServerConfig, pki_types::CertificateDer, pki_types::PrivateKeyDer};
 use time::OffsetDateTime;
@@ -149,7 +150,7 @@ fn key_context(host: &str) -> String {
 }
 
 fn certified_key(chain: Vec<CertificateDer<'static>>, key: PrivateKeyDer<'static>) -> Result<Arc<CertifiedKey>, TlsError> {
-    let signer = rustls::crypto::aws_lc_rs::sign::any_supported_type(&key).map_err(cert_err)?;
+    let signer = oauthz_tls::signing_key(&key).map_err(cert_err)?;
     Ok(Arc::new(CertifiedKey::new(chain, signer)))
 }
 
@@ -166,10 +167,15 @@ fn not_after(leaf: &[u8]) -> Result<OffsetDateTime, TlsError> {
     OffsetDateTime::from_unix_timestamp(cert.validity().not_after.timestamp()).map_err(cert_err)
 }
 
-fn server_config(key: Arc<CertifiedKey>, alpn: Vec<Vec<u8>>, client_verifier: Option<Arc<dyn ClientCertVerifier>>) -> Arc<ServerConfig> {
-    let builder = ServerConfig::builder_with_provider(Arc::new(rustls::crypto::aws_lc_rs::default_provider()))
-        .with_safe_default_protocol_versions()
-        .expect("aws-lc-rs supports the default protocol versions");
+/// A configuration for one handshake, under the TLS policy (TLS 1.3, its
+/// key exchange groups and ciphers).
+fn server_config(
+    policy: &oauthz_tls::Policy,
+    key: Arc<CertifiedKey>,
+    alpn: Vec<Vec<u8>>,
+    client_verifier: Option<Arc<dyn ClientCertVerifier>>,
+) -> Arc<ServerConfig> {
+    let builder = policy.server_config();
     let builder = match client_verifier {
         Some(v) => builder.with_client_cert_verifier(v),
         None => builder.with_no_client_auth(),
@@ -190,16 +196,14 @@ impl rustls::server::ResolvesServerCert for Fixed {
 
 /// A verifier that requires a client certificate chaining to a CA in the
 /// PEM bundle at `path`.
-fn client_verifier(path: &std::path::Path) -> Result<Arc<dyn ClientCertVerifier>, TlsError> {
+fn client_verifier(policy: &oauthz_tls::Policy, path: &std::path::Path) -> Result<Arc<dyn ClientCertVerifier>, TlsError> {
     let pem = std::fs::read(path).map_err(|e| TlsError::Cert(format!("{}: {e}", path.display())))?;
     let mut roots = rustls::RootCertStore::empty();
     for c in CertificateDer::pem_slice_iter(&pem) {
         roots.add(c.map_err(|e| TlsError::Cert(format!("{}: {e}", path.display())))?).map_err(|e| TlsError::Cert(format!("{}: {e}", path.display())))?;
     }
     // An empty bundle is refused by the builder (no root trust anchors).
-    WebPkiClientVerifier::builder_with_provider(Arc::new(roots), Arc::new(rustls::crypto::aws_lc_rs::default_provider()))
-        .build()
-        .map_err(|e| TlsError::Cert(format!("{}: {e}", path.display())))
+    policy.client_verifier(roots).map_err(|e| TlsError::Cert(format!("{}: {e}", path.display())))
 }
 
 /// The TLS server name of a ClientHello, normalized; `None` without SNI.
@@ -209,9 +213,9 @@ fn server_name(hello: &ClientHello<'_>) -> Option<String> {
 
 impl Tls {
     pub fn new(state: AppState, settings: TlsSettings) -> Result<Arc<Self>, TlsError> {
-        // The ACME client's HTTPS uses the process-wide provider; several
-        // are compiled in, so name it (a no-op once one is installed).
-        let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
+        // The ACME client's HTTPS uses the process-wide provider.
+        let policy = state.config.tls_policy;
+        policy.install().map_err(|e| TlsError::Cert(e.to_string()))?;
         let fixed = match &settings.source {
             CertSource::Files { cert, key } => {
                 let pem = std::fs::read_to_string(cert).map_err(|e| TlsError::Cert(format!("{}: {e}", cert.display())))?;
@@ -222,7 +226,7 @@ impl Tls {
             CertSource::Acme { .. } => None,
         };
         let client_verifier = match &settings.client_ca {
-            Some(path) => Some(client_verifier(path)?),
+            Some(path) => Some(client_verifier(&policy, path)?),
             None => None,
         };
         Ok(Arc::new(Self {
@@ -597,12 +601,12 @@ impl Tls {
         if acme {
             // RFC 8737: answer with the challenge certificate, then close.
             let host = sni.ok_or_else(|| TlsError::Refused("tls-alpn-01 without SNI".into()))?;
-            let cfg = server_config(self.challenge(&host).await?, vec![ACME_TLS_ALPN.to_vec()], None);
+            let cfg = server_config(&self.state.config.tls_policy, self.challenge(&host).await?, vec![ACME_TLS_ALPN.to_vec()], None);
             let _ = tokio::time::timeout(self.handshake_timeout(), start.into_stream(cfg)).await;
             return Ok(());
         }
         let key = self.certificate(sni.as_deref()).await?;
-        let cfg = server_config(key, vec![b"h2".to_vec(), b"http/1.1".to_vec()], self.client_verifier.clone());
+        let cfg = server_config(&self.state.config.tls_policy, key, vec![b"h2".to_vec(), b"http/1.1".to_vec()], self.client_verifier.clone());
         let stream = tokio::time::timeout(self.handshake_timeout(), start.into_stream(cfg))
             .await
             .map_err(|_| TlsError::Refused("handshake timed out".into()))?
@@ -755,7 +759,7 @@ mod tests {
         assert_eq!(parse_chain(&cert.pem()).unwrap().len(), 1);
         let empty = std::env::temp_dir().join(format!("oauthz-empty-ca-{}.pem", std::process::id()));
         std::fs::write(&empty, "").unwrap();
-        let e = client_verifier(&empty).err().unwrap().to_string();
+        let e = client_verifier(&oauthz_tls::Policy::default(), &empty).err().unwrap().to_string();
         assert!(e.contains("oauthz-empty-ca") && e.contains("root trust anchors"), "{e}");
         std::fs::remove_file(&empty).unwrap();
         // The not-served memory is bounded.

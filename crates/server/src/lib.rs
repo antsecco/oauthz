@@ -56,11 +56,11 @@ pub async fn init(config: Config, dns: Option<Arc<dyn dns::TxtResolver>>) -> any
         }
     }
     let mut sealer = Sealer::from_base64(&config.master_key)?;
-    let db = PgPoolOptions::new()
-        .max_connections(config.db_max_connections)
-        .acquire_timeout(std::time::Duration::from_secs(10))
-        .connect(&config.database_url)
-        .await?;
+    // sqlx never negotiates TLS itself: off this host the connection goes
+    // through the policy's relay (`oauthz_tls::postgres`).
+    let (db_options, db_relay) = oauthz_tls::postgres::connect_options(&config.database_url, &config.tls_policy).await?;
+    let db =
+        PgPoolOptions::new().max_connections(config.db_max_connections).acquire_timeout(std::time::Duration::from_secs(10)).connect_with(db_options).await?;
     MIGRATOR.run(&db).await?;
     oauthz_store::deployment::load_kdf(&db, &mut sealer).await?;
     // Queue audit events for the configured sinks from here on, first-start
@@ -79,7 +79,7 @@ pub async fn init(config: Config, dns: Option<Arc<dyn dns::TxtResolver>>) -> any
         Some(d) => d,
         None => Arc::new(dns::HickoryResolver::from_system()?),
     };
-    let client_tls = Arc::new(client_tls::ClientTls::load(&config.client_tls)?);
+    let client_tls = Arc::new(client_tls::ClientTls::load(&config.client_tls, config.tls_policy)?);
     let mut http = reqwest::Client::builder()
         .use_preconfigured_tls(client_tls.config(None)?)
         .redirect(reqwest::redirect::Policy::none())
@@ -96,6 +96,7 @@ pub async fn init(config: Config, dns: Option<Arc<dyn dns::TxtResolver>>) -> any
         sealer,
         http,
         client_tls,
+        db_relay: db_relay.map(Arc::new),
         schema: Arc::new(oauthz_authz::platform_schema()),
         dns,
         outbox: Default::default(),
@@ -111,11 +112,13 @@ pub async fn init(config: Config, dns: Option<Arc<dyn dns::TxtResolver>>) -> any
 /// key, so older keys can then be removed from `OAUTHZ_MASTER_KEYS`.
 pub async fn rekey(config: &Config) -> anyhow::Result<oauthz_store::deployment::RekeyReport> {
     let mut sealer = Sealer::from_base64(&config.master_key)?;
-    let db = PgPoolOptions::new().max_connections(2).connect(&config.database_url).await?;
+    let (db_options, db_relay) = oauthz_tls::postgres::connect_options(&config.database_url, &config.tls_policy).await?;
+    let db = PgPoolOptions::new().max_connections(2).connect_with(db_options).await?;
     MIGRATOR.run(&db).await?;
     oauthz_store::deployment::load_kdf(&db, &mut sealer).await?;
     let report = oauthz_store::deployment::rekey(&db, &sealer).await?;
     db.close().await;
+    drop(db_relay);
     Ok(report)
 }
 

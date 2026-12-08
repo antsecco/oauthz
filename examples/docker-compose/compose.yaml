@@ -22,6 +22,10 @@ x-oauthz: &oauthz
     # certificates. For mutual TLS let oauthz terminate TLS itself
     # (docs/OPERATIONS.md "Mutual TLS") and drop this line.
     OAUTHZ_MTLS: disabled
+    # This Postgres container serves no TLS, which the post-quantum strict
+    # default refuses for a database off the host. Point DATABASE_URL at a
+    # Postgres with TLS 1.3 and ML-KEM (sslmode=verify-full) and drop this line.
+    OAUTHZ_PQC_MODE: loose
   depends_on:
     postgres: { condition: service_healthy }
     redis: { condition: service_healthy }

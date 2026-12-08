@@ -19,6 +19,7 @@
 //! ```
 
 use crate::client_tls::ClientTls;
+use oauthz_tls::{rustls, tokio_rustls};
 use std::collections::BTreeMap;
 use std::path::PathBuf;
 use std::sync::Arc;

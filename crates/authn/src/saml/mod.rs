@@ -87,6 +87,8 @@ pub struct Expect<'a> {
     pub keys: &'a [Key],
     /// This SP's key, to decrypt encrypted assertions.
     pub sp_key: Option<&'a SpKey>,
+    /// Refuse assertions encrypted with keys shorter than 256 bits.
+    pub aes256_only: bool,
     pub now: OffsetDateTime,
 }
 
@@ -181,7 +183,7 @@ pub fn validate_response(xml: &str, e: &Expect<'_>) -> Result<Assertion, SamlErr
         dsig::verify(resp, sig, e.keys)?;
         outer_verified = true;
     }
-    let plain = xmlenc::decrypt_assertion(enc, key)?;
+    let plain = xmlenc::decrypt_assertion(enc, key, e.aes256_only)?;
     let plain = plain.trim();
     let range = enc.range();
     // No larger than the response: the plaintext is shorter than the
@@ -469,13 +471,15 @@ pub fn read_redirect(raw_query: &str, keys: &[Key], require_signature: bool) -> 
 
 /// SP metadata to give the IdP. With a certificate, it is published for
 /// signing and encryption, and AuthnRequests are declared signed; with a
-/// Single Logout URL, SLO is offered over HTTP-Redirect.
-pub fn sp_metadata(sp_entity_id: &str, acs_url: &str, certificate_b64: Option<&str>, slo_url: Option<&str>) -> String {
+/// Single Logout URL, SLO is offered over HTTP-Redirect. `aes256_only`
+/// leaves AES-128 out of the encryption methods offered.
+pub fn sp_metadata(sp_entity_id: &str, acs_url: &str, certificate_b64: Option<&str>, slo_url: Option<&str>, aes256_only: bool) -> String {
     let keys = certificate_b64
         .map(|c| {
             let ki = format!(r#"<ds:KeyInfo xmlns:ds="{}"><ds:X509Data><ds:X509Certificate>{}</ds:X509Certificate></ds:X509Data></ds:KeyInfo>"#, dsig::DSIG_NS, escape(c));
+            let aes128 = if aes256_only { "" } else { "<md:EncryptionMethod Algorithm=\"http://www.w3.org/2009/xmlenc11#aes128-gcm\"/>" };
             format!(
-                "\n    <md:KeyDescriptor use=\"signing\">{ki}</md:KeyDescriptor>\n    <md:KeyDescriptor use=\"encryption\">{ki}<md:EncryptionMethod Algorithm=\"http://www.w3.org/2009/xmlenc11#aes256-gcm\"/><md:EncryptionMethod Algorithm=\"http://www.w3.org/2009/xmlenc11#aes128-gcm\"/><md:EncryptionMethod Algorithm=\"http://www.w3.org/2001/04/xmlenc#aes256-cbc\"/><md:EncryptionMethod Algorithm=\"http://www.w3.org/2001/04/xmlenc#rsa-oaep-mgf1p\"/></md:KeyDescriptor>"
+                "\n    <md:KeyDescriptor use=\"signing\">{ki}</md:KeyDescriptor>\n    <md:KeyDescriptor use=\"encryption\">{ki}<md:EncryptionMethod Algorithm=\"http://www.w3.org/2009/xmlenc11#aes256-gcm\"/>{aes128}<md:EncryptionMethod Algorithm=\"http://www.w3.org/2001/04/xmlenc#aes256-cbc\"/><md:EncryptionMethod Algorithm=\"http://www.w3.org/2001/04/xmlenc#rsa-oaep-mgf1p\"/></md:KeyDescriptor>"
             )
         })
         .unwrap_or_default();

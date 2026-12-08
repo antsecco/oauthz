@@ -16,6 +16,9 @@ clients:
   ca: { secretName: corp-ca, key: bundle.pem }
   cert: { secretName: oauthz-outbound, key: tls.crt }
   key: { secretName: oauthz-outbound, key: tls.key }
+# The bundled PostgreSQL serves no TLS.
+pqc:
+  mode: loose
 postgresql:
   persistence:
     enabled: false
