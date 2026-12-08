@@ -915,6 +915,8 @@ fn logout_messages_missing_a_piece_are_refused() {
 fn metadata_missing_a_piece_is_refused() {
     const MD: &str = "urn:oasis:names:tc:SAML:2.0:metadata";
     for (xml, want) in [
+        ("<x".to_owned(), "not well-formed XML"),
+        (r#"<!DOCTYPE x [<!ENTITY a "b">]><x/>"#.to_owned(), "not well-formed XML"),
         ("<x/>".to_owned(), "no EntityDescriptor"),
         (format!(r#"<md:EntityDescriptor xmlns:md="{MD}" entityID="https://idp"/>"#), "no IDPSSODescriptor"),
         (

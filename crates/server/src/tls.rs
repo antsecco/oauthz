@@ -335,7 +335,7 @@ impl Tls {
             tokio::time::sleep(left.min(Duration::from_secs(2))).await;
             // Budget spent: a last look rather than an order with no time left.
             if Instant::now() >= deadline {
-                return self.load(&host).await?.map(|c| c.key).ok_or_else(|| TlsError::Acme(format!("no certificate for {host} yet")));
+                return Ok(self.load(&host).await?.ok_or_else(|| TlsError::Acme(format!("no certificate for {host} yet")))?.key);
             }
         }
     }

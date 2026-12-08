@@ -433,6 +433,9 @@ async fn database_client_certificates_and_url_errors() {
     let e = postgres::connect_options(&format!("{base}&sslcert={}", cert.display()), &STRICT).await.unwrap_err();
     assert_eq!(e.to_string(), "DATABASE_URL: sslcert and sslkey go together");
     assert!(matches!(postgres::connect_options("not a url", &STRICT).await, Err(DbTlsError::Url(_))));
+    // The relay's socket cannot be created: reported, not a panic.
+    let e = postgres::connect_options_in(&base, &STRICT, Path::new("/nonexistent/parent")).await.unwrap_err();
+    assert!(e.to_string().contains("relay socket"), "{e}");
     assert!(matches!(postgres::connect_options("postgres://u@db.example/x", &STRICT).await, Err(DbTlsError::PlainRefused(_))));
     assert!(matches!(
         postgres::connect_options(&format!("postgres://u@127.0.0.1:{port}/db?sslmode=require&sslrootcert=/nonexistent"), &STRICT).await,

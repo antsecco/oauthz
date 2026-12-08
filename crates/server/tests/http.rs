@@ -1076,6 +1076,11 @@ async fn hardening_headers_cors_rate_limit_and_metrics() {
     assert_eq!(r.headers["access-control-allow-origin"], "https://spa.example");
     assert!(r.headers.get("access-control-allow-credentials").is_none());
     assert_eq!(pre("https://evil.example").await.status, StatusCode::FORBIDDEN);
+    // A plain request from an origin not on the list is answered, but
+    // without the header that would let the browser hand it to the page.
+    let r = raw(&app, Method::GET, "/api/v1/me", &[("origin", "https://evil.example".into())], None).await;
+    assert!(r.headers.get("access-control-allow-origin").is_none(), "{:?}", r.headers);
+    assert_eq!(r.headers["vary"], "Origin");
 
     // Metrics need the configured token.
     assert_eq!(raw(&app, Method::GET, "/metrics", &[], None).await.status, StatusCode::UNAUTHORIZED);

@@ -264,6 +264,11 @@ mod tests {
         let tw = SmsProvider::Twilio { account_sid: "AC1".into(), auth_token: "t".into(), from: "+15550001".into(), api_base: Some(base.clone()) };
         tw.send(&http, &SmsMessage { to: "+14155550123".into(), text: "Your code is 123456".into() }).await.unwrap();
         assert!(tw.send(&http, &SmsMessage { to: "4155550123".into(), text: "x".into() }).await.is_err());
+        // A provider that cannot be reached, or a messaging service sender, is
+        // reported as the provider's failure.
+        let down = SmsProvider::Twilio { account_sid: "AC1".into(), auth_token: "t".into(), from: "MG1".into(), api_base: Some("http://127.0.0.1:9".into()) };
+        let e = down.send(&http, &SmsMessage { to: "+14155550123".into(), text: "x".into() }).await.unwrap_err();
+        assert!(matches!(e, SendError::Provider(_)), "{e:?}");
 
         let em = EmailProvider::Http { endpoint: format!("{base}/email"), signing_key: "k".into() };
         em.send(&http, &SmtpTls::default(), &EmailMessage { to: "a@b.c".into(), subject: "Code".into(), text: "123456".into(), html: None }).await.unwrap();
