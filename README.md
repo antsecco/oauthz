@@ -44,7 +44,7 @@ docker compose -f compose.quickstart.yaml exec oauthz oauthz bootstrap-token
 Or on Kubernetes:
 
 ```bash
-helm install oauthz oci://ghcr.io/antsecco/charts/oauthz --version 0.1.0-alpha.1 --set mtls.enabled=false
+helm install oauthz oci://ghcr.io/antsecco/charts/oauthz --version 0.1.0-alpha.1 --set mtls.enabled=false --set pqc.mode=loose
 kubectl exec deploy/oauthz -- oauthz bootstrap-token
 ```
 
