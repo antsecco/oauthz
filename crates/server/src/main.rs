@@ -9,7 +9,8 @@ async fn main() -> anyhow::Result<()> {
         None | Some("serve") => {}
         Some("healthcheck") => return healthcheck().await,
         Some("rekey") => {
-            tracing_subscriber::fmt().with_env_filter(EnvFilter::new("warn")).init();
+            // Logs go to stderr: stdout carries only the JSON report.
+            tracing_subscriber::fmt().with_env_filter(EnvFilter::new("warn")).with_writer(std::io::stderr).init();
             let config = oauthz_server::Config::from_env()?;
             config.tls_policy.install()?;
             let report = oauthz_server::rekey(&config).await?;
