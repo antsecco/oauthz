@@ -271,6 +271,13 @@ mod tests {
         assert_eq!(verify_dpop(&p, "POST", url, Some("at"), 1010).unwrap_err(), ProofError::Claim("ath"));
         let bound = dpop_proof(&k, "GET", "https://a/oauth/userinfo", Some("at"), 1000).unwrap();
         assert!(verify_dpop(&bound, "GET", "https://a/oauth/userinfo", Some("at"), 1000).is_ok());
+        // A server nonce rides along in the proof; one past 256 bytes is ignored.
+        assert_eq!(d.nonce, None);
+        let p = dpop_proof_with_nonce(&k, "POST", url, None, 1000, Some("n-1")).unwrap();
+        assert_eq!(verify_dpop(&p, "POST", url, None, 1000).unwrap().nonce.as_deref(), Some("n-1"));
+        let long = "n".repeat(257);
+        let p = dpop_proof_with_nonce(&k, "POST", url, None, 1000, Some(&long)).unwrap();
+        assert_eq!(verify_dpop(&p, "POST", url, None, 1000).unwrap().nonce, None);
         // A private key in the header, a missing key, or a plain JWT, is refused.
         let claims = json!({"jti": "j", "htm": "POST", "htu": url, "iat": 1000});
         let mut jwk = k.public_jwk().clone();
