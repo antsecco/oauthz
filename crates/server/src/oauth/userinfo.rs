@@ -21,7 +21,9 @@ use crate::state::AppState;
 use crate::tenancy::Tenancy;
 
 fn bearer_error(code: &str, desc: &str) -> Response {
-    let algs = crate::signing::DEFAULT_ALG.as_str();
+    // DPoP proofs are verified with ML-DSA only (REQ-PKJ-003), whatever
+    // oauthz signs its own tokens with.
+    let algs = oauthz_oidc::pq::PqAlg::ALL.map(|a| a.as_str()).join(" ");
     let challenge = format!("Bearer error=\"{code}\", error_description=\"{desc}\", DPoP algs=\"{algs}\"");
     let mut r = (StatusCode::UNAUTHORIZED, Json(json!({"error": code, "error_description": desc}))).into_response();
     r.headers_mut().extend(header::HeaderValue::from_str(&challenge).ok().map(|v| (header::WWW_AUTHENTICATE, v)));

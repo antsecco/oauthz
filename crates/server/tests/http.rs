@@ -3240,7 +3240,11 @@ async fn advanced_oauth_protocols() {
             raw(&app, Method::GET, "/oauth/userinfo", &h, None).await
         }
     };
-    assert_eq!(userinfo("Bearer", None).await.status, StatusCode::UNAUTHORIZED, "a bound token is not a bearer token");
+    let r = userinfo("Bearer", None).await;
+    assert_eq!(r.status, StatusCode::UNAUTHORIZED, "a bound token is not a bearer token");
+    // The challenge offers only the algorithms a proof is accepted with.
+    let challenge = r.headers["www-authenticate"].to_str().unwrap();
+    assert!(challenge.ends_with(r#"DPoP algs="ML-DSA-44 ML-DSA-65 ML-DSA-87""#), "{challenge}");
     assert_eq!(userinfo("DPoP", None).await.status, StatusCode::UNAUTHORIZED, "a proof is required");
     assert_eq!(userinfo("DPoP", Some(dpop(&dkey, "GET", "/oauth/userinfo", None))).await.status, StatusCode::UNAUTHORIZED, "ath is required");
     assert_eq!(userinfo("DPoP", Some(dpop(&stranger, "GET", "/oauth/userinfo", Some(&at)))).await.status, StatusCode::UNAUTHORIZED, "another key");
