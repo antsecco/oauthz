@@ -1,0 +1,217 @@
+# oauthz configuration: every setting, with its default and what it does.
+#
+# Load this file with OAUTHZ_CONFIG_FILE=/path/to/oauthz.yaml. Each key is
+# also an environment variable of the same name, and the environment wins
+# over the file, so keep secrets out of here and pass them as variables
+# (or as <NAME>_FILE, a path to a file holding the value).
+#
+# A value of null (or an empty string) means "not set": the default applies,
+# or, for a required setting, the server refuses to start until it is given.
+# Settings that take JSON (providers, audit sinks, routes) can be written as
+# YAML maps and lists here.
+#
+# More: docs/CONFIGURATION.md (how settings are read) and docs/OPERATIONS.md
+# (TLS, routes, providers, audit streaming and the rest in depth).
+
+# --- Required -------------------------------------------------------------
+
+# Region code embedded in every new identifier, e.g. eu1 or us1. Never
+# change it once data exists.
+OAUTHZ_REGION: null
+
+# Postgres connection URL, e.g. postgres://oauthz:…@db:5432/oauthz. Secret:
+# pass it in the environment, or as DATABASE_URL_FILE.
+DATABASE_URL: null
+
+# Master key sealing secrets at rest: 32 bytes, base64
+# (openssl rand -base64 32). Secret: environment or OAUTHZ_MASTER_KEY_FILE.
+OAUTHZ_MASTER_KEY: null
+
+# Several master keys, comma-separated, newest first (rotation: prepend a
+# new key, run `oauthz rekey`, then drop the old one). Wins over
+# OAUTHZ_MASTER_KEY. Secret, like it.
+OAUTHZ_MASTER_KEYS: null
+
+# --- Serving --------------------------------------------------------------
+
+# Address and port of the HTTP listener.
+OAUTHZ_LISTEN: 0.0.0.0:8080
+
+# Canonical URL of the default tenant: an origin without a path. Its host is
+# the base domain: tenants are served at {tenant}.{base}, root orgs at
+# {org}.{tenant}.{base}.
+OAUTHZ_PUBLIC_URL: http://localhost:8080
+
+# Slug of the default tenant, created on first start.
+OAUTHZ_DEFAULT_TENANT_SLUG: default
+
+# Where the first super admin's token is written on first start (mode 0600).
+# `oauthz bootstrap-token` prints it.
+OAUTHZ_BOOTSTRAP_PAT_FILE: ./bootstrap-admin.pat
+
+# Directory of the built hosted UI, served at /ui/. null: ./ui/dist if it
+# holds an index.html, else no UI.
+OAUTHZ_UI_DIR: null
+
+# Seconds a request may take before it is cancelled.
+OAUTHZ_REQUEST_TIMEOUT_SECS: 30
+
+# Largest request body accepted, in bytes (1 MiB).
+OAUTHZ_MAX_BODY_BYTES: 1048576
+
+# Run the background workers (webhook deliveries, audit streaming,
+# housekeeping, certificate renewals) in this process. Turn off on replicas that only
+# serve, as long as one instance runs them.
+OAUTHZ_RUN_WORKERS: true
+
+# --- Built-in HTTPS and mutual TLS ------------------------------------------
+
+# Mutual TLS: `required` (clients must present a certificate signed by
+# OAUTHZ_TLS_CA_FILE; the server refuses to start without the files below)
+# or `disabled` (behind a proxy that terminates TLS, or for a trial).
+OAUTHZ_MTLS: required
+
+# Address of the HTTPS listener, e.g. 0.0.0.0:8443. null: no built-in HTTPS.
+# Needs an https OAUTHZ_PUBLIC_URL.
+OAUTHZ_TLS_LISTEN: null
+
+# Certificate chain and private key (PEM). Leave both null to get
+# certificates from ACME instead.
+OAUTHZ_TLS_CERT_FILE: null
+OAUTHZ_TLS_KEY_FILE: null
+
+# CA (PEM) that client certificates must chain to, with mutual TLS.
+OAUTHZ_TLS_CA_FILE: null
+
+# ACME directory, contact email and, for a private ACME CA, its root (PEM).
+OAUTHZ_ACME_DIRECTORY: https://acme-v02.api.letsencrypt.org/directory
+OAUTHZ_ACME_EMAIL: null
+OAUTHZ_ACME_CA_FILE: null
+
+# With built-in HTTPS, the plain listener redirects to it (health and
+# metrics excepted). Turning it off needs OAUTHZ_MTLS=disabled.
+OAUTHZ_HTTP_REDIRECT: true
+
+# Post-quantum key exchange on every TLS connection, the database's
+# included; TLS 1.3 always. Mode `strict`: key exchange only through ML-KEM
+# and 256-bit ciphers. `loose`: ML-KEM preferred, classical groups accepted
+# from peers that lack it (many managed Postgres services). Disabled: the
+# TLS library's defaults, still TLS 1.3 only.
+OAUTHZ_PQC_ENABLED: true
+OAUTHZ_PQC_MODE: strict
+
+# Outbound TLS: extra trusted CAs (added to the public roots), and a client
+# certificate and key for servers that ask for one (set both or neither).
+OAUTHZ_CLIENT_TLS_CA_FILE: null
+OAUTHZ_CLIENT_TLS_CERT_FILE: null
+OAUTHZ_CLIENT_TLS_KEY_FILE: null
+
+# --- Proxies and networking --------------------------------------------------
+
+# Take the client IP from X-Forwarded-For. Only behind a reverse proxy you
+# trust, which must overwrite the header.
+OAUTHZ_TRUST_PROXY_HEADERS: false
+
+# How many proxies append to X-Forwarded-For: the client IP is the entry
+# this many places from the right.
+OAUTHZ_TRUSTED_PROXY_HOPS: 1
+
+# Allow webhooks, identity providers and delivery providers on private or
+# loopback addresses (off: such requests are refused, against SSRF).
+OAUTHZ_ALLOW_PRIVATE_OUTBOUND: false
+
+# --- Database and cache --------------------------------------------------------
+
+# Largest number of database connections per instance.
+OAUTHZ_DB_MAX_CONNECTIONS: 20
+
+# Redis URL, e.g. redis://redis:6379. Shares rate limits and cache
+# invalidation between replicas. Secret if it holds a password.
+REDIS_URL: null
+
+# Seconds each instance caches host → tenant routing; 0 turns in-process
+# caches off.
+OAUTHZ_CACHE_TTL_SECS: 10
+
+# --- Security -------------------------------------------------------------------
+
+# API and token requests per client IP per minute; sign-in steps get half.
+# 0 turns rate limiting off.
+OAUTHZ_RATE_LIMIT_PER_MINUTE: 300
+
+# Require server-provided nonces in DPoP proofs (RFC 9449).
+OAUTHZ_DPOP_NONCE: false
+
+# Where breached-password range queries go ({url}{hash prefix}).
+OAUTHZ_BREACH_RANGE_URL: https://api.pwnedpasswords.com/range/
+
+# Override the CAPTCHA verification endpoint (enterprise or self-hosted
+# endpoints). null: each provider's own.
+OAUTHZ_CAPTCHA_VERIFY_URL: null
+
+# --- Email and SMS ----------------------------------------------------------------
+
+# Deployment-wide email provider for tenants without their own (they can set
+# one in the console). Secret: it holds credentials. Example:
+#   OAUTHZ_EMAIL_PROVIDER:
+#     provider: sendgrid            # or smtp, mailgun, postmark, ses, resend,
+#     api_key: …                    # brevo, sparkpost, mailjet, mandrill
+#     from: Auth <no-reply@example.com>
+OAUTHZ_EMAIL_PROVIDER: null
+
+# Deployment-wide SMS provider, e.g. {provider: twilio, …}. Secret.
+OAUTHZ_SMS_PROVIDER: null
+
+# Allow the `log` email/SMS provider, which writes one-time codes to the
+# log, on an https deployment. Always allowed on http (development).
+OAUTHZ_ALLOW_LOG_PROVIDER: false
+
+# --- Observability ------------------------------------------------------------------
+
+# Log format: text or json.
+OAUTHZ_LOG_FORMAT: text
+
+# Expose Prometheus metrics at /metrics.
+OAUTHZ_METRICS: true
+
+# Require `Authorization: Bearer <token>` on /metrics. Secret.
+OAUTHZ_METRICS_TOKEN: null
+
+# Stream audit events as JSON Lines to HTTP endpoints, TCP log shippers,
+# files or standard output,
+# besides storing them. A list of sinks; see docs/OPERATIONS.md#audit-streaming.
+OAUTHZ_AUDIT_SINKS: []
+
+# --- Routes ----------------------------------------------------------------------------
+
+# Public paths of the well-known routes, for deployments that must match an
+# existing URL layout. OAUTHZ_ROUTES maps route names to paths in one go;
+# OAUTHZ_ROUTE_<NAME> sets one and wins. Discovery documents follow.
+OAUTHZ_ROUTES: {}
+OAUTHZ_ROUTE_AUTHORIZE: /oauth/authorize
+OAUTHZ_ROUTE_TOKEN: /oauth/token
+OAUTHZ_ROUTE_PAR: /oauth/par
+OAUTHZ_ROUTE_DEVICE_AUTHORIZATION: /oauth/device_authorization
+OAUTHZ_ROUTE_DEVICE: /oauth/device
+OAUTHZ_ROUTE_INTROSPECT: /oauth/introspect
+OAUTHZ_ROUTE_REVOKE: /oauth/revoke
+OAUTHZ_ROUTE_USERINFO: /oauth/userinfo
+OAUTHZ_ROUTE_END_SESSION: /oauth/logout
+OAUTHZ_ROUTE_JWKS: /oauth/jwks
+OAUTHZ_ROUTE_LOGIN: /login
+OAUTHZ_ROUTE_API: /api/v1
+OAUTHZ_ROUTE_SCIM: /scim/v2
+OAUTHZ_ROUTE_UI: /ui
+OAUTHZ_ROUTE_HEALTHZ: /healthz
+OAUTHZ_ROUTE_READYZ: /readyz
+OAUTHZ_ROUTE_METRICS: /metrics
+OAUTHZ_ROUTE_TLS_ASK: /tls/ask
+
+# --- Environment only ----------------------------------------------------------------------
+#
+# Read by libraries before this file is, so set them in the environment:
+#   RUST_LOG                        log filter (default: info,sqlx=warn)
+#   OTEL_EXPORTER_OTLP_ENDPOINT     turns on OpenTelemetry trace export
+#   OTEL_EXPORTER_OTLP_TRACES_ENDPOINT
+#   OTEL_SERVICE_NAME               service name in traces (default: oauthz)
+#   OAUTHZ_CONFIG_FILE              this file's path
