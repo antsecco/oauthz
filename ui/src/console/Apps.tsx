@@ -273,6 +273,7 @@ function AppForm({ app, onSaved }: { app: any; onSaved: () => void }) {
     require_par: !!app.require_par,
     require_signed_request_object: !!app.require_signed_request_object,
     resource_uri: app.resource_uri ?? "",
+    detail_types: (app.authorization_details_types ?? []).join(" "),
   });
   const [jwksError, setJwksError] = useState<string | null>(null);
   const [addOrg, setAddOrg] = useState("");
@@ -311,6 +312,7 @@ function AppForm({ app, onSaved }: { app: any; onSaved: () => void }) {
           require_par: f.require_par,
           require_signed_request_object: f.require_signed_request_object,
           resource_uri: f.resource_uri || null,
+          authorization_details_types: f.detail_types.split(/[\s,]+/).filter(Boolean),
         }));
         if (ok) { setSaved(true); onSaved(); }
       }}>
@@ -334,6 +336,7 @@ function AppForm({ app, onSaved }: { app: any; onSaved: () => void }) {
         <Field label="Front-channel logout URI" hint="Loaded in a hidden frame of the sign-out page, with iss and sid."><input type="url" value={f.frontchannel} onChange={(e) => setF({ ...f, frontchannel: e.target.value })} /></Field>
         <Check label="Ask users for consent before the first sign-in" checked={f.require_consent} onChange={(v) => setF({ ...f, require_consent: v })} />
         <Field label="Resource indicator (RFC 8707)" hint="Tokens requested with resource set to this URI get it as their audience."><input type="url" value={f.resource_uri} onChange={(e) => setF({ ...f, resource_uri: e.target.value })} /></Field>
+        <Field label="Authorization detail types (RFC 9396)" hint="Space separated; types declared under Login & sessions. Empty: no authorization_details."><input value={f.detail_types} onChange={(e) => setF({ ...f, detail_types: e.target.value })} placeholder="payment_initiation" /></Field>
         <Check label="Require DPoP-bound tokens (RFC 9449)" checked={f.require_dpop} onChange={(v) => setF({ ...f, require_dpop: v })} />
         <Check label="Require pushed authorization requests (RFC 9126)" checked={f.require_par} onChange={(v) => setF({ ...f, require_par: v })} />
         <Check label="Require signed request objects (RFC 9101, signed with a key below)" checked={f.require_signed_request_object} onChange={(v) => setF({ ...f, require_signed_request_object: v })} />

@@ -80,6 +80,9 @@ pub struct TokenForm {
     pub(super) requested_token_type: Option<String>,
     pub(super) audience: Option<String>,
     pub(super) resource: Option<String>,
+    /// RFC 9396: details for client_credentials, or a subset of those
+    /// granted for authorization_code and refresh_token.
+    pub(super) authorization_details: Option<String>,
 }
 
 fn form_decode(s: &str) -> String {
@@ -207,6 +210,9 @@ async fn token_inner(s: &AppState, t: &Tenancy, meta: RequestMeta, headers: &Hea
     if app.app.require_dpop && dpop.is_none() {
         return Err(OAuthError::new(OAuthErrorCode::InvalidDpopProof, "this client must send a DPoP proof"));
     }
+    if f.authorization_details.is_some() && matches!(kind, GrantKind::Device | GrantKind::Exchange) {
+        return Err(super::rar::unsupported());
+    }
     let ctx = audit_ctx(t, &app, meta);
     let dpop = dpop.as_deref();
     match kind {
@@ -303,6 +309,7 @@ async fn code_grant(s: &AppState, t: &Tenancy, ctx: AuditCtx, app: &AppRecord, f
             if !still_member(s, t, row.org_id.as_deref(), user.id).await {
                 return Err(OAuthError::invalid_grant("no longer a member of the organization"));
             }
+            let details = super::rar::narrow(f.authorization_details.as_deref(), &row.authorization_details)?;
             let family = uuid::Uuid::new_v4().to_string();
             let issued = issue(
                 s,
@@ -323,6 +330,8 @@ async fn code_grant(s: &AppState, t: &Tenancy, ctx: AuditCtx, app: &AppRecord, f
                     audience,
                     act: None,
                     not_after: None,
+                    authorization_details: details,
+                    granted_details: row.authorization_details.0.clone(),
                 },
             )
             .await?;
@@ -396,6 +405,7 @@ async fn refresh_grant(s: &AppState, t: &Tenancy, ctx: AuditCtx, app: &AppRecord
     };
     match (redeem_refresh(facts), row, user) {
         (RefreshOutcome::Rotate, Some(row), Some(user)) => {
+            let details = super::rar::narrow(f.authorization_details.as_deref(), &row.authorization_details)?;
             store::mark_refresh_used(tx.conn(), &rt_hash).await.map_err(db_error)?;
             let issued = issue(
                 s,
@@ -416,6 +426,8 @@ async fn refresh_grant(s: &AppState, t: &Tenancy, ctx: AuditCtx, app: &AppRecord
                     audience,
                     act: None,
                     not_after: None,
+                    authorization_details: details,
+                    granted_details: row.authorization_details.0.clone(),
                 },
             )
             .await?;
@@ -455,6 +467,13 @@ async fn client_credentials(s: &AppState, t: &Tenancy, ctx: AuditCtx, app: &AppR
         .filter(|s| !["openid", "offline_access", "profile", "email", "phone"].contains(&s.as_str()))
         .collect();
     let audience = resource_audience(s, t, f.resource.as_deref()).await?;
+    let details = match f.authorization_details.as_deref() {
+        Some(raw) => {
+            let settings = oauthz_store::tenants::settings(&s.db, t.tenant_id).await.map_err(db_error)?;
+            super::rar::parse(raw, &settings, &app.app.authorization_details_types)?
+        }
+        None => Vec::new(),
+    };
     let mut tx = AuditedTx::begin(&s.db, ctx).await.map_err(db_error)?;
     let issued = issue(
         s,
@@ -475,6 +494,8 @@ async fn client_credentials(s: &AppState, t: &Tenancy, ctx: AuditCtx, app: &AppR
             audience,
             act: None,
             not_after: None,
+            granted_details: details.clone(),
+            authorization_details: details,
         },
     )
     .await?;
@@ -517,11 +538,15 @@ pub async fn introspect(State(s): State<AppState>, t: Tenancy, headers: HeaderMa
         if !live {
             return inactive();
         }
-        return reply(json!({
+        let mut body = json!({
             "active": true, "token_type": "refresh_token", "client_id": r.app_id, "sub": r.subject_id,
             "scope": scope::join(&r.scopes), "exp": r.expires_at.unix_timestamp(), "iss": t.issuer,
             "tenant_id": t.tenant_id, "org_id": r.org_id,
-        }));
+        });
+        if !r.authorization_details.is_empty() {
+            body["authorization_details"] = json!(r.authorization_details.0);
+        }
+        return reply(body);
     }
     match crate::signing::verify_access_token(&s, t.tenant_id, &t.issuer, token).await {
         Ok(claims) if access_token_live(&s, &t, &claims).await => {

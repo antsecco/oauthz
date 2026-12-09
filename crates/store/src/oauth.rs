@@ -381,13 +381,15 @@ pub struct Code {
     pub consumed_at: Option<OffsetDateTime>,
     pub family_id: Option<String>,
     pub access_jti: Option<String>,
+    /// RFC 9396: the authorization details the user consented to.
+    pub authorization_details: sqlx::types::Json<Vec<serde_json::Value>>,
 }
 
 pub async fn insert_code(conn: &mut PgConnection, tenant_id: TenantId, hash: &[u8; 32], c: &Code) -> Result<()> {
     sqlx::query(
         "INSERT INTO authorization_codes (code_hash, tenant_id, app_id, user_id, session_id, org_id, redirect_uri,
-                scopes, nonce, code_challenge, auth_time, amr, expires_at, dpop_jkt)
-         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14)",
+                scopes, nonce, code_challenge, auth_time, amr, expires_at, dpop_jkt, authorization_details)
+         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15)",
     )
     .bind(hash.as_slice())
     .bind(tenant_id.to_string())
@@ -403,6 +405,7 @@ pub async fn insert_code(conn: &mut PgConnection, tenant_id: TenantId, hash: &[u
     .bind(&c.amr)
     .bind(c.expires_at)
     .bind(&c.dpop_jkt)
+    .bind(&c.authorization_details)
     .execute(conn)
     .await?;
     Ok(())
@@ -412,7 +415,7 @@ pub async fn insert_code(conn: &mut PgConnection, tenant_id: TenantId, hash: &[u
 pub async fn lock_code(conn: &mut PgConnection, tenant_id: TenantId, hash: &[u8; 32]) -> Result<Option<Code>> {
     Ok(sqlx::query_as(
         "SELECT app_id, user_id, session_id, org_id, redirect_uri, scopes, nonce, code_challenge, dpop_jkt, auth_time, amr,
-                expires_at, consumed_at, family_id, access_jti
+                expires_at, consumed_at, family_id, access_jti, authorization_details
            FROM authorization_codes WHERE code_hash = $1 AND tenant_id = $2 FOR UPDATE",
     )
     .bind(hash.as_slice())
@@ -451,13 +454,15 @@ pub struct Refresh {
     pub expires_at: OffsetDateTime,
     /// RFC 9449: the DPoP key a public client's refresh token is bound to.
     pub dpop_jkt: Option<String>,
+    /// RFC 9396: the authorization details of the grant.
+    pub authorization_details: sqlx::types::Json<Vec<serde_json::Value>>,
 }
 
 pub async fn insert_refresh(conn: &mut PgConnection, tenant_id: TenantId, hash: &[u8; 32], r: &Refresh) -> Result<()> {
     sqlx::query(
         "INSERT INTO refresh_tokens (token_hash, tenant_id, family_id, app_id, subject_type, subject_id, session_id,
-                org_id, scopes, auth_time, amr, expires_at, dpop_jkt)
-         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13)",
+                org_id, scopes, auth_time, amr, expires_at, dpop_jkt, authorization_details)
+         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14)",
     )
     .bind(hash.as_slice())
     .bind(tenant_id.to_string())
@@ -472,6 +477,7 @@ pub async fn insert_refresh(conn: &mut PgConnection, tenant_id: TenantId, hash: 
     .bind(&r.amr)
     .bind(r.expires_at)
     .bind(&r.dpop_jkt)
+    .bind(&r.authorization_details)
     .execute(conn)
     .await?;
     Ok(())
@@ -480,7 +486,7 @@ pub async fn insert_refresh(conn: &mut PgConnection, tenant_id: TenantId, hash: 
 pub async fn lock_refresh(conn: &mut PgConnection, tenant_id: TenantId, hash: &[u8; 32]) -> Result<Option<Refresh>> {
     Ok(sqlx::query_as(
         "SELECT family_id, app_id, subject_type, subject_id, session_id, org_id, scopes, auth_time, amr, used_at,
-                revoked_at, expires_at, dpop_jkt
+                revoked_at, expires_at, dpop_jkt, authorization_details
            FROM refresh_tokens WHERE token_hash = $1 AND tenant_id = $2 FOR UPDATE",
     )
     .bind(hash.as_slice())

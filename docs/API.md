@@ -73,6 +73,40 @@ take their defaults, and it cannot switch between public and confidential or
 native and web) or deletes (`DELETE`) itself (RFC 7592). Revoking the initial
 access token leaves the apps it registered in place.
 
+## Rich authorization requests
+
+Clients can ask for fine-grained permissions with `authorization_details`
+(RFC 9396) instead of, or beside, scopes: a JSON array of objects, each with
+a `type`. A tenant administrator first declares the types (tenant settings,
+`authorization_details_types`, or the console's Login & sessions page):
+
+```json
+[{"type": "payment_initiation", "description": "Make a payment from your account",
+  "actions": ["initiate", "status"], "locations": ["https://pay.example.com"],
+  "fields": ["instructedAmount", "creditorName"]}]
+```
+
+`description` is what users see when asked to consent; non-empty `actions`
+and `locations` bound what a detail may list; `fields` names the members a
+detail may hold beyond the common ones (`type`, `locations`, `actions`,
+`datatypes`, `identifier`, `privileges`). Each app then lists the types it
+may request (`authorization_details_types`, also as registration metadata).
+Discovery advertises the declared types as
+`authorization_details_types_supported`.
+
+The parameter is accepted at `/oauth/authorize` (URL-encoded JSON), in
+pushed requests and in signed request objects (as a JSON array), up to 10
+details and 8 KiB; anything else is refused with
+`invalid_authorization_details`. Users are asked to consent on every request
+that carries details, even when signed in (`prompt=none` gets
+`consent_required`). The granted details come back in the token response and
+the access token's `authorization_details` claim; at the token endpoint a
+client may ask for a subset of those granted (each detail exactly as
+granted), for the code or on refresh, and the refresh token keeps the whole
+grant. Introspection reports them. Client credentials requests may carry
+details too (checked the same way, no consent); the device grant and token
+exchange refuse them.
+
 ## Login flow API
 
 The hosted UI drives sign-in through a JSON API that your own UI can use as

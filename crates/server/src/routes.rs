@@ -65,6 +65,11 @@ async fn discovery(State(s): State<AppState>, t: Tenancy) -> Json<Value> {
     // Clients sign assertions, DPoP proofs and request objects with ML-DSA
     // only (oauthz_oidc::pq).
     let algs: Vec<&str> = oauthz_oidc::pq::PqAlg::ALL.iter().map(|a| a.as_str()).collect();
+    // RFC 9396 §10: the tenant's declared types (none if they cannot be read).
+    let detail_types: Vec<String> = oauthz_store::tenants::settings(&s.db, t.tenant_id)
+        .await
+        .map(|v| v.authorization_details_types.into_iter().map(|d| d.kind).collect())
+        .unwrap_or_default();
     Json(json!({
         "issuer": i,
         "authorization_endpoint": u("authorize"),
@@ -101,8 +106,9 @@ async fn discovery(State(s): State<AppState>, t: Tenancy) -> Json<Value> {
             "sub", "iss", "aud", "exp", "iat", "auth_time", "nonce", "amr", "azp", "sid", "at_hash",
             "name", "given_name", "family_name", "preferred_username", "picture", "locale",
             "email", "email_verified", "phone_number", "phone_number_verified",
-            "tenant_id", "org_id", "cnf", "act"
+            "tenant_id", "org_id", "cnf", "act", "authorization_details"
         ],
+        "authorization_details_types_supported": detail_types,
         // Request objects (RFC 9101) by value or pushed; never fetched by
         // reference, which is what request_uri_parameter_supported means.
         "request_parameter_supported": true,

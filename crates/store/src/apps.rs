@@ -33,6 +33,7 @@ struct Row {
     require_par: bool,
     require_signed_request_object: bool,
     resource_uri: Option<String>,
+    authorization_details_types: Vec<String>,
     description: Option<String>,
 }
 
@@ -83,6 +84,7 @@ impl TryFrom<Row> for AppRecord {
                 require_par: r.require_par,
                 require_signed_request_object: r.require_signed_request_object,
                 resource_uri: r.resource_uri,
+                authorization_details_types: r.authorization_details_types,
                 description: r.description,
             },
             secret_hash,
@@ -93,7 +95,7 @@ impl TryFrom<Row> for AppRecord {
 const COLS: &str = "id, tenant_id, project_id, name, app_type, client_secret_hash, redirect_uris, \
                     post_logout_redirect_uris, allowed_scopes, grant_types, allowed_orgs, require_consent, \
                     backchannel_logout_uri, frontchannel_logout_uri, jwks, token_endpoint_auth_method, \
-                    require_dpop, require_par, require_signed_request_object, resource_uri, description";
+                    require_dpop, require_par, require_signed_request_object, resource_uri, authorization_details_types, description";
 
 pub const DEVICE_CODE: &str = "urn:ietf:params:oauth:grant-type:device_code";
 pub const TOKEN_EXCHANGE: &str = "urn:ietf:params:oauth:grant-type:token-exchange";
@@ -298,6 +300,28 @@ pub struct AppPatch {
     pub require_signed_request_object: Option<bool>,
     #[serde(default, deserialize_with = "crate::double_option")]
     pub resource_uri: Option<Option<String>>,
+    pub authorization_details_types: Option<Vec<String>>,
+}
+
+/// The most `authorization_details` types an app may list.
+pub const MAX_DETAIL_TYPES: usize = 32;
+
+/// An app's `authorization_details_types`: distinct type names. Whether the
+/// tenant declares them is checked at request time, since the tenant's
+/// declarations can change after the app's.
+fn check_detail_types(types: &[String]) -> Result<()> {
+    if types.len() > MAX_DETAIL_TYPES {
+        return Err(StoreError::Invalid(format!("at most {MAX_DETAIL_TYPES} authorization_details_types")));
+    }
+    for (i, t) in types.iter().enumerate() {
+        if !oauthz_domain::settings::valid_detail_type(t) {
+            return Err(StoreError::Invalid(format!("authorization_details_types: {t:?} is not a valid type name")));
+        }
+        if types[..i].contains(t) {
+            return Err(StoreError::Invalid(format!("authorization_details_types: {t:?} is listed twice")));
+        }
+    }
+    Ok(())
 }
 
 /// Applies a patch, re-checking the same invariants as [`create`]. The
@@ -361,6 +385,10 @@ pub async fn update(tx: &mut AuditedTx, app_id: AppId, p: AppPatch) -> Result<Ap
     if let Some(v) = p.resource_uri {
         app.resource_uri = v;
     }
+    if let Some(v) = p.authorization_details_types {
+        check_detail_types(&v)?;
+        app.authorization_details_types = v;
+    }
     let confidential = is_confidential(app.app_type);
     if let Some(v) = p.grant_types {
         check_grant_types(confidential, &v)?;
@@ -379,7 +407,7 @@ pub async fn update(tx: &mut AuditedTx, app_id: AppId, p: AppPatch) -> Result<Ap
                 allowed_scopes = $7, grant_types = $8, allowed_orgs = $9, require_consent = $10,
                 backchannel_logout_uri = $11, frontchannel_logout_uri = $12, jwks = $13,
                 token_endpoint_auth_method = $14, require_dpop = $15, require_par = $16, resource_uri = $17,
-                require_signed_request_object = $18, updated_at = now()
+                require_signed_request_object = $18, authorization_details_types = $19, updated_at = now()
           WHERE id = $1 AND tenant_id = $2",
     )
     .bind(app_id.to_string())
@@ -400,6 +428,7 @@ pub async fn update(tx: &mut AuditedTx, app_id: AppId, p: AppPatch) -> Result<Ap
     .bind(app.require_par)
     .bind(&app.resource_uri)
     .bind(app.require_signed_request_object)
+    .bind(&app.authorization_details_types)
     .execute(tx.conn())
     .await
     .map_err(crate::error::conflict_as(|| "another app already uses this resource_uri".into()))?;
@@ -414,6 +443,7 @@ pub async fn update(tx: &mut AuditedTx, app_id: AppId, p: AppPatch) -> Result<Ap
         "require_par": app.require_par,
         "require_signed_request_object": app.require_signed_request_object,
         "resource_uri": app.resource_uri,
+        "authorization_details_types": app.authorization_details_types,
     })));
     Ok(app)
 }

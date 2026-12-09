@@ -34,6 +34,8 @@ pub enum OAuthErrorCode {
     /// RFC 7591 §3.2.2 (dynamic client registration).
     InvalidRedirectUri,
     InvalidClientMetadata,
+    /// RFC 9396 §5: `authorization_details` is malformed or not allowed.
+    InvalidAuthorizationDetails,
 }
 
 impl OAuthErrorCode {
@@ -94,5 +96,6 @@ mod tests {
         let e = OAuthError::new(OAuthErrorCode::InvalidClientMetadata, "bad");
         assert_eq!(serde_json::to_value(&e).unwrap()["error"], "invalid_client_metadata");
         assert_eq!(serde_json::to_value(OAuthErrorCode::InvalidRedirectUri).unwrap(), "invalid_redirect_uri");
+        assert_eq!(serde_json::to_value(OAuthErrorCode::InvalidAuthorizationDetails).unwrap(), "invalid_authorization_details");
     }
 }

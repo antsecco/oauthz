@@ -98,6 +98,65 @@ impl Default for LoginSettings {
     }
 }
 
+/// An `authorization_details` type the tenant's clients may request (Rich
+/// Authorization Requests, RFC 9396). The type says what a detail means; the
+/// lists bound what a detail of the type may contain.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AuthorizationDetailType {
+    /// The value of a detail's `type` (a short name or a URI).
+    #[serde(rename = "type")]
+    pub kind: String,
+    /// What a detail of this type lets the client do: shown to the user
+    /// when they are asked to consent.
+    pub description: String,
+    /// The `actions` a detail may list; empty: any.
+    #[serde(default)]
+    pub actions: Vec<String>,
+    /// The `locations` a detail may list; empty: any.
+    #[serde(default)]
+    pub locations: Vec<String>,
+    /// Members beyond the common ones (RFC 9396 §2.2) a detail may hold.
+    #[serde(default)]
+    pub fields: Vec<String>,
+}
+
+/// The members every detail may hold (RFC 9396 §2, §2.2).
+pub const COMMON_DETAIL_FIELDS: [&str; 6] = ["type", "locations", "actions", "datatypes", "identifier", "privileges"];
+/// The most `authorization_details` types a tenant may declare.
+pub const MAX_DETAIL_TYPES: usize = 32;
+/// The most entries of a type's `actions`, `locations` or `fields`.
+const MAX_DETAIL_LIST: usize = 64;
+
+/// A detail type name, action, location or field name: 1–200 visible ASCII
+/// characters (URIs included).
+pub fn valid_detail_type(s: &str) -> bool {
+    (1..=200).contains(&s.len()) && s.bytes().all(|b| b.is_ascii_graphic())
+}
+
+impl AuthorizationDetailType {
+    fn validate(&self) -> Result<(), String> {
+        let k = &self.kind;
+        if !valid_detail_type(k) {
+            return Err(format!("authorization_details_types: {k:?} is not a valid type name"));
+        }
+        if self.description.trim().is_empty() || self.description.len() > 500 {
+            return Err(format!("authorization_details_types: {k}: description must be 1-500 characters"));
+        }
+        for (name, list) in [("actions", &self.actions), ("locations", &self.locations), ("fields", &self.fields)] {
+            if list.len() > MAX_DETAIL_LIST {
+                return Err(format!("authorization_details_types: {k}: at most {MAX_DETAIL_LIST} {name}"));
+            }
+            if let Some(bad) = list.iter().find(|v| !valid_detail_type(v)) {
+                return Err(format!("authorization_details_types: {k}: {name} entry {bad:?} is not valid"));
+            }
+        }
+        if let Some(f) = self.fields.iter().find(|f| COMMON_DETAIL_FIELDS.contains(&f.as_str())) {
+            return Err(format!("authorization_details_types: {k}: {f} is a common field, not an extra one"));
+        }
+        Ok(())
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct TenantSettings {
@@ -128,6 +187,8 @@ pub struct TenantSettings {
     pub password_check_breached: bool,
     /// Sign-in risk signals and what they require.
     pub risk: RiskSettings,
+    /// The `authorization_details` types clients may request (RFC 9396).
+    pub authorization_details_types: Vec<AuthorizationDetailType>,
 }
 
 pub const MIN_SESSION_TTL: i64 = 300;
@@ -148,6 +209,7 @@ impl Default for TenantSettings {
             password_min_length: 8,
             password_check_breached: false,
             risk: RiskSettings::default(),
+            authorization_details_types: Vec::new(),
         }
     }
 }
@@ -193,7 +255,21 @@ impl TenantSettings {
                 return Err(format!("cors origin {o:?} must be scheme://host[:port]"));
             }
         }
+        if self.authorization_details_types.len() > MAX_DETAIL_TYPES {
+            return Err(format!("authorization_details_types: at most {MAX_DETAIL_TYPES} types"));
+        }
+        for (i, d) in self.authorization_details_types.iter().enumerate() {
+            d.validate()?;
+            if self.authorization_details_types[..i].iter().any(|o| o.kind == d.kind) {
+                return Err(format!("authorization_details_types: {} is declared twice", d.kind));
+            }
+        }
         Ok(())
+    }
+
+    /// The declared detail type named `kind`.
+    pub fn detail_type(&self, kind: &str) -> Option<&AuthorizationDetailType> {
+        self.authorization_details_types.iter().find(|d| d.kind == kind)
     }
 }
 
@@ -248,5 +324,48 @@ mod tests {
         assert_eq!(actions, [Action::Allow, Action::Mfa, Action::Block]);
         let r: RiskSettings = serde_json::from_str(r#"{"action":"block","threshold":70}"#).unwrap();
         assert_eq!(r, RiskSettings { notify_new_device: false, action: RiskAction::Block, threshold: 70 });
+    }
+
+    #[test]
+    fn authorization_detail_types() {
+        let payment = || AuthorizationDetailType {
+            kind: "payment_initiation".into(),
+            description: "Initiate payments".into(),
+            actions: vec!["initiate".into(), "status".into()],
+            locations: vec!["https://pay.example.com".into()],
+            fields: vec!["instructedAmount".into()],
+        };
+        let mut s = TenantSettings { authorization_details_types: vec![payment()], ..Default::default() };
+        assert_eq!(s.validate(), Ok(()));
+        assert_eq!(s.detail_type("payment_initiation"), Some(&payment()));
+        assert_eq!(s.detail_type("other"), None);
+        // `type` on the wire; the lists default to empty.
+        let d: AuthorizationDetailType = serde_json::from_str(r#"{"type":"t","description":"d"}"#).unwrap();
+        assert_eq!((d.kind.as_str(), d.actions.len(), d.locations.len(), d.fields.len()), ("t", 0, 0, 0));
+        assert_eq!(serde_json::to_value(&d).unwrap()["type"], "t");
+        assert!(valid_detail_type("https://example.com/rar/payment"));
+        for bad in ["", "has space", "\u{e9}t\u{e9}", &"x".repeat(201)] {
+            assert!(!valid_detail_type(bad), "{bad}");
+        }
+        type Change = fn(&mut AuthorizationDetailType);
+        let cases: [(Change, &str); 6] = [
+            (|d| d.kind = "two words".into(), "is not a valid type name"),
+            (|d| d.description = " ".into(), "description must be"),
+            (|d| d.description = "x".repeat(501), "description must be"),
+            (|d| d.actions = vec!["x".into(); 65], "at most 64 actions"),
+            (|d| d.locations = vec!["bad location".into()], "locations entry"),
+            (|d| d.fields = vec!["identifier".into()], "identifier is a common field"),
+        ];
+        for (change, msg) in cases {
+            let mut d = payment();
+            change(&mut d);
+            s.authorization_details_types = vec![d];
+            let e = s.validate().unwrap_err();
+            assert!(e.starts_with("authorization_details_types") && e.contains(msg), "{msg}: {e}");
+        }
+        s.authorization_details_types = vec![payment(), payment()];
+        assert_eq!(s.validate().unwrap_err(), "authorization_details_types: payment_initiation is declared twice");
+        s.authorization_details_types = (0..33).map(|i| AuthorizationDetailType { kind: format!("t{i}"), ..payment() }).collect();
+        assert_eq!(s.validate().unwrap_err(), "authorization_details_types: at most 32 types");
     }
 }

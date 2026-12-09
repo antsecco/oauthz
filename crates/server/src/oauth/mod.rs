@@ -17,6 +17,7 @@ mod exchange;
 mod issue;
 mod jar;
 mod par;
+pub(crate) mod rar;
 mod register;
 mod token;
 pub(crate) mod userinfo;
@@ -78,6 +79,13 @@ pub struct AuthRequest {
     /// RFC 9449 §10: bind the code to this DPoP key thumbprint.
     #[serde(default)]
     pub dpop_jkt: Option<String>,
+    /// RFC 9396: the authorization details requested (checked); the user
+    /// is asked to consent to them on every request.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub authorization_details: Vec<serde_json::Value>,
+    /// The user consented in this flow (never stored with the flow).
+    #[serde(skip)]
+    pub consented: bool,
 }
 
 /// 256 random bits, base64url.

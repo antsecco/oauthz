@@ -144,6 +144,7 @@ console are in English only.
 |---|---|
 | `consent.allow` | Allow |
 | `consent.as` | You are signed in as |
+| `consent.details` | Requested permissions (label of the authorization details list) |
 | `consent.deny` | Deny |
 | `consent.wants` | wants to |
 | `enroll.explain` | Your organization requires a second step when you sign in. Scan this code with an authenticator app, then enter the 6-digit code it shows. |
