@@ -47,7 +47,8 @@ OpenSSL to patch. The static binary uses mimalloc instead of musl's allocator,
 which is slow when many threads allocate at once.
 
 The binary takes a subcommand: `serve` (default), `healthcheck`, `rekey`,
-`bootstrap-token` and `version`.
+`bootstrap-token`, `version`, `help`, and the management commands
+([CLI.md](CLI.md)).
 
 ## Building with Minimal
 

@@ -56,6 +56,7 @@ fn version_and_unknown_commands() {
     let o = oauthz(&["frobnicate"], &[]);
     assert!(!o.status.success());
     assert!(out(&o).contains("unknown command \"frobnicate\""), "{}", out(&o));
+    assert_eq!(o.status.code(), Some(2), "a wrong command line");
 }
 
 /// `OAUTHZ_CONFIG_FILE` is read at start: its settings count, and one it

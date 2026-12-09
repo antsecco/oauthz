@@ -10,6 +10,7 @@
 | [SELF_HOSTING.md](SELF_HOSTING.md) | install with Helm, Docker Compose, Kustomize or a binary; your first admin |
 | [OPERATIONS.md](OPERATIONS.md) | operations: TLS, routes, backups, key rotation, upgrades, monitoring, audit streaming |
 | [API.md](API.md) | endpoints, management API, authentication, errors, pagination |
+| [CLI.md](CLI.md) | the management API from the command line (`oauthz users list`, …) |
 | [SECURITY.md](SECURITY.md) | reporting vulnerabilities, supported versions, scan reports |
 | [CHANGELOG.md](CHANGELOG.md) | changes by release |
 | **Working on oauthz** | |

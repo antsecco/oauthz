@@ -7,6 +7,14 @@ automatically on start).
 
 ## Unreleased
 
+- Added: a management CLI. `oauthz <group> <command>` calls the management
+  API of a tenant (`OAUTHZ_URL`, with `OAUTHZ_TOKEN` or `OAUTHZ_TOKEN_FILE`):
+  a command for every operation, built from the bundled OpenAPI document,
+  with typed options, `--data`, `--paginate` and `oauthz api` for any
+  request. Tokens go only over HTTPS or to this machine; a client certificate
+  (`OAUTHZ_CERT_FILE`, `OAUTHZ_KEY_FILE`) reaches servers under mutual TLS.
+  See `docs/CLI.md`.
+
 - Added: rich authorization requests (RFC 9396). Tenants declare
   `authorization_details_types` (settings, or the console's Login &
   sessions page) and apps list the types they may request; clients send

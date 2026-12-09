@@ -6,6 +6,7 @@ pub mod audit_stream;
 pub mod auth;
 pub mod bootstrap;
 pub mod cache;
+pub mod cli;
 pub mod client_tls;
 pub mod config;
 pub mod confine;

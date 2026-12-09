@@ -384,7 +384,7 @@ Implemented in `crates/authz`. Zanzibar-style:
 | `oauthz-tls`     | the TLS policy (TLS 1.3 only, ML-KEM key exchange, strict or loose), the process-wide rustls provider, the Postgres TLS relay |
 | `oauthz-logic`   | dependency-free security decisions, Kani-verified     |
 | `oauthz-oidc`    | keys/JWKS (aws-lc-rs), JWS/JWT, PKCE, redirect/scope, client assertions and DPoP proofs |
-| `oauthz-server`  | axum HTTP server, OIDC endpoints, API, SCIM 2.0, SAML/LDAP sign-in, config; the `oauthz` binary (`serve`, `healthcheck`, `rekey`, `version`) |
+| `oauthz-server`  | axum HTTP server, OIDC endpoints, API, SCIM 2.0, SAML/LDAP sign-in, config; the `oauthz` binary (`serve`, `healthcheck`, `rekey`, `version`, and the management CLI in `cli.rs`) |
 
 ## 14. Decisions log
 

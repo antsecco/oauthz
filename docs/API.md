@@ -26,7 +26,8 @@ domains, users (+ state, password, sessions, credentials, MFA reset, memberships
 teams, custom roles, impersonation, projects, apps, registration tokens, service accounts and tokens, IdPs, SCIM tokens, signing keys, ReBAC,
 Actions, audit and sign-in analytics (`GET /api/v1/analytics/sign-ins?days=N`: success and failure counts, MFA adoption,
 method mix, failure reasons and a daily series, from the audit log, for principals who may read the tenant's audit log). Its OpenAPI 3.1 document is served at `/api/v1/openapi.json`; it is generated from the router
-and every response in the test suite is checked against it.
+and every response in the test suite is checked against it. The `oauthz` binary has a command for each
+operation ([CLI.md](CLI.md)).
 
 ## Authentication
 
