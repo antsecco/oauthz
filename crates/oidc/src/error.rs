@@ -31,6 +31,9 @@ pub enum OAuthErrorCode {
     InvalidTarget,
     /// RFC 9101 §6.2: the request object is invalid.
     InvalidRequestObject,
+    /// RFC 7591 §3.2.2 (dynamic client registration).
+    InvalidRedirectUri,
+    InvalidClientMetadata,
 }
 
 impl OAuthErrorCode {
@@ -88,5 +91,8 @@ mod tests {
         let e = OAuthError::new(OAuthErrorCode::InvalidRequestObject, "bad");
         assert_eq!(serde_json::to_value(&e).unwrap()["error"], "invalid_request_object");
         assert_eq!(e.status(), 400);
+        let e = OAuthError::new(OAuthErrorCode::InvalidClientMetadata, "bad");
+        assert_eq!(serde_json::to_value(&e).unwrap()["error"], "invalid_client_metadata");
+        assert_eq!(serde_json::to_value(OAuthErrorCode::InvalidRedirectUri).unwrap(), "invalid_redirect_uri");
     }
 }

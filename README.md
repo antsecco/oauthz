@@ -116,4 +116,5 @@ All docs: [docs/README.md](docs/README.md).
 
 ## License
 
-[Elastic License 2.0](LICENSE).
+[Elastic License 2.0](LICENSE). The logos in [`assets/`](assets/) are under the
+[Ant Security brand licence](https://github.com/antsecco/brand/blob/main/LICENSE).

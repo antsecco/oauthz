@@ -26,6 +26,10 @@ pub enum SecretKind {
     Cs,
     /// SCIM provisioning bearer token.
     Scim,
+    /// RFC 7591 initial access token.
+    Iat,
+    /// RFC 7592 registration access token.
+    Rat,
 }
 
 impl SecretKind {
@@ -35,6 +39,8 @@ impl SecretKind {
             Self::Rt => "oaz_rt_",
             Self::Cs => "oaz_cs_",
             Self::Scim => "oaz_scim_",
+            Self::Iat => "oaz_iat_",
+            Self::Rat => "oaz_rat_",
         }
     }
 }
@@ -107,5 +113,7 @@ mod tests {
         assert!(!verify_secret(&generate_secret(SecretKind::Pat).plaintext, &s.hash));
         assert_eq!(parse_secret_kind("oaz_pat_short"), None);
         assert!(!format!("{s:?}").contains(&s.plaintext));
+        assert!(generate_secret(SecretKind::Iat).plaintext.starts_with("oaz_iat_"));
+        assert!(generate_secret(SecretKind::Rat).plaintext.starts_with("oaz_rat_"));
     }
 }

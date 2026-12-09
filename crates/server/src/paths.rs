@@ -48,6 +48,7 @@ pub const ROUTES: &[Route] = &[
     Route { name: "userinfo", internal: "/oauth/userinfo", kind: Kind::Exact, description: "OIDC userinfo" },
     Route { name: "end_session", internal: "/oauth/logout", kind: Kind::Exact, description: "RP-initiated logout" },
     Route { name: "jwks", internal: "/oauth/jwks", kind: Kind::Exact, description: "signing keys (JWKS)" },
+    Route { name: "register", internal: "/oauth/register", kind: Kind::Prefix, description: "dynamic client registration (RFC 7591/7592)" },
     Route { name: "login", internal: "/login", kind: Kind::Prefix, description: "browser login flow, IdP callbacks, SAML" },
     Route { name: "api", internal: "/api/v1", kind: Kind::Prefix, description: "management API" },
     Route { name: "scim", internal: "/scim/v2", kind: Kind::Prefix, description: "SCIM 2.0" },

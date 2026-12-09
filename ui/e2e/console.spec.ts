@@ -141,3 +141,37 @@ test("an administrator reads sign-in analytics as a chart and as a table", async
   await page.getByRole("button", { name: "Show chart" }).click();
   await expect(page.getByRole("img", { name: /Sign-ins per day/ })).toBeVisible();
 });
+
+test("a project editor hands out a registration token and an app registers with it", async ({ page, request }) => {
+  const org = await admin(request, "POST", "/api/v1/orgs", { slug: `dcr${Date.now()}`, name: "Partners" });
+  expect(org.status).toBe(201);
+  const project = await admin(request, "POST", "/api/v1/projects", { org_id: org.body.id, slug: "partners", name: "Partners" });
+  expect(project.status).toBe(201);
+  await signIn(page, "e2e-admin", PASSWORD);
+  await page.goto(`/ui/console/projects/${encodeURIComponent(project.body.id)}`);
+  await page.getByRole("button", { name: "New registration token" }).click();
+  await page.getByLabel("Name").fill("Partner onboarding");
+  await page.getByLabel("Registrations allowed").fill("1");
+  await page.getByRole("button", { name: "Save" }).click();
+  const secret = page.locator(".secret span").first();
+  await expect(secret).toHaveText(/^oaz_iat_/);
+  const token = (await secret.textContent()) ?? "";
+  await page.getByRole("button", { name: "Done" }).click();
+  await expect(page.getByRole("cell", { name: "Partner onboarding" })).toBeVisible();
+  await expect(page.getByRole("cell", { name: "0 / 1" })).toBeVisible();
+
+  const reg = await request.post("/oauth/register", {
+    headers: { authorization: `Bearer ${token}` },
+    data: { client_name: "Partner app", redirect_uris: ["https://partner.example/cb"] },
+  });
+  expect(reg.status()).toBe(201);
+  expect((await reg.json()).registration_access_token).toMatch(/^oaz_rat_/);
+  await page.reload();
+  await expect(page.getByRole("link", { name: "Partner app" })).toBeVisible();
+  await expect(page.getByRole("cell", { name: "1 / 1" })).toBeVisible();
+  await expect(page.getByText("used up")).toBeVisible();
+
+  await page.getByRole("button", { name: "Revoke" }).click();
+  await page.getByRole("dialog").getByRole("button", { name: "Confirm" }).click();
+  await expect(page.getByText("revoked", { exact: true })).toBeVisible();
+});
