@@ -82,8 +82,7 @@ pub enum SmtpSecurity {
     None,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(remote = "Self", tag = "provider", rename_all = "snake_case")]
+#[derive(Debug, Clone)]
 pub enum EmailProvider {
     Smtp {
         host: String,
@@ -100,18 +99,41 @@ pub enum EmailProvider {
     /// Logs messages instead of sending them (development only).
     Log,
     /// The HTTP API of a well-known service (`sendgrid`, `mailgun`, …).
-    #[serde(skip)]
     Api(api::EmailApi),
+}
+
+/// The built-in providers' configuration as stored; the services' carry
+/// their own. A plain derive, not `#[serde(remote = "Self")]`: that one
+/// generates never-run field checks that would count as untested code.
+#[derive(Serialize, Deserialize)]
+#[serde(tag = "provider", rename_all = "snake_case")]
+enum Builtin {
+    Smtp { host: String, port: u16, security: SmtpSecurity, username: Option<String>, password: Option<String>, from: String },
+    Http { endpoint: String, signing_key: String },
+    Log,
+}
+
+impl From<Builtin> for EmailProvider {
+    fn from(b: Builtin) -> Self {
+        match b {
+            Builtin::Smtp { host, port, security, username, password, from } => Self::Smtp { host, port, security, username, password, from },
+            Builtin::Http { endpoint, signing_key } => Self::Http { endpoint, signing_key },
+            Builtin::Log => Self::Log,
+        }
+    }
 }
 
 // The services' configurations carry their own `provider` tag; choosing by
 // the tag keeps serde's errors precise ("missing field `port`").
 impl Serialize for EmailProvider {
     fn serialize<S: serde::Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
-        match self {
-            Self::Api(a) => a.serialize(s),
-            other => Self::serialize(other, s),
-        }
+        let b = match self.clone() {
+            Self::Api(a) => return a.serialize(s),
+            Self::Smtp { host, port, security, username, password, from } => Builtin::Smtp { host, port, security, username, password, from },
+            Self::Http { endpoint, signing_key } => Builtin::Http { endpoint, signing_key },
+            Self::Log => Builtin::Log,
+        };
+        b.serialize(s)
     }
 }
 
@@ -122,7 +144,7 @@ impl<'de> Deserialize<'de> for EmailProvider {
         if v.get("provider").and_then(serde_json::Value::as_str).is_some_and(|p| api::NAMES.contains(&p)) {
             api::EmailApi::deserialize(v).map(Self::Api).map_err(D::Error::custom)
         } else {
-            Self::deserialize(v).map_err(D::Error::custom)
+            Builtin::deserialize(v).map(Self::from).map_err(D::Error::custom)
         }
     }
 }
