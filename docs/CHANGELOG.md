@@ -7,6 +7,14 @@ automatically on start).
 
 ## Unreleased
 
+- Added: sign-in risk signals. Each sign-in scores points for a new device
+  (recognised by a long-lived device cookie), a new network and recent
+  failed attempts; tenants choose (`risk` in the tenant settings) whether a
+  risky sign-in is allowed, asked for a second factor or blocked, and can
+  email users about sign-ins from new devices. Users see and remove their
+  known devices on the account's Devices & sessions page
+  (`/api/v1/me/devices`). Off by default.
+
 - Added: a tenant's own sign-in page. With `custom_login_url` set in the
   tenant's branding, sign-ins go to that page, which drives the login flow
   API from its origin with a flow handle; the flow is finished on oauthz,

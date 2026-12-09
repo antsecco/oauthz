@@ -21,6 +21,7 @@ pub mod mfa;
 pub mod otp;
 pub mod pkce;
 pub mod redirect;
+pub mod risk;
 pub mod secret;
 pub mod time_window;
 pub mod totp;
