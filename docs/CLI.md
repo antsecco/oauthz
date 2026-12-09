@@ -10,17 +10,30 @@ export OAUTHZ_URL=https://acme.auth.example.com
 export OAUTHZ_TOKEN_FILE=~/.config/oauthz/token   # or OAUTHZ_TOKEN
 oauthz users list --q ann
 oauthz orgs create --name Acme --slug acme
-oauthz users set-state usr_… --state disabled
+oauthz users set-state zid:eu1:user:01… --state disabled
 ```
+
+Mutual TLS is the server's default: it then asks every client for a
+certificate from its client CA, the CLI included. Give one with
+`OAUTHZ_CERT_FILE` and `OAUTHZ_KEY_FILE`, and the server's CA with
+`OAUTHZ_CA_FILE` if it is not publicly trusted.
 
 The image's own binary works too. The image has no shell to set variables
 in, so give the settings as options, and reach the local listener under the
 tenant's host name (the tenant comes from the `Host` header):
 
 ```bash
-kubectl exec deploy/oauthz -- oauthz --url http://acme.auth.example.com:8080 \
-  --resolve acme.auth.example.com:127.0.0.1 --token-file /path/to/token keys list
+kubectl exec deploy/oauthz -- oauthz --url https://acme.auth.example.com:8443 \
+  --resolve acme.auth.example.com:127.0.0.1 --ca-file /path/to/server-ca.pem \
+  --cert-file /path/to/client.pem --key-file /path/to/client-key.pem \
+  --token-file /path/to/token keys list
 ```
+
+With `OAUTHZ_MTLS=disabled` and no HTTPS listener, the plain listener
+answers instead: `--url http://acme.auth.example.com:8080`, without the
+certificate options. Under mutual TLS the plain listener only redirects to
+HTTPS; the CLI does not follow redirects (the token stays where it was
+sent) and names the URL to use.
 
 ## Commands
 
@@ -44,11 +57,14 @@ kubectl exec deploy/oauthz -- oauthz --url http://acme.auth.example.com:8080 \
   as a string takes the text as is, a boolean `true` or `false`, a number a
   number, a list a JSON array or one item per option
   (`--redirect-uris https://a/cb --redirect-uris https://b/cb`); other fields
-  take JSON, or else the text. Fields the schema does not list are sent too.
+  take JSON, or else the text. Query options are checked the same way
+  (`--limit` takes a whole number). Fields the schema does not list are sent
+  too.
 * `--data` gives the whole body as JSON, `@file` or `@-` (standard input);
   field options are set over it.
-* `--paginate` on a list command fetches every page (by cursor or offset)
-  and prints one list.
+* `--paginate` on a list command fetches every page (by cursor, the audit
+  log's sequence number, or offset) and prints one list; a page that comes
+  back again, or without the list, stops it with an error.
 * `oauthz api <METHOD> <PATH>` sends any request, e.g.
   `oauthz api GET /api/v1/users --q ann`: options go in the query of a GET,
   HEAD or DELETE and in the JSON body of other methods.
@@ -65,10 +81,14 @@ exits with 2 without sending anything.
 | `OAUTHZ_URL` or `--url` | The tenant's URL: its host (`<slug>.<base domain>`, an org host or a custom domain), with a path prefix if a proxy adds one. |
 | `OAUTHZ_TOKEN`, `OAUTHZ_TOKEN_FILE` or `--token-file` | A personal or service-account token (`oaz_pat_…`). There is no option for the token itself: arguments are visible to other users of the machine. |
 | `OAUTHZ_CA_FILE` or `--ca-file` | Extra trusted CA certificates (PEM), next to the public roots. |
+| `OAUTHZ_CERT_FILE` and `OAUTHZ_KEY_FILE`, or `--cert-file` and `--key-file` | A client certificate and its key (PEM), for a server that requires mutual TLS (the default). Both or neither. |
 | `OAUTHZ_PQC_ENABLED`, `OAUTHZ_PQC_MODE` | The TLS policy, as for the server: post-quantum key exchange, strict by default. Set `OAUTHZ_PQC_MODE=loose` to reach a proxy that offers only classical key exchange. |
 | `--resolve HOST:ADDRESS` | Connect to ADDRESS for HOST, without DNS (a tenant before its DNS exists, or one instance behind a load balancer). |
 
 The options before the group (`oauthz --url … users list`) win over the
 environment. The token is sent only over HTTPS, or over plain HTTP to this
-machine (`localhost`, `*.localhost`, a loopback address, or a host
-`--resolve` points at one); anything else is refused before connecting.
+machine; anything else is refused before connecting. What counts is the
+address the connection goes to: a loopback address, `localhost` or
+`*.localhost`, unless `--resolve` points the host elsewhere (the last
+`--resolve` for a host wins). Plain HTTP never goes through a proxy
+(`HTTP_PROXY`), which would carry the token off the machine.

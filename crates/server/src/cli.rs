@@ -217,7 +217,7 @@ struct Op {
 
 impl Op {
     fn pages(&self) -> bool {
-        self.query.contains_key("after") || self.query.contains_key("offset")
+        ["after", "offset", "before_seq"].iter().any(|k| self.query.contains_key(*k))
     }
 }
 
@@ -264,7 +264,11 @@ fn value(kind: &str, raw: &str, prev: Option<Value>) -> Result<Value, String> {
     match kind {
         "string" => Ok(Value::String(raw.to_owned())),
         "boolean" => raw.parse().map(Value::Bool).map_err(|_| format!("expects true or false, not {raw:?}")),
-        "integer" | "number" => serde_json::from_str(raw).map(Value::Number).map_err(|_| format!("expects a number, not {raw:?}")),
+        "integer" => match serde_json::from_str::<serde_json::Number>(raw) {
+            Ok(n) if n.is_i64() || n.is_u64() => Ok(Value::Number(n)),
+            _ => Err(format!("expects a whole number, not {raw:?}")),
+        },
+        "number" => serde_json::from_str(raw).map(Value::Number).map_err(|_| format!("expects a number, not {raw:?}")),
         "array" => match serde_json::from_str(raw) {
             Ok(Value::Array(items)) => Ok(Value::Array(items)),
             _ => {
@@ -314,7 +318,11 @@ fn parse(op: &Op, words: &[String]) -> Result<Call, String> {
                 };
                 let key = name.replace('-', "_");
                 match &op.body {
-                    _ if op.query.contains_key(&key) => c.query.push((key, raw)),
+                    _ if op.query.contains_key(&key) => {
+                        // Checked like a body field, sent as written.
+                        value(&op.query[&key], &raw, None).map_err(|e| format!("--{name} {e}"))?;
+                        c.query.push((key, raw));
+                    }
                     Some(_) if key == "data" => c.data = Some(raw),
                     Some(fields) => {
                         let v = value(fields.get(&key).map_or("", String::as_str), &raw, c.fields.remove(&key)).map_err(|e| format!("--{name} {e}"))?;
@@ -373,6 +381,8 @@ struct Target {
     url: Option<String>,
     token_file: Option<String>,
     ca_file: Option<String>,
+    cert_file: Option<String>,
+    key_file: Option<String>,
     resolve: Vec<(String, IpAddr)>,
 }
 
@@ -386,6 +396,8 @@ fn target(args: &[String]) -> Result<(Target, &[String]), Failure> {
             "--url" => t.url = Some(v),
             "--token-file" => t.token_file = Some(v),
             "--ca-file" => t.ca_file = Some(v),
+            "--cert-file" => t.cert_file = Some(v),
+            "--key-file" => t.key_file = Some(v),
             "--resolve" => {
                 let bad = || usage(format!("--resolve expects HOST:ADDRESS, not {v:?}"));
                 let (host, addr) = v.split_once(':').ok_or_else(bad)?;
@@ -415,10 +427,13 @@ impl Client {
             .ok_or_else(|| usage("set OAUTHZ_URL (or --url) to the tenant's URL, e.g. https://acme.auth.example.com"))?;
         let base = url::Url::parse(&raw).map_err(|e| usage(format!("{raw:?} is not a URL: {e}")))?;
         let host = base.host_str().unwrap_or_default().to_owned();
-        let loopback = match base.host() {
-            Some(url::Host::Ipv4(ip)) => ip.is_loopback(),
-            Some(url::Host::Ipv6(ip)) => ip.is_loopback(),
-            _ => host == "localhost" || host.ends_with(".localhost") || t.resolve.iter().any(|(h, a)| *h == host && a.is_loopback()),
+        // Where the connection goes: a `--resolve` override wins (the last
+        // one for a host, as the HTTP client keeps it), even for localhost.
+        let loopback = match (t.resolve.iter().rev().find(|(h, _)| *h == host), base.host()) {
+            (Some((_, addr)), _) => addr.is_loopback(),
+            (None, Some(url::Host::Ipv4(ip))) => ip.is_loopback(),
+            (None, Some(url::Host::Ipv6(ip))) => ip.is_loopback(),
+            (None, _) => host == "localhost" || host.ends_with(".localhost"),
         };
         match base.scheme() {
             "https" => {}
@@ -432,13 +447,27 @@ impl Client {
             None => var("OAUTHZ_TOKEN"),
         };
         let policy = oauthz_tls::Policy::from_vars(var).map_err(|e| usage(e.to_string()))?;
-        let files = crate::config::ClientTlsFiles { ca_file: t.ca_file.clone().or_else(|| var("OAUTHZ_CA_FILE")).map(Into::into), ..Default::default() };
+        // A client certificate for servers that require one (mutual TLS,
+        // the server's default).
+        let file = |opt: &Option<String>, name: &str| opt.clone().or_else(|| var(name)).map(std::path::PathBuf::from);
+        let files = crate::config::ClientTlsFiles {
+            ca_file: file(&t.ca_file, "OAUTHZ_CA_FILE"),
+            cert_file: file(&t.cert_file, "OAUTHZ_CERT_FILE"),
+            key_file: file(&t.key_file, "OAUTHZ_KEY_FILE"),
+        };
+        if files.cert_file.is_some() != files.key_file.is_some() {
+            return Err(usage("set both OAUTHZ_CERT_FILE and OAUTHZ_KEY_FILE (or --cert-file and --key-file), or neither"));
+        }
         let tls = crate::client_tls::ClientTls::load(&files, policy).and_then(|tls| tls.config(None)).map_err(|e| usage(format!("{e:#}")))?;
         let mut http = reqwest::Client::builder()
             .use_preconfigured_tls(tls)
             .redirect(reqwest::redirect::Policy::none())
             .user_agent(concat!("oauthz-cli/", env!("CARGO_PKG_VERSION")))
             .connect_timeout(std::time::Duration::from_secs(10));
+        if base.scheme() == "http" {
+            // A proxy (HTTP_PROXY) would carry the token in the clear off this machine.
+            http = http.no_proxy();
+        }
         for (h, addr) in &t.resolve {
             http = http.resolve(h, std::net::SocketAddr::new(*addr, 0));
         }
@@ -479,9 +508,11 @@ impl Client {
         }
         let res = req.send().await.map_err(|e| failed(format!("{url}: {}", chain(&e))))?;
         let status = res.status().as_u16();
-        let json = res.headers().get(reqwest::header::CONTENT_TYPE).and_then(|v| v.to_str().ok()).is_some_and(|v| v.contains("json"));
+        let header = |name| res.headers().get(name).and_then(|v| v.to_str().ok()).map(str::to_owned);
+        let json = header(reqwest::header::CONTENT_TYPE).is_some_and(|v| v.contains("json"));
+        let location = header(reqwest::header::LOCATION);
         let bytes = res.bytes().await.map_err(|e| failed(format!("{url}: {}", chain(&e))))?;
-        Ok(Reply { status, json, body: bytes.to_vec() })
+        Ok(Reply { status, json, location, body: bytes.to_vec() })
     }
 }
 
@@ -501,6 +532,8 @@ fn chain(e: &dyn std::error::Error) -> String {
 struct Reply {
     status: u16,
     json: bool,
+    /// Where a redirect points.
+    location: Option<String>,
     body: Vec<u8>,
 }
 
@@ -519,6 +552,10 @@ impl Reply {
         };
         if let Some(code) = p["type"].as_str().and_then(|t| t.rsplit('/').next()) {
             msg = format!("{msg} ({code})");
+        }
+        if let Some(to) = &self.location {
+            // With mutual TLS on, the plain listener sends every request to HTTPS.
+            msg = format!("{} redirected to {to}; the CLI does not follow redirects, so the token is not sent there: use that URL", self.status);
         }
         if self.status == 401 && !authenticated {
             msg = format!("{msg}; set OAUTHZ_TOKEN or OAUTHZ_TOKEN_FILE to a personal or service-account token");
@@ -583,14 +620,20 @@ async fn dispatch(args: &[String], env: Env<'_>, out: &mut dyn Write) -> Result<
     let start: u64 = query.iter().find(|(k, _)| k == "offset").and_then(|(_, v)| v.parse().ok()).unwrap_or(0);
     let mut items = all[&key].as_array().cloned().unwrap_or_default();
     let mut page = all.clone();
+    let mut asked = std::collections::BTreeSet::new();
     loop {
         let seen = start + items.len() as u64;
         let got = page[&key].as_array().map_or(0, Vec::len);
-        let next = match page["next"].as_str() {
-            Some(cursor) => ("after", cursor.to_owned()),
-            None if got > 0 && page["total"].as_u64().is_some_and(|total| total > seen) => ("offset", seen.to_string()),
-            None => break,
+        // The cursor (`next`), the audit log's sequence cursor, or the offset.
+        let next = match (page["next"].as_str(), page["next_before_seq"].as_i64()) {
+            (Some(cursor), _) => ("after", cursor.to_owned()),
+            (None, Some(seq)) => ("before_seq", seq.to_string()),
+            _ if got > 0 && page["total"].as_u64().is_some_and(|total| total > seen) => ("offset", seen.to_string()),
+            _ => break,
         };
+        if !asked.insert(next.clone()) {
+            return Err(failed(format!("the server sent the same page again ({}={})", next.0, next.1)));
+        }
         query.retain(|(k, _)| k != next.0);
         query.push((next.0.to_owned(), next.1));
         let r = client.send(&op.method, client.url(&op.path, &c.args, &query), None).await?;
@@ -598,11 +641,16 @@ async fn dispatch(args: &[String], env: Env<'_>, out: &mut dyn Write) -> Result<
             return Err(r.refusal(client.token.is_some()));
         }
         page = serde_json::from_slice(&r.body).map_err(|e| failed(format!("the response is not JSON: {e}")))?;
-        items.extend(page[&key].as_array().cloned().unwrap_or_default());
+        let Some(more) = page[&key].as_array() else {
+            return Err(failed(format!("a page holds no {key:?} list")));
+        };
+        items.extend(more.iter().cloned());
     }
     all[&key] = Value::Array(items);
-    if all.get("next").is_some() {
-        all["next"] = Value::Null;
+    for done in ["next", "next_before_seq"] {
+        if all.get(done).is_some() {
+            all[done] = Value::Null;
+        }
     }
     write(out, &format!("{all:#}\n"))
 }
@@ -681,6 +729,8 @@ Options (before the group):
   --url URL             the tenant's URL (default: OAUTHZ_URL)
   --token-file PATH     a file holding the token (default: OAUTHZ_TOKEN_FILE, else OAUTHZ_TOKEN)
   --ca-file PATH        extra CA certificates, PEM (default: OAUTHZ_CA_FILE)
+  --cert-file PATH      a client certificate for mutual TLS, PEM (default: OAUTHZ_CERT_FILE)
+  --key-file PATH       its private key, PEM (default: OAUTHZ_KEY_FILE)
   --resolve HOST:ADDR   connect to ADDR for HOST, skipping DNS
 
 Run `oauthz <group>` for its commands, `oauthz <group> <command> --help` for one command.
@@ -781,6 +831,9 @@ mod internal_tests {
         assert_eq!(value("boolean", "true", None), Ok(Value::Bool(true)));
         assert!(value("boolean", "yes", None).unwrap_err().contains("true or false"));
         assert_eq!(value("integer", "42", None), Ok(Value::from(42)));
+        assert_eq!(value("integer", "-3", None), Ok(Value::from(-3)));
+        assert_eq!(value("integer", "1.5", None), Err("expects a whole number, not \"1.5\"".into()));
+        assert_eq!(value("number", "1.5", None), Ok(Value::from(1.5)));
         assert!(value("number", "x", None).unwrap_err().contains("a number"));
         assert_eq!(value("array", r#"["a","b"]"#, Some(Value::from(vec!["z"]))), Ok(Value::from(vec!["a", "b"])));
         let one = value("array", "a", Some(Value::Null)).unwrap();
@@ -814,6 +867,9 @@ mod internal_tests {
         assert_eq!(e("users_update", "a --email"), "--email needs a value");
         assert_eq!(e("users_update", "a --email_verified maybe"), "--email_verified expects true or false, not \"maybe\"");
         assert_eq!(e("users_get_one", "a --paginate"), "--paginate: this command does not page");
+        // Query options are checked against their type before anything is sent.
+        assert_eq!(e("users_list", "--limit nope"), "--limit expects a whole number, not \"nope\"");
+        assert!(parse(&ops["audit_list"], &words("--paginate --limit 5")).unwrap().paginate, "the audit log pages by sequence");
     }
 
     #[test]
@@ -833,9 +889,10 @@ mod internal_tests {
 
     #[test]
     fn leading_options_say_where_requests_go() {
-        let args = words("--url https://a.example --token-file /t --ca-file /ca --resolve A.example:127.0.0.1 users list");
+        let args = words("--url https://a.example --token-file /t --ca-file /ca --cert-file /c --key-file /k --resolve A.example:127.0.0.1 users list");
         let (t, rest) = target(&args).unwrap();
         assert_eq!((t.url.as_deref(), t.token_file.as_deref(), t.ca_file.as_deref()), (Some("https://a.example"), Some("/t"), Some("/ca")));
+        assert_eq!((t.cert_file.as_deref(), t.key_file.as_deref()), (Some("/c"), Some("/k")));
         assert_eq!(t.resolve, [("a.example".to_owned(), "127.0.0.1".parse().unwrap())]);
         assert_eq!(rest, ["users", "list"]);
         assert_eq!(target(&words("--help")).unwrap().1, ["--help"]);
@@ -863,6 +920,14 @@ mod internal_tests {
             assert_eq!(client(ok, vec![]), Ok(()), "{ok}");
         }
         assert_eq!(client("http://a.example", vec![("a.example".into(), "127.0.0.1".parse().unwrap())]), Ok(()));
+        // The address the connection goes to counts, not the name: an override
+        // of localhost, and the last override of a host, as the client keeps it.
+        let remote = |h: &str| (h.to_owned(), "192.0.2.1".parse().unwrap());
+        let local = |h: &str| (h.to_owned(), "127.0.0.1".parse().unwrap());
+        assert!(client("http://localhost:8080", vec![remote("localhost")]).unwrap_err().1.starts_with("refusing"));
+        assert!(client("http://a.localhost", vec![remote("a.localhost")]).unwrap_err().1.starts_with("refusing"));
+        assert!(client("http://a.example", vec![local("a.example"), remote("a.example")]).unwrap_err().1.starts_with("refusing"));
+        assert_eq!(client("http://a.example", vec![remote("a.example"), local("a.example"), remote("b.example")]), Ok(()));
         let e = client("http://a.example", vec![("a.example".into(), "10.0.0.1".parse().unwrap())]).unwrap_err();
         assert!(e.1.starts_with("refusing to send a token over plain http to a.example"), "{e:?}");
         assert_eq!(client("ftp://a.example", vec![]).unwrap_err().1, "\"ftp://a.example\": the URL must be https, not ftp");
@@ -902,20 +967,34 @@ mod internal_tests {
         assert!(e.1.contains("/nonexistent/ca.pem"), "{e:?}");
         let t = Target { ca_file: Some("/nonexistent/opt-ca.pem".into()), ..Target::default() };
         assert!(client(&t, &vars(&[])).err().unwrap().1.contains("/nonexistent/opt-ca.pem"));
+        // A client certificate needs its key, and both are read.
+        let e = client(&Target::default(), &vars(&[("OAUTHZ_CERT_FILE", "/nonexistent/cert.pem")])).err().unwrap();
+        assert_eq!(e, (USAGE, "set both OAUTHZ_CERT_FILE and OAUTHZ_KEY_FILE (or --cert-file and --key-file), or neither".into()));
+        let t = Target { key_file: Some("/nonexistent/key.pem".into()), ..Target::default() };
+        assert!(client(&t, &vars(&[])).err().unwrap().1.starts_with("set both"));
+        let t = Target { cert_file: Some("/nonexistent/cert.pem".into()), ..Target::default() };
+        let e = client(&t, &vars(&[("OAUTHZ_KEY_FILE", "/nonexistent/key.pem")])).err().unwrap();
+        assert!(e.1.contains("/nonexistent/cert.pem"), "{e:?}");
         let _ = std::fs::remove_dir_all(dir);
     }
 
     #[test]
     fn refusals_name_the_status_and_the_problem() {
-        let r = |status, body: &str| Reply { status, json: true, body: body.as_bytes().to_vec() };
+        let r = |status, body: &str| Reply { status, json: true, location: None, body: body.as_bytes().to_vec() };
         let p = r(404, r#"{"type":"https://oauthz.dev/problems/not_found","title":"Not Found","status":404,"detail":"no such user"}"#);
         assert_eq!(p.refusal(true), (FAILED, "404 Not Found: no such user (not_found)".into()));
         assert_eq!(r(502, "bad gateway\n").refusal(true), (FAILED, "502 bad gateway".into()));
         let unauth = r(401, r#"{"type":"https://oauthz.dev/problems/unauthorized","title":"Unauthorized","status":401,"detail":"a token is required"}"#);
         assert!(unauth.refusal(false).1.ends_with("; set OAUTHZ_TOKEN or OAUTHZ_TOKEN_FILE to a personal or service-account token"));
         assert!(!unauth.refusal(true).1.contains("OAUTHZ_TOKEN"));
+        // A redirect (the plain listener under mutual TLS) is named, not followed.
+        let moved = Reply { status: 308, json: false, location: Some("https://a.example:8443/api/v1/keys".into()), body: Vec::new() };
+        assert_eq!(
+            moved.refusal(true).1,
+            "308 redirected to https://a.example:8443/api/v1/keys; the CLI does not follow redirects, so the token is not sent there: use that URL"
+        );
         let mut out = Vec::new();
-        Reply { status: 200, json: false, body: b"{\"a\":1}\n".to_vec() }.write(&mut out).unwrap();
+        Reply { status: 200, json: false, location: None, body: b"{\"a\":1}\n".to_vec() }.write(&mut out).unwrap();
         assert_eq!(out, b"{\"a\":1}\n", "only JSON responses are pretty-printed");
     }
 

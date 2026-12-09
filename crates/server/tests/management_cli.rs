@@ -62,6 +62,7 @@ async fn help_and_usage_need_no_server() {
         assert_eq!(r.code, 0, "{args:?}: {}", r.err);
         assert!(r.out.contains("Groups: actions, apps, audit, authz, discovery"), "{}", r.out);
         assert!(r.out.contains("rekey "), "the server's commands are listed too");
+        assert!(r.out.contains("--cert-file PATH"), "{}", r.out);
     }
     let r = cli(&none, &["users"]).await;
     assert_eq!(r.code, 0);
@@ -175,6 +176,15 @@ async fn commands_call_the_management_api() {
     assert_eq!(users["users"].as_array().unwrap().len() as u64, total, "{users}");
     let rest = at(&env, &["users", "list", "--limit", "1", "--offset", "1", "--paginate"]).await.json();
     assert_eq!(rest["users"].as_array().unwrap().len() as u64, total - 1, "{rest}");
+    // The audit log pages by sequence number (`before_seq`, `next_before_seq`).
+    let events = at(&env, &["audit", "list", "--limit", "500"]).await.json();
+    let n = events["events"].as_array().unwrap().len();
+    assert!(n > 3, "{events}");
+    let paged = at(&env, &["audit", "list", "--limit", "2", "--paginate"]).await.json();
+    assert_eq!(paged["events"], events["events"]);
+    assert_eq!(paged["next_before_seq"], Value::Null);
+    let r = at(&env, &["users", "list", "--limit", "nope"]).await;
+    assert_eq!((r.code, r.err.as_str()), (2, "oauthz: users list: --limit expects a whole number, not \"nope\"\n"));
 
     // Not JSON: printed as it came. Nothing on 204.
     let r = at(&env, &["audit", "export"]).await;
@@ -227,7 +237,15 @@ async fn broken_pages_stop_pagination() {
             }),
         )
         .route("/api/v1/teams", get(|| async { "not json" }))
-        .route("/api/v1/service-accounts", get(|| async { axum::Json(json!([1, 2])) }));
+        .route("/api/v1/service-accounts", get(|| async { axum::Json(json!([1, 2])) }))
+        // A cursor that never advances, and a later page without the list.
+        .route("/api/v1/system/tenants", get(|| async { axum::Json(json!({"tenants": [1], "next": "a"})) }))
+        .route(
+            "/api/v1/apps",
+            get(|Query(q): Query<HashMap<String, String>>| async move {
+                axum::Json(if q.contains_key("after") { json!({}) } else { json!({"apps": [1], "next": "a"}) })
+            }),
+        );
     let port = serve(app).await;
     let env = HashMap::from([("OAUTHZ_URL", format!("http://127.0.0.1:{port}"))]);
     let r = cli(&env, &["orgs", "list", "--paginate"]).await;
@@ -238,6 +256,10 @@ async fn broken_pages_stop_pagination() {
     assert!(r.code == 1 && r.err.starts_with("oauthz: the response is not JSON: "), "{}", r.err);
     let r = cli(&env, &["service-accounts", "list", "--paginate"]).await;
     assert_eq!((r.code, r.err.as_str()), (1, "oauthz: the response holds no list to page through\n"));
+    let r = cli(&env, &["system", "list-tenants", "--paginate"]).await;
+    assert_eq!((r.code, r.err.as_str(), r.out.as_str()), (1, "oauthz: the server sent the same page again (after=a)\n", ""));
+    let r = cli(&env, &["apps", "list", "--paginate"]).await;
+    assert_eq!((r.code, r.err.as_str(), r.out.as_str()), (1, "oauthz: a page holds no \"apps\" list\n", ""));
 }
 
 /// A writer that refuses every write, as a closed pipe does.

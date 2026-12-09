@@ -40,7 +40,11 @@ async fn main() -> anyhow::Result<()> {
             // The management API's commands: nothing but their output on stdout.
             management_cli().await;
         }
-        Some(other) => anyhow::bail!("unknown command {other:?} (run `oauthz help`)"),
+        Some(other) => {
+            // A wrong command line, as for the management commands: exit code 2.
+            eprintln!("oauthz: unknown command {other:?} (run `oauthz help`)");
+            std::process::exit(2)
+        }
     }
     let config = oauthz_server::Config::from_env()?;
     // Before anything sets up TLS (the OTLP exporter below included).
