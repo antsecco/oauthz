@@ -38,6 +38,7 @@ pub const PROTECTED_CLAIMS: &[&str] = &[
     "c_hash",
     "cnf",
     "act",
+    "authorization_details",
 ];
 
 /// RFC 8176 authentication method references.
@@ -83,6 +84,11 @@ pub struct Grant<'a> {
     /// The access token expires no later than this (exchanged tokens never
     /// outlive their subject token).
     pub not_after: Option<OffsetDateTime>,
+    /// RFC 9396: the details this access token carries.
+    pub authorization_details: Vec<Value>,
+    /// RFC 9396: the details of the whole grant, kept with the refresh
+    /// token (a token request may narrow `authorization_details`).
+    pub granted_details: Vec<Value>,
 }
 
 pub struct Issued {
@@ -164,7 +170,7 @@ pub async fn issue(s: &AppState, t: &Tenancy, tx: &mut AuditedTx, g: Grant<'_>) 
     };
     let context = json!({
         "client_id": client_id, "grant_type": g.grant_type, "tenant_id": t.tenant_id, "org_id": g.org_id,
-        "user": g.user, "act": act,
+        "user": g.user, "act": act, "authorization_details": g.authorization_details,
     });
 
     // Access token.
@@ -193,6 +199,9 @@ pub async fn issue(s: &AppState, t: &Tenancy, tx: &mut AuditedTx, g: Grant<'_>) 
     if let Some(jkt) = &g.dpop_jkt {
         at.insert("cnf".into(), json!({"jkt": jkt}));
     }
+    if !g.authorization_details.is_empty() {
+        at.insert("authorization_details".into(), json!(g.authorization_details));
+    }
     run_hook(s, t, "pre_access_token", &mut at, context.clone()).await?;
     let access_token = jwt::encode(&key, "at+jwt", &Value::Object(at)).map_err(server_error)?;
 
@@ -202,6 +211,9 @@ pub async fn issue(s: &AppState, t: &Tenancy, tx: &mut AuditedTx, g: Grant<'_>) 
         "expires_in": (access_exp - iat).whole_seconds().max(0),
         "scope": scope::join(&g.scopes),
     });
+    if !g.authorization_details.is_empty() {
+        body["authorization_details"] = json!(g.authorization_details);
+    }
 
     // ID token (OIDC) for users when `openid` was granted.
     if let Some(user) = g.user
@@ -257,6 +269,7 @@ pub async fn issue(s: &AppState, t: &Tenancy, tx: &mut AuditedTx, g: Grant<'_>) 
                 // RFC 9449 §5: confidential clients authenticate on refresh;
                 // public clients' refresh tokens are bound to the key.
                 dpop_jkt: g.dpop_jkt.clone().filter(|_| !oauthz_store::apps::is_confidential(g.app.app_type)),
+                authorization_details: sqlx::types::Json(g.granted_details.clone()),
             },
         )
         .await
@@ -275,6 +288,7 @@ pub async fn issue(s: &AppState, t: &Tenancy, tx: &mut AuditedTx, g: Grant<'_>) 
         "jti": jti, "refresh_family": g.refresh_family, "session_id": g.session_id,
         "impersonator_id": imp.and_then(|a| a.get("sub").cloned()),
         "actor": delegate, "audience": g.audience,
+        "authorization_details_types": g.authorization_details.iter().filter_map(|d| d.get("type")).collect::<Vec<_>>(),
     })));
     Ok(Issued { body, access_jti: jti })
 }

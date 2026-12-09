@@ -45,6 +45,9 @@ struct Metadata {
     post_logout_redirect_uris: Vec<String>,
     backchannel_logout_uri: Option<String>,
     frontchannel_logout_uri: Option<String>,
+    /// RFC 9396 §10.
+    #[serde(default)]
+    authorization_details_types: Vec<String>,
     /// RFC 7592 §2.2: an update repeats the client's id and may repeat its secret.
     client_id: Option<String>,
     client_secret: Option<String>,
@@ -65,6 +68,7 @@ struct Plan {
     jwks: Option<Value>,
     backchannel_logout_uri: Option<String>,
     frontchannel_logout_uri: Option<String>,
+    authorization_details_types: Vec<String>,
 }
 
 fn metadata_error(d: impl Into<String>) -> OAuthError {
@@ -98,7 +102,7 @@ fn parse(body: &[u8]) -> Result<Metadata, OAuthError> {
 }
 
 /// Checks registration metadata and maps it onto an oauthz app type.
-fn plan(s: &AppState, m: Metadata) -> Result<Plan, OAuthError> {
+fn plan(s: &AppState, settings: &oauthz_domain::TenantSettings, m: Metadata) -> Result<Plan, OAuthError> {
     if m.software_statement.is_some() {
         return Err(metadata_error("software statements are not supported"));
     }
@@ -141,6 +145,9 @@ fn plan(s: &AppState, m: Metadata) -> Result<Plan, OAuthError> {
     if scopes.iter().any(|x| x == crate::auth::API_SCOPE) {
         return Err(metadata_error(format!("the {} scope cannot be registered", crate::auth::API_SCOPE)));
     }
+    if let Some(t) = m.authorization_details_types.iter().find(|t| settings.detail_type(t).is_none()) {
+        return Err(metadata_error(format!("authorization_details_types: {t:?} is not a type this server supports")));
+    }
     Ok(Plan {
         name: m.client_name.unwrap_or_else(|| "Registered client".into()),
         app_type,
@@ -152,7 +159,12 @@ fn plan(s: &AppState, m: Metadata) -> Result<Plan, OAuthError> {
         jwks: m.jwks,
         backchannel_logout_uri: m.backchannel_logout_uri,
         frontchannel_logout_uri: m.frontchannel_logout_uri,
+        authorization_details_types: m.authorization_details_types,
     })
+}
+
+async fn tenant_settings(s: &AppState, t: &Tenancy) -> Result<oauthz_domain::TenantSettings, OAuthError> {
+    oauthz_store::tenants::settings(&s.db, t.tenant_id).await.map_err(db_error)
 }
 
 /// The store refuses what the console would refuse (grant types for the
@@ -187,6 +199,7 @@ fn render(s: &AppState, t: &Tenancy, app: &App) -> Value {
         ("jwks", app.jwks.clone()),
         ("backchannel_logout_uri", app.backchannel_logout_uri.clone().map(Value::from)),
         ("frontchannel_logout_uri", app.frontchannel_logout_uri.clone().map(Value::from)),
+        ("authorization_details_types", (!app.authorization_details_types.is_empty()).then(|| json!(app.authorization_details_types))),
     ] {
         if let Some(val) = val {
             v[k] = val;
@@ -195,11 +208,13 @@ fn render(s: &AppState, t: &Tenancy, app: &App) -> Value {
     v
 }
 
-/// The logout URIs are set after creation, as the console does.
+/// The logout URIs and detail types are set after creation, as the console
+/// does.
 fn logout_patch(p: &Plan) -> AppPatch {
     AppPatch {
         backchannel_logout_uri: Some(p.backchannel_logout_uri.clone()),
         frontchannel_logout_uri: Some(p.frontchannel_logout_uri.clone()),
+        authorization_details_types: Some(p.authorization_details_types.clone()),
         ..Default::default()
     }
 }
@@ -225,7 +240,7 @@ async fn create(s: &AppState, t: &Tenancy, meta: oauthz_store::RequestMeta, head
         .map_err(db_error)?
         .ok_or_else(|| invalid_token("invalid, expired, used up or revoked initial access token"))?;
     tx.ctx_mut().actor.cred_id = Some(token.id.into());
-    let p = plan(s, parse(body)?)?;
+    let p = plan(s, &tenant_settings(s, t).await?, parse(body)?)?;
     let (app, secret) = apps::create(
         &mut tx,
         NewApp {
@@ -296,7 +311,7 @@ async fn replace(s: &AppState, t: &Tenancy, meta: oauthz_store::RequestMeta, hea
     if m.client_secret.as_deref().is_some_and(|sec| !rec.secret_hash.is_some_and(|h| verify_secret(sec, &h))) {
         return Err(metadata_error("client_secret does not match"));
     }
-    let p = plan(s, m)?;
+    let p = plan(s, &tenant_settings(s, t).await?, m)?;
     let kind = |a: AppType| (is_confidential(a), a == AppType::Native);
     if kind(p.app_type) != kind(rec.app.app_type) {
         return Err(metadata_error("the client cannot change between public and confidential, or native and web"));

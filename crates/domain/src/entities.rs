@@ -262,6 +262,11 @@ pub struct App {
     /// it as their audience.
     #[serde(default)]
     pub resource_uri: Option<String>,
+    /// RFC 9396 §10: the `authorization_details` types (declared in the
+    /// tenant's settings) this client may request; none means it may not
+    /// send `authorization_details`.
+    #[serde(default)]
+    pub authorization_details_types: Vec<String>,
     #[serde(default)]
     pub description: Option<String>,
 }

@@ -18,6 +18,7 @@ export function TenantSettings() {
       <PageHead title="Login & sessions" sub="Sign-in methods, MFA, registration, sessions and branding for the whole tenant." />
       <ErrorText error={tenant.error ?? settings.error} />
       {settings.data ? <SettingsForm value={settings.data} onSaved={settings.reload} /> : <Loading />}
+      {settings.data ? <DetailTypes value={settings.data} onSaved={settings.reload} /> : null}
       {tenant.data ? (
         <>
           <TenantName tenant={tenant.data.tenant} reload={tenant.reload} />
@@ -58,6 +59,53 @@ const METHOD_LABELS: [string, string][] = [
   ["recovery_codes", "Recovery codes"],
 ];
 
+const DETAIL_EXAMPLE = `[
+  {
+    "type": "payment_initiation",
+    "description": "Make a payment from your account",
+    "actions": ["initiate"],
+    "locations": ["https://pay.example.com"],
+    "fields": ["instructedAmount", "creditorName"]
+  }
+]`;
+
+/** Rich Authorization Requests (RFC 9396): the `authorization_details` types clients may request. */
+function DetailTypes({ value, onSaved }: { value: any; onSaved: () => void }) {
+  const [text, setText] = useState(JSON.stringify(value.authorization_details_types ?? [], null, 2));
+  const [error, setError] = useState<string | null>(null);
+  const [saved, setSaved] = useState(false);
+  const a = useAction();
+  return (
+    <Card title="Authorization detail types">
+      <form className="stack" onSubmit={async (e) => {
+        e.preventDefault();
+        setSaved(false);
+        let types: unknown;
+        try {
+          types = JSON.parse(text || "[]");
+        } catch {
+          setError("The types are not valid JSON.");
+          return;
+        }
+        setError(null);
+        const ok = await a.run(() => api.put("/api/v1/tenant/settings", { ...value, authorization_details_types: types }));
+        if (ok) { setSaved(true); onSaved(); }
+      }}>
+        <p className="muted small" style={{ margin: 0 }}>
+          Types clients may request in <code>authorization_details</code> (RFC 9396), if the app lists them. Users see each type's description when asked to consent.
+          Empty <code>actions</code> or <code>locations</code> allow any; <code>fields</code> names the extra members a detail may hold.
+        </p>
+        <Field label="Types (JSON)">
+          <textarea aria-label="Authorization detail types" rows={8} className="mono" value={text} placeholder={DETAIL_EXAMPLE} onChange={(e) => setText(e.target.value)} />
+        </Field>
+        <ErrorText error={error ?? a.error} />
+        {saved ? <Alert kind="success">Saved.</Alert> : null}
+        <div className="row end"><Button type="submit" kind="primary" busy={a.busy}>Save types</Button></div>
+      </form>
+    </Card>
+  );
+}
+
 function SettingsForm({ value, onSaved }: { value: any; onSaved: () => void }) {
   const [s, setS] = useState<any>(value);
   const [cors, setCors] = useState((value.cors_origins ?? []).join("\n"));
@@ -69,7 +117,8 @@ function SettingsForm({ value, onSaved }: { value: any; onSaved: () => void }) {
     <Card title="Sign-in">
       <form className="stack" onSubmit={async (e) => {
         e.preventDefault();
-        const ok = await a.run(() => api.put("/api/v1/tenant/settings", { ...s, cors_origins: lines(cors) }));
+        // The detail types are edited in their own card: keep what was saved there.
+        const ok = await a.run(() => api.put("/api/v1/tenant/settings", { ...s, authorization_details_types: value.authorization_details_types, cors_origins: lines(cors) }));
         if (ok) { setSaved(true); onSaved(); }
       }}>
         <Field label="Sign-in methods">

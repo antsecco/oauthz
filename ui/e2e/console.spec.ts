@@ -1,3 +1,4 @@
+import { createHash, randomBytes } from "node:crypto";
 import { expect, test } from "@playwright/test";
 import { admin, lastEmail, signIn } from "./helpers";
 
@@ -174,4 +175,60 @@ test("a project editor hands out a registration token and an app registers with 
   await page.getByRole("button", { name: "Revoke" }).click();
   await page.getByRole("dialog").getByRole("button", { name: "Confirm" }).click();
   await expect(page.getByText("revoked", { exact: true })).toBeVisible();
+});
+
+test("authorization detail types are declared in the console, and consent lists each requested detail", async ({ page, request }) => {
+  await signIn(page, "e2e-admin", PASSWORD);
+  await page.goto("/ui/console/settings");
+  const types = [
+    { type: "payment_initiation", description: "Make a payment from your account", actions: ["initiate"], fields: ["instructedAmount", "creditorName"] },
+  ];
+  await page.getByLabel("Authorization detail types").fill("not json");
+  await page.getByRole("button", { name: "Save types" }).click();
+  await expect(page.getByText("The types are not valid JSON.")).toBeVisible();
+  await page.getByLabel("Authorization detail types").fill(JSON.stringify(types));
+  await page.getByRole("button", { name: "Save types" }).click();
+  await expect(page.getByText("Saved.")).toBeVisible();
+  const settings = await admin(request, "GET", "/api/v1/tenant/settings");
+  expect(settings.body.authorization_details_types[0].description).toBe("Make a payment from your account");
+
+  const org = await admin(request, "POST", "/api/v1/orgs", { slug: `rar${Date.now()}`, name: "RAR" });
+  const project = await admin(request, "POST", "/api/v1/projects", { org_id: org.body.id, slug: "rar", name: "RAR" });
+  const app = await admin(request, "POST", `/api/v1/projects/${encodeURIComponent(project.body.id)}/apps`, {
+    name: "Checkout",
+    app_type: "spa",
+    redirect_uris: ["https://shop.example/cb"],
+    authorization_details_types: ["payment_initiation"],
+  });
+  expect(app.status).toBe(201);
+  let redirected: URL | null = null;
+  await page.route("https://shop.example/**", (r) => {
+    redirected = new URL(r.request().url());
+    return r.fulfill({ body: "ok" });
+  });
+  const verifier = randomBytes(32).toString("base64url");
+  const detail = { type: "payment_initiation", actions: ["initiate"], instructedAmount: { currency: "EUR", amount: "123.50" }, creditorName: "Merchant A" };
+  const q = new URLSearchParams({
+    client_id: app.body.client_id,
+    redirect_uri: "https://shop.example/cb",
+    response_type: "code",
+    scope: "openid",
+    state: "rar",
+    code_challenge: createHash("sha256").update(verifier).digest("base64url"),
+    code_challenge_method: "S256",
+    authorization_details: JSON.stringify([detail]),
+  });
+  // Signed in already, and still asked: the details belong to this request.
+  await page.goto(`/oauth/authorize?${q}`);
+  const details = page.getByRole("list", { name: "Requested permissions" });
+  await expect(details.getByText("Make a payment from your account")).toBeVisible();
+  await expect(details.getByText("Merchant A")).toBeVisible();
+  await expect(details.getByText("initiate", { exact: true })).toBeVisible();
+  await page.getByRole("button", { name: "Allow" }).click();
+  await expect.poll(() => redirected?.searchParams.get("state")).toBe("rar");
+  const token = await request.post("/oauth/token", {
+    form: { grant_type: "authorization_code", code: redirected!.searchParams.get("code")!, redirect_uri: "https://shop.example/cb", client_id: app.body.client_id, code_verifier: verifier },
+  });
+  expect(token.status()).toBe(200);
+  expect((await token.json()).authorization_details).toEqual([detail]);
 });

@@ -36,6 +36,8 @@ interface Flow {
   attempts_remaining: number;
   otp_sent: boolean;
   scopes: string[] | null;
+  /** RFC 9396 authorization details to consent to, with their type's description. */
+  authorization_details: { type: string; description: string; detail: Record<string, unknown> }[] | null;
 }
 
 type StepResult =
@@ -736,6 +738,7 @@ function VerifyEmail({ busy, step, otpSent, setInfo }: { busy: boolean; step: St
 
 function Consent({ flow, busy, step }: { flow: Flow; busy: boolean; step: StepFn }) {
   const scopes = flow.scopes ?? [];
+  const details = flow.authorization_details ?? [];
   return (
     <div className="stack">
       <h2>
@@ -746,6 +749,25 @@ function Consent({ flow, busy, step }: { flow: Flow; busy: boolean; step: StepFn
           <li key={s}>{t(`scope.${s}`, SCOPE_TEXT[s] ?? s)}</li>
         ))}
       </ul>
+      {details.length ? (
+        <ul className="consent-details" aria-label={t("consent.details", "Requested permissions")}>
+          {details.map((d, i) => (
+            <li key={i}>
+              <strong>{d.description}</strong>
+              <dl>
+                {Object.entries(d.detail)
+                  .filter(([k]) => k !== "type")
+                  .map(([k, v]) => (
+                    <div key={k}>
+                      <dt>{k}</dt>
+                      <dd>{Array.isArray(v) && v.every((x) => typeof x === "string") ? v.join(", ") : typeof v === "string" ? v : JSON.stringify(v)}</dd>
+                    </div>
+                  ))}
+              </dl>
+            </li>
+          ))}
+        </ul>
+      ) : null}
       {flow.user ? (
         <p className="muted small">
           {t("consent.as", "You are signed in as")} {flow.user.display}.

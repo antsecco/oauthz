@@ -1194,6 +1194,12 @@
                   },
                   "resource_uri": {
                     "type": "string"
+                  },
+                  "authorization_details_types": {
+                    "type": "array",
+                    "items": {
+                      "type": "string"
+                    }
                   }
                 }
               }
@@ -6395,6 +6401,12 @@
                   "resource_uri": {
                     "type": "string"
                   },
+                  "authorization_details_types": {
+                    "type": "array",
+                    "items": {
+                      "type": "string"
+                    }
+                  },
                   "description": {
                     "type": "string"
                   }
@@ -10068,6 +10080,12 @@
                   },
                   "risk": {
                     "description": "RiskSettings"
+                  },
+                  "authorization_details_types": {
+                    "type": "array",
+                    "items": {
+                      "description": "AuthorizationDetailType"
+                    }
                   }
                 },
                 "required": [
@@ -10079,7 +10097,8 @@
                   "cors_origins",
                   "password_min_length",
                   "password_check_breached",
-                  "risk"
+                  "risk",
+                  "authorization_details_types"
                 ]
               }
             }

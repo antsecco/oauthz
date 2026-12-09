@@ -168,6 +168,10 @@ pub async fn exchange(s: &AppState, t: &Tenancy, ctx: AuditCtx, app: &AppRecord,
             audience,
             act,
             not_after,
+            // The exchanged token is for another audience; the subject
+            // token's details were consented for its own client.
+            authorization_details: Vec::new(),
+            granted_details: Vec::new(),
         },
     )
     .await?;

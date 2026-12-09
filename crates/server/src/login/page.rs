@@ -81,7 +81,7 @@ pub async fn page(State(s): State<AppState>, t: Tenancy, Meta(meta): Meta, heade
         Ok(v) => v,
         Err(e) => return shell("Sign in", &format!("<h1>Sign in</h1><p class=err>{}</p>", html_escape(&e.detail))).into_response(),
     };
-    let (hint, client, scopes) = match &ctx.target {
+    let (hint, client, scopes, details) = match &ctx.target {
         super::Target::Authorize(r) => {
             let client = match a.stage {
                 StageName::Consent => oauthz_store::apps::get(&s.db, t.tenant_id, r.client_id.parse().unwrap_or_else(|_| oauthz_zid::AppId::generate()))
@@ -90,9 +90,9 @@ pub async fn page(State(s): State<AppState>, t: Tenancy, Meta(meta): Meta, heade
                     .unwrap_or_default(),
                 _ => String::new(),
             };
-            (r.login_hint.clone().unwrap_or_default(), client, r.scopes.clone())
+            (r.login_hint.clone().unwrap_or_default(), client, r.scopes.clone(), super::consent_details(&ctx.settings, &r.authorization_details))
         }
-        _ => (String::new(), String::new(), vec![]),
+        _ => (String::new(), String::new(), vec![], vec![]),
     };
     let view = View {
         base: s.config.routes.public(&format!("/login/flows/{}", url::form_urlencoded::byte_serialize(flow.as_bytes()).collect::<String>())),
@@ -102,6 +102,7 @@ pub async fn page(State(s): State<AppState>, t: Tenancy, Meta(meta): Meta, heade
         hint: &hint,
         client: &client,
         scopes: &scopes,
+        details: &details,
         a: &a,
     };
     shell("Sign in", &render(&view)).into_response()
@@ -120,6 +121,8 @@ struct View<'a> {
     /// The client's name and requested scopes (consent).
     client: &'a str,
     scopes: &'a [String],
+    /// The authorization details (RFC 9396), as `consent_details` gives them.
+    details: &'a [serde_json::Value],
     a: &'a super::Assessment,
 }
 
@@ -202,6 +205,15 @@ fn render(v: &View) -> String {
         StageName::Consent => {
             let scopes = v.scopes.iter().map(|x| format!("<li>{}</li>", html_escape(x))).collect::<String>();
             body.push_str(&format!("<p><b>{}</b> would like to access:</p><ul>{scopes}</ul>", html_escape(v.client)));
+            if !v.details.is_empty() {
+                body.push_str("<p>and to be allowed to:</p><ul>");
+                for d in v.details {
+                    let desc = d["description"].as_str().unwrap_or_default();
+                    let detail = serde_json::to_string_pretty(&d["detail"]).unwrap_or_default();
+                    body.push_str(&format!("<li><b>{}</b><pre>{}</pre></li>", html_escape(desc), html_escape(&detail)));
+                }
+                body.push_str("</ul>");
+            }
             body.push_str(&form(&format!("{base}/consent"), "<input type=hidden name=approve value=true>", "Allow"));
             body.push_str(&form(&format!("{base}/consent"), "<input type=hidden name=approve value=false>", "Deny"));
         }
@@ -233,6 +245,7 @@ mod tests {
         };
         let a = Assessment { stage, methods: methods.to_vec(), idps: vec![idp], reasons: vec![], message: Some("note & more".into()) };
         let scopes = ["openid".to_owned(), "email".to_owned()];
+        let details = [serde_json::json!({"type": "payment", "description": "Pay <once>", "detail": {"type": "payment", "amount": "<9>"}})];
         render(&View {
             base: "/login/flows/f\"1".into(),
             error: Some("<bad>"),
@@ -241,6 +254,9 @@ mod tests {
             hint: "ann@example.com",
             client: "Portal & Co",
             scopes: &scopes,
+            // Consent shows authorization details unless `otp_sent` (which
+            // consent ignores) asks for a consent without them.
+            details: if stage == StageName::Consent && !otp_sent { &details } else { &[] },
             a: &a,
         })
     }
@@ -269,6 +285,10 @@ mod tests {
         assert!(denied.contains("Back to the application") && !denied.contains("class=alt"));
         let consent = show(StageName::Consent, &[], false);
         assert!(consent.contains("<b>Portal &amp; Co</b>") && consent.contains("<li>email</li>") && consent.contains("value=false"), "{consent}");
+        assert!(consent.contains("<li><b>Pay &lt;once&gt;</b><pre>") && consent.contains("&quot;amount&quot;: &quot;&lt;9&gt;&quot;"), "{consent}");
+        assert!(!show(StageName::Identify, &all, false).contains("and to be allowed to"));
+        let plain = show(StageName::Consent, &[], true);
+        assert!(plain.contains("<li>email</li>") && !plain.contains("and to be allowed to"), "{plain}");
         assert!(show(StageName::Complete, &[], false).contains("/continue"));
         // Nothing offered: only the cancel button.
         assert!(!show(StageName::Identify, &[], false).contains("/password"));

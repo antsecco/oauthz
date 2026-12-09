@@ -97,6 +97,8 @@ struct CreateApp {
     #[serde(default)]
     require_signed_request_object: bool,
     resource_uri: Option<String>,
+    #[serde(default)]
+    authorization_details_types: Vec<String>,
     description: Option<String>,
 }
 
@@ -162,6 +164,7 @@ async fn create_app(
         || req.require_par
         || req.require_signed_request_object
         || req.resource_uri.is_some()
+        || !req.authorization_details_types.is_empty()
         || req.backchannel_logout_uri.is_some()
         || req.frontchannel_logout_uri.is_some()
         || req.description.is_some()
@@ -177,6 +180,7 @@ async fn create_app(
                 require_par: Some(req.require_par),
                 require_signed_request_object: Some(req.require_signed_request_object),
                 resource_uri: Some(req.resource_uri),
+                authorization_details_types: Some(req.authorization_details_types),
                 description: Some(req.description),
                 ..Default::default()
             },

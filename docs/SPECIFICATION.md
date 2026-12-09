@@ -589,6 +589,16 @@ independently with libxml2's exclusive C14N and Python `cryptography`
 | REQ-DCR-007 | **If** the registration access token is missing or wrong, the client is unknown, deleted, of another tenant or was created in the console, **then** the system shall answer 401 `invalid_token` alike. | T: `registration::registered_clients_are_managed_with_their_registration_access_token`, `registration::initial_access_tokens_expire_run_out_and_stay_in_their_tenant` |
 | REQ-DCR-008 | The console shall let project editors create initial access tokens (showing the secret once), list them with their uses and expiry, and revoke them. | T (browser): `ui/e2e/console.spec.ts` (registration tokens) |
 
+### 25.14 Rich authorization requests (RAR)
+
+| ID | Requirement | Verification |
+|---|---|---|
+| REQ-RAR-001 | The system shall let tenant administrators declare `authorization_details_types` in the tenant settings (at most 32, each with a distinct `type` of 1–200 visible ASCII characters, a 1–500 character `description`, and at most 64 `actions`, `locations` and extra `fields` each, `fields` naming no common member), refusing others with 400, and let app editors list the types an app may request (`authorization_details_types`, at most 32 distinct valid names, audited with `app.updated`), also in dynamic client registration, where only declared types are accepted (else 400 `invalid_client_metadata`). Discovery shall advertise the declared types as `authorization_details_types_supported` (none if the settings cannot be read). | T: `rar::declarations`, `rar::dynamic_registration`, `rar::refusals`, unit `settings::tests::authorization_detail_types` |
+| REQ-RAR-002 | **When** an authorization request (by query, pushed or in a signed request object, where it is a JSON array) carries `authorization_details`, the system shall accept it only as a JSON array of 1 to 10 objects, at most 8 KiB, each with a `type` both declared by the tenant and listed by the client, string arrays for `locations`, `actions`, `datatypes` and `privileges`, a string `identifier`, `actions` and `locations` among those the type declares (if it declares any) and no other member than the type's `fields`; otherwise it shall redirect with `invalid_authorization_details` (a pushed request is refused at `/oauth/par`). | T: `rar::refusals`, `rar::pushed_and_signed_requests`, `rar::declarations`, unit `oauth::rar::tests::*` |
+| REQ-RAR-003 | **When** an authorization request carries `authorization_details`, the system shall ask the user for consent on every such request, signed in or not, listing each detail with its type's description (hosted UI and built-in page), shall answer `consent_required` to `prompt=none`, and shall audit the details with `user.consent_granted`. | T: `rar::consent_every_time`, `rar::authorization_code_and_refresh`; T (browser): `ui/e2e/console.spec.ts` (authorization details) |
+| REQ-RAR-004 | **When** a code or refresh token with authorization details is redeemed, the system shall put the details in the access token's `authorization_details` claim (protected from Actions) and the token response; a token request's `authorization_details` shall narrow them to a non-empty subset of those granted (each detail exactly as granted), else 400 `invalid_authorization_details` without spending the code or rotating the refresh token. The refresh token shall keep the whole grant, and introspection shall report a refresh token's grant and an access token's details. | T: `rar::authorization_code_and_refresh` |
+| REQ-RAR-005 | **When** a client credentials request carries `authorization_details`, the system shall check them as at the authorization endpoint and put them in the token; the device grant, its device authorization request and token exchange shall refuse them with `invalid_authorization_details`. | T: `rar::client_credentials`, `rar::refusals` |
+
 ---
 
 # Part B — Combination requirements (flows that interact)
@@ -852,6 +862,13 @@ under proof.
 | `registration::initial_access_tokens_expire_run_out_and_stay_in_their_tenant` | DCR-004, DCR-005, DCR-007 |
 | `registration::registered_clients_are_managed_with_their_registration_access_token` | DCR-006, DCR-007 |
 | `registration::registration_creates_apps_under_the_console_rules` | DCR-002, DCR-003, DCR-004 |
+| `rar::authorization_code_and_refresh` | RAR-003, RAR-004 |
+| `rar::client_credentials` | RAR-005 |
+| `rar::consent_every_time` | RAR-003 |
+| `rar::declarations` | RAR-001, RAR-002 |
+| `rar::dynamic_registration` | RAR-001 |
+| `rar::pushed_and_signed_requests` | RAR-002 |
+| `rar::refusals` | RAR-001, RAR-002, RAR-005 |
 | `roles::impersonators_cannot_hand_out_impersonation` | ROLE-002 |
 | `roles::role_lifecycle_and_assignees` | ROLE-001, ROLE-002 |
 | `tenant::providers_keep_secrets_send_and_go` | TEN-008 |
@@ -864,7 +881,7 @@ under proof.
 | `userinfo::userinfo_and_logout_edges` | OAUTH-UI-001, OAUTH-UI-002, OAUTH-LOGOUT-002, CMB-05-1, CMB-05-2, CMB-05-3, CMB-05-4 |
 | `users::administering_users` | USR-003, USR-007 |
 | `users::impersonators_find_users` | USR-003 |
-| `ui/e2e/console.spec.ts` (Playwright, `scripts/e2e.sh`) | UI-003 (password, refusal, reset), ACCT-001, ACCT-002, OPS-001, DEV-001, DEV-002 (hosted device page), FCL-002, DCR-008 |
+| `ui/e2e/console.spec.ts` (Playwright, `scripts/e2e.sh`) | UI-003 (password, refusal, reset), ACCT-001, ACCT-002, OPS-001, DEV-001, DEV-002 (hosted device page), FCL-002, DCR-008, RAR-003 |
 | `ui/e2e/stages.spec.ts` | UI-003 (TOTP enrollment and step-up, recovery code, email code, passkey with a virtual authenticator, consent) |
 | `ui/e2e/admin.spec.ts` | UI-002, UI-005, IMP-007, UI-003 (external OIDC IdP) |
 
