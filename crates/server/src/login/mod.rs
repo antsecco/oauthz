@@ -733,11 +733,8 @@ async fn complete(s: &AppState, t: &Tenancy, ctx: FlowCtx, meta: &RequestMeta, r
     };
     let ttl = ctx.settings.session_ttl_secs;
     let methods: Vec<&str> = ctx.flow.events.iter().map(|e| e.method.amr()).collect();
-    let risk = match risk::assess(s, t, &ctx, &user, meta).await {
-        Ok(r) => r,
-        Err(e) => return reply.error(s, &ctx.id(), e),
-    };
     let result = async {
+        let risk = risk::assess(s, t, &ctx, &user, meta).await?;
         let mut tx = AuditedTx::begin(&s.db, audit).await?;
         let (device_cookie, new_device) = risk::remember(s, &mut tx, &ctx, &user, &risk, meta).await?;
         if !store::complete_flow(tx.conn(), ctx.flow.id).await? {
@@ -788,10 +785,10 @@ async fn complete(s: &AppState, t: &Tenancy, ctx: FlowCtx, meta: &RequestMeta, r
             "new_device": new_device,
         })));
         tx.commit().await?;
-        Ok::<_, ApiError>((session, token, device_cookie, new_device))
+        Ok::<_, ApiError>((session, token, device_cookie, new_device, risk))
     }
     .await;
-    let (session, token, device_cookie, new_device) = match result {
+    let (session, token, device_cookie, new_device, risk) = match result {
         Ok(v) => v,
         Err(e) => return reply.error(s, &ctx.id(), e),
     };
