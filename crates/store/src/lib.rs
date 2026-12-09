@@ -14,6 +14,7 @@ pub mod error;
 pub mod impersonation;
 pub mod invitations;
 pub mod keys;
+pub mod known_devices;
 pub mod members;
 pub mod oauth;
 pub mod orgs;

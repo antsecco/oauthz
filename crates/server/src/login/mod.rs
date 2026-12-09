@@ -24,6 +24,7 @@ mod invite;
 pub mod ldap;
 mod page;
 mod register;
+pub mod risk;
 pub mod saml_sp;
 pub mod social;
 
@@ -111,6 +112,8 @@ pub struct FlowCtx {
     pub user: Option<User>,
     /// Events of the session being stepped up (if any).
     pub session_events: Vec<AuthEvent>,
+    /// Hash of the browser's device cookie ([`risk::DEVICE_COOKIE`]).
+    pub device: Option<[u8; 32]>,
 }
 
 impl FlowCtx {
@@ -274,7 +277,8 @@ pub async fn load(s: &AppState, t: &Tenancy, headers: &HeaderMap, id: &str) -> R
         }
         None => Vec::new(),
     };
-    Ok(FlowCtx { flow, target, settings, user, session_events })
+    let device = cookie(s, headers, risk::DEVICE_COOKIE, "/").map(hash);
+    Ok(FlowCtx { flow, target, settings, user, session_events, device })
 }
 
 /// Login methods, as named in the API.
@@ -387,6 +391,12 @@ pub async fn assess(s: &AppState, t: &Tenancy, ctx: &FlowCtx, meta: &RequestMeta
         });
     }
 
+    let risky = risk::assess(s, t, ctx, user, meta).await?.action;
+    if risky == oauthz_logic::risk::Action::Block {
+        return Ok(deny(risk::BLOCKED));
+    }
+    let risk_mfa = risky == oauthz_logic::risk::Action::Mfa;
+
     let events = ctx.all_events();
     let now = now();
     let available = available_for_user(s, &ctx.settings, user).await?;
@@ -421,7 +431,7 @@ pub async fn assess(s: &AppState, t: &Tenancy, ctx: &FlowCtx, meta: &RequestMeta
     let step_up_reasons: Vec<&Unmet> = reasons.iter().filter(|u| u.is_step_up() && !matches!(u, Unmet::Mfa)).collect();
     let facts = Facts {
         identified: true,
-        mfa_required: tenant_mfa || policy_mfa,
+        mfa_required: tenant_mfa || policy_mfa || risk_mfa,
         methods: methods_done,
         policy_fatal: fatal,
         policy_step_up: !step_up_reasons.is_empty(),
@@ -474,8 +484,10 @@ pub async fn assess(s: &AppState, t: &Tenancy, ctx: &FlowCtx, meta: &RequestMeta
             }
             let methods = methods_of(offer);
             if methods.is_empty() && idps.is_empty() {
-                // MFA demanded but nothing enrolled: enroll TOTP in-flow.
-                if facts.mfa_required && l.totp && !has_enrolled_mfa(available) && step_up_reasons.is_empty() {
+                // MFA demanded but nothing enrolled: enroll TOTP in-flow. Not
+                // on a risky sign-in: whoever is signing in could then enroll
+                // their own authenticator.
+                if facts.mfa_required && l.totp && !has_enrolled_mfa(available) && step_up_reasons.is_empty() && !risk_mfa {
                     return Ok(Assessment {
                         stage: StageName::EnrollTotp,
                         methods: vec![Method::Totp],
@@ -636,7 +648,18 @@ async fn advance_as(
     };
     match a.stage {
         StageName::Complete => complete(s, t, ctx, meta, reply, extra, confirmed).await,
-        StageName::Denied => deny(s, t, &ctx, reply, a.message.as_deref().unwrap_or("access denied")).await,
+        StageName::Denied => {
+            let message = a.message.as_deref().unwrap_or("access denied");
+            if message == risk::BLOCKED
+                && let Some(u) = &ctx.user
+            {
+                let audit = AuditCtx { tenant_id: t.tenant_id, actor: Actor::anonymous(), meta: meta.clone() };
+                let ev = Event::new(EventType::LoginFailed).resource(u.id).data(json!({"reason": "risk_blocked", "flow_id": ctx.flow.id}));
+                // Best effort, like the denial itself.
+                let _ = oauthz_store::audit::record(&s.db, audit, vec![ev]).await;
+            }
+            deny(s, t, &ctx, reply, message).await
+        }
         _ => match reply {
             Reply::Form => {
                 Redirect::to(&s.config.routes.public(&format!("/login?flow={}", url::form_urlencoded::byte_serialize(id.as_bytes()).collect::<String>())))
@@ -669,6 +692,7 @@ async fn deny(s: &AppState, t: &Tenancy, ctx: &FlowCtx, reply: Reply, message: &
     // Best effort: the user is sent back either way, and a flow left open
     // is denied again (and expires).
     let _: Result<_, oauthz_store::StoreError> = async { store::complete_flow(&mut *s.db.acquire().await?, ctx.flow.id).await }.await;
+
     let clear = set_cookie(s, &flow_cookie_name(&ctx.id()), "", s.config.routes.get("login"), 0);
     match &ctx.target {
         Target::Authorize(req) => {
@@ -710,7 +734,9 @@ async fn complete(s: &AppState, t: &Tenancy, ctx: FlowCtx, meta: &RequestMeta, r
     let ttl = ctx.settings.session_ttl_secs;
     let methods: Vec<&str> = ctx.flow.events.iter().map(|e| e.method.amr()).collect();
     let result = async {
+        let risk = risk::assess(s, t, &ctx, &user, meta).await?;
         let mut tx = AuditedTx::begin(&s.db, audit).await?;
+        let (device_cookie, new_device) = risk::remember(s, &mut tx, &ctx, &user, &risk, meta).await?;
         if !store::complete_flow(tx.conn(), ctx.flow.id).await? {
             return Err(ApiError::new(StatusCode::GONE, "flow_expired", "this login flow was already used"));
         }
@@ -750,23 +776,29 @@ async fn complete(s: &AppState, t: &Tenancy, ctx: FlowCtx, meta: &RequestMeta, r
             Target::Authorize(r) => Some(r.client_id.clone()),
             Target::Local { .. } => None,
         };
-        tx.record(
-            Event::new(EventType::LoginSucceeded)
-                .resource(user.id)
-                .org_opt(ctx.target.org_id())
-                .data(json!({"session_id": session.id, "methods": methods, "client_id": client_id, "step_up": ctx.flow.session_id.is_some()})),
-        );
+        tx.record(Event::new(EventType::LoginSucceeded).resource(user.id).org_opt(ctx.target.org_id()).data(json!({
+            "session_id": session.id,
+            "methods": methods,
+            "client_id": client_id,
+            "step_up": ctx.flow.session_id.is_some(),
+            "risk_score": risk.score,
+            "new_device": new_device,
+        })));
         tx.commit().await?;
-        Ok::<_, ApiError>((session, token))
+        Ok::<_, ApiError>((session, token, device_cookie, new_device, risk))
     }
     .await;
-    let (session, token) = match result {
+    let (session, token, device_cookie, new_device, risk) = match result {
         Ok(v) => v,
         Err(e) => return reply.error(s, &ctx.id(), e),
     };
     let mut cookies = vec![set_cookie(s, &flow_cookie_name(&ctx.id()), "", s.config.routes.get("login"), 0)];
     if let Some(token) = &token {
         cookies.push(set_cookie(s, SESSION_COOKIE, token, "/", ttl));
+    }
+    cookies.extend(device_cookie);
+    if new_device {
+        risk::notify_new_device(s, t, &ctx, &user, &risk, meta).await;
     }
     let url = match &ctx.target {
         Target::Local { return_to } => return_to.clone(),

@@ -10,7 +10,7 @@ Status: **next** is being worked on; **later** waits for prioritisation.
 | # | Item | Status | Notes |
 |---|---|---|---|
 | 5 | Per-tenant custom login page (`custom_login_url`) | done | Send the browser to the tenant's own sign-in page, which drives the flow API with a flow handle; the flow still finishes on oauthz with its binding cookie. |
-| 6 | Sign-in risk signals | next | Known devices, "new sign-in" emails, a risk score that can require step-up or block, per tenant policy. Impossible travel waits for a decision on IP geolocation (an optional GeoIP database, off by default). |
+| 6 | Sign-in risk signals | done | Known devices, "new sign-in" emails, a risk score that can require step-up or block, per tenant policy. Impossible travel waits for a decision on IP geolocation (an optional GeoIP database, off by default). |
 | 1 | Dynamic client registration (RFC 7591/7592) | next | `ARCHITECTURE.md` already lists it as a goal. Registration needs an initial access token; registered apps follow the same rules as console apps (ML-DSA keys only). Batched with the logo licence note below. |
 | 2 | Signed request objects (JAR, RFC 9101) | later | `request` and PAR `request_uri`, signed with the app's ML-DSA key; optional per-app requirement. |
 | 3 | Rich authorization requests (RAR, RFC 9396) | later | `authorization_details` at authorize, PAR and token; tenant-declared types; consent shows each detail. |
