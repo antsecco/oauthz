@@ -437,11 +437,15 @@ impl Client {
         // a name, a `--resolve` override wins (the last one for the name, as
         // the HTTP client keeps it), even for localhost.
         let overridden = t.resolve.iter().rev().find(|(h, _)| *h == host).map(|(_, addr)| *addr);
+        // A localhost name without an override is pinned to the loopback
+        // addresses (RFC 6761) rather than left to the system resolver, which
+        // could map it to a remote host and receive the token in the clear.
+        let pinned = matches!(base.host(), Some(url::Host::Domain(_))) && overridden.is_none() && (host == "localhost" || host.ends_with(".localhost"));
         let loopback = match (base.host(), overridden) {
             (Some(url::Host::Ipv4(ip)), _) => ip.is_loopback(),
             (Some(url::Host::Ipv6(ip)), _) => ip.is_loopback(),
             (_, Some(addr)) => addr.is_loopback(),
-            (_, None) => host == "localhost" || host.ends_with(".localhost"),
+            (_, None) => pinned,
         };
         match base.scheme() {
             "https" => {}
@@ -473,12 +477,17 @@ impl Client {
             .user_agent(concat!("oauthz-cli/", env!("CARGO_PKG_VERSION")))
             .connect_timeout(std::time::Duration::from_secs(10));
         // A proxy (HTTP_PROXY) would carry a plain http token in the clear off
-        // this machine, and would resolve the host itself, ignoring `--resolve`.
-        if base.scheme() == "http" || overridden.is_some() {
+        // this machine, and would resolve the host itself, ignoring `--resolve`
+        // and the localhost pin.
+        if base.scheme() == "http" || overridden.is_some() || pinned {
             http = http.no_proxy();
         }
         for (h, addr) in &t.resolve {
             http = http.resolve(h, std::net::SocketAddr::new(*addr, 0));
+        }
+        if pinned {
+            let loopbacks = [std::net::SocketAddr::from(([127, 0, 0, 1], 0)), std::net::SocketAddr::from((std::net::Ipv6Addr::LOCALHOST, 0))];
+            http = http.resolve_to_addrs(&host, &loopbacks);
         }
         // Fails only when the TLS backend cannot start; the configuration is a
         // checked rustls one.

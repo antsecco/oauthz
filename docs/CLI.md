@@ -89,6 +89,7 @@ The options before the group (`oauthz --url … users list`) win over the
 environment. The token is sent only over HTTPS, or over plain HTTP to this
 machine; anything else is refused before connecting. What counts is the
 address the connection goes to: a loopback address, `localhost` or
-`*.localhost`, unless `--resolve` points the name elsewhere (the last
+`*.localhost` (which connect to 127.0.0.1 or ::1 without asking DNS or a
+proxy), unless `--resolve` points the name elsewhere (the last
 `--resolve` for a name wins; an IP address in the URL is used as it is). Plain HTTP never goes through a proxy
 (`HTTP_PROXY`), which would carry the token off the machine.

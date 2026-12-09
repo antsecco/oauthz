@@ -359,6 +359,20 @@ async fn connection_failures_name_their_cause() {
     assert!(r.err.starts_with("oauthz: refusing to send a token over plain http to a.example"), "{}", r.err);
 }
 
+/// A localhost name connects to this machine whatever the system resolver
+/// says: this name is in no hosts file, yet the request reaches the local
+/// server, over plain http and over https alike.
+#[tokio::test]
+async fn localhost_names_are_pinned_to_this_machine() {
+    let app = axum::Router::new().route("/api/v1/keys", axum::routing::get(|| async { axum::Json(json!({ "keys": [] })) }));
+    let port = serve(app).await;
+    let r = cli(&HashMap::from([("OAUTHZ_URL", format!("http://oauthz-cli-pin.localhost:{port}"))]), &["keys", "list"]).await;
+    assert_eq!((r.code, r.json()), (0, json!({ "keys": [] })), "{}", r.err);
+    let r = cli(&HashMap::from([("OAUTHZ_URL", format!("https://oauthz-cli-pin.localhost:{port}"))]), &["keys", "list"]).await;
+    // TLS to the plain local server: the handshake fails there, not in DNS.
+    assert!(r.code == 1 && r.err.contains("corrupt message"), "{}", r.err);
+}
+
 /// The binary runs the CLI: help, exit codes, and a body from standard input.
 #[cfg(unix)]
 #[tokio::test]
