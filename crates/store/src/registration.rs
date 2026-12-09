@@ -140,19 +140,17 @@ pub async fn consume(conn: &mut PgConnection, tenant_id: TenantId, plaintext: &s
 }
 
 /// Marks `app_id` as registered with `with` and gives it a fresh
-/// registration access token; returns the plaintext.
+/// registration access token; returns the plaintext. The caller has just
+/// created the app in the same transaction.
 pub async fn issue_access_token(conn: &mut PgConnection, tenant_id: TenantId, app_id: AppId, with: RegistrationTokenId) -> Result<String> {
     let s = generate_secret(SecretKind::Rat);
-    let done = sqlx::query("UPDATE apps SET registration_token_hash = $3, registered_with = $4 WHERE id = $1 AND tenant_id = $2")
+    sqlx::query("UPDATE apps SET registration_token_hash = $3, registered_with = $4 WHERE id = $1 AND tenant_id = $2")
         .bind(app_id.to_string())
         .bind(tenant_id.to_string())
         .bind(&s.hash[..])
         .bind(with.to_string())
         .execute(conn)
         .await?;
-    if done.rows_affected() == 0 {
-        return Err(StoreError::NotFound);
-    }
     Ok(s.plaintext)
 }
 
