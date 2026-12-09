@@ -62,7 +62,8 @@ async fn discovery(State(s): State<AppState>, t: Tenancy) -> Json<Value> {
     let i = &t.issuer;
     let u = |name: &str| s.config.routes.url(i, name);
     let methods = ["client_secret_basic", "client_secret_post", "private_key_jwt", "none"];
-    // Clients sign assertions and DPoP proofs with ML-DSA only (oauthz_oidc::pq).
+    // Clients sign assertions, DPoP proofs and request objects with ML-DSA
+    // only (oauthz_oidc::pq).
     let algs: Vec<&str> = oauthz_oidc::pq::PqAlg::ALL.iter().map(|a| a.as_str()).collect();
     Json(json!({
         "issuer": i,
@@ -101,7 +102,10 @@ async fn discovery(State(s): State<AppState>, t: Tenancy) -> Json<Value> {
             "email", "email_verified", "phone_number", "phone_number_verified",
             "tenant_id", "org_id", "cnf", "act"
         ],
-        "request_parameter_supported": false,
+        // Request objects (RFC 9101) by value or pushed; never fetched by
+        // reference, which is what request_uri_parameter_supported means.
+        "request_parameter_supported": true,
+        "request_object_signing_alg_values_supported": algs,
         "request_uri_parameter_supported": false,
         "claims_parameter_supported": false
     }))

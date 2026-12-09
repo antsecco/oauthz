@@ -94,6 +94,8 @@ struct CreateApp {
     require_dpop: bool,
     #[serde(default)]
     require_par: bool,
+    #[serde(default)]
+    require_signed_request_object: bool,
     resource_uri: Option<String>,
     description: Option<String>,
 }
@@ -158,6 +160,7 @@ async fn create_app(
     let app = if req.require_consent
         || req.require_dpop
         || req.require_par
+        || req.require_signed_request_object
         || req.resource_uri.is_some()
         || req.backchannel_logout_uri.is_some()
         || req.frontchannel_logout_uri.is_some()
@@ -172,6 +175,7 @@ async fn create_app(
                 frontchannel_logout_uri: Some(req.frontchannel_logout_uri),
                 require_dpop: Some(req.require_dpop),
                 require_par: Some(req.require_par),
+                require_signed_request_object: Some(req.require_signed_request_object),
                 resource_uri: Some(req.resource_uri),
                 description: Some(req.description),
                 ..Default::default()

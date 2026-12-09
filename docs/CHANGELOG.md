@@ -7,6 +7,16 @@ automatically on start).
 
 ## Unreleased
 
+- Added: signed request objects (JAR, RFC 9101). Clients may send the
+  authorization request as a JWT signed with one of their registered ML-DSA
+  keys, in `request` at `/oauth/authorize` or pushed to `/oauth/par`; only
+  the object's parameters are used. Apps can require it
+  (`require_signed_request_object`, needs `jwks`; a console checkbox).
+  Discovery now advertises `request_parameter_supported` and
+  `request_object_signing_alg_values_supported`. Invalid objects are
+  refused with `invalid_request_object` (previously every request object
+  was refused with `invalid_request`).
+
 - Added: sign-in risk signals. Each sign-in scores points for a new device
   (recognised by a long-lived device cookie), a new network and recent
   failed attempts; tenants choose (`risk` in the tenant settings) whether a

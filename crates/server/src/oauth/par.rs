@@ -5,6 +5,10 @@
 //! single-use `request_uri` valid for a minute, which it then passes to
 //! `/oauth/authorize` with its `client_id`. The parameters never travel
 //! through the browser, so they cannot be tampered with or leaked there.
+//!
+//! The pushed parameters may come in a signed request object (`request`,
+//! RFC 9101, verified here): then only its parameters are stored, marked as
+//! signed so `/oauth/authorize` can tell.
 
 use std::collections::HashMap;
 
@@ -54,9 +58,17 @@ async fn push_inner(s: &AppState, t: &Tenancy, headers: &HeaderMap, body: &[u8])
     if params.contains_key("request_uri") {
         return Err(OAuthError::invalid_request("request_uri cannot be pushed"));
     }
-    if params.contains_key("request") {
-        return Err(OAuthError::new(OAuthErrorCode::InvalidRequest, "request objects are not supported"));
-    }
+    // RFC 9126 §3: with a request object, only its parameters count.
+    let signed = match params.remove("request") {
+        Some(jwt) => {
+            params = super::jar::parameters(t, &app, &jwt)?;
+            true
+        }
+        None if app.app.require_signed_request_object => {
+            return Err(OAuthError::invalid_request("this client must push a signed request object (RFC 9101)"));
+        }
+        None => false,
+    };
     for k in AUTH_PARAMS {
         params.remove(*k);
     }
@@ -80,7 +92,9 @@ async fn push_inner(s: &AppState, t: &Tenancy, headers: &HeaderMap, body: &[u8])
         return Err(OAuthError::invalid_request("redirect_uri is missing or not registered for this client"));
     }
     // Everything else is checked by /oauth/authorize, as for any request.
-    let stored = json!(params);
+    // A plain request is stored flat, all strings; a signed one wrapped,
+    // which no plain request can imitate.
+    let stored = if signed { json!({"params": params, "signed": true}) } else { json!(params) };
     let request_uri = format!("{REQUEST_URI_PREFIX}{}", random_token());
     let expires_at = now() + time::Duration::seconds(PAR_TTL_SECS);
     oauthz_store::device::push_request(&s.db, t.tenant_id, &hash(&request_uri), &app.app.id.to_string(), &stored, expires_at).await.map_err(|e| {
@@ -90,11 +104,16 @@ async fn push_inner(s: &AppState, t: &Tenancy, headers: &HeaderMap, body: &[u8])
     Ok(json!({"request_uri": request_uri, "expires_in": PAR_TTL_SECS}))
 }
 
-/// Resolves `request_uri` at the authorization endpoint (single use).
-pub async fn take(s: &AppState, t: &Tenancy, client_id: &str, request_uri: &str) -> Option<AuthorizeParams> {
+/// Resolves `request_uri` at the authorization endpoint (single use): the
+/// pushed parameters, and whether they came in a signed request object.
+pub async fn take(s: &AppState, t: &Tenancy, client_id: &str, request_uri: &str) -> Option<(AuthorizeParams, bool)> {
     if !request_uri.starts_with(REQUEST_URI_PREFIX) {
         return None;
     }
-    let v = oauthz_store::device::take_request(&s.db, t.tenant_id, &hash(request_uri), client_id).await.ok().flatten()?;
-    serde_json::from_value(v).ok()
+    let mut v = oauthz_store::device::take_request(&s.db, t.tenant_id, &hash(request_uri), client_id).await.ok().flatten()?;
+    let signed = v.get("signed") == Some(&Value::Bool(true));
+    if signed {
+        v = v["params"].take();
+    }
+    Some((serde_json::from_value(v).ok()?, signed))
 }
