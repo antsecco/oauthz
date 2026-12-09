@@ -1880,6 +1880,55 @@
    ]
   }
  },
+ "get /api/v1/me/devices": {
+  "status": 200,
+  "schema": {
+   "type": "object",
+   "properties": {
+    "devices": {
+     "type": "array",
+     "items": {
+      "type": "object",
+      "properties": {
+       "first_seen": {
+        "type": "string",
+        "format": "date-time"
+       },
+       "id": {
+        "type": "string"
+       },
+       "last_seen": {
+        "type": "string",
+        "format": "date-time"
+       },
+       "network": {
+        "type": [
+         "string",
+         "null"
+        ]
+       },
+       "user_agent": {
+        "type": [
+         "string",
+         "null"
+        ]
+       }
+      },
+      "required": [
+       "first_seen",
+       "id",
+       "last_seen",
+       "network",
+       "user_agent"
+      ]
+     }
+    }
+   },
+   "required": [
+    "devices"
+   ]
+  }
+ },
  "get /api/v1/me/identities": {
   "status": 200,
   "schema": {
@@ -4084,6 +4133,25 @@
     },
     "session_ttl_secs": {
      "type": "integer"
+    },
+    "risk": {
+     "type": "object",
+     "properties": {
+      "action": {
+       "type": "string"
+      },
+      "notify_new_device": {
+       "type": "boolean"
+      },
+      "threshold": {
+       "type": "integer"
+      }
+     },
+     "required": [
+      "action",
+      "notify_new_device",
+      "threshold"
+     ]
     }
    },
    "required": [
@@ -4096,6 +4164,7 @@
     "password_check_breached",
     "password_min_length",
     "refresh_token_ttl_secs",
+    "risk",
     "session_idle_timeout_secs",
     "session_ttl_secs"
    ]
@@ -7055,6 +7124,25 @@
     },
     "session_ttl_secs": {
      "type": "integer"
+    },
+    "risk": {
+     "type": "object",
+     "properties": {
+      "action": {
+       "type": "string"
+      },
+      "notify_new_device": {
+       "type": "boolean"
+      },
+      "threshold": {
+       "type": "integer"
+      }
+     },
+     "required": [
+      "action",
+      "notify_new_device",
+      "threshold"
+     ]
     }
    },
    "required": [
@@ -7067,6 +7155,7 @@
     "password_check_breached",
     "password_min_length",
     "refresh_token_ttl_secs",
+    "risk",
     "session_idle_timeout_secs",
     "session_ttl_secs"
    ]

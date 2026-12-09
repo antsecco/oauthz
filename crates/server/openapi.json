@@ -3773,6 +3773,101 @@
         }
       }
     },
+    "/api/v1/me/devices": {
+      "get": {
+        "operationId": "me_devices",
+        "tags": [
+          "Self-service"
+        ],
+        "summary": "The browsers the user has signed in from (sign-in risk signals)",
+        "responses": {
+          "200": {
+            "description": "OK",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "properties": {
+                    "devices": {
+                      "type": "array",
+                      "items": {
+                        "type": "object",
+                        "properties": {
+                          "first_seen": {
+                            "type": "string",
+                            "format": "date-time"
+                          },
+                          "id": {
+                            "type": "string"
+                          },
+                          "last_seen": {
+                            "type": "string",
+                            "format": "date-time"
+                          },
+                          "network": {
+                            "type": [
+                              "string",
+                              "null"
+                            ]
+                          },
+                          "user_agent": {
+                            "type": [
+                              "string",
+                              "null"
+                            ]
+                          }
+                        },
+                        "required": [
+                          "first_seen",
+                          "id",
+                          "last_seen",
+                          "network",
+                          "user_agent"
+                        ]
+                      }
+                    }
+                  },
+                  "required": [
+                    "devices"
+                  ]
+                }
+              }
+            }
+          },
+          "default": {
+            "$ref": "#/components/responses/Problem"
+          }
+        }
+      }
+    },
+    "/api/v1/me/devices/{id}": {
+      "delete": {
+        "operationId": "me_remove_device",
+        "tags": [
+          "Self-service"
+        ],
+        "summary": "Forgets a known device",
+        "description": "Forgets a known device: the next sign-in from it counts as new.",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "204": {
+            "description": "Done"
+          },
+          "default": {
+            "$ref": "#/components/responses/Problem"
+          }
+        }
+      }
+    },
     "/api/v1/me/identities": {
       "get": {
         "operationId": "me_identities",
@@ -9451,6 +9546,25 @@
                     },
                     "session_ttl_secs": {
                       "type": "integer"
+                    },
+                    "risk": {
+                      "type": "object",
+                      "properties": {
+                        "action": {
+                          "type": "string"
+                        },
+                        "notify_new_device": {
+                          "type": "boolean"
+                        },
+                        "threshold": {
+                          "type": "integer"
+                        }
+                      },
+                      "required": [
+                        "action",
+                        "notify_new_device",
+                        "threshold"
+                      ]
                     }
                   },
                   "required": [
@@ -9463,6 +9577,7 @@
                     "password_check_breached",
                     "password_min_length",
                     "refresh_token_ttl_secs",
+                    "risk",
                     "session_idle_timeout_secs",
                     "session_ttl_secs"
                   ]
@@ -9523,6 +9638,9 @@
                   },
                   "password_check_breached": {
                     "type": "boolean"
+                  },
+                  "risk": {
+                    "description": "RiskSettings"
                   }
                 },
                 "required": [
@@ -9533,7 +9651,8 @@
                   "refresh_token_ttl_secs",
                   "cors_origins",
                   "password_min_length",
-                  "password_check_breached"
+                  "password_check_breached",
+                  "risk"
                 ]
               }
             }
@@ -9635,6 +9754,25 @@
                     },
                     "session_ttl_secs": {
                       "type": "integer"
+                    },
+                    "risk": {
+                      "type": "object",
+                      "properties": {
+                        "action": {
+                          "type": "string"
+                        },
+                        "notify_new_device": {
+                          "type": "boolean"
+                        },
+                        "threshold": {
+                          "type": "integer"
+                        }
+                      },
+                      "required": [
+                        "action",
+                        "notify_new_device",
+                        "threshold"
+                      ]
                     }
                   },
                   "required": [
@@ -9647,6 +9785,7 @@
                     "password_check_breached",
                     "password_min_length",
                     "refresh_token_ttl_secs",
+                    "risk",
                     "session_idle_timeout_secs",
                     "session_ttl_secs"
                   ]

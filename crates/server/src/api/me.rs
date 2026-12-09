@@ -47,6 +47,8 @@ pub fn router() -> Router<AppState> {
         .route("/me/verify/{channel}/confirm", post(verify_confirm))
         .route("/me/sessions", get(sessions).delete(end_other_sessions))
         .route("/me/sessions/{id}", delete(end_session))
+        .route("/me/devices", get(devices))
+        .route("/me/devices/{id}", delete(remove_device))
         .route("/me/consents", get(consents))
         .route("/me/consents/{app}", delete(revoke_consent))
         .route("/me/identities", get(identities))
@@ -407,6 +409,25 @@ async fn end_session(State(s): State<AppState>, auth: Auth, Path(id): Path<Sessi
         .ok_or_else(|| ApiError::not_found("session not found"))?;
     drop(conn);
     crate::oauth::end_session(&s, &auth.tenancy, &sess, &auth.audit.meta).await?;
+    Ok(StatusCode::NO_CONTENT)
+}
+
+/// The browsers the user has signed in from (sign-in risk signals).
+async fn devices(State(s): State<AppState>, auth: Auth) -> Result<Json<Value>, ApiError> {
+    let uid = auth.user_id()?;
+    let list = oauthz_store::known_devices::list(&s.db, auth.tenancy.tenant_id, uid).await?;
+    Ok(Json(json!({"devices": list})))
+}
+
+/// Forgets a known device: the next sign-in from it counts as new.
+async fn remove_device(State(s): State<AppState>, auth: Auth, Path(id): Path<oauthz_zid::DeviceId>) -> Result<StatusCode, ApiError> {
+    auth.forbid_impersonation("removing the user's devices")?;
+    let uid = auth.user_id()?;
+    let mut tx = auth.begin(&s).await?;
+    if !oauthz_store::known_devices::remove(&mut tx, uid, id).await? {
+        return Err(ApiError::not_found("device not found"));
+    }
+    tx.commit().await?;
     Ok(StatusCode::NO_CONTENT)
 }
 

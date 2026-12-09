@@ -18,6 +18,49 @@ pub enum MfaMode {
     Required,
 }
 
+/// What to do with a sign-in whose risk score reaches the threshold.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum RiskAction {
+    /// Nothing beyond the usual factors.
+    #[default]
+    Allow,
+    /// Ask for a second factor even where it would not be asked otherwise.
+    Mfa,
+    /// Refuse the sign-in.
+    Block,
+}
+
+impl RiskAction {
+    pub fn logic(self) -> oauthz_logic::risk::Action {
+        match self {
+            RiskAction::Allow => oauthz_logic::risk::Action::Allow,
+            RiskAction::Mfa => oauthz_logic::risk::Action::Mfa,
+            RiskAction::Block => oauthz_logic::risk::Action::Block,
+        }
+    }
+}
+
+/// Sign-in risk signals (`oauthz_logic::risk`): known devices, new
+/// networks and recent failures.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct RiskSettings {
+    /// Email users when they sign in from a device they have not used
+    /// before (not on their first sign-in).
+    pub notify_new_device: bool,
+    /// What a sign-in scoring `threshold` or more requires.
+    pub action: RiskAction,
+    /// The score (1–100) from which `action` applies.
+    pub threshold: u8,
+}
+
+impl Default for RiskSettings {
+    fn default() -> Self {
+        Self { notify_new_device: false, action: RiskAction::Allow, threshold: 60 }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct LoginSettings {
@@ -83,6 +126,8 @@ pub struct TenantSettings {
     /// Refuse passwords found in public breach corpora (Have I Been Pwned,
     /// k-anonymity range queries: the password never leaves the server).
     pub password_check_breached: bool,
+    /// Sign-in risk signals and what they require.
+    pub risk: RiskSettings,
 }
 
 pub const MIN_SESSION_TTL: i64 = 300;
@@ -102,6 +147,7 @@ impl Default for TenantSettings {
             passkey_rp_id: None,
             password_min_length: 8,
             password_check_breached: false,
+            risk: RiskSettings::default(),
         }
     }
 }
@@ -127,6 +173,9 @@ impl TenantSettings {
         }
         if !(8..=128).contains(&self.password_min_length) {
             return Err("password_min_length must be within 8..=128".into());
+        }
+        if !(1..=100).contains(&self.risk.threshold) {
+            return Err("risk.threshold must be within 1..=100".into());
         }
         if self.audit_retention_days == Some(0) {
             return Err("audit_retention_days must be at least 1".into());
@@ -164,7 +213,9 @@ mod tests {
         bad.cors_origins = vec!["https://a.com/path".into()];
         assert!(bad.validate().is_err());
         type Change = fn(&mut TenantSettings);
-        let cases: [(Change, &str); 8] = [
+        let cases: [(Change, &str); 10] = [
+            (|s| s.risk.threshold = 0, "risk.threshold"),
+            (|s| s.risk.threshold = 101, "risk.threshold"),
             (|s| s.session_ttl_secs = 0, "session_ttl_secs"),
             (|s| s.session_idle_timeout_secs = Some(s.session_ttl_secs + 1), "session_idle_timeout_secs"),
             (|s| s.access_token_ttl_secs = 59, "access_token_ttl_secs"),
@@ -191,5 +242,11 @@ mod tests {
         good.session_idle_timeout_secs = Some(good.session_ttl_secs);
         good.cors_origins = vec!["https://a.com".into(), "http://localhost:5173".into()];
         assert_eq!(good.validate(), Ok(()));
+        // Risk actions map onto the logic crate's.
+        use oauthz_logic::risk::Action;
+        let actions: Vec<Action> = [RiskAction::Allow, RiskAction::Mfa, RiskAction::Block].into_iter().map(RiskAction::logic).collect();
+        assert_eq!(actions, [Action::Allow, Action::Mfa, Action::Block]);
+        let r: RiskSettings = serde_json::from_str(r#"{"action":"block","threshold":70}"#).unwrap();
+        assert_eq!(r, RiskSettings { notify_new_device: false, action: RiskAction::Block, threshold: 70 });
     }
 }
