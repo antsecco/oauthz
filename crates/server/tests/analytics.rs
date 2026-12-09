@@ -57,15 +57,18 @@ async fn sign_in_figures_come_from_the_audit_log() {
     let r = step(&app, &flow, &fc, "password", json!({"username": "ada", "password": "not the password"})).await;
     assert!(!r.status.is_success(), "{}", String::from_utf8_lossy(&r.body));
 
-    // The day the real sign-in was recorded on: the seeded events are placed
-    // relative to it, and the expected buckets follow from it, so a run that
-    // crosses UTC midnight still adds up.
-    let day: String = sqlx::query_scalar(
-        "SELECT (created_at AT TIME ZONE 'UTC')::date::text FROM audit_events WHERE event_type = 'session.login_succeeded' ORDER BY created_at DESC LIMIT 1",
-    )
-    .fetch_one(&state.db)
-    .await
-    .unwrap();
+    // The days the real sign-in and failure were recorded on: the seeded
+    // events are placed relative to the first, and the expected buckets follow
+    // from both, so a run that crosses UTC midnight still adds up.
+    let recorded = |kind: &'static str| {
+        sqlx::query_scalar::<_, String>(
+            "SELECT (created_at AT TIME ZONE 'UTC')::date::text FROM audit_events WHERE event_type = $1 ORDER BY created_at DESC LIMIT 1",
+        )
+        .bind(kind)
+        .fetch_one(&state.db)
+    };
+    let day = recorded("session.login_succeeded").await.unwrap();
+    let fail_day = recorded("session.login_failed").await.unwrap();
 
     // Earlier events, and the shapes the log may hold.
     event(&state.db, &day, &tenant, "session.login_succeeded", "u_a", 0, json!({"methods": ["pwd", "otp"]})).await;
@@ -111,19 +114,23 @@ async fn sign_in_figures_come_from_the_audit_log() {
     assert_eq!(daily.last().unwrap()["date"], b["to"]);
     let at = daily.iter().position(|d| d["date"] == day.as_str()).expect("the sign-in day is in the window");
     assert!(at >= 28, "the sign-in day is today or, past midnight, yesterday");
-    assert_eq!(daily[at], json!({"date": day, "succeeded": 6, "failed": 2}));
+    // The real failure lands on the sign-in's day, or on the next if midnight
+    // fell between the two.
+    let same = fail_day == day;
+    assert_eq!(daily[at], json!({"date": day, "succeeded": 6, "failed": if same { 2 } else { 1 }}));
+    if !same {
+        assert_eq!(daily[at + 1], json!({"date": fail_day, "succeeded": 0, "failed": 1}));
+    }
     assert_eq!(daily[at - 2]["succeeded"], 1);
     assert_eq!(daily[at - 2]["failed"], 1);
     assert_eq!(daily[at - 1], json!({"date": daily[at - 1]["date"], "succeeded": 0, "failed": 0}));
-    let crossed = at == 28;
-
     // A longer window reaches the older events; a one-day window only today.
     let (_, year) = call(&app, Method::GET, BASE, "/api/v1/analytics/sign-ins?days=366", su, None).await;
     assert_eq!(year["totals"]["succeeded"], 8);
     assert_eq!(year["totals"]["failed"], 4);
     assert_eq!(year["daily"].as_array().unwrap().len(), 366);
     let (_, today) = call(&app, Method::GET, BASE, "/api/v1/analytics/sign-ins?days=1", su, None).await;
-    assert_eq!(today["totals"]["succeeded"], if crossed { 0 } else { 6 });
+    assert_eq!(today["totals"]["succeeded"], if today["to"] == day.as_str() { 6 } else { 0 });
     assert_eq!(today["from"], today["to"]);
 
     // The window is bounded.
