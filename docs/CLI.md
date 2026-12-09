@@ -55,8 +55,8 @@ sent) and names the URL to use.
 * Query parameters and request body fields are options: `--name value` or
   `--name=value`; `-` and `_` are the same in names. A field the schema types
   as a string takes the text as is, a boolean `true` or `false`, a number a
-  number, a list a JSON array or one item per option
-  (`--redirect-uris https://a/cb --redirect-uris https://b/cb`); other fields
+  number, a list a JSON array or one item per option, and repeated options
+  add up (`--redirect-uris https://a/cb --redirect-uris https://b/cb`); other fields
   take JSON, or else the text. Query options are checked the same way
   (`--limit` takes a whole number). Fields the schema does not list are sent
   too.
@@ -70,7 +70,7 @@ sent) and names the URL to use.
   HEAD or DELETE and in the JSON body of other methods.
 
 Responses are printed as indented JSON (other content, such as the audit
-export, as it comes). A refusal prints the status and the problem's title,
+export's NDJSON, as it arrives, so an export of any size needs no memory). A refusal prints the status and the problem's title,
 detail and code on standard error and exits with 1; a wrong command line
 exits with 2 without sending anything.
 
@@ -83,12 +83,12 @@ exits with 2 without sending anything.
 | `OAUTHZ_CA_FILE` or `--ca-file` | Extra trusted CA certificates (PEM), next to the public roots. |
 | `OAUTHZ_CERT_FILE` and `OAUTHZ_KEY_FILE`, or `--cert-file` and `--key-file` | A client certificate and its key (PEM), for a server that requires mutual TLS (the default). Both or neither. |
 | `OAUTHZ_PQC_ENABLED`, `OAUTHZ_PQC_MODE` | The TLS policy, as for the server: post-quantum key exchange, strict by default. Set `OAUTHZ_PQC_MODE=loose` to reach a proxy that offers only classical key exchange. |
-| `--resolve HOST:ADDRESS` | Connect to ADDRESS for HOST, without DNS (a tenant before its DNS exists, or one instance behind a load balancer). |
+| `--resolve HOST:ADDRESS` | Connect to ADDRESS for HOST, without DNS (a tenant before its DNS exists, or one instance behind a load balancer). The connection then bypasses any proxy, which would resolve HOST itself. |
 
 The options before the group (`oauthz --url … users list`) win over the
 environment. The token is sent only over HTTPS, or over plain HTTP to this
 machine; anything else is refused before connecting. What counts is the
 address the connection goes to: a loopback address, `localhost` or
-`*.localhost`, unless `--resolve` points the host elsewhere (the last
-`--resolve` for a host wins). Plain HTTP never goes through a proxy
+`*.localhost`, unless `--resolve` points the name elsewhere (the last
+`--resolve` for a name wins; an IP address in the URL is used as it is). Plain HTTP never goes through a proxy
 (`HTTP_PROXY`), which would carry the token off the machine.

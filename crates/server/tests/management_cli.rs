@@ -293,10 +293,11 @@ async fn output_and_transfer_failures_exit_with_1() {
     use axum::routing::get;
     let app = axum::Router::new()
         .route("/api/v1/keys", get(|| async { axum::Json(json!({"keys": []})) }))
-        .route("/api/v1/orgs", get(|| async { axum::Json(json!({"orgs": [1], "next": null})) }));
+        .route("/api/v1/orgs", get(|| async { axum::Json(json!({"orgs": [1], "next": null})) }))
+        .route("/api/v1/audit/export", get(|| async { "{\"seq\":1}\n" }));
     let port = serve(app).await;
     let env = HashMap::from([("OAUTHZ_URL", format!("http://127.0.0.1:{port}"))]);
-    for args in [&["help"][..], &["keys", "list"], &["orgs", "list", "--paginate"], &["api", "GET", "/api/v1/keys"]] {
+    for args in [&["help"][..], &["keys", "list"], &["orgs", "list", "--paginate"], &["api", "GET", "/api/v1/keys"], &["audit", "export"]] {
         let args: Vec<String> = args.iter().map(|a| (*a).to_owned()).collect();
         let mut err = Vec::new();
         let code = oauthz_server::cli::run(&args, &|k| env.get(k).cloned(), &mut Closed, &mut err).await;
@@ -329,12 +330,17 @@ async fn output_and_transfer_failures_exit_with_1() {
         for s in l.incoming() {
             let Ok(mut s) = s else { continue };
             let mut buf = [0u8; 4096];
-            let _ = s.read(&mut buf);
-            let _ = s.write_all(b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 100\r\n\r\n{\"keys\"");
+            let n = s.read(&mut buf).unwrap_or(0);
+            // The audit export is NDJSON, which goes to the output as it arrives.
+            let kind = if buf[..n].starts_with(b"GET /api/v1/audit/export") { "application/x-ndjson" } else { "application/json" };
+            let _ = s.write_all(format!("HTTP/1.1 200 OK\r\nContent-Type: {kind}\r\nContent-Length: 100\r\n\r\n{{\"keys\"").as_bytes());
         }
     });
     let r = cli(&HashMap::from([("OAUTHZ_URL", format!("http://127.0.0.1:{short}"))]), &["keys", "list"]).await;
     assert!(r.code == 1 && r.err.starts_with(&format!("oauthz: http://127.0.0.1:{short}/api/v1/keys: ")), "{}", r.err);
+    let r = cli(&HashMap::from([("OAUTHZ_URL", format!("http://127.0.0.1:{short}"))]), &["audit", "export"]).await;
+    assert!(r.code == 1 && r.err.starts_with(&format!("oauthz: http://127.0.0.1:{short}/api/v1/audit/export: ")), "{}", r.err);
+    assert_eq!(r.out, "{\"keys\"", "what arrived before the loss is already written");
 }
 
 /// Where requests cannot go: nothing listening, or TLS to a plain server.

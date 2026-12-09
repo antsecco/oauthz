@@ -273,17 +273,18 @@ fn value(kind: &str, raw: &str, prev: Option<Value>) -> Result<Value, String> {
             _ => Err(format!("expects a whole number, not {raw:?}")),
         },
         "number" => serde_json::from_str(raw).map(Value::Number).map_err(|_| format!("expects a number, not {raw:?}")),
-        "array" => match serde_json::from_str(raw) {
-            Ok(Value::Array(items)) => Ok(Value::Array(items)),
-            _ => {
-                let mut items = match prev {
-                    Some(Value::Array(items)) => items,
-                    _ => Vec::new(),
-                };
-                items.push(Value::String(raw.to_owned()));
-                Ok(Value::Array(items))
+        "array" => {
+            // Repeated options add up, whether each holds one item or a JSON array.
+            let mut items = match prev {
+                Some(Value::Array(items)) => items,
+                _ => Vec::new(),
+            };
+            match serde_json::from_str(raw) {
+                Ok(Value::Array(more)) => items.extend(more),
+                _ => items.push(Value::String(raw.to_owned())),
             }
-        },
+            Ok(Value::Array(items))
+        }
         _ => Ok(serde_json::from_str(raw).unwrap_or_else(|_| Value::String(raw.to_owned()))),
     }
 }
@@ -431,13 +432,16 @@ impl Client {
             .ok_or_else(|| usage("set OAUTHZ_URL (or --url) to the tenant's URL, e.g. https://acme.auth.example.com"))?;
         let base = url::Url::parse(&raw).map_err(|e| usage(format!("{raw:?} is not a URL: {e}")))?;
         let host = base.host_str().unwrap_or_default().to_owned();
-        // Where the connection goes: a `--resolve` override wins (the last
-        // one for a host, as the HTTP client keeps it), even for localhost.
-        let loopback = match (t.resolve.iter().rev().find(|(h, _)| *h == host), base.host()) {
-            (Some((_, addr)), _) => addr.is_loopback(),
-            (None, Some(url::Host::Ipv4(ip))) => ip.is_loopback(),
-            (None, Some(url::Host::Ipv6(ip))) => ip.is_loopback(),
-            (None, _) => host == "localhost" || host.ends_with(".localhost"),
+        // Where the connection goes: an IP literal is dialled as it is (the
+        // HTTP client never resolves it, so `--resolve` cannot change it); for
+        // a name, a `--resolve` override wins (the last one for the name, as
+        // the HTTP client keeps it), even for localhost.
+        let overridden = t.resolve.iter().rev().find(|(h, _)| *h == host).map(|(_, addr)| *addr);
+        let loopback = match (base.host(), overridden) {
+            (Some(url::Host::Ipv4(ip)), _) => ip.is_loopback(),
+            (Some(url::Host::Ipv6(ip)), _) => ip.is_loopback(),
+            (_, Some(addr)) => addr.is_loopback(),
+            (_, None) => host == "localhost" || host.ends_with(".localhost"),
         };
         match base.scheme() {
             "https" => {}
@@ -468,8 +472,9 @@ impl Client {
             .redirect(reqwest::redirect::Policy::none())
             .user_agent(concat!("oauthz-cli/", env!("CARGO_PKG_VERSION")))
             .connect_timeout(std::time::Duration::from_secs(10));
-        if base.scheme() == "http" {
-            // A proxy (HTTP_PROXY) would carry the token in the clear off this machine.
+        // A proxy (HTTP_PROXY) would carry a plain http token in the clear off
+        // this machine, and would resolve the host itself, ignoring `--resolve`.
+        if base.scheme() == "http" || overridden.is_some() {
             http = http.no_proxy();
         }
         for (h, addr) in &t.resolve {
@@ -501,7 +506,10 @@ impl Client {
         u
     }
 
-    async fn send(&self, method: &str, url: url::Url, body: Option<&Value>) -> Result<Reply, Failure> {
+    /// Sends a request. A successful response that is not JSON (the audit
+    /// export's NDJSON, of any size) goes straight to `stream` when one is
+    /// given, as it arrives, instead of being held in memory.
+    async fn send(&self, method: &str, url: url::Url, body: Option<&Value>, stream: Option<&mut dyn Write>) -> Result<Reply, Failure> {
         let method = reqwest::Method::from_bytes(method.as_bytes()).map_err(|_| usage(format!("{method:?} is not an HTTP method")))?;
         let mut req = self.http.request(method, url.clone());
         if let Some(t) = &self.token {
@@ -510,13 +518,25 @@ impl Client {
         if let Some(b) = body {
             req = req.json(b);
         }
-        let res = req.send().await.map_err(|e| failed(format!("{url}: {}", chain(&e))))?;
+        let mut res = req.send().await.map_err(|e| failed(format!("{url}: {}", chain(&e))))?;
         let status = res.status().as_u16();
         let header = |name| res.headers().get(name).and_then(|v| v.to_str().ok()).map(str::to_owned);
-        let json = header(reqwest::header::CONTENT_TYPE).is_some_and(|v| v.contains("json"));
+        // JSON is `application/json` or a `+json` type (problem documents),
+        // not NDJSON, which is a stream of documents.
+        let json = header(reqwest::header::CONTENT_TYPE).is_some_and(|v| {
+            let essence = v.split(';').next().unwrap_or_default().trim().to_ascii_lowercase();
+            essence == "application/json" || essence.ends_with("+json")
+        });
         let location = header(reqwest::header::LOCATION);
-        let bytes = res.bytes().await.map_err(|e| failed(format!("{url}: {}", chain(&e))))?;
-        Ok(Reply { status, json, location, body: bytes.to_vec() })
+        let lost = |e: reqwest::Error| failed(format!("{url}: {}", chain(&e)));
+        if let Some(out) = stream.filter(|_| (200..300).contains(&status) && !json) {
+            while let Some(chunk) = res.chunk().await.map_err(lost)? {
+                out.write_all(&chunk).map_err(|e| failed(e.to_string()))?;
+            }
+            return Ok(Reply { status, json, location, body: Vec::new() });
+        }
+        let body = res.bytes().await.map_err(lost)?.into();
+        Ok(Reply { status, json, location, body })
     }
 }
 
@@ -538,6 +558,7 @@ struct Reply {
     json: bool,
     /// Where a redirect points.
     location: Option<String>,
+    /// Empty when the body went to the output as it arrived.
     body: Vec<u8>,
 }
 
@@ -609,7 +630,7 @@ async fn dispatch(args: &[String], env: Env<'_>, out: &mut dyn Write) -> Result<
     let body = op.body.as_ref().map(|_| body(&c, &mut std::io::stdin())).transpose().map_err(usage)?;
     let client = Client::new(&t, env)?;
     let mut query = c.query;
-    let first = client.send(&op.method, client.url(&op.path, &c.args, &query), body.as_ref()).await?;
+    let first = client.send(&op.method, client.url(&op.path, &c.args, &query), body.as_ref(), (!c.paginate).then_some(&mut *out)).await?;
     if !first.ok() {
         return Err(first.refusal(client.token.is_some()));
     }
@@ -642,7 +663,7 @@ async fn dispatch(args: &[String], env: Env<'_>, out: &mut dyn Write) -> Result<
         }
         query.retain(|(k, _)| k != next.0);
         query.push((next.0.to_owned(), next.1));
-        let r = client.send(&op.method, client.url(&op.path, &c.args, &query), None).await?;
+        let r = client.send(&op.method, client.url(&op.path, &c.args, &query), None, None).await?;
         if !r.ok() {
             return Err(r.refusal(client.token.is_some()));
         }
@@ -701,7 +722,7 @@ Fields go in the query of a GET, HEAD or DELETE and in the JSON body of other me
     if !c.query.is_empty() {
         url.query_pairs_mut().extend_pairs(&c.query);
     }
-    let r = client.send(&method, url, body.as_ref()).await?;
+    let r = client.send(&method, url, body.as_ref(), Some(&mut *out)).await?;
     if !r.ok() {
         return Err(r.refusal(client.token.is_some()));
     }
@@ -841,7 +862,9 @@ mod internal_tests {
         assert_eq!(value("integer", "1.5", None), Err("expects a whole number, not \"1.5\"".into()));
         assert_eq!(value("number", "1.5", None), Ok(Value::from(1.5)));
         assert!(value("number", "x", None).unwrap_err().contains("a number"));
-        assert_eq!(value("array", r#"["a","b"]"#, Some(Value::from(vec!["z"]))), Ok(Value::from(vec!["a", "b"])));
+        // Repeated options add up, whatever their form and order.
+        assert_eq!(value("array", r#"["a","b"]"#, Some(Value::from(vec!["z"]))), Ok(Value::from(vec!["z", "a", "b"])));
+        assert_eq!(value("array", r#"["a","b"]"#, None), Ok(Value::from(vec!["a", "b"])));
         let one = value("array", "a", Some(Value::Null)).unwrap();
         assert_eq!(value("array", "b", Some(one)), Ok(Value::from(vec!["a", "b"])));
         assert_eq!(value("", r#"{"k":1}"#, None), Ok(serde_json::json!({"k": 1})));
@@ -934,6 +957,10 @@ mod internal_tests {
         assert!(client("http://a.localhost", vec![remote("a.localhost")]).unwrap_err().1.starts_with("refusing"));
         assert!(client("http://a.example", vec![local("a.example"), remote("a.example")]).unwrap_err().1.starts_with("refusing"));
         assert_eq!(client("http://a.example", vec![remote("a.example"), local("a.example"), remote("b.example")]), Ok(()));
+        // An IP literal is dialled as it is: an override of it changes nothing.
+        assert!(client("http://192.0.2.1", vec![local("192.0.2.1")]).unwrap_err().1.starts_with("refusing"));
+        assert!(client("http://[2001:db8::1]", vec![local("2001:db8::1")]).unwrap_err().1.starts_with("refusing"));
+        assert_eq!(client("http://127.0.0.1:1", vec![remote("127.0.0.1")]), Ok(()));
         let e = client("http://a.example", vec![("a.example".into(), "10.0.0.1".parse().unwrap())]).unwrap_err();
         assert!(e.1.starts_with("refusing to send a token over plain http to a.example"), "{e:?}");
         assert_eq!(client("ftp://a.example", vec![]).unwrap_err().1, "\"ftp://a.example\": the URL must be https, not ftp");
