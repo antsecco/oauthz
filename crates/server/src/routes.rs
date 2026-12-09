@@ -195,6 +195,7 @@ mod tests {
     const SOURCES: &[(&str, &str)] = &[
         ("", include_str!("api/actions.rs")),
         ("", include_str!("api/audit.rs")),
+        ("", include_str!("api/analytics.rs")),
         ("", include_str!("api/authz.rs")),
         ("", include_str!("api/domains.rs")),
         ("", include_str!("api/idps.rs")),

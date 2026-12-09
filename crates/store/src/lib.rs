@@ -4,6 +4,7 @@
 //! audit events in the same transaction and enqueues webhook deliveries.
 
 pub mod actions;
+pub mod analytics;
 pub mod apps;
 pub mod audit;
 pub mod credentials;

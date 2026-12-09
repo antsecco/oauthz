@@ -1,6 +1,7 @@
 //! Management API (`/api/v1`).
 
 mod actions;
+mod analytics;
 mod audit;
 mod authz;
 mod domains;
@@ -31,6 +32,7 @@ pub fn router() -> Router<AppState> {
         .merge(principals::router())
         .merge(authz::router())
         .merge(audit::router())
+        .merge(analytics::router())
         .merge(actions::router())
         .merge(users::router())
         .merge(projects::router())

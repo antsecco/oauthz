@@ -565,6 +565,15 @@ independently with libxml2's exclusive C14N and Python `cryptography`
 | REQ-RISK-004 | **Where** `risk.notify_new_device` is set, **when** a user with a verified email and at least one other known device signs in from a new device, the system shall email them the time, browser and network; a failing mail provider shall not fail the sign-in. | T: `risk::known_devices_and_new_sign_in_emails` |
 | REQ-RISK-005 | The system shall let a user list their known devices (`GET /api/v1/me/devices`, never the cookie hash) and remove one (`DELETE /api/v1/me/devices/{id}`, audited `user.device_removed`), and answer 404 for another user's device. | T: `risk::known_devices_and_new_sign_in_emails` |
 
+### 25.12 Sign-in analytics (ANA)
+
+| ID | Requirement | Verification |
+|---|---|---|
+| REQ-ANA-001 | The system shall answer `GET /api/v1/analytics/sign-ins?days=N` (1–366, default 30) for principals with `can_view_audit` on the tenant, counting only that tenant's `session.login_succeeded` and `session.login_failed` audit events from UTC midnight `N-1` days ago: successful and failed sign-ins, the success rate, sign-ins with two or more distinct factors, distinct users and those who used a second factor (MFA adoption), each method (`amr`) once per sign-in, failure reasons, and a day-by-day series with every day present. Step-up re-authentications shall be counted apart and left out of the other figures, as shall failed ones, and a rate with nothing to divide by shall be `null`. All figures shall come from one snapshot of the log. | T: `analytics::sign_in_figures_come_from_the_audit_log`, unit `analytics::tests::rates_need_something_to_divide_by` |
+| REQ-ANA-004 | The system shall mark every `session.login_failed` event with `step_up`, true when the flow re-verifies an existing session, as `session.login_succeeded` events are. | T: `flows::*` (re-verifying a session) |
+| REQ-ANA-002 | **If** `days` is not a whole number from 1 to 366, **then** the system shall answer 400; without a credential 401, and without `can_view_audit` on the tenant 403. | T: `analytics::sign_in_figures_come_from_the_audit_log` |
+| REQ-ANA-003 | The console shall show the figures as tiles, a daily chart of successful and failed sign-ins with a legend, per-day tooltips and a table view, and method and failure-reason tables, over a 7, 30 or 90 day window. | T (browser): `ui/e2e/console.spec.ts` (sign-in analytics) |
+
 ---
 
 # Part B — Combination requirements (flows that interact)
@@ -794,6 +803,8 @@ under proof.
 | `acme::*` (in-process ACME CA) | OPS-010, OPS-011 |
 | `custom_login::*` | UI-006, UI-007, UI-008 |
 | `risk::*` | RISK-001…005 |
+| `analytics::sign_in_figures_come_from_the_audit_log` | ANA-001, ANA-002 |
+| `flows::*` (re-verifying a session) | ANA-004 |
 | `flows::*` | CAP-003, LOGIN-003, LOGIN-009, PRIV-010, PRIV-019, STEP-001 |
 | `audit_stream::workers_ship_and_retry` | AUD-009 (workers, TLS and stdout sinks, retries) |
 | `cli::*` (the real binary) | OPS-016, OPS-011 (`serve` with built-in TLS), OPS-020 |
