@@ -12,7 +12,7 @@
 //! other users of the machine could read it in the process list.
 
 use std::collections::BTreeMap;
-use std::io::{Read as _, Write};
+use std::io::Write;
 use std::net::IpAddr;
 
 use serde_json::{Map, Value};
@@ -201,7 +201,7 @@ fn failed(msg: impl Into<String>) -> Failure {
 }
 
 /// One operation of the API, as the command line needs it.
-#[derive(Debug, Default, Clone)]
+#[derive(Debug, Default)]
 struct Op {
     method: String,
     path: String,
@@ -342,16 +342,16 @@ fn placeholders(op: &Op) -> String {
     op.args.iter().map(|a| format!("<{a}>")).collect::<Vec<_>>().join(" ")
 }
 
-/// The request body: `--data` (JSON, `@file` or `@-` for standard input),
-/// with the field options set over it.
-fn body(c: &Call) -> Result<Value, String> {
+/// The request body: `--data` (JSON, `@file` or `@-` for `stdin`), with
+/// the field options set over it.
+fn body(c: &Call, stdin: &mut dyn std::io::Read) -> Result<Value, String> {
     let mut body = match c.data.as_deref() {
         None => Map::new(),
         Some(data) => {
             let text = match data.strip_prefix('@') {
                 Some("-") => {
                     let mut s = String::new();
-                    std::io::stdin().read_to_string(&mut s).map_err(|e| format!("--data @-: {e}"))?;
+                    stdin.read_to_string(&mut s).map_err(|e| format!("--data @-: {e}"))?;
                     s
                 }
                 Some(path) => std::fs::read_to_string(path).map_err(|e| format!("--data @{path}: {e}"))?,
@@ -442,7 +442,9 @@ impl Client {
         for (h, addr) in &t.resolve {
             http = http.resolve(h, std::net::SocketAddr::new(*addr, 0));
         }
-        let http = http.build().map_err(|e| failed(e.to_string()))?;
+        // Fails only when the TLS backend cannot start; the configuration is a
+        // checked rustls one.
+        let http = http.build().expect("an HTTP client from a checked TLS configuration");
         Ok(Self { http, base, token })
     }
 
@@ -526,7 +528,7 @@ impl Reply {
 
     fn write(&self, out: &mut dyn Write) -> std::io::Result<()> {
         match serde_json::from_slice::<Value>(&self.body) {
-            Ok(v) if self.json => writeln!(out, "{}", serde_json::to_string_pretty(&v)?),
+            Ok(v) if self.json => writeln!(out, "{v:#}"),
             _ => out.write_all(&self.body),
         }
     }
@@ -563,7 +565,7 @@ async fn dispatch(args: &[String], env: Env<'_>, out: &mut dyn Write) -> Result<
     if c.help {
         return write(out, &help(group, name, op));
     }
-    let body = op.body.as_ref().map(|_| body(&c)).transpose().map_err(usage)?;
+    let body = op.body.as_ref().map(|_| body(&c, &mut std::io::stdin())).transpose().map_err(usage)?;
     let client = Client::new(&t, env)?;
     let mut query = c.query;
     let first = client.send(&op.method, client.url(&op.path, &c.args, &query), body.as_ref()).await?;
@@ -575,11 +577,14 @@ async fn dispatch(args: &[String], env: Env<'_>, out: &mut dyn Write) -> Result<
     }
     // Every page, as one response: the list holds every page's items.
     let mut all: Value = serde_json::from_slice(&first.body).map_err(|e| failed(format!("the response is not JSON: {e}")))?;
-    let key = all.as_object().and_then(|o| o.iter().find(|(_, v)| v.is_array())).map(|(k, _)| k.clone()).unwrap_or_default();
+    let Some(key) = all.as_object().and_then(|o| o.iter().find(|(_, v)| v.is_array())).map(|(k, _)| k.clone()) else {
+        return Err(failed("the response holds no list to page through"));
+    };
     let start: u64 = query.iter().find(|(k, _)| k == "offset").and_then(|(_, v)| v.parse().ok()).unwrap_or(0);
+    let mut items = all[&key].as_array().cloned().unwrap_or_default();
     let mut page = all.clone();
     loop {
-        let seen = start + all[&key].as_array().map_or(0, |a| a.len() as u64);
+        let seen = start + items.len() as u64;
         let got = page[&key].as_array().map_or(0, Vec::len);
         let next = match page["next"].as_str() {
             Some(cursor) => ("after", cursor.to_owned()),
@@ -593,15 +598,13 @@ async fn dispatch(args: &[String], env: Env<'_>, out: &mut dyn Write) -> Result<
             return Err(r.refusal(client.token.is_some()));
         }
         page = serde_json::from_slice(&r.body).map_err(|e| failed(format!("the response is not JSON: {e}")))?;
-        let items = page[&key].as_array().cloned().unwrap_or_default();
-        if let Some(list) = all[&key].as_array_mut() {
-            list.extend(items);
-        }
+        items.extend(page[&key].as_array().cloned().unwrap_or_default());
     }
+    all[&key] = Value::Array(items);
     if all.get("next").is_some() {
         all["next"] = Value::Null;
     }
-    write(out, &format!("{}\n", serde_json::to_string_pretty(&all).map_err(|e| failed(e.to_string()))?))
+    write(out, &format!("{all:#}\n"))
 }
 
 /// `oauthz api METHOD PATH [--data …] [--field value …]`: any request, for
@@ -634,7 +637,7 @@ Fields go in the query of a GET, HEAD or DELETE and in the JSON body of other me
         }
         c.query = c.fields.iter().map(|(k, v)| (k.clone(), v.as_str().map_or_else(|| v.to_string(), str::to_owned))).collect();
     }
-    let body = (!in_query).then(|| body(&c)).transpose().map_err(usage)?;
+    let body = (!in_query).then(|| body(&c, &mut std::io::stdin())).transpose().map_err(usage)?;
     let client = Client::new(t, env)?;
     let mut url = client.url("", &[], &[]);
     let (p, q) = path.split_once('?').unwrap_or((path, ""));
@@ -800,7 +803,7 @@ mod internal_tests {
         assert!(parse(&ops["users_get_one"], &words("--help")).unwrap().help);
         assert!(parse(&ops["users_get_one"], &words("-h")).unwrap().help);
         let c = parse(&ops["users_update"], &words("u1 --data {\"email\":\"a@b.c\"} --email d@e.f")).unwrap();
-        assert_eq!(body(&c).unwrap(), serde_json::json!({"email": "d@e.f"}));
+        assert_eq!(body(&c, &mut std::io::empty()).unwrap(), serde_json::json!({"email": "d@e.f"}));
 
         let e = |op: &str, s: &str| parse(&ops[op], &words(s)).unwrap_err();
         assert_eq!(e("users_get_one", ""), "expects 1 argument(s) (<id>), got 0");
@@ -816,12 +819,15 @@ mod internal_tests {
     #[test]
     fn request_bodies_come_from_data_and_fields() {
         let call = |data: &str| Call { data: Some(data.to_owned()), ..Call::default() };
-        assert_eq!(body(&Call::default()).unwrap(), serde_json::json!({}));
-        assert_eq!(body(&call("[1]")).unwrap_err(), "--data must be a JSON object");
-        assert!(body(&call("@/nonexistent/body.json")).unwrap_err().starts_with("--data @/nonexistent/body.json: "));
+        let none = &mut std::io::empty();
+        assert_eq!(body(&Call::default(), none).unwrap(), serde_json::json!({}));
+        assert_eq!(body(&call("[1]"), none).unwrap_err(), "--data must be a JSON object");
+        assert!(body(&call("@/nonexistent/body.json"), none).unwrap_err().starts_with("--data @/nonexistent/body.json: "));
+        assert_eq!(body(&call("@-"), &mut &br#"{"name":"from stdin"}"#[..]).unwrap(), serde_json::json!({"name": "from stdin"}));
+        assert!(body(&call("@-"), &mut &[0xff, 0xfe][..]).unwrap_err().starts_with("--data @-: "));
         let file = std::env::temp_dir().join(format!("oauthz-cli-body-{}.json", rand::random::<u32>()));
         std::fs::write(&file, r#"{"name":"from file"}"#).unwrap();
-        assert_eq!(body(&call(&format!("@{}", file.display()))).unwrap(), serde_json::json!({"name": "from file"}));
+        assert_eq!(body(&call(&format!("@{}", file.display())), none).unwrap(), serde_json::json!({"name": "from file"}));
         let _ = std::fs::remove_file(file);
     }
 
@@ -863,6 +869,40 @@ mod internal_tests {
         assert!(client("not a url", vec![]).unwrap_err().1.starts_with("\"not a url\" is not a URL"));
         let none = Client::new(&Target::default(), &|_| None).err().unwrap();
         assert!(none.1.starts_with("set OAUTHZ_URL"), "{none:?}");
+    }
+
+    #[test]
+    fn settings_come_from_options_over_the_environment() {
+        let dir = std::env::temp_dir().join(format!("oauthz-cli-{}", rand::random::<u32>()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let token = dir.join("token");
+        std::fs::write(&token, "oaz_pat_file\n").unwrap();
+        let token = token.display().to_string();
+        let vars = |extra: &[(&str, &str)]| -> BTreeMap<String, String> {
+            let mut v: BTreeMap<String, String> =
+                [("OAUTHZ_URL", "https://env.example"), ("OAUTHZ_TOKEN", "oaz_pat_env")].iter().map(|(k, v)| ((*k).into(), (*v).into())).collect();
+            v.extend(extra.iter().map(|(k, v)| ((*k).into(), (*v).into())));
+            v
+        };
+        let client = |t: &Target, v: &BTreeMap<String, String>| Client::new(t, &|k| v.get(k).cloned());
+
+        let c = client(&Target::default(), &vars(&[])).unwrap();
+        assert_eq!((c.base.as_str(), c.token.as_deref()), ("https://env.example/", Some("oaz_pat_env")));
+        let c = client(&Target::default(), &vars(&[("OAUTHZ_TOKEN_FILE", &token), ("OAUTHZ_TOKEN", "")])).unwrap();
+        assert_eq!(c.token.as_deref(), Some("oaz_pat_file"), "the file, trimmed");
+        let t = Target { url: Some("https://opt.example".into()), token_file: Some(token.clone()), ..Target::default() };
+        let c = client(&t, &vars(&[("OAUTHZ_TOKEN_FILE", "/nonexistent")])).unwrap();
+        assert_eq!((c.base.as_str(), c.token.as_deref()), ("https://opt.example/", Some("oaz_pat_file")));
+
+        let e = client(&Target::default(), &vars(&[("OAUTHZ_TOKEN_FILE", "/nonexistent/token")])).err().unwrap();
+        assert!(e.0 == USAGE && e.1.starts_with("cannot read the token file /nonexistent/token: "), "{e:?}");
+        let e = client(&Target::default(), &vars(&[("OAUTHZ_PQC_MODE", "lax")])).err().unwrap();
+        assert!(e.1.contains("OAUTHZ_PQC_MODE must be strict or loose"), "{e:?}");
+        let e = client(&Target::default(), &vars(&[("OAUTHZ_CA_FILE", "/nonexistent/ca.pem")])).err().unwrap();
+        assert!(e.1.contains("/nonexistent/ca.pem"), "{e:?}");
+        let t = Target { ca_file: Some("/nonexistent/opt-ca.pem".into()), ..Target::default() };
+        assert!(client(&t, &vars(&[])).err().unwrap().1.contains("/nonexistent/opt-ca.pem"));
+        let _ = std::fs::remove_dir_all(dir);
     }
 
     #[test]

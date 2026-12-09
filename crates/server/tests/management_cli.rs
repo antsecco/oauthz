@@ -78,6 +78,7 @@ async fn help_and_usage_need_no_server() {
     assert!(r.out.contains("  --email_verified boolean\n") && r.out.contains("  --metadata JSON\n") && r.out.contains("--data JSON|@file|@-"), "{}", r.out);
     assert!(!r.out.contains("--paginate"));
 
+    assert_eq!(cli(&none, &["api", "-h"]).await.out, cli(&none, &["api", "--help"]).await.out);
     let r = cli(&none, &["api", "--help"]).await;
     assert!(r.code == 0 && r.out.starts_with("Usage: oauthz api <METHOD> <PATH>"), "{}", r.out);
     assert_eq!(cli(&none, &["api", "GET", "/api/v1/users", "-h"]).await.out, r.out);
@@ -91,6 +92,7 @@ async fn help_and_usage_need_no_server() {
         (&["api"], "oauthz: api: expects a method and a path, e.g. `oauthz api GET /api/v1/users`\n"),
         (&["api", "GET", "/x", "--data", "{}"], "oauthz: api: GET takes no body: give fields as options\n"),
         (&["api", "GET", "/x", "--q"], "oauthz: api: --q needs a value\n"),
+        (&["api", "POST", "/x", "--data", "[1]"], "oauthz: --data must be a JSON object\n"),
         (&["users", "list"], "oauthz: set OAUTHZ_URL (or --url) to the tenant's URL, e.g. https://acme.auth.example.com\n"),
         (&["api", "GET", "/x"], "oauthz: set OAUTHZ_URL (or --url) to the tenant's URL, e.g. https://acme.auth.example.com\n"),
         (&["--url"], "oauthz: --url needs a value\n"),
@@ -224,7 +226,8 @@ async fn broken_pages_stop_pagination() {
                 }
             }),
         )
-        .route("/api/v1/teams", get(|| async { "not json" }));
+        .route("/api/v1/teams", get(|| async { "not json" }))
+        .route("/api/v1/service-accounts", get(|| async { axum::Json(json!([1, 2])) }));
     let port = serve(app).await;
     let env = HashMap::from([("OAUTHZ_URL", format!("http://127.0.0.1:{port}"))]);
     let r = cli(&env, &["orgs", "list", "--paginate"]).await;
@@ -233,6 +236,70 @@ async fn broken_pages_stop_pagination() {
     assert!(r.code == 1 && r.err.starts_with("oauthz: the response is not JSON: "), "{}", r.err);
     let r = cli(&env, &["teams", "list", "--paginate"]).await;
     assert!(r.code == 1 && r.err.starts_with("oauthz: the response is not JSON: "), "{}", r.err);
+    let r = cli(&env, &["service-accounts", "list", "--paginate"]).await;
+    assert_eq!((r.code, r.err.as_str()), (1, "oauthz: the response holds no list to page through\n"));
+}
+
+/// A writer that refuses every write, as a closed pipe does.
+struct Closed;
+
+impl std::io::Write for Closed {
+    fn write(&mut self, _: &[u8]) -> std::io::Result<usize> {
+        Err(std::io::Error::from(std::io::ErrorKind::BrokenPipe))
+    }
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+/// Output that cannot be written, and a response cut short, fail with exit code 1.
+#[tokio::test]
+async fn output_and_transfer_failures_exit_with_1() {
+    use axum::routing::get;
+    let app = axum::Router::new()
+        .route("/api/v1/keys", get(|| async { axum::Json(json!({"keys": []})) }))
+        .route("/api/v1/orgs", get(|| async { axum::Json(json!({"orgs": [1], "next": null})) }));
+    let port = serve(app).await;
+    let env = HashMap::from([("OAUTHZ_URL", format!("http://127.0.0.1:{port}"))]);
+    for args in [&["help"][..], &["keys", "list"], &["orgs", "list", "--paginate"], &["api", "GET", "/api/v1/keys"]] {
+        let args: Vec<String> = args.iter().map(|a| (*a).to_owned()).collect();
+        let mut err = Vec::new();
+        let code = oauthz_server::cli::run(&args, &|k| env.get(k).cloned(), &mut Closed, &mut err).await;
+        assert_eq!((code, String::from_utf8(err).unwrap()), (1, "oauthz: broken pipe\n".to_owned()), "{args:?}");
+    }
+
+    // The connection lost between two pages.
+    let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let flaky = l.local_addr().unwrap().port();
+    std::thread::spawn(move || {
+        use std::io::{Read, Write};
+        let page = br#"{"orgs":[1],"next":"a"}"#;
+        if let Some(Ok(mut s)) = l.incoming().next() {
+            let mut buf = [0u8; 4096];
+            let _ = s.read(&mut buf);
+            let head = format!("HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n", page.len());
+            let _ = s.write_all(head.as_bytes());
+            let _ = s.write_all(page);
+        }
+        drop(l);
+    });
+    let r = cli(&HashMap::from([("OAUTHZ_URL", format!("http://127.0.0.1:{flaky}"))]), &["orgs", "list", "--paginate"]).await;
+    assert!(r.code == 1 && r.err.starts_with(&format!("oauthz: http://127.0.0.1:{flaky}/api/v1/orgs?after=a: ")), "{}", r.err);
+
+    // A body shorter than its Content-Length.
+    let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let short = l.local_addr().unwrap().port();
+    std::thread::spawn(move || {
+        use std::io::{Read, Write};
+        for s in l.incoming() {
+            let Ok(mut s) = s else { continue };
+            let mut buf = [0u8; 4096];
+            let _ = s.read(&mut buf);
+            let _ = s.write_all(b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 100\r\n\r\n{\"keys\"");
+        }
+    });
+    let r = cli(&HashMap::from([("OAUTHZ_URL", format!("http://127.0.0.1:{short}"))]), &["keys", "list"]).await;
+    assert!(r.code == 1 && r.err.starts_with(&format!("oauthz: http://127.0.0.1:{short}/api/v1/keys: ")), "{}", r.err);
 }
 
 /// Where requests cannot go: nothing listening, or TLS to a plain server.
@@ -257,7 +324,7 @@ async fn connection_failures_name_their_cause() {
 async fn the_binary_runs_management_commands() {
     use std::io::Write as _;
     use std::process::{Command, Stdio};
-    let oauthz = |args: &[&str], env: &[(&str, String)], stdin: &str| {
+    let oauthz = |args: &[&str], env: &[(&str, String)], stdin: &[u8]| {
         let mut cmd = Command::new(env!("CARGO_BIN_EXE_oauthz"));
         cmd.env_clear().env("PATH", std::env::var("PATH").unwrap_or_default());
         if let Ok(profile) = std::env::var("LLVM_PROFILE_FILE") {
@@ -265,22 +332,27 @@ async fn the_binary_runs_management_commands() {
         }
         let mut child =
             cmd.envs(env.iter().map(|(k, v)| (*k, v))).args(args).stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped()).spawn().unwrap();
-        child.stdin.take().unwrap().write_all(stdin.as_bytes()).unwrap();
+        child.stdin.take().unwrap().write_all(stdin).unwrap();
         child.wait_with_output().unwrap()
     };
-    let o = oauthz(&["help"], &[], "");
+    let o = oauthz(&["help"], &[], b"");
     assert!(o.status.success() && String::from_utf8_lossy(&o.stdout).contains("Management API:"));
-    let o = oauthz(&["users", "get"], &[], "");
+    let o = oauthz(&["users", "get"], &[], b"");
     assert_eq!(o.status.code(), Some(2));
-    let o = oauthz(&["frobnicate"], &[], "");
+    let o = oauthz(&["frobnicate"], &[], b"");
     assert!(String::from_utf8_lossy(&o.stderr).contains("unknown command \"frobnicate\" (run `oauthz help`)"));
 
     let Some(ctx) = setup().await else { return };
     let port = serve(ctx.app.clone()).await;
     let env = [("OAUTHZ_URL", format!("http://{BASE}:{port}")), ("OAUTHZ_TOKEN", ctx.super_token.clone())];
     let args = ["--resolve", "auth.example.com:127.0.0.1", "orgs", "create", "--data", "@-"];
-    let o = tokio::task::spawn_blocking(move || oauthz(&args, &env, r#"{"name": "From stdin", "slug": "from-stdin"}"#)).await.unwrap();
+    let o = tokio::task::spawn_blocking(move || oauthz(&args, &env, br#"{"name": "From stdin", "slug": "from-stdin"}"#)).await.unwrap();
     assert!(o.status.success(), "{}", String::from_utf8_lossy(&o.stderr));
     let org: Value = serde_json::from_slice(&o.stdout).unwrap();
     assert_eq!(org["name"], "From stdin");
+    let env = [("OAUTHZ_URL", format!("http://{BASE}:{port}"))];
+    // Standard input that is not text.
+    let o = tokio::task::spawn_blocking(move || oauthz(&args, &env, &[0xff, 0xfe])).await.unwrap();
+    assert_eq!(o.status.code(), Some(2));
+    assert!(String::from_utf8_lossy(&o.stderr).starts_with("oauthz: --data @-: "), "{}", String::from_utf8_lossy(&o.stderr));
 }
