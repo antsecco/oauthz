@@ -18,7 +18,7 @@ export function TenantSettings() {
       <PageHead title="Login & sessions" sub="Sign-in methods, MFA, registration, sessions and branding for the whole tenant." />
       <ErrorText error={tenant.error ?? settings.error} />
       {settings.data ? <SettingsForm value={settings.data} onSaved={settings.reload} /> : <Loading />}
-      {settings.data ? <DetailTypes key={JSON.stringify(settings.data.authorization_details_types)} value={settings.data} onSaved={settings.reload} /> : null}
+      {settings.data ? <DetailTypes value={settings.data} onSaved={settings.reload} /> : null}
       {tenant.data ? (
         <>
           <TenantName tenant={tenant.data.tenant} reload={tenant.reload} />
