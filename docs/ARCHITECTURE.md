@@ -339,7 +339,8 @@ Implemented in `crates/authz`. Zanzibar-style:
   which drives the flow API cross-origin with a flow handle (an HMAC of the flow and its
   browser binding, carried in the URL fragment), and the flow is finished back on oauthz
   at `/login/flows/{id}/resume`, where only the binding cookie counts and the user
-  confirms the account (so a leaked handle cannot pick it). Only the tenant
+  confirms the account (so a leaked handle cannot pick it; once a handle has been used,
+  the flow records it and no cookie-only path finishes without that confirmation). Only the tenant
   sets it, because users are tenant-wide; see
   [UI_CUSTOMIZATION.md](UI_CUSTOMIZATION.md#a-login-page-on-another-origin).
 - The UI fetches `GET /api/v1/branding` (resolved for the current host) at boot, so a

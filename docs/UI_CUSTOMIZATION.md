@@ -341,7 +341,9 @@ it creates the session and redirects to the app. It finishes only for the
 browser holding the flow's cookie, which was set before the browser left
 for your page, and only after that browser's user confirmed the account: a
 leaked handle can drive the steps, but can neither sign anyone in nor sign
-a browser in to the handle holder's account.
+a browser in to the handle holder's account. Once a handle has driven a
+flow, no other way of finishing it (oauthz's own sign-in page included)
+skips that confirmation.
 
 Federation errors and form errors are shown on oauthz's own sign-in page.
 A browser that comes back to oauthz with steps still to do (after

@@ -213,6 +213,20 @@ async fn a_custom_page_drives_the_flow_and_oauthz_finishes_it() {
     let r = raw(&app, Method::POST, resume_path, &[("cookie", fc.clone())], Some(String::new())).await;
     assert_eq!(r.status, StatusCode::FORBIDDEN);
 
+    // No other path skips the confirmation. `SameSite=Lax` lets a same-site
+    // page on another origin post a form with the binding cookie, and the
+    // hosted page's fetches carry it too: both are sent to the resume page.
+    let continue_path = format!("/login/flows/{flow}/continue");
+    let sibling = vec![("cookie", fc.clone()), ("content-type", FORM.to_owned()), ("origin", "https://other.example.com".to_owned())];
+    let r = raw(&app, Method::POST, &continue_path, &sibling, Some(String::new())).await;
+    assert_eq!(r.status, StatusCode::SEE_OTHER, "{}", String::from_utf8_lossy(&r.body));
+    assert_eq!(r.location().as_str(), resume);
+    assert!(r.cookies().iter().all(|c| !c.starts_with("__Host-oauthz_session=")));
+    let r = raw(&app, Method::POST, &continue_path, &[("cookie", fc.clone()), ("content-type", "application/json".to_owned())], Some("{}".into())).await;
+    assert_eq!(r.status, StatusCode::OK, "{}", String::from_utf8_lossy(&r.body));
+    assert_eq!(r.json()["redirect_to"].as_str(), Some(resume.as_str()));
+    assert!(r.cookies().iter().all(|c| !c.starts_with("__Host-oauthz_session=")));
+
     // Confirmed: a session, and the code.
     let r = raw(&app, Method::POST, resume_path, &form(ISSUER), Some(String::new())).await;
     assert_eq!(r.status, StatusCode::SEE_OTHER, "{}", String::from_utf8_lossy(&r.body));

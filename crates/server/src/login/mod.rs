@@ -111,10 +111,6 @@ pub struct FlowCtx {
     pub user: Option<User>,
     /// Events of the session being stepped up (if any).
     pub session_events: Vec<AuthEvent>,
-    /// The request carried the flow handle of a custom login page rather
-    /// than the binding cookie: the flow may advance, but only the browser
-    /// with the cookie may finish it ([`resume`]).
-    pub via_handle: bool,
 }
 
 impl FlowCtx {
@@ -237,7 +233,7 @@ async fn start_local(State(s): State<AppState>, t: Tenancy, headers: HeaderMap, 
 /// Loads a flow bound to this browser, still open.
 pub async fn load(s: &AppState, t: &Tenancy, headers: &HeaderMap, id: &str) -> Result<FlowCtx, ApiError> {
     let fid: FlowId = id.parse().map_err(|_| ApiError::not_found("unknown login flow"))?;
-    let flow = store::get_flow(&s.db, t.tenant_id, fid).await.map_err(|_| ApiError::not_found("unknown login flow"))?;
+    let mut flow = store::get_flow(&s.db, t.tenant_id, fid).await.map_err(|_| ApiError::not_found("unknown login flow"))?;
     let by_cookie =
         cookie(s, headers, &flow_cookie_name(id), s.config.routes.get("login")).is_some_and(|c| oauthz_logic::pkce::ct_eq(&hash(c), &flow.binding_hash));
     let via_handle = !by_cookie
@@ -250,6 +246,12 @@ pub async fn load(s: &AppState, t: &Tenancy, headers: &HeaderMap, id: &str) -> R
     }
     if flow.completed || flow.expired {
         return Err(ApiError::new(StatusCode::GONE, "flow_expired", "this login flow has expired; start again"));
+    }
+    if via_handle && !flow.handle_used {
+        // Before the step runs: from now on no completion skips the
+        // account confirmation (see `complete`).
+        store::mark_flow_handle_used(&s.db, flow.id).await?;
+        flow.handle_used = true;
     }
     let target = if flow.kind == "local" {
         let rt = flow.request.get("return_to").and_then(Value::as_str).and_then(safe_return_to).unwrap_or_else(|| s.config.routes.public("/ui/account"));
@@ -272,7 +274,7 @@ pub async fn load(s: &AppState, t: &Tenancy, headers: &HeaderMap, id: &str) -> R
         }
         None => Vec::new(),
     };
-    Ok(FlowCtx { flow, target, settings, user, session_events, via_handle })
+    Ok(FlowCtx { flow, target, settings, user, session_events })
 }
 
 /// Login methods, as named in the API.
@@ -608,6 +610,22 @@ impl Reply {
 /// After a successful step: complete the flow if nothing is outstanding,
 /// else describe what comes next.
 pub async fn advance(s: &AppState, t: &Tenancy, id: &str, headers: &HeaderMap, meta: &RequestMeta, reply: Reply, extra: Option<Value>) -> Response {
+    advance_as(s, t, id, headers, meta, reply, extra, false).await
+}
+
+/// [`advance`], where `confirmed` says the browser holding the binding
+/// cookie has just confirmed the account ([`resume_confirmed`]).
+#[allow(clippy::too_many_arguments)]
+async fn advance_as(
+    s: &AppState,
+    t: &Tenancy,
+    id: &str,
+    headers: &HeaderMap,
+    meta: &RequestMeta,
+    reply: Reply,
+    extra: Option<Value>,
+    confirmed: bool,
+) -> Response {
     let ctx = match load(s, t, headers, id).await {
         Ok(c) => c,
         Err(e) => return reply.error(s, id, e),
@@ -617,7 +635,7 @@ pub async fn advance(s: &AppState, t: &Tenancy, id: &str, headers: &HeaderMap, m
         Err(e) => return reply.error(s, id, e),
     };
     match a.stage {
-        StageName::Complete => complete(s, t, ctx, meta, reply, extra).await,
+        StageName::Complete => complete(s, t, ctx, meta, reply, extra, confirmed).await,
         StageName::Denied => deny(s, t, &ctx, reply, a.message.as_deref().unwrap_or("access denied")).await,
         _ => match reply {
             Reply::Form => {
@@ -669,13 +687,17 @@ async fn deny(s: &AppState, t: &Tenancy, ctx: &FlowCtx, reply: Reply, message: &
 }
 
 /// Creates (or steps up) the session and sends the user on.
-async fn complete(s: &AppState, t: &Tenancy, ctx: FlowCtx, meta: &RequestMeta, reply: Reply, extra: Option<Value>) -> Response {
-    if ctx.via_handle {
+async fn complete(s: &AppState, t: &Tenancy, ctx: FlowCtx, meta: &RequestMeta, reply: Reply, extra: Option<Value>, confirmed: bool) -> Response {
+    if ctx.flow.handle_used && !confirmed {
         // A custom login page drove the flow. The session is created on
         // oauthz instead, after the browser holding the binding cookie
         // confirms the account ([`resume`]): so a stolen handle can neither
         // sign anyone in nor choose the account a browser signs in to, and
-        // the session cookie is set first-party.
+        // the session cookie is set first-party. This holds on every path
+        // that reaches here, the cookie-only ones too (`/continue`, a
+        // factor posted from the hosted page): `SameSite=Lax` lets a
+        // same-site page post a form with the cookie, so only the
+        // same-origin confirmation counts.
         let id = url::form_urlencoded::byte_serialize(ctx.id().as_bytes()).collect::<String>();
         return redirect_reply(reply, &s.config.routes.public_url(&t.issuer, &format!("/login/flows/{id}/resume")), Vec::new(), extra);
     }
@@ -820,7 +842,7 @@ async fn resume_confirmed(State(s): State<AppState>, t: Tenancy, Meta(meta): Met
         return ApiError::forbidden("cross-site request refused").into_response();
     }
     headers.remove(FLOW_HANDLE_HEADER);
-    advance(&s, &t, &id, &headers, &meta, Reply::Form, None).await
+    advance_as(&s, &t, &id, &headers, &meta, Reply::Form, None, true).await
 }
 
 #[derive(Deserialize)]
