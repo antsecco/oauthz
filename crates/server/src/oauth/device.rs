@@ -65,6 +65,9 @@ async fn start(s: &AppState, t: &Tenancy, headers: &HeaderMap, f: &TokenForm) ->
     if !app.app.grant_types.iter().any(|g| g == apps::DEVICE_CODE) {
         return Err(OAuthError::new(OAuthErrorCode::UnauthorizedClient, "client may not use the device authorization grant"));
     }
+    if f.authorization_details.is_some() {
+        return Err(super::rar::unsupported());
+    }
     let requested = scope::parse(f.scope.as_deref().unwrap_or_default()).map_err(OAuthError::invalid_scope)?;
     let scopes = scope::grant(&requested, &app.app.allowed_scopes);
     // An app's own management access needs the browser consent screen.
@@ -182,6 +185,8 @@ pub async fn device_grant(
                     audience: None,
                     act: None,
                     not_after: None,
+                    authorization_details: Vec::new(),
+                    granted_details: Vec::new(),
                 },
             )
             .await?;

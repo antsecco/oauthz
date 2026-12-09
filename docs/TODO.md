@@ -13,7 +13,7 @@ Status: **next** is being worked on; **later** waits for prioritisation.
 | 6 | Sign-in risk signals | done | Known devices, "new sign-in" emails, a risk score that can require step-up or block, per tenant policy. Impossible travel waits for a decision on IP geolocation (an optional GeoIP database, off by default). |
 | 1 | Dynamic client registration (RFC 7591/7592) | done | `ARCHITECTURE.md` already lists it as a goal. Registration needs an initial access token; registered apps follow the same rules as console apps (ML-DSA keys only). Batched with the logo licence note below. |
 | 2 | Signed request objects (JAR, RFC 9101) | done | `request` and PAR `request_uri`, signed with the app's ML-DSA key; optional per-app requirement. |
-| 3 | Rich authorization requests (RAR, RFC 9396) | later | `authorization_details` at authorize, PAR and token; tenant-declared types; consent shows each detail. |
+| 3 | Rich authorization requests (RAR, RFC 9396) | done | `authorization_details` at authorize, PAR and token; tenant-declared types; consent shows each detail. |
 | 4 | mTLS client authentication and certificate-bound tokens (RFC 8705) | later | Built-in TLS or a forwarded-certificate header from an explicitly trusted proxy. |
 | 7 | Client-initiated backchannel authentication (CIBA) | later | Poll and ping modes; notification by email, SMS or an Actions webhook. |
 | 8 | Sign-in analytics | done | Success and failure rates, MFA adoption, method mix, failed-login trend, from the audit log. |

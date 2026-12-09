@@ -37,6 +37,8 @@ pub struct AuthorizeParams {
     request_uri: Option<String>,
     /// RFC 9449 §10: the DPoP key the token request must prove.
     dpop_jkt: Option<String>,
+    /// RFC 9396: a JSON array of authorization details.
+    authorization_details: Option<String>,
 }
 
 /// Shown when the client or redirect URI cannot be trusted: never redirect.
@@ -149,6 +151,19 @@ pub async fn authorize(State(s): State<AppState>, t: Tenancy, Meta(meta): Meta, 
         Some(Ok(m)) if m >= 0 => Some(m),
         Some(_) => return fail(OAuthError::invalid_request("max_age must be a non-negative integer")),
     };
+    let authorization_details = match p.authorization_details.as_deref() {
+        None => Vec::new(),
+        Some(raw) => {
+            let settings = match oauthz_store::tenants::settings(&s.db, t.tenant_id).await {
+                Ok(v) => v,
+                Err(e) => return ApiError::from(e).into_response(),
+            };
+            match super::rar::parse(raw, &settings, &app.app.authorization_details_types) {
+                Ok(d) => d,
+                Err(e) => return fail(e),
+            }
+        }
+    };
     let prompts: Vec<&str> = p.prompt.as_deref().unwrap_or_default().split(' ').filter(|x| !x.is_empty()).collect();
     if prompts.contains(&"none") && prompts.len() > 1 {
         return fail(OAuthError::invalid_request("prompt=none cannot be combined with other values"));
@@ -179,6 +194,8 @@ pub async fn authorize(State(s): State<AppState>, t: Tenancy, Meta(meta): Meta, 
         login_hint: p.login_hint.clone(),
         force_consent: prompts.contains(&"consent"),
         dpop_jkt: p.dpop_jkt.clone(),
+        authorization_details,
+        consented: false,
     };
 
     // 4. Existing session (SSO), unless re-authentication is forced.
@@ -189,7 +206,7 @@ pub async fn authorize(State(s): State<AppState>, t: Tenancy, Meta(meta): Meta, 
                 Err(Finish::Denied(e)) => return fail(e),
                 Err(Finish::Internal(e)) => return e.into_response(),
                 Err(Finish::Consent) if prompts.contains(&"none") => {
-                    return fail(OAuthError::new(OAuthErrorCode::ConsentRequired, "the user has not granted these scopes"));
+                    return fail(OAuthError::new(OAuthErrorCode::ConsentRequired, "the user has not granted this request"));
                 }
                 Err(Finish::Reauthenticate | Finish::StepUp(_)) if prompts.contains(&"none") => {
                     return fail(OAuthError::new(OAuthErrorCode::InteractionRequired, "additional authentication required"));
@@ -323,6 +340,7 @@ pub async fn finish(s: &AppState, t: &Tenancy, req: &AuthRequest, session: &Sess
         consumed_at: None,
         family_id: None,
         access_jti: None,
+        authorization_details: sqlx::types::Json(req.authorization_details.clone()),
     };
     let mut conn = s.db.acquire().await?;
     store::insert_code(&mut conn, t.tenant_id, &hash(&code), &row).await?;
@@ -330,8 +348,10 @@ pub async fn finish(s: &AppState, t: &Tenancy, req: &AuthRequest, session: &Sess
 }
 
 /// Does the client require consent for scopes the user has not granted?
+/// Authorization details are specific to a request (a payment, say), so
+/// they are asked for every time.
 pub async fn needs_consent(s: &AppState, t: &Tenancy, req: &AuthRequest, user_id: oauthz_zid::UserId) -> Result<bool, ApiError> {
-    if req.force_consent {
+    if req.force_consent || (!req.authorization_details.is_empty() && !req.consented) {
         return Ok(true);
     }
     let (required,): (bool,) = sqlx::query_as("SELECT require_consent FROM apps WHERE id = $1 AND tenant_id = $2")

@@ -7,6 +7,15 @@ automatically on start).
 
 ## Unreleased
 
+- Added: rich authorization requests (RFC 9396). Tenants declare
+  `authorization_details_types` (settings, or the console's Login &
+  sessions page) and apps list the types they may request; clients send
+  `authorization_details` at `/oauth/authorize`, in pushed requests and
+  signed request objects, and with client credentials. Users consent to each
+  detail on every request; the details come back in the token response, the
+  access token's `authorization_details` claim and introspection, and can be
+  narrowed at the token endpoint. Discovery advertises
+  `authorization_details_types_supported`.
 - Added: dynamic client registration (RFC 7591) and client management
   (RFC 7592). Project editors create initial access tokens (console:
   project → Registration tokens, or

@@ -91,6 +91,11 @@ async fn push_inner(s: &AppState, t: &Tenancy, headers: &HeaderMap, body: &[u8])
     if !params.get("redirect_uri").is_some_and(|r| redirect::matches_any(app.app.redirect_uris.iter().map(String::as_str), r)) {
         return Err(OAuthError::invalid_request("redirect_uri is missing or not registered for this client"));
     }
+    // RFC 9396 §6: refused here, to the client, rather than on the error page.
+    if let Some(raw) = params.get("authorization_details") {
+        let settings = oauthz_store::tenants::settings(&s.db, t.tenant_id).await.map_err(super::token::db_error)?;
+        super::rar::parse(raw, &settings, &app.app.authorization_details_types)?;
+    }
     // Everything else is checked by /oauth/authorize, as for any request.
     // A plain request is stored flat, all strings; a signed one wrapped,
     // which no plain request can imitate.

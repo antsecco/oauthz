@@ -570,7 +570,24 @@ pub async fn describe(s: &AppState, t: &Tenancy, ctx: &FlowCtx, meta: &RequestMe
             Target::Authorize(r) if a.stage == StageName::Consent => json!(r.scopes),
             _ => Value::Null,
         },
+        "authorization_details": match &ctx.target {
+            Target::Authorize(r) if a.stage == StageName::Consent => json!(consent_details(&ctx.settings, &r.authorization_details)),
+            _ => Value::Null,
+        },
     }))
+}
+
+/// The authorization details to consent to, each with its type's
+/// description (a type undeclared since the request shows its name).
+pub fn consent_details(settings: &oauthz_domain::TenantSettings, details: &[Value]) -> Vec<Value> {
+    details
+        .iter()
+        .map(|d| {
+            let kind = d.get("type").and_then(Value::as_str).unwrap_or_default();
+            let description = settings.detail_type(kind).map_or(kind, |t| t.description.as_str());
+            json!({"type": kind, "description": description, "detail": d})
+        })
+        .collect()
 }
 
 async fn describe_flow(
@@ -825,6 +842,7 @@ fn consent_settled(req: &AuthRequest, state: &Value) -> AuthRequest {
     let mut req = req.clone();
     if state.get("consented").and_then(Value::as_bool) == Some(true) {
         req.force_consent = false;
+        req.consented = true;
     }
     req
 }
@@ -925,7 +943,9 @@ async fn consent(State(s): State<AppState>, t: Tenancy, Meta(meta): Meta, header
         .bind(&req.scopes)
         .execute(tx.conn())
         .await?;
-        tx.record(Event::new(EventType::ConsentGranted).resource(user.id).data(json!({"client_id": req.client_id, "scopes": req.scopes})));
+        tx.record(Event::new(EventType::ConsentGranted).resource(user.id).data(json!({
+            "client_id": req.client_id, "scopes": req.scopes, "authorization_details": req.authorization_details,
+        })));
         tx.commit().await?;
         let mut state = ctx.flow.state.clone();
         state["consented"] = json!(true);

@@ -22,7 +22,7 @@ const JWT_CLAIMS: [&str; 7] = ["iss", "aud", "exp", "nbf", "iat", "jti", "sub"];
 /// these with a value that is neither a string nor a number is refused: if
 /// it were dropped, `"prompt": ["login"]` or `"max_age": true` would quietly
 /// skip the re-authentication the client asked for.
-const PARAMETERS: [&str; 13] = [
+const PARAMETERS: [&str; 14] = [
     "response_type",
     "client_id",
     "redirect_uri",
@@ -36,6 +36,7 @@ const PARAMETERS: [&str; 13] = [
     "login_hint",
     "org_id",
     "dpop_jkt",
+    "authorization_details",
 ];
 
 fn invalid(description: impl Into<String>) -> OAuthError {
@@ -43,7 +44,8 @@ fn invalid(description: impl Into<String>) -> OAuthError {
 }
 
 /// Verifies `jwt` as a request object of `app` and returns its
-/// authorization parameters. Numbers (such as `max_age`) become strings.
+/// authorization parameters. Numbers (such as `max_age`) become strings, and
+/// so does `authorization_details`, a JSON array here (RFC 9396 §3).
 /// Other claims oauthz does not read (such as `claims`, which it does not
 /// support) are ignored, as they would be in the query, whatever their type.
 pub fn parameters(t: &Tenancy, app: &AppRecord, jwt: &str) -> Result<HashMap<String, String>, OAuthError> {
@@ -58,6 +60,7 @@ pub fn parameters(t: &Tenancy, app: &AppRecord, jwt: &str) -> Result<HashMap<Str
         match v {
             Value::String(s) => _ = params.insert(k, s),
             Value::Number(n) => _ = params.insert(k, n.to_string()),
+            Value::Array(_) if k == "authorization_details" => _ = params.insert(k, v.to_string()),
             _ if PARAMETERS.contains(&k.as_str()) => return Err(invalid(format!("{k} must be a string or a number"))),
             _ => {}
         }

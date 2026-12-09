@@ -78,6 +78,12 @@ input.code { letter-spacing: .3em; font-family: var(--mono); font-size: 18px; te
 .card + .card { margin-top: 14px; }
 .card.flush { padding: 0; overflow: hidden; }
 .card-note { padding: 10px 18px; border-bottom: 1px solid var(--border); }
+.consent-details { margin: 0; padding-left: 18px; display: grid; gap: 8px; }
+.consent-details dl { margin: 4px 0 0; display: grid; gap: 2px; font-size: 13px; }
+.consent-details dl > div { display: flex; gap: 6px; }
+.consent-details dt { color: var(--muted); }
+.consent-details dt::after { content: ":"; }
+.consent-details dd { margin: 0; overflow-wrap: anywhere; }
 .card h2 { display: flex; align-items: center; gap: 8px; }
 
 /* Alerts and badges */
