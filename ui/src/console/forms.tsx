@@ -54,7 +54,7 @@ export function BrandingEditor({ value, onSave }: { value: any; onSave: (b: any)
         <Field label="Logo URL"><input type="url" value={b.logo_url ?? ""} onChange={set("logo_url")} /></Field>
         <Field label="Logo URL (dark mode)"><input type="url" value={b.logo_dark_url ?? ""} onChange={set("logo_dark_url")} /></Field>
         <Field label="Favicon URL"><input type="url" value={b.favicon_url ?? ""} onChange={set("favicon_url")} /></Field>
-        <Field label="Custom login page URL" hint="Stored for a future release; the server does not redirect here yet."><input type="url" value={b.custom_login_url ?? ""} onChange={set("custom_login_url")} /></Field>
+        <Field label="Custom login page URL" hint="Tenant only: sign-in is sent to this page, which drives the flow with the handle in its URL fragment."><input type="url" value={b.custom_login_url ?? ""} onChange={set("custom_login_url")} /></Field>
         <Field label="Terms URL"><input type="url" value={b.terms_url ?? ""} onChange={set("terms_url")} /></Field>
         <Field label="Privacy URL"><input type="url" value={b.privacy_url ?? ""} onChange={set("privacy_url")} /></Field>
       </div>

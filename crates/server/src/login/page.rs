@@ -41,6 +41,15 @@ pub async fn page(State(s): State<AppState>, t: Tenancy, Meta(meta): Meta, heade
     let Some(flow) = q.flow else {
         return Redirect::to(&s.config.routes.public("/login/start")).into_response();
     };
+    // A tenant's custom login page comes first, for the browser that holds
+    // the flow (errors stay on the fallback page).
+    if q.error.is_none()
+        && let Some(page) = super::custom_login_page(&s, &t).await
+        && let Ok(ctx) = load(&s, &t, &headers, &flow).await
+        && let Some(url) = super::custom_login_url(&s, &t, &page, &ctx.id(), &ctx.flow.binding_hash)
+    {
+        return Redirect::to(&url).into_response();
+    }
     // Prefer the hosted UI when installed (keep errors on the fallback).
     if s.config.ui_dir.is_some() && q.error.is_none() {
         return Redirect::to(&login_page_url(&s, &flow)).into_response();

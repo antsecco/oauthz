@@ -18,6 +18,7 @@
 | [RELEASING.md](RELEASING.md) | dev builds, releases, image tags, vulnerability scans |
 | [ARCHITECTURE.md](ARCHITECTURE.md) | design |
 | [SPECIFICATION.md](SPECIFICATION.md) | requirements (EARS), each traced to tests and Kani proofs |
+| [TODO.md](TODO.md) | features still to build, and decisions waiting on them |
 | [../AGENTS.md](../AGENTS.md) | conventions for coding agents and humans |
 
 Examples: [`examples/`](../examples/) (env files, Compose, Kustomize, reverse

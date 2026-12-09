@@ -296,8 +296,9 @@ Your UI must keep two things the server relies on:
   [login flow API](API.md#login-flow-api) (`GET /login/flows/{id}`, then
   `POST /login/flows/{id}/<step>`).
 - The flow and session cookies are bound to the oauthz host. So the UI must
-  be served by oauthz on that host (or through a proxy on the same origin),
-  not from another domain.
+  be served by oauthz on that host (or through a proxy on the same origin);
+  for a single sign-in page on another domain, see
+  [A login page on another origin](#a-login-page-on-another-origin).
 
 Without `OAUTHZ_UI_DIR`, oauthz serves `./ui/dist` if it contains an
 `index.html`. Only when neither exists does it use a minimal built-in sign-in
@@ -307,10 +308,39 @@ Branding still applies to your own build if it keeps
 [`ui/src/lib/branding.ts`](../ui/src/lib/branding.ts), which loads
 `/api/v1/branding` and applies it.
 
-The `custom_login_url` field (**Custom login page URL** in the console) is
-stored, but the server doesn't use it yet: it doesn't send browsers to that
-address. To change the sign-in page today, use your own build as described
-above.
+### A login page on another origin
+
+A tenant can keep its sign-in page somewhere else, for example on its own
+marketing site, by setting `custom_login_url` (**Custom login page URL** in
+the tenant's branding). It must be an `https` URL (or `http://localhost` for
+development) without a fragment, or a path on the oauthz host. Only the
+tenant can set it: users belong to the whole tenant, so an organization must
+not be able to collect their passwords on a page of its own.
+
+Every sign-in, from `/oauth/authorize`, `/login/start` or the hosted login
+page, then goes to
+
+```
+<custom_login_url>?flow=<id>&issuer=<issuer>#handle=<handle>
+```
+
+Your page:
+
+1. Reads `flow` and `issuer` from the query and `handle` from the fragment
+   (the fragment is never sent to a server, so it stays out of logs and
+   `Referer` headers).
+2. Calls `GET <issuer>/login/flows/<flow>` and `POST
+   <issuer>/login/flows/<flow>/<step>` with the header
+   `X-OAuthz-Flow-Handle: <handle>`, without credentials. CORS allows only
+   the origin of `custom_login_url`.
+3. When an answer has `"status": "complete"`, sends the browser to its
+   `redirect_to` (`<issuer>/login/flows/<flow>/resume`).
+
+oauthz finishes the flow there, creates the session and redirects to the
+app. It finishes only for the browser holding the flow's cookie, which was
+set before the browser left for your page: a leaked handle can drive the
+steps but cannot sign anyone in. Federation and form errors come back to
+oauthz and are sent on to your page with the same handle.
 
 ## Paths
 
