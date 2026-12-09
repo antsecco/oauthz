@@ -254,6 +254,10 @@ pub struct App {
     /// Authorization requests must be pushed first (RFC 9126 §6).
     #[serde(default)]
     pub require_par: bool,
+    /// Authorization requests must come in a request object signed with one
+    /// of `jwks` (RFC 9101), by value or pushed.
+    #[serde(default)]
+    pub require_signed_request_object: bool,
     /// RFC 8707 resource indicator: tokens requested for this resource get
     /// it as their audience.
     #[serde(default)]

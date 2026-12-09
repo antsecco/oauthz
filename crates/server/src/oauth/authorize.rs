@@ -18,7 +18,7 @@ use crate::error::ApiError;
 use crate::state::AppState;
 use crate::tenancy::Tenancy;
 
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Debug, Clone, Default, Deserialize)]
 pub struct AuthorizeParams {
     response_type: Option<String>,
     client_id: Option<String>,
@@ -82,19 +82,31 @@ pub fn error_redirect(req_redirect: &str, state: Option<&str>, issuer: &str, err
 }
 
 pub async fn authorize(State(s): State<AppState>, t: Tenancy, Meta(meta): Meta, headers: HeaderMap, Query(mut p): Query<AuthorizeParams>) -> Response {
-    // 0. Pushed request (RFC 9126): the stored parameters replace the query.
-    let mut pushed = false;
-    if let (Some(uri), None) = (p.request_uri.as_deref(), p.request.as_deref()) {
-        let Some(client_id) = p.client_id.as_deref() else {
-            return error_page(StatusCode::BAD_REQUEST, &OAuthError::invalid_request("client_id is required with request_uri"));
-        };
-        match super::par::take(&s, &t, client_id, uri).await {
-            Some(stored) => {
-                p = stored;
-                pushed = true;
-            }
-            None => return error_page(StatusCode::BAD_REQUEST, &OAuthError::invalid_request("request_uri is invalid, expired or already used")),
+    // 0. Pushed request (RFC 9126) or request object (RFC 9101): their
+    //    parameters replace the query. Errors are shown to the user, since
+    //    the redirect URI is not known yet.
+    let (mut pushed, mut signed) = (false, false);
+    let page = |d: &str| error_page(StatusCode::BAD_REQUEST, &OAuthError::invalid_request(d));
+    if let Some(jwt) = p.request.take() {
+        if p.request_uri.is_some() {
+            return page("use request or request_uri, not both");
         }
+        let Some(app) = load_client(&s, &t, p.client_id.as_deref()).await else {
+            return page("client_id is missing or unknown");
+        };
+        match super::jar::parameters(&t, &app, &jwt) {
+            // String parameters always fit AuthorizeParams.
+            Ok(object) => (p, signed) = (serde_json::from_value(serde_json::json!(object)).unwrap_or_default(), true),
+            Err(e) => return error_page(StatusCode::BAD_REQUEST, &e),
+        }
+    } else if let Some(uri) = p.request_uri.take() {
+        let Some(client_id) = p.client_id.as_deref() else {
+            return page("client_id is required with request_uri");
+        };
+        let Some((stored, was_signed)) = super::par::take(&s, &t, client_id, &uri).await else {
+            return page("request_uri is invalid, expired or already used");
+        };
+        (p, pushed, signed) = (stored, true, was_signed);
     }
     // 1. Client and redirect URI: until both are verified, errors are shown
     //    to the user instead of redirecting (open-redirect protection).
@@ -114,8 +126,8 @@ pub async fn authorize(State(s): State<AppState>, t: Tenancy, Meta(meta): Meta, 
     if p.dpop_jkt.as_deref().is_some_and(|j| j.len() != 43 || !j.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')) {
         return fail(OAuthError::invalid_request("dpop_jkt must be a base64url SHA-256 JWK thumbprint"));
     }
-    if p.request.is_some() || p.request_uri.is_some() {
-        return fail(OAuthError::new(OAuthErrorCode::InvalidRequest, "request objects are not supported"));
+    if app.app.require_signed_request_object && !signed {
+        return fail(OAuthError::invalid_request("this client must send a signed request object (RFC 9101)"));
     }
     if p.response_type.as_deref() != Some("code") {
         return fail(OAuthError::new(OAuthErrorCode::UnsupportedResponseType, "only response_type=code is supported"));

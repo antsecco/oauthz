@@ -29,6 +29,8 @@ pub enum OAuthErrorCode {
     ExpiredToken,
     /// RFC 8707 / RFC 8693.
     InvalidTarget,
+    /// RFC 9101 §6.2: the request object is invalid.
+    InvalidRequestObject,
 }
 
 impl OAuthErrorCode {
@@ -83,5 +85,8 @@ mod tests {
         assert_eq!(serde_json::to_value(&e).unwrap(), serde_json::json!({"error": "invalid_grant", "error_description": "code expired"}));
         assert_eq!(e.status(), 400);
         assert_eq!(OAuthError::invalid_client("x").status(), 401);
+        let e = OAuthError::new(OAuthErrorCode::InvalidRequestObject, "bad");
+        assert_eq!(serde_json::to_value(&e).unwrap()["error"], "invalid_request_object");
+        assert_eq!(e.status(), 400);
     }
 }

@@ -69,8 +69,12 @@ async fn authorization_requests() {
     let r = at("not-a-client", String::new()).await;
     assert_eq!(r.status, StatusCode::BAD_REQUEST);
 
+    // An unsigned request object (RFC 9101): its redirect URI is not trusted.
+    let r = at(&web, "&request=eyJhbGciOiJub25lIn0.e30.".into()).await;
+    assert_eq!(r.status, StatusCode::BAD_REQUEST);
+    assert!(String::from_utf8_lossy(&r.body).contains("invalid_request_object"));
+
     // Sent back to the client.
-    assert_eq!(error(at(&web, "&request=eyJhbGciOiJub25lIn0.e30.".into()).await), "invalid_request");
     let r =
         hraw(&app, Method::GET, BASE, &format!("/oauth/authorize?response_type=token&client_id={web}&redirect_uri=https%3A%2F%2Fapp.example%2Fcb"), &[], None)
             .await;
@@ -153,14 +157,14 @@ async fn pushed_request_refusals() {
     let err =
         |r: &Raw| (r.status, r.json()["error"].as_str().unwrap_or_default().to_owned(), r.json()["error_description"].as_str().unwrap_or_default().to_owned());
 
-    // A parameter given twice, a request_uri or request object inside the
-    // pushed request, and a response type other than code.
+    // A parameter given twice, a request_uri or a malformed request object
+    // inside the pushed request, and a response type other than code.
     let r = push(&[("state", "again")]).await;
     assert_eq!(err(&r), (StatusCode::BAD_REQUEST, "invalid_request".into(), "parameter state is repeated".into()));
     let r = push(&[("request_uri", "urn:x")]).await;
     assert_eq!(err(&r).2, "request_uri cannot be pushed");
     let r = push(&[("request", "eyJ.e30.")]).await;
-    assert_eq!(err(&r).2, "request objects are not supported");
+    assert_eq!(err(&r), (StatusCode::BAD_REQUEST, "invalid_request_object".into(), "request object refused: malformed token".into()));
     let mut pairs = vec![("response_type", "token"), ("redirect_uri", "https://app.example/cb")];
     pairs.push(("scope", "openid"));
     let r = raw(&app, Method::POST, "/oauth/par", &[("content-type", FORM.into()), basic(&cid, &secret)], Some(enc(&pairs))).await;

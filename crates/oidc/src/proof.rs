@@ -1,13 +1,14 @@
-//! Proof-of-possession JWTs from clients: `private_key_jwt` client
-//! assertions (RFC 7523 §2.2, OIDC Core §9) and DPoP proofs (RFC 9449).
-//! Replay of their `jti` is checked by the caller, which has storage.
+//! Signed JWTs from clients: `private_key_jwt` client assertions (RFC 7523
+//! §2.2, OIDC Core §9), DPoP proofs (RFC 9449) and request objects (JAR,
+//! RFC 9101). Replay of their `jti` is checked by the caller, which has
+//! storage.
 //!
-//! Both are signed with ML-DSA only ([`crate::pq`]): a classical signature
+//! All are signed with ML-DSA only ([`crate::pq`]): a classical signature
 //! (`RS256`, `ES256`, `EdDSA`) is refused as an unsupported algorithm.
 
 use base64::Engine as _;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD as B64;
-use serde_json::Value;
+use serde_json::{Map, Value};
 use sha2::{Digest, Sha256};
 
 use crate::jwt::{JwtError, Validation, find_key, verify_by};
@@ -17,6 +18,11 @@ use crate::pq::{self, PqAlg, PqSigningKey};
 pub const CLIENT_ASSERTION_TYPE: &str = "urn:ietf:params:oauth:client-assertion-type:jwt-bearer";
 /// Longest accepted lifetime of a client assertion or age of a DPoP proof.
 pub const MAX_PROOF_AGE_SECS: i64 = 300;
+/// The `typ` of a request object (RFC 9101 §10.8).
+pub const REQUEST_OBJECT_TYP: &str = "oauth-authz-req+jwt";
+/// Longest accepted lifetime of a request object (FAPI 2.0 Message Signing
+/// allows an hour).
+pub const MAX_REQUEST_OBJECT_LIFETIME_SECS: i64 = 3600;
 
 #[derive(Debug, PartialEq, Eq, thiserror::Error)]
 pub enum ProofError {
@@ -50,10 +56,7 @@ pub struct Assertion {
 /// (the token endpoint URL or the issuer), a `jti`, and a short lifetime.
 pub fn verify_client_assertion(token: &str, jwks: &[Value], client_id: &str, audiences: &[&str], now: i64) -> Result<Assertion, ProofError> {
     let claims = verify_by(token, &Validation { issuer: client_id, typ: None, now, leeway: 30 }, &|header, signing_input, sig| {
-        let alg = pq_alg(header)?;
-        let jwk = find_key(header, jwks)?;
-        let sig = B64.decode(sig).map_err(|_| JwtError::Malformed)?;
-        pq::verify(jwk, alg, signing_input, &sig).then_some(()).ok_or(JwtError::Signature)
+        check_client_signature(jwks, header, signing_input, sig)
     })?;
     if claims.get("sub").and_then(Value::as_str) != Some(client_id) {
         return Err(ProofError::Claim("sub"));
@@ -69,6 +72,46 @@ pub fn verify_client_assertion(token: &str, jwks: &[Value], client_id: &str, aud
         return Err(ProofError::Lifetime);
     }
     Ok(Assertion { jti: jti.to_owned(), exp })
+}
+
+/// Checks a client's ML-DSA signature with the registered key the header's
+/// `kid` names.
+fn check_client_signature(jwks: &[Value], header: &Value, signing_input: &[u8], sig: &str) -> Result<(), JwtError> {
+    let alg = pq_alg(header)?;
+    let jwk = find_key(header, jwks)?;
+    let sig = B64.decode(sig).map_err(|_| JwtError::Malformed)?;
+    pq::verify(jwk, alg, signing_input, &sig).then_some(()).ok_or(JwtError::Signature)
+}
+
+/// Verifies a request object (RFC 9101) against the client's registered
+/// keys and returns its claims: the authorization request's parameters.
+///
+/// It must be signed (never `alg: none`, never encrypted) with ML-DSA, have
+/// `typ` `oauth-authz-req+jwt` if it has one (so a client assertion or a
+/// DPoP proof cannot pass for one), `iss` and `client_id` = `client_id`,
+/// the issuer among its audiences, and live at most an hour.
+pub fn verify_request_object(token: &str, jwks: &[Value], client_id: &str, issuer: &str, now: i64) -> Result<Map<String, Value>, ProofError> {
+    let claims = verify_by(token, &Validation { issuer: client_id, typ: None, now, leeway: 30 }, &|header, signing_input, sig| {
+        if header.get("typ").is_some_and(|t| !t.as_str().is_some_and(|t| t.eq_ignore_ascii_case(REQUEST_OBJECT_TYP))) {
+            return Err(JwtError::Type);
+        }
+        check_client_signature(jwks, header, signing_input, sig)
+    })?;
+    // verify_by found `iss` in the claims, so they are an object.
+    let Value::Object(claims) = claims else { return Err(JwtError::Malformed.into()) };
+    if claims.get("client_id").and_then(Value::as_str) != Some(client_id) {
+        return Err(ProofError::Claim("client_id"));
+    }
+    if !aud_matches(claims.get("aud"), &[issuer]) {
+        return Err(ProofError::Claim("aud"));
+    }
+    // verify_by required a numeric `exp`.
+    let exp = claims.get("exp").and_then(Value::as_i64).unwrap_or_default();
+    let start = claims.get("nbf").or_else(|| claims.get("iat")).and_then(Value::as_i64).unwrap_or(now);
+    if exp.saturating_sub(start) > MAX_REQUEST_OBJECT_LIFETIME_SECS || exp.saturating_sub(now) > MAX_REQUEST_OBJECT_LIFETIME_SECS {
+        return Err(ProofError::Lifetime);
+    }
+    Ok(claims)
 }
 
 /// The header's `alg`, which must name an ML-DSA parameter set.
@@ -250,6 +293,70 @@ mod tests {
         let t = classical(&ec, &json!({"alg": "ML-DSA-65", "kid": ec.kid}), &claims);
         let e = verify_client_assertion(&t, &[ec.public_jwk().clone()], "c1", &["https://a"], 1010).unwrap_err();
         assert_eq!(e, ProofError::from(JwtError::Signature));
+    }
+
+    #[test]
+    fn request_objects() {
+        let k = PqSigningKey::generate(PqAlg::MlDsa87).unwrap();
+        let jwks = vec![k.public_jwk().clone()];
+        let iss = "https://a";
+        let header = json!({"alg": "ML-DSA-87", "kid": k.kid, "typ": REQUEST_OBJECT_TYP});
+        let mk = |claims: Value| sign_with_header(&k, &header, &claims).unwrap();
+        let base = json!({"iss": "c1", "client_id": "c1", "aud": iss, "iat": 1000, "exp": 1060, "response_type": "code", "max_age": 0});
+        let with = |f: &dyn Fn(&mut Value)| {
+            let mut c = base.clone();
+            f(&mut c);
+            mk(c)
+        };
+        let ok = verify_request_object(&mk(base.clone()), &jwks, "c1", iss, 1010).unwrap();
+        assert_eq!((ok["response_type"].as_str(), ok["max_age"].as_i64()), (Some("code"), Some(0)), "the claims are the parameters");
+        // typ is optional, in any case, and the audience may be one of several.
+        let untyped = sign_with_header(&k, &json!({"alg": "ML-DSA-87", "kid": k.kid}), &base).unwrap();
+        assert!(verify_request_object(&untyped, &jwks, "c1", iss, 1010).is_ok());
+        let upper = sign_with_header(&k, &json!({"alg": "ML-DSA-87", "kid": k.kid, "typ": "OAUTH-AUTHZ-REQ+JWT"}), &base).unwrap();
+        assert!(verify_request_object(&upper, &jwks, "c1", iss, 1010).is_ok());
+        assert!(verify_request_object(&with(&|c| c["aud"] = json!(["x", iss])), &jwks, "c1", iss, 1010).is_ok());
+
+        // Another JWT of the client's (an assertion, a DPoP proof) is no request object.
+        for typ in [json!("JWT"), json!("dpop+jwt"), json!(7)] {
+            let t = sign_with_header(&k, &json!({"alg": "ML-DSA-87", "kid": k.kid, "typ": typ}), &base).unwrap();
+            assert_eq!(verify_request_object(&t, &jwks, "c1", iss, 1010).unwrap_err(), ProofError::from(JwtError::Type), "{typ}");
+        }
+        let e = |t: String| verify_request_object(&t, &jwks, "c1", iss, 1010).unwrap_err();
+        assert_eq!(e(with(&|c| c["iss"] = json!("c2"))), ProofError::from(JwtError::Issuer));
+        assert_eq!(verify_request_object(&mk(base.clone()), &jwks, "c2", iss, 1010).unwrap_err(), ProofError::from(JwtError::Issuer), "another client");
+        assert_eq!(e(with(&|c| c["client_id"] = json!("c2"))), ProofError::Claim("client_id"));
+        assert_eq!(e(with(&|c| _ = c.as_object_mut().unwrap().remove("client_id"))), ProofError::Claim("client_id"));
+        assert_eq!(e(with(&|c| c["aud"] = json!("https://b"))), ProofError::Claim("aud"));
+        assert_eq!(e(with(&|c| _ = c.as_object_mut().unwrap().remove("aud"))), ProofError::Claim("aud"));
+        assert_eq!(e(with(&|c| _ = c.as_object_mut().unwrap().remove("exp"))), ProofError::from(JwtError::Malformed), "exp is required");
+        assert_eq!(verify_request_object(&mk(base.clone()), &jwks, "c1", iss, 2000).unwrap_err(), ProofError::from(JwtError::Expired));
+        assert_eq!(e(with(&|c| c["nbf"] = json!(1500))), ProofError::from(JwtError::NotYetValid));
+        // At most an hour, counted from nbf, else iat, else now; extremes saturate.
+        assert!(verify_request_object(&with(&|c| c["exp"] = json!(4600)), &jwks, "c1", iss, 1010).is_ok());
+        assert_eq!(e(with(&|c| c["exp"] = json!(4601))), ProofError::Lifetime);
+        assert_eq!(e(with(&|c| c["nbf"] = json!(i64::MIN))), ProofError::Lifetime);
+        let no_start = |c: &mut Value| {
+            _ = c.as_object_mut().unwrap().remove("iat");
+            c["exp"] = json!(5000);
+        };
+        assert_eq!(e(with(&no_start)), ProofError::Lifetime);
+        assert!(verify_request_object(&with(&|c| _ = c.as_object_mut().unwrap().remove("iat")), &jwks, "c1", iss, 1010).is_ok());
+
+        // Unsigned, classical, forged, unknown-key and encrypted objects are refused.
+        let none = format!("{}.{}.", B64.encode(br#"{"alg":"none"}"#), B64.encode(serde_json::to_vec(&base).unwrap()));
+        assert_eq!(e(none), ProofError::from(JwtError::Algorithm));
+        let ec = SigningKey::generate(Alg::ES256).unwrap();
+        let t = classical(&ec, &json!({"alg": "ES256", "kid": k.kid}), &base);
+        assert_eq!(e(t), ProofError::from(JwtError::Algorithm));
+        let other = PqSigningKey::generate(PqAlg::MlDsa87).unwrap();
+        assert_eq!(e(sign_with_header(&other, &header, &base).unwrap()), ProofError::from(JwtError::Signature));
+        let unknown = sign_with_header(&k, &json!({"alg": "ML-DSA-87", "kid": "nope"}), &base).unwrap();
+        assert_eq!(e(unknown), ProofError::from(JwtError::UnknownKey));
+        assert_eq!(e("a.b.c.d.e".into()), ProofError::from(JwtError::Malformed), "a JWE");
+        let mut bad_sig = mk(base.clone());
+        bad_sig.push('!');
+        assert_eq!(e(bad_sig), ProofError::from(JwtError::Malformed));
     }
 
     #[test]

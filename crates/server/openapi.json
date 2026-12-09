@@ -712,6 +712,12 @@
                               "null"
                             ]
                           },
+                          "require_signed_request_object": {
+                            "type": [
+                              "boolean",
+                              "null"
+                            ]
+                          },
                           "resource_uri": {
                             "type": [
                               "string",
@@ -750,6 +756,7 @@
                           "require_consent",
                           "require_dpop",
                           "require_par",
+                          "require_signed_request_object",
                           "resource_uri",
                           "tenant_id",
                           "token_endpoint_auth_method"
@@ -905,6 +912,12 @@
                         "null"
                       ]
                     },
+                    "require_signed_request_object": {
+                      "type": [
+                        "boolean",
+                        "null"
+                      ]
+                    },
                     "resource_uri": {
                       "type": [
                         "string",
@@ -943,6 +956,7 @@
                     "require_consent",
                     "require_dpop",
                     "require_par",
+                    "require_signed_request_object",
                     "resource_uri",
                     "tenant_id",
                     "token_endpoint_auth_method"
@@ -1033,6 +1047,9 @@
                     "type": "boolean"
                   },
                   "require_par": {
+                    "type": "boolean"
+                  },
+                  "require_signed_request_object": {
                     "type": "boolean"
                   },
                   "resource_uri": {
@@ -1154,6 +1171,12 @@
                         "null"
                       ]
                     },
+                    "require_signed_request_object": {
+                      "type": [
+                        "boolean",
+                        "null"
+                      ]
+                    },
                     "resource_uri": {
                       "type": [
                         "string",
@@ -1192,6 +1215,7 @@
                     "require_consent",
                     "require_dpop",
                     "require_par",
+                    "require_signed_request_object",
                     "resource_uri",
                     "tenant_id",
                     "token_endpoint_auth_method"
@@ -5980,6 +6004,12 @@
                               "null"
                             ]
                           },
+                          "require_signed_request_object": {
+                            "type": [
+                              "boolean",
+                              "null"
+                            ]
+                          },
                           "resource_uri": {
                             "type": [
                               "string",
@@ -6018,6 +6048,7 @@
                           "require_consent",
                           "require_dpop",
                           "require_par",
+                          "require_signed_request_object",
                           "resource_uri",
                           "tenant_id",
                           "token_endpoint_auth_method"
@@ -6121,6 +6152,9 @@
                     "type": "boolean"
                   },
                   "require_par": {
+                    "type": "boolean"
+                  },
+                  "require_signed_request_object": {
                     "type": "boolean"
                   },
                   "resource_uri": {
@@ -6255,6 +6289,12 @@
                         "null"
                       ]
                     },
+                    "require_signed_request_object": {
+                      "type": [
+                        "boolean",
+                        "null"
+                      ]
+                    },
                     "resource_uri": {
                       "type": [
                         "string",
@@ -6293,6 +6333,7 @@
                     "require_consent",
                     "require_dpop",
                     "require_par",
+                    "require_signed_request_object",
                     "resource_uri",
                     "tenant_id",
                     "token_endpoint_auth_method"

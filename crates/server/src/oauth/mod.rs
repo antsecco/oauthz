@@ -1,6 +1,7 @@
 //! OAuth 2.1 / OpenID Connect provider endpoints.
 //!
-//! * `/oauth/authorize`: authorization code + PKCE (S256 only)
+//! * `/oauth/authorize`: authorization code + PKCE (S256 only), plain,
+//!   pushed (`/oauth/par`, RFC 9126) or in a signed request object (RFC 9101)
 //! * the interactive login flow it starts lives in [`crate::login`]
 //! * `/oauth/token`: `authorization_code`, `refresh_token` (rotating, with
 //!   reuse detection), `client_credentials`
@@ -14,6 +15,7 @@ pub mod authorize;
 mod device;
 mod exchange;
 mod issue;
+mod jar;
 mod par;
 mod token;
 pub(crate) mod userinfo;

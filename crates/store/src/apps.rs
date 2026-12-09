@@ -31,6 +31,7 @@ struct Row {
     token_endpoint_auth_method: Option<String>,
     require_dpop: bool,
     require_par: bool,
+    require_signed_request_object: bool,
     resource_uri: Option<String>,
     description: Option<String>,
 }
@@ -80,6 +81,7 @@ impl TryFrom<Row> for AppRecord {
                 token_endpoint_auth_method: r.token_endpoint_auth_method,
                 require_dpop: r.require_dpop,
                 require_par: r.require_par,
+                require_signed_request_object: r.require_signed_request_object,
                 resource_uri: r.resource_uri,
                 description: r.description,
             },
@@ -91,7 +93,7 @@ impl TryFrom<Row> for AppRecord {
 const COLS: &str = "id, tenant_id, project_id, name, app_type, client_secret_hash, redirect_uris, \
                     post_logout_redirect_uris, allowed_scopes, grant_types, allowed_orgs, require_consent, \
                     backchannel_logout_uri, frontchannel_logout_uri, jwks, token_endpoint_auth_method, \
-                    require_dpop, require_par, resource_uri, description";
+                    require_dpop, require_par, require_signed_request_object, resource_uri, description";
 
 pub const DEVICE_CODE: &str = "urn:ietf:params:oauth:grant-type:device_code";
 pub const TOKEN_EXCHANGE: &str = "urn:ietf:params:oauth:grant-type:token-exchange";
@@ -293,6 +295,7 @@ pub struct AppPatch {
     pub token_endpoint_auth_method: Option<Option<String>>,
     pub require_dpop: Option<bool>,
     pub require_par: Option<bool>,
+    pub require_signed_request_object: Option<bool>,
     #[serde(default, deserialize_with = "crate::double_option")]
     pub resource_uri: Option<Option<String>>,
 }
@@ -352,6 +355,9 @@ pub async fn update(tx: &mut AuditedTx, app_id: AppId, p: AppPatch) -> Result<Ap
     if let Some(v) = p.require_par {
         app.require_par = v;
     }
+    if let Some(v) = p.require_signed_request_object {
+        app.require_signed_request_object = v;
+    }
     if let Some(v) = p.resource_uri {
         app.resource_uri = v;
     }
@@ -361,6 +367,9 @@ pub async fn update(tx: &mut AuditedTx, app_id: AppId, p: AppPatch) -> Result<Ap
         app.grant_types = v;
     }
     check_auth(confidential, app.token_endpoint_auth_method.as_deref(), app.jwks.as_ref())?;
+    if app.require_signed_request_object && app.jwks.is_none() {
+        return Err(StoreError::Invalid("require_signed_request_object requires jwks".into()));
+    }
     if app.grant_types.iter().any(|g| g == "authorization_code") && app.redirect_uris.is_empty() {
         return Err(StoreError::Invalid("authorization_code requires at least one redirect URI".into()));
     }
@@ -369,7 +378,8 @@ pub async fn update(tx: &mut AuditedTx, app_id: AppId, p: AppPatch) -> Result<Ap
         "UPDATE apps SET name = $3, description = $4, redirect_uris = $5, post_logout_redirect_uris = $6,
                 allowed_scopes = $7, grant_types = $8, allowed_orgs = $9, require_consent = $10,
                 backchannel_logout_uri = $11, frontchannel_logout_uri = $12, jwks = $13,
-                token_endpoint_auth_method = $14, require_dpop = $15, require_par = $16, resource_uri = $17, updated_at = now()
+                token_endpoint_auth_method = $14, require_dpop = $15, require_par = $16, resource_uri = $17,
+                require_signed_request_object = $18, updated_at = now()
           WHERE id = $1 AND tenant_id = $2",
     )
     .bind(app_id.to_string())
@@ -389,6 +399,7 @@ pub async fn update(tx: &mut AuditedTx, app_id: AppId, p: AppPatch) -> Result<Ap
     .bind(app.require_dpop)
     .bind(app.require_par)
     .bind(&app.resource_uri)
+    .bind(app.require_signed_request_object)
     .execute(tx.conn())
     .await
     .map_err(crate::error::conflict_as(|| "another app already uses this resource_uri".into()))?;
@@ -401,6 +412,7 @@ pub async fn update(tx: &mut AuditedTx, app_id: AppId, p: AppPatch) -> Result<Ap
             .map(|ks| ks.iter().filter_map(|k| k.get("kid").cloned()).collect::<Vec<_>>()),
         "require_dpop": app.require_dpop,
         "require_par": app.require_par,
+        "require_signed_request_object": app.require_signed_request_object,
         "resource_uri": app.resource_uri,
     })));
     Ok(app)

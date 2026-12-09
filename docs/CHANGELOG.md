@@ -7,6 +7,15 @@ automatically on start).
 
 ## Unreleased
 
+- Added: signed request objects (JAR, RFC 9101). Clients may send the
+  authorization request as a JWT signed with one of their registered ML-DSA
+  keys, in `request` at `/oauth/authorize` or pushed to `/oauth/par`; only
+  the object's parameters are used. Apps can require it
+  (`require_signed_request_object`, needs `jwks`; a console checkbox).
+  Discovery now advertises `request_parameter_supported` and
+  `request_object_signing_alg_values_supported`. Invalid objects are
+  refused with `invalid_request_object` (previously every request object
+  was refused with `invalid_request`).
 - Changed: client keys must be post-quantum. Apps register only ML-DSA
   (FIPS 204) public keys for `private_key_jwt` (JWK `kty` `AKP`, `alg`
   `ML-DSA-44`, `ML-DSA-65` or `ML-DSA-87`), and client assertions and DPoP

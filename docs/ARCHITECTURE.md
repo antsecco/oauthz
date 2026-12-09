@@ -271,6 +271,13 @@ Implemented in `crates/authz`. Zanzibar-style:
   with a fresh proof (`ath`, matching key) on every request. Proof and
   assertion `jti`s are recorded in `used_jtis` until they could no longer be
   accepted.
+- Request objects (JAR, RFC 9101): `request` at `/oauth/authorize` or
+  `/oauth/par` is verified against the app's registered ML-DSA keys
+  (`oauthz_oidc::proof::verify_request_object`) and its parameters replace
+  the query or form. A pushed signed request is stored marked as signed, so
+  apps with `require_signed_request_object` accept it; a plain pushed request
+  is stored flat, all strings, and cannot imitate the mark. Request objects
+  by reference are not fetched.
 - PAR (`/oauth/par`) stores the authorization parameters for 60 s behind a
   single-use `request_uri` bound to the client; `/oauth/authorize` then runs
   its normal checks on them.

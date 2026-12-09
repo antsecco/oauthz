@@ -207,6 +207,7 @@ function AppForm({ app, onSaved }: { app: any; onSaved: () => void }) {
     jwks: app.jwks ? JSON.stringify(app.jwks, null, 2) : "",
     require_dpop: !!app.require_dpop,
     require_par: !!app.require_par,
+    require_signed_request_object: !!app.require_signed_request_object,
     resource_uri: app.resource_uri ?? "",
   });
   const [jwksError, setJwksError] = useState<string | null>(null);
@@ -244,6 +245,7 @@ function AppForm({ app, onSaved }: { app: any; onSaved: () => void }) {
           jwks,
           require_dpop: f.require_dpop,
           require_par: f.require_par,
+          require_signed_request_object: f.require_signed_request_object,
           resource_uri: f.resource_uri || null,
         }));
         if (ok) { setSaved(true); onSaved(); }
@@ -270,6 +272,7 @@ function AppForm({ app, onSaved }: { app: any; onSaved: () => void }) {
         <Field label="Resource indicator (RFC 8707)" hint="Tokens requested with resource set to this URI get it as their audience."><input type="url" value={f.resource_uri} onChange={(e) => setF({ ...f, resource_uri: e.target.value })} /></Field>
         <Check label="Require DPoP-bound tokens (RFC 9449)" checked={f.require_dpop} onChange={(v) => setF({ ...f, require_dpop: v })} />
         <Check label="Require pushed authorization requests (RFC 9126)" checked={f.require_par} onChange={(v) => setF({ ...f, require_par: v })} />
+        <Check label="Require signed request objects (RFC 9101, signed with a key below)" checked={f.require_signed_request_object} onChange={(v) => setF({ ...f, require_signed_request_object: v })} />
         <div className="grid2">
           <Field label="Client authentication" hint="Empty: the default for the app type.">
             <select value={f.auth_method} onChange={(e) => setF({ ...f, auth_method: e.target.value })}>
