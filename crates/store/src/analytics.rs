@@ -79,12 +79,18 @@ const EVENTS: &str = "
         SELECT resource_id, day, methods,
                (SELECT count(DISTINCT m) FROM jsonb_array_elements_text(methods) m) AS factors
           FROM ev WHERE event_type = 'session.login_succeeded' AND NOT step_up
+    ), bad AS (
+        SELECT day, data FROM ev WHERE event_type = 'session.login_failed' AND NOT step_up
     )";
 
 /// Sign-in figures for the tenant over the last `days` days (1 to 366).
 pub async fn sign_ins(pool: &PgPool, tenant_id: TenantId, days: i32) -> Result<SignInStats> {
     let days = days.clamp(1, 366);
     let tenant = tenant_id.to_string();
+    // One snapshot, and one now(), for every figure: a sign-in that commits
+    // between two of the reads must not make them disagree.
+    let mut tx = pool.begin().await?;
+    sqlx::query("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ, READ ONLY").execute(&mut *tx).await?;
     let (from, to, succeeded, failed, step_ups, users, mfa_sign_ins, mfa_users): (String, String, i64, i64, i64, i64, i64, i64) =
         sqlx::query_as(sqlx::AssertSqlSafe(format!(
             // Safe: EVENTS is a constant in this file, never input.
@@ -92,7 +98,7 @@ pub async fn sign_ins(pool: &PgPool, tenant_id: TenantId, days: i32) -> Result<S
              SELECT (SELECT first_day FROM bounds)::text,
                     ((now() AT TIME ZONE 'UTC')::date)::text,
                     (SELECT count(*) FROM ok),
-                    (SELECT count(*) FROM ev WHERE event_type = 'session.login_failed'),
+                    (SELECT count(*) FROM bad),
                     (SELECT count(*) FROM ev WHERE event_type = 'session.login_succeeded' AND step_up),
                     (SELECT count(DISTINCT resource_id) FROM ok),
                     (SELECT count(*) FROM ok WHERE factors >= 2),
@@ -100,7 +106,7 @@ pub async fn sign_ins(pool: &PgPool, tenant_id: TenantId, days: i32) -> Result<S
         )))
         .bind(&tenant)
         .bind(days)
-        .fetch_one(pool)
+        .fetch_one(&mut *tx)
         .await?;
     let methods: Vec<(String, i64)> = sqlx::query_as(sqlx::AssertSqlSafe(format!(
         // Safe: EVENTS is a constant in this file, never input.
@@ -109,29 +115,29 @@ pub async fn sign_ins(pool: &PgPool, tenant_id: TenantId, days: i32) -> Result<S
     )))
     .bind(&tenant)
     .bind(days)
-    .fetch_all(pool)
+    .fetch_all(&mut *tx)
     .await?;
     let reasons: Vec<(String, i64)> = sqlx::query_as(sqlx::AssertSqlSafe(format!(
         // Safe: EVENTS is a constant in this file, never input.
         "{EVENTS}
-         SELECT coalesce(data->>'reason', 'unknown'), count(*) FROM ev WHERE event_type = 'session.login_failed' GROUP BY 1"
+         SELECT coalesce(data->>'reason', 'unknown'), count(*) FROM bad GROUP BY 1"
     )))
     .bind(&tenant)
     .bind(days)
-    .fetch_all(pool)
+    .fetch_all(&mut *tx)
     .await?;
     let daily: Vec<(String, i64, i64)> = sqlx::query_as(sqlx::AssertSqlSafe(format!(
         // Safe: EVENTS is a constant in this file, never input.
         "{EVENTS}
-         SELECT d::date::text,
-                (SELECT count(*) FROM ok WHERE ok.day = d::date),
-                (SELECT count(*) FROM ev WHERE ev.day = d::date AND ev.event_type = 'session.login_failed')
+         SELECT d::date::text, coalesce(o.n, 0), coalesce(f.n, 0)
            FROM bounds, generate_series(bounds.first_day, (now() AT TIME ZONE 'UTC')::date, interval '1 day') d
+           LEFT JOIN (SELECT day, count(*) AS n FROM ok GROUP BY day) o ON o.day = d::date
+           LEFT JOIN (SELECT day, count(*) AS n FROM bad GROUP BY day) f ON f.day = d::date
           ORDER BY d"
     )))
     .bind(&tenant)
     .bind(days)
-    .fetch_all(pool)
+    .fetch_all(&mut *tx)
     .await?;
     Ok(SignInStats {
         from,

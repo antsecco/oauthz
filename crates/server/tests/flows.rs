@@ -439,6 +439,13 @@ async fn flow_failures_and_races() {
     let (flow, fc) = w.authorize(true, "&max_age=60", Some(&cookie)).await;
     let r = w.password(&flow, &fc, "fay").await;
     assert_eq!(r.status, StatusCode::UNAUTHORIZED, "another user's password does not re-verify this session: {:?}", status(&r));
+    let marked: Option<bool> = sqlx::query_scalar(
+        "SELECT (data->>'step_up')::bool FROM audit_events WHERE event_type = 'session.login_failed' ORDER BY created_at DESC, id DESC LIMIT 1",
+    )
+    .fetch_one(&state.db)
+    .await
+    .unwrap();
+    assert_eq!(marked, Some(true), "a failed re-verification is audited as a step-up");
     // A re-verified session that comes back without sign-in events must
     // authenticate again.
     sql("CREATE FUNCTION no_events() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN NEW.auth_events := '[]'; RETURN NEW; END $$").await;

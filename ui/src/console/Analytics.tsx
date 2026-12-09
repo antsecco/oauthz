@@ -62,6 +62,7 @@ export function AnalyticsPage() {
       />
       {!tenantWide ? <p className="muted">Sign-in analytics need permission to view the tenant's audit log.</p> : null}
       <ErrorText error={s.error} />
+      {tenantWide && s.loading && !s.data ? <p className="muted">Loading…</p> : null}
       {s.data && t ? (
         <>
           <div className="tiles">
@@ -116,7 +117,9 @@ function DailyChart({ daily }: { daily: Stats["daily"] }) {
   const W = Math.max(280, n * 14);
   const slot = W / n;
   const bar = Math.max(2, slot - GAP);
-  const y = (v: number) => (v / max) * H;
+  // The gap between a day's two segments comes out of the scale, so the
+  // tallest day still fits.
+  const y = (v: number) => (v / max) * (H - GAP);
   return (
     <div>
       <div className="row between small" style={{ marginBottom: 8 }}>

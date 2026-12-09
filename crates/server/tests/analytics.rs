@@ -32,8 +32,19 @@ async fn event(db: &sqlx::PgPool, tenant: &str, kind: &str, user: &str, days_ago
     .unwrap();
 }
 
+/// The real sign-ins and the seeded events must fall on one UTC day: close
+/// to midnight, wait for the next day to start.
+async fn clear_of_midnight() {
+    let now = time::OffsetDateTime::now_utc();
+    let left = 86_400 - i64::from(now.hour()) * 3600 - i64::from(now.minute()) * 60 - i64::from(now.second());
+    if left < 120 {
+        tokio::time::sleep(std::time::Duration::from_secs(left as u64 + 2)).await;
+    }
+}
+
 #[tokio::test]
 async fn sign_in_figures_come_from_the_audit_log() {
+    clear_of_midnight().await;
     let Ctx { app, state, super_token, _guard: _g, .. } = skip_without_db!();
     let su = Some(super_token.as_str());
     let tenant: String = sqlx::query_scalar("SELECT id FROM tenants WHERE is_default").fetch_one(&state.db).await.unwrap();
@@ -64,6 +75,8 @@ async fn sign_in_figures_come_from_the_audit_log() {
     event(&state.db, &tenant, "session.login_succeeded", "u_c", 0, json!({})).await;
     event(&state.db, &tenant, "session.login_succeeded", "u_c", 0, json!({"methods": "pwd"})).await;
     event(&state.db, &tenant, "session.login_failed", "u_c", 0, json!({})).await;
+    // A failed step-up is no failed sign-in.
+    event(&state.db, &tenant, "session.login_failed", "u_b", 0, json!({"reason": "bad_password", "step_up": true})).await;
     event(&state.db, &tenant, "session.login_succeeded", "u_d", 2, json!({"methods": ["fed", "otp"]})).await;
     event(&state.db, &tenant, "session.login_failed", "u_d", 2, json!({"reason": "account_locked"})).await;
     // Outside a 30-day window.
