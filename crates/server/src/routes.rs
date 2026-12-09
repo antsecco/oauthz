@@ -151,6 +151,14 @@ pub async fn effective_branding(s: &AppState, t: &Tenancy) -> Result<Branding, A
     };
     let layers = std::iter::once(&tenant_branding.0).chain(chain.iter().map(|r| &r.branding.0));
     let mut b = Branding::resolve(layers);
+    // Only the tenant chooses a custom login page (orgs cannot set one; any
+    // stored before that rule is ignored).
+    b.custom_login_url = tenant_branding.0.custom_login_url.clone();
+    // Stored before the current rules (it was unused then): use the hosted
+    // page rather than one users would type passwords into over plain http.
+    if b.custom_login_url.is_some() && (Branding { custom_login_url: b.custom_login_url.clone(), ..Default::default() }).validate().is_err() {
+        b.custom_login_url = None;
+    }
     // Stored before the current rules: serve none rather than unsafe CSS.
     if b.custom_css.is_some() && (Branding { custom_css: b.custom_css.clone(), ..Default::default() }).validate().is_err() {
         b.custom_css = None;

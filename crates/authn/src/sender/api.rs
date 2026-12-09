@@ -428,6 +428,11 @@ mod tests {
         assert!(err(json!({"provider": "smtp", "host": "h"})).contains("missing field `port`"));
         assert!(err(json!({"provider": "carrier-pigeon"})).contains("unknown variant"));
         assert_eq!(serde_json::to_value(EmailProvider::Log).unwrap(), json!({"provider": "log"}));
+        let smtp = json!({"provider": "smtp", "host": "h", "port": 465, "security": "tls", "username": "u", "password": "p", "from": from});
+        let http = json!({"provider": "http", "endpoint": "https://hook.example/mail", "signing_key": "k"});
+        for v in [smtp, http] {
+            assert_eq!(serde_json::to_value(provider(v.clone())).unwrap(), v);
+        }
     }
 
     #[tokio::test]

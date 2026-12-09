@@ -340,6 +340,12 @@ fn cors_path(path: &str) -> bool {
         || path == "/.well-known/openid-configuration"
 }
 
+/// The login flow API, which a tenant's custom login page on another origin
+/// drives with the flow handle header (never cookies).
+fn login_flow_path(path: &str) -> bool {
+    path.starts_with("/login/flows/")
+}
+
 /// Public metadata is readable from any origin.
 fn public_path(path: &str) -> bool {
     matches!(path, "/oauth/jwks" | "/.well-known/openid-configuration")
@@ -348,13 +354,22 @@ fn public_path(path: &str) -> bool {
 pub async fn cors(State(s): State<AppState>, req: Request, next: Next) -> Response {
     let path = req.uri().path().to_owned();
     let Some(origin) = req.headers().get(header::ORIGIN).cloned() else { return next.run(req).await };
-    if !cors_path(&path) {
+    let login = login_flow_path(&path);
+    if !cors_path(&path) && !login {
         return next.run(req).await;
     }
     let preflight = req.method() == Method::OPTIONS && req.headers().contains_key(header::ACCESS_CONTROL_REQUEST_METHOD);
     let (mut parts, body) = req.into_parts();
     let allowed = if public_path(&path) {
         Some(HeaderValue::from_static("*"))
+    } else if login {
+        // Only the origin of the tenant's custom login page.
+        let page = match Tenancy::from_request_parts(&mut parts, &s).await {
+            Ok(t) => crate::login::custom_login_page(&s, &t).await,
+            Err(_) => None,
+        };
+        let page_origin = page.and_then(|p| url::Url::parse(&p).ok()).map(|u| u.origin().ascii_serialization());
+        (page_origin.is_some() && origin.to_str().ok() == page_origin.as_deref()).then_some(origin)
     } else {
         let ok = match Tenancy::from_request_parts(&mut parts, &s).await {
             Ok(t) => match oauthz_store::tenants::settings(&s.db, t.tenant_id).await {
@@ -373,7 +388,7 @@ pub async fn cors(State(s): State<AppState>, req: Request, next: Next) -> Respon
             .status(StatusCode::NO_CONTENT)
             .header(header::ACCESS_CONTROL_ALLOW_ORIGIN, allow)
             .header(header::ACCESS_CONTROL_ALLOW_METHODS, "GET, POST, PUT, PATCH, DELETE")
-            .header(header::ACCESS_CONTROL_ALLOW_HEADERS, "authorization, content-type, dpop")
+            .header(header::ACCESS_CONTROL_ALLOW_HEADERS, if login { "content-type, x-oauthz-flow-handle" } else { "authorization, content-type, dpop" })
             .header(header::ACCESS_CONTROL_MAX_AGE, "600")
             .header(header::VARY, "Origin")
             .body(Body::empty())

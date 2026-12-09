@@ -421,6 +421,9 @@ Unless a section header says otherwise, every requirement in it is
 | REQ-UI-003 | The hosted login shall drive every flow stage through the JSON flow API: identify (password, email code, passkey, IdPs, registration, CAPTCHA), step-up, TOTP enrollment, email verification, consent, denial, and the one-time display of recovery codes. | T (browser): `ui/e2e/console.spec.ts` (password, refusal, reset), `ui/e2e/stages.spec.ts` (TOTP enrollment and step-up, recovery code, email code, passkey, consent), `ui/e2e/admin.spec.ts` (external OIDC IdP) |
 | REQ-UI-004 | The UI shall send `X-OAuthz-CSRF` on every API request authenticated by the session cookie, and on `reauthentication_required` send the user through `/login/start?prompt=login` and back. | R; T: `http::mfa_otp_recovery_lockout_and_session_api` (server side) |
 | REQ-UI-005 | The console shall show each administrative section only to principals with the matching permission, and the server shall enforce every permission regardless of the UI. | T (browser): `ui/e2e/admin.spec.ts` (console permissions); T: server checks throughout `http::*` |
+| REQ-UI-006 | **Where** the tenant's branding sets `custom_login_url`, the system shall send every new or unfinished login flow of the browser holding it to that page with the flow ID, the issuer and a flow handle in the URL fragment, accept the handle in place of the flow cookie on the flow API, and allow CORS on the flow API only from that page's origin, without credentials. | T: `custom_login::a_custom_page_drives_the_flow_and_oauthz_finishes_it`, `custom_login::unfinished_flows_go_back_to_the_custom_page` |
+| REQ-UI-007 | **When** a flow driven with a flow handle completes, the system shall create no session and answer `redirect_to` `/login/flows/{id}/resume`. There it shall ignore any handle, ask the browser holding the flow cookie to confirm the account, and finish the flow only on a same-origin form `POST` from that browser. **Once** a handle has been accepted for a flow, every other completion path (the flow cookie alone, as in `/continue` or a factor) shall send the browser to that resume page instead of finishing. A stored `custom_login_url` that fails the current rules shall be ignored. | T: `custom_login::a_custom_page_drives_the_flow_and_oauthz_finishes_it` |
+| REQ-UI-008 | **If** `custom_login_url` is set on an organization (other than resending a value stored before this rule, which is dropped), or is not an `https` URL (or `http://localhost` with at most a numeric port) or path without a fragment, **then** the system shall reject the branding with 400. | T: `custom_login::only_the_tenant_sets_a_safe_custom_login_page`, `domain::branding::tests::validation` |
 
 ### 25.5 Operations (OPS)
 
@@ -773,6 +776,7 @@ under proof.
 | `me::*` (software passkey authenticator) | ACCT-008, contact verification, sessions, consents |
 | `factors::*` (software passkey authenticator) | LOGIN-005, STEP-001, PK-001 |
 | `acme::*` (in-process ACME CA) | OPS-010, OPS-011 |
+| `custom_login::*` | UI-006, UI-007, UI-008 |
 | `flows::*` | CAP-003, LOGIN-003, LOGIN-009, PRIV-010, PRIV-019, STEP-001 |
 | `audit_stream::workers_ship_and_retry` | AUD-009 (workers, TLS and stdout sinks, retries) |
 | `cli::*` (the real binary) | OPS-016, OPS-011 (`serve` with built-in TLS), OPS-020 |

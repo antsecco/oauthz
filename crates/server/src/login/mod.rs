@@ -72,6 +72,7 @@ pub fn router() -> Router<AppState> {
         .route("/login/flows/{id}/password/reset", post(factors::password_reset))
         .route("/login/flows/{id}/cancel", post(cancel))
         .route("/login/flows/{id}/continue", post(continue_flow))
+        .route("/login/flows/{id}/resume", get(resume).post(resume_confirmed))
         .route("/login/flows/{id}/consent", post(consent))
         .route("/login/flows/{id}/idp/{idp}", get(federation::start))
         .route("/login/callback", get(federation::callback).post(federation::callback_form_post))
@@ -137,6 +138,40 @@ pub fn safe_return_to(p: &str) -> Option<String> {
     ok.then(|| p.to_owned())
 }
 
+/// The header a tenant's custom login page (`custom_login_url`) sends, on
+/// another origin, in place of the binding cookie it cannot read or send.
+pub const FLOW_HANDLE_HEADER: &str = "x-oauthz-flow-handle";
+
+/// A flow's handle: an HMAC of the flow and its binding under a key derived
+/// from the deployment secret, so it needs no storage, every replica agrees
+/// and it cannot outlive the flow.
+pub fn flow_handle(s: &AppState, flow_id: &str, binding_hash: &[u8; 32]) -> String {
+    use base64::Engine as _;
+    use hmac::Mac as _;
+    let key = s.sealer.derive_key("login_flow_handle");
+    let mut mac = <hmac::Hmac<sha2::Sha256> as hmac::Mac>::new_from_slice(&key).expect("any key length");
+    mac.update(flow_id.as_bytes());
+    mac.update(b"\0");
+    mac.update(binding_hash);
+    base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(mac.finalize().into_bytes())
+}
+
+/// The tenant's custom login page, if it has one. Orgs cannot set one
+/// (see `effective_branding`).
+pub async fn custom_login_page(s: &AppState, t: &Tenancy) -> Option<String> {
+    crate::routes::effective_branding(s, t).await.ok()?.custom_login_url
+}
+
+/// The custom login page's address for a flow: the flow id and issuer in the
+/// query, the handle in the fragment, which browsers send to no server (not
+/// in a Referer either).
+pub fn custom_login_url(s: &AppState, t: &Tenancy, page: &str, flow_id: &str, binding_hash: &[u8; 32]) -> Option<String> {
+    let mut u = url::Url::parse(&t.issuer).ok()?.join(page).ok()?;
+    u.query_pairs_mut().append_pair("flow", flow_id).append_pair("issuer", &t.issuer);
+    u.set_fragment(Some(&format!("handle={}", flow_handle(s, flow_id, binding_hash))));
+    Some(u.into())
+}
+
 /// Starts a flow and returns the response that sends the browser to the
 /// login page with the binding cookie set.
 pub async fn start_flow(s: &AppState, t: &Tenancy, target: Target, step_up: Option<&Session>) -> Response {
@@ -164,7 +199,12 @@ pub async fn start_flow(s: &AppState, t: &Tenancy, target: Target, step_up: Opti
         Err(e) => return ApiError::from(e).into_response(),
     };
     let cookie = set_cookie(s, &flow_cookie_name(&flow.to_string()), &binding, s.config.routes.get("login"), FLOW_TTL_SECS);
-    ([(header::SET_COOKIE, cookie)], Redirect::to(&login_page_url(s, &flow.to_string()))).into_response()
+    let custom = match custom_login_page(s, t).await {
+        Some(page) => custom_login_url(s, t, &page, &flow.to_string(), &hash(&binding)),
+        None => None,
+    };
+    let page = custom.unwrap_or_else(|| login_page_url(s, &flow.to_string()));
+    ([(header::SET_COOKIE, cookie)], Redirect::to(&page)).into_response()
 }
 
 /// The hosted UI's login page if it is installed, else the built-in page.
@@ -193,14 +233,25 @@ async fn start_local(State(s): State<AppState>, t: Tenancy, headers: HeaderMap, 
 /// Loads a flow bound to this browser, still open.
 pub async fn load(s: &AppState, t: &Tenancy, headers: &HeaderMap, id: &str) -> Result<FlowCtx, ApiError> {
     let fid: FlowId = id.parse().map_err(|_| ApiError::not_found("unknown login flow"))?;
-    let flow = store::get_flow(&s.db, t.tenant_id, fid).await.map_err(|_| ApiError::not_found("unknown login flow"))?;
-    let bound =
+    let mut flow = store::get_flow(&s.db, t.tenant_id, fid).await.map_err(|_| ApiError::not_found("unknown login flow"))?;
+    let by_cookie =
         cookie(s, headers, &flow_cookie_name(id), s.config.routes.get("login")).is_some_and(|c| oauthz_logic::pkce::ct_eq(&hash(c), &flow.binding_hash));
-    if !bound {
+    let via_handle = !by_cookie
+        && headers
+            .get(FLOW_HANDLE_HEADER)
+            .and_then(|v| v.to_str().ok())
+            .is_some_and(|h| oauthz_logic::pkce::ct_eq(h.as_bytes(), flow_handle(s, &flow.id.to_string(), &flow.binding_hash).as_bytes()));
+    if !by_cookie && !via_handle {
         return Err(ApiError::forbidden("this login flow was started in another browser"));
     }
     if flow.completed || flow.expired {
         return Err(ApiError::new(StatusCode::GONE, "flow_expired", "this login flow has expired; start again"));
+    }
+    if via_handle && !flow.handle_used {
+        // Before the step runs: from now on no completion skips the
+        // account confirmation (see `complete`).
+        store::mark_flow_handle_used(&s.db, flow.id).await?;
+        flow.handle_used = true;
     }
     let target = if flow.kind == "local" {
         let rt = flow.request.get("return_to").and_then(Value::as_str).and_then(safe_return_to).unwrap_or_else(|| s.config.routes.public("/ui/account"));
@@ -559,6 +610,22 @@ impl Reply {
 /// After a successful step: complete the flow if nothing is outstanding,
 /// else describe what comes next.
 pub async fn advance(s: &AppState, t: &Tenancy, id: &str, headers: &HeaderMap, meta: &RequestMeta, reply: Reply, extra: Option<Value>) -> Response {
+    advance_as(s, t, id, headers, meta, reply, extra, false).await
+}
+
+/// [`advance`], where `confirmed` says the browser holding the binding
+/// cookie has just confirmed the account ([`resume_confirmed`]).
+#[allow(clippy::too_many_arguments)]
+async fn advance_as(
+    s: &AppState,
+    t: &Tenancy,
+    id: &str,
+    headers: &HeaderMap,
+    meta: &RequestMeta,
+    reply: Reply,
+    extra: Option<Value>,
+    confirmed: bool,
+) -> Response {
     let ctx = match load(s, t, headers, id).await {
         Ok(c) => c,
         Err(e) => return reply.error(s, id, e),
@@ -568,7 +635,7 @@ pub async fn advance(s: &AppState, t: &Tenancy, id: &str, headers: &HeaderMap, m
         Err(e) => return reply.error(s, id, e),
     };
     match a.stage {
-        StageName::Complete => complete(s, t, ctx, meta, reply, extra).await,
+        StageName::Complete => complete(s, t, ctx, meta, reply, extra, confirmed).await,
         StageName::Denied => deny(s, t, &ctx, reply, a.message.as_deref().unwrap_or("access denied")).await,
         _ => match reply {
             Reply::Form => {
@@ -620,7 +687,20 @@ async fn deny(s: &AppState, t: &Tenancy, ctx: &FlowCtx, reply: Reply, message: &
 }
 
 /// Creates (or steps up) the session and sends the user on.
-async fn complete(s: &AppState, t: &Tenancy, ctx: FlowCtx, meta: &RequestMeta, reply: Reply, extra: Option<Value>) -> Response {
+async fn complete(s: &AppState, t: &Tenancy, ctx: FlowCtx, meta: &RequestMeta, reply: Reply, extra: Option<Value>, confirmed: bool) -> Response {
+    if ctx.flow.handle_used && !confirmed {
+        // A custom login page drove the flow. The session is created on
+        // oauthz instead, after the browser holding the binding cookie
+        // confirms the account ([`resume`]): so a stolen handle can neither
+        // sign anyone in nor choose the account a browser signs in to, and
+        // the session cookie is set first-party. This holds on every path
+        // that reaches here, the cookie-only ones too (`/continue`, a
+        // factor posted from the hosted page): `SameSite=Lax` lets a
+        // same-site page post a form with the cookie, so only the
+        // same-origin confirmation counts.
+        let id = url::form_urlencoded::byte_serialize(ctx.id().as_bytes()).collect::<String>();
+        return redirect_reply(reply, &s.config.routes.public_url(&t.issuer, &format!("/login/flows/{id}/resume")), Vec::new(), extra);
+    }
     let Some(user) = ctx.user.clone() else { return ApiError::internal("complete without user").into_response() };
     let audit = AuditCtx {
         tenant_id: t.tenant_id,
@@ -733,6 +813,36 @@ async fn cancel(State(s): State<AppState>, t: Tenancy, headers: HeaderMap, Path(
 async fn continue_flow(State(s): State<AppState>, t: Tenancy, Meta(meta): Meta, headers: HeaderMap, Path(id): Path<String>) -> Response {
     let reply = Reply::from_headers(&headers);
     advance(&s, &t, &id, &headers, &meta, reply, None).await
+}
+
+/// Where a custom login page sends the browser when its flow is done. Only
+/// the binding cookie counts here, never a handle: this is the browser that
+/// started the flow, so the session is created for it. A flow with steps
+/// left goes back to the login page.
+///
+/// A finished flow is not completed on this GET: whoever holds the handle
+/// chose the account, and a leaked handle could otherwise sign this browser
+/// in to the holder's account (login CSRF) by luring it here. The user
+/// confirms the account with a same-origin POST ([`resume_confirmed`]).
+async fn resume(State(s): State<AppState>, t: Tenancy, Meta(meta): Meta, mut headers: HeaderMap, Path(id): Path<String>) -> Response {
+    headers.remove(FLOW_HANDLE_HEADER);
+    let ctx = match load(&s, &t, &headers, &id).await {
+        Ok(c) => c,
+        Err(e) => return Reply::Form.error(&s, &id, e),
+    };
+    match (assess(&s, &t, &ctx, &meta).await, &ctx.user) {
+        (Ok(a), Some(user)) if a.stage == StageName::Complete => page::confirm_account(&s, &t, &id, &mask_user(user)).into_response(),
+        _ => advance(&s, &t, &id, &headers, &meta, Reply::Form, None).await,
+    }
+}
+
+/// The user confirmed the account on the resume page: complete the flow.
+async fn resume_confirmed(State(s): State<AppState>, t: Tenancy, Meta(meta): Meta, mut headers: HeaderMap, Path(id): Path<String>) -> Response {
+    if !same_origin_form(&t, &headers) {
+        return ApiError::forbidden("cross-site request refused").into_response();
+    }
+    headers.remove(FLOW_HANDLE_HEADER);
+    advance_as(&s, &t, &id, &headers, &meta, Reply::Form, None, true).await
 }
 
 #[derive(Deserialize)]
