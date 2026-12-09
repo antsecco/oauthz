@@ -776,6 +776,7 @@ under proof.
 | `me::*` (software passkey authenticator) | ACCT-008, contact verification, sessions, consents |
 | `factors::*` (software passkey authenticator) | LOGIN-005, STEP-001, PK-001 |
 | `acme::*` (in-process ACME CA) | OPS-010, OPS-011 |
+| `custom_login::*` | UI-006, UI-007, UI-008 |
 | `flows::*` | CAP-003, LOGIN-003, LOGIN-009, PRIV-010, PRIV-019, STEP-001 |
 | `audit_stream::workers_ship_and_retry` | AUD-009 (workers, TLS and stdout sinks, retries) |
 | `cli::*` (the real binary) | OPS-016, OPS-011 (`serve` with built-in TLS), OPS-020 |
