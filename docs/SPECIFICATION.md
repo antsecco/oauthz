@@ -421,6 +421,9 @@ Unless a section header says otherwise, every requirement in it is
 | REQ-UI-003 | The hosted login shall drive every flow stage through the JSON flow API: identify (password, email code, passkey, IdPs, registration, CAPTCHA), step-up, TOTP enrollment, email verification, consent, denial, and the one-time display of recovery codes. | T (browser): `ui/e2e/console.spec.ts` (password, refusal, reset), `ui/e2e/stages.spec.ts` (TOTP enrollment and step-up, recovery code, email code, passkey, consent), `ui/e2e/admin.spec.ts` (external OIDC IdP) |
 | REQ-UI-004 | The UI shall send `X-OAuthz-CSRF` on every API request authenticated by the session cookie, and on `reauthentication_required` send the user through `/login/start?prompt=login` and back. | R; T: `http::mfa_otp_recovery_lockout_and_session_api` (server side) |
 | REQ-UI-005 | The console shall show each administrative section only to principals with the matching permission, and the server shall enforce every permission regardless of the UI. | T (browser): `ui/e2e/admin.spec.ts` (console permissions); T: server checks throughout `http::*` |
+| REQ-UI-006 | **Where** the tenant's branding sets `custom_login_url`, the system shall send every new or unfinished login flow of the browser holding it to that page with the flow ID, the issuer and a flow handle in the URL fragment, accept the handle in place of the flow cookie on the flow API, and allow CORS on the flow API only from that page's origin, without credentials. | T: `custom_login::a_custom_page_drives_the_flow_and_oauthz_finishes_it`, `custom_login::unfinished_flows_go_back_to_the_custom_page` |
+| REQ-UI-007 | **When** a flow driven with a flow handle completes, the system shall create no session and answer `redirect_to` `/login/flows/{id}/resume`. There it shall ignore any handle, ask the browser holding the flow cookie to confirm the account, and finish the flow only on a same-origin form `POST` from that browser. **Once** a handle has been accepted for a flow, every other completion path (the flow cookie alone, as in `/continue` or a factor) shall send the browser to that resume page instead of finishing. A stored `custom_login_url` that fails the current rules shall be ignored. | T: `custom_login::a_custom_page_drives_the_flow_and_oauthz_finishes_it` |
+| REQ-UI-008 | **If** `custom_login_url` is set on an organization (other than resending a value stored before this rule, which is dropped), or is not an `https` URL (or `http://localhost` with at most a numeric port) or path without a fragment, **then** the system shall reject the branding with 400. | T: `custom_login::only_the_tenant_sets_a_safe_custom_login_page`, `domain::branding::tests::validation` |
 
 ### 25.5 Operations (OPS)
 
@@ -551,6 +554,16 @@ independently with libxml2's exclusive C14N and Python `cryptography`
 | REQ-SAML-010 | A LogoutRequest from the IdP at `/login/saml/{idp}/slo` shall carry a valid query signature with a configured IdP certificate, name the IdP as Issuer and this URL as Destination (when present), be within its validity, and be accepted once. It shall end every live session of that NameID from that IdP (only those with a listed SessionIndex, when any is listed), with back-channel and front-channel logout of their apps and the browser's cookie cleared when its session is among them, and answer with a signed LogoutResponse (Success, or PartialLogout when a session could not be ended) to the IdP's Single Logout URL, echoing the RelayState. | T: `http::saml_encryption_and_single_logout`, `saml::tests`, `saml::sp::tests` (authn) |
 | REQ-SAML-011 | Single Logout shall fail safely. **If** the pending sign-out cannot be stored, **then** hosted sign-out shall still end the local session and skip the IdP. A LogoutResponse without RelayState, or one whose RelayState is unknown, spent or expired, shall get 400; one with a non-Success status shall still continue (the local sign-out stands). **If** storage fails while the request is checked or its sessions are listed, **then** the system shall respond 500. A session that cannot be ended shall make the answer PartialLogout; the browser's cookie shall be cleared only if the browser's own session was ended, and kept if that session could not be; a session that cannot be read once listed is skipped (it may already have ended) without changing the answer. An IdP with an unusable certificate, Single Logout URL or SP key shall get 502 or 500, and one with no Single Logout URL shall leave the user on a signed-out page. Apps with front-channel logout shall get the front-channel page, which clears the browser's cookie only when its own session ended. Unknown IdPs shall get 404. | T: `http::saml_encryption_and_single_logout` |
 | REQ-SAML-012 | **Where** the TLS policy is post-quantum strict, the system shall refuse an encrypted assertion whose content key is shorter than 256 bits (`aes128-gcm`, `aes128-cbc`, `aes192-cbc`) and leave `aes128-gcm` out of the encryption methods in its SP metadata. | T: unit `saml::tests::strict_policy_accepts_only_256_bit_content_keys`, `saml::tests` (metadata) |
+
+### 25.11 Sign-in risk (RISK)
+
+| ID | Requirement | Verification |
+|---|---|---|
+| REQ-RISK-001 | The system shall score each identified sign-in 40 points for a device (device cookie) none of the user's known devices has, 30 for a network (IPv4 /24, IPv6 /48) none of them last used, and 10 per failed sign-in since the last success up to 30; a user with no known device shall score nothing for device and network. | K: `logic::risk::proofs::score_bounded_and_monotone`; T: `logic::risk::tests::scores`, `risk::risky_sign_ins_step_up_or_are_blocked` |
+| REQ-RISK-002 | **When** a sign-in's score reaches the tenant's `risk.threshold` (1–100), the system shall apply `risk.action`: `allow` changes nothing, `mfa` asks for a second factor the user already has (never enrollment, which would let whoever signs in enroll their own), and `block` denies the sign-in and audits `session.login_failed` with reason `risk_blocked`. Below the threshold the sign-in shall proceed as without the policy. | K: `logic::risk::proofs::decide_gated`; T: `risk::risky_sign_ins_step_up_or_are_blocked` |
+| REQ-RISK-003 | **When** a sign-in completes, the system shall record the browser as a known device of the user (setting a random, 400-day, HttpOnly device cookie where none was sent and storing only its hash), audit `user.device_added` for a new device, and add `risk_score` and `new_device` to the `session.login_succeeded` event. | T: `risk::known_devices_and_new_sign_in_emails` |
+| REQ-RISK-004 | **Where** `risk.notify_new_device` is set, **when** a user with a verified email and at least one other known device signs in from a new device, the system shall email them the time, browser and network; a failing mail provider shall not fail the sign-in. | T: `risk::known_devices_and_new_sign_in_emails` |
+| REQ-RISK-005 | The system shall let a user list their known devices (`GET /api/v1/me/devices`, never the cookie hash) and remove one (`DELETE /api/v1/me/devices/{id}`, audited `user.device_removed`), and answer 404 for another user's device. | T: `risk::known_devices_and_new_sign_in_emails` |
 
 ---
 
@@ -712,6 +725,8 @@ Flows: APP (§15), OAUTH-AUTHZ (§16), TEN (§2), ORG (§4).
 | `logic::host::proofs::classification_reconstructs_host` | REQ-TEN-002, -003, -004 | arbitrary hosts ≤ 7 bytes, base `b.c` |
 | `logic::host::proofs::well_formed_hosts_are_recognised` | REQ-TEN-001 (completeness of slug routing) | all one-byte labels |
 | `logic::grant::proofs::code_redemption` | REQ-OAUTH-CODE-002, -003, -004 | all fact combinations |
+| `logic::risk::proofs::score_bounded_and_monotone` | REQ-RISK-001 | all signal combinations, all i32 failure counts |
+| `logic::risk::proofs::decide_gated` | REQ-RISK-002 | all u8 scores and thresholds, every action |
 | `logic::grant::proofs::refresh_rotation` | REQ-OAUTH-RT-001, -002, -003, REQ-CMB-06-1, REQ-CMB-07-2 | all fact combinations |
 
 The server delegates to these exact functions, so the proofs cover
@@ -724,6 +739,7 @@ production code paths:
 - `server::tenancy::classify_host` → `host`
 - `oauthz_oidc::{jwt, pkce, redirect}` → `time_window`, `pkce`, `redirect`
 - `server::oauth::token` → `grant`
+- `server::login::risk` → `risk`
 
 Small bounds (string lengths, list sizes) follow the small-scope
 hypothesis. Each bound is chosen to cover every branch of the function
@@ -776,6 +792,8 @@ under proof.
 | `me::*` (software passkey authenticator) | ACCT-008, contact verification, sessions, consents |
 | `factors::*` (software passkey authenticator) | LOGIN-005, STEP-001, PK-001 |
 | `acme::*` (in-process ACME CA) | OPS-010, OPS-011 |
+| `custom_login::*` | UI-006, UI-007, UI-008 |
+| `risk::*` | RISK-001…005 |
 | `flows::*` | CAP-003, LOGIN-003, LOGIN-009, PRIV-010, PRIV-019, STEP-001 |
 | `audit_stream::workers_ship_and_retry` | AUD-009 (workers, TLS and stdout sinks, retries) |
 | `cli::*` (the real binary) | OPS-016, OPS-011 (`serve` with built-in TLS), OPS-020 |

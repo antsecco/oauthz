@@ -48,6 +48,19 @@ password, second factor, enrolment, consent, …) and `POST
 /login/flows/{id}/<step>` submits it. The flow ends with a redirect to the
 app or to the account pages.
 
+Where the tenant sets a custom login page (`custom_login_url`, see
+[UI_CUSTOMIZATION.md](UI_CUSTOMIZATION.md#a-login-page-on-another-origin)),
+the browser is sent there instead, as
+`<custom_login_url>?flow=<id>&issuer=<issuer>#handle=<handle>`. That page
+calls the same endpoints on the issuer with the handle in the
+`X-OAuthz-Flow-Handle` header and no cookies; CORS allows only the page's
+origin. When the last step is done the answer is `{"status": "complete",
+"redirect_to": "<issuer>/login/flows/{id}/resume"}`: the page sends the
+browser there, where the user confirms the account and oauthz finishes the
+flow (a same-origin `POST` to the same URL) only with the flow cookie of the
+browser that started it. A stolen handle can neither sign anyone in nor
+choose the account a browser signs in to.
+
 ## Signed webhooks (Actions)
 
 See [`examples/webhook-receiver/`](../examples/webhook-receiver/) for verifying

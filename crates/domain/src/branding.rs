@@ -99,7 +99,6 @@ impl Branding {
             ("favicon_url", &self.favicon_url),
             ("terms_url", &self.terms_url),
             ("privacy_url", &self.privacy_url),
-            ("custom_login_url", &self.custom_login_url),
         ] {
             if let Some(u) = v {
                 let ok = u.len() <= 2048
@@ -108,6 +107,29 @@ impl Branding {
                 if !ok {
                     return Err(format!("{k} must be an http(s) URL, a same-origin path or a data:image URL"));
                 }
+            }
+        }
+        if let Some(u) = &self.custom_login_url {
+            // Users type their password into this page, so it must be served
+            // over TLS (plain http only for local development), and carry no
+            // fragment: oauthz appends one with the flow handle.
+            // After the local host only a numeric port or a path may follow:
+            // `http://localhost:80@evil.example/` has the host `evil.example`.
+            let local = ["http://localhost", "http://127.0.0.1"].iter().any(|p| {
+                u.strip_prefix(p).is_some_and(|r| {
+                    let port = r.strip_prefix(':').map(|rest| rest.split(['/', '?']).next().unwrap_or_default());
+                    match port {
+                        Some(port) => !port.is_empty() && port.bytes().all(|b| b.is_ascii_digit()),
+                        None => r.is_empty() || r.starts_with('/'),
+                    }
+                })
+            });
+            let ok = u.len() <= 2048
+                && (u.starts_with("https://") || local || (u.starts_with('/') && !u.starts_with("//")))
+                && !u.contains('#')
+                && !u.chars().any(|c| c.is_control() || c.is_whitespace() || c == '"' || c == '<' || c == '>' || c == '\\');
+            if !ok {
+                return Err("custom_login_url must be an https URL or a path on this host, without a fragment".into());
             }
         }
         if let Some(css) = &self.custom_css {
@@ -234,6 +256,33 @@ mod tests {
         }
         for bad in ["javascript:alert(1)", "//evil.example/x", "https://x/\"a", "https://x/<", &format!("https://x/{}", "a".repeat(2048))] {
             assert!(url(bad).is_err(), "{bad}");
+        }
+        let login = |u: &str| Branding { custom_login_url: Some(u.into()), ..Default::default() }.validate();
+        for ok in [
+            "https://login.example.com/signin?x=1",
+            "/my-login",
+            "http://localhost:5173/login",
+            "http://127.0.0.1/login",
+            "http://localhost",
+            "http://localhost:8080?x=1",
+        ] {
+            assert!(login(ok).is_ok(), "{ok}");
+        }
+        for bad in [
+            "http://login.example.com/",
+            "http://localhost.evil.example/",
+            "http://localhost:80@evil.example/login",
+            "http://127.0.0.1:x@evil.example/",
+            "http://localhost:/",
+            "data:image/png;base64,AA",
+            "javascript:alert(1)",
+            "//evil.example/x",
+            "https://login.example.com/#frag",
+            "https://login.example.com/a b",
+            "https://x/\\y",
+            &format!("https://x/{}", "a".repeat(2048)),
+        ] {
+            assert_eq!(login(bad).unwrap_err(), "custom_login_url must be an https URL or a path on this host, without a fragment", "{bad}");
         }
         let long_name = Branding { display_name: Some("n".repeat(201)), ..Default::default() };
         assert_eq!(long_name.validate().unwrap_err(), "display_name is too long");

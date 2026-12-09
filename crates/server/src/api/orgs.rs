@@ -45,12 +45,22 @@ async fn render(s: &AppState, auth: &Auth, org: &Org) -> Result<Value, ApiError>
     Ok(v)
 }
 
+/// Org branding: the tenant's rules, and no custom login page. Users are
+/// tenant-wide, so an org's page could collect the password of a user who
+/// belongs to other orgs too; only tenant admins choose where users sign in.
+fn org_branding_ok(b: &Branding) -> Result<(), ApiError> {
+    if b.custom_login_url.is_some() {
+        return Err(ApiError::bad_request("custom_login_url can only be set on the tenant"));
+    }
+    b.validate().map_err(ApiError::bad_request)
+}
+
 async fn create(State(s): State<AppState>, auth: Auth, Json(req): Json<CreateOrg>) -> Result<(StatusCode, Json<Value>), ApiError> {
     match req.parent_id {
         Some(p) => auth.require(&s, &ObjectRef::from_zid(p), "can_manage").await?,
         None => auth.require_tenant(&s, "can_manage").await?,
     }
-    req.branding.validate().map_err(ApiError::bad_request)?;
+    org_branding_ok(&req.branding)?;
     let mut tx = auth.begin(&s).await?;
     let org = orgs::create(&mut tx, NewOrg { parent_id: req.parent_id, slug: &req.slug, name: &req.name, branding: req.branding, policy: req.policy }).await?;
     tx.commit().await?;
@@ -92,11 +102,16 @@ async fn list(State(s): State<AppState>, auth: Auth, Query(q): Query<ListQuery>)
     Ok(Json(json!({"orgs": out, "next": next})))
 }
 
-async fn update(State(s): State<AppState>, auth: Auth, Path(id): Path<OrgId>, Json(req): Json<OrgPatch>) -> Result<Json<Value>, ApiError> {
-    orgs::get(&s.db, auth.tenancy.tenant_id, id).await?;
+async fn update(State(s): State<AppState>, auth: Auth, Path(id): Path<OrgId>, Json(mut req): Json<OrgPatch>) -> Result<Json<Value>, ApiError> {
+    let current = orgs::get(&s.db, auth.tenancy.tenant_id, id).await?;
     auth.require(&s, &ObjectRef::from_zid(id), "can_manage").await?;
-    if let Some(b) = &req.branding {
-        b.validate().map_err(ApiError::bad_request)?;
+    if let Some(b) = &mut req.branding {
+        // A value stored before the rule (and ignored since) may come back
+        // with the rest of the branding: drop it rather than refuse the save.
+        if b.custom_login_url.is_some() && b.custom_login_url == current.branding.custom_login_url {
+            b.custom_login_url = None;
+        }
+        org_branding_ok(b)?;
     }
     let mut tx = auth.begin(&s).await?;
     let org = orgs::update(&mut tx, id, &req).await?;

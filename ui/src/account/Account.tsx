@@ -369,6 +369,7 @@ function describeAgent(ua: string | null | undefined): string {
 
 function Sessions() {
   const s = useLoad(() => api.get<{ sessions: any[]; current: string | null }>("/api/v1/me/sessions"));
+  const d = useLoad(() => api.get("/api/v1/me/devices").then((r) => items<any>(r, "devices")));
   return (
     <>
       <PageHead title="Devices & sessions" sub="Where you're signed in." actions={
@@ -382,6 +383,17 @@ function Sessions() {
           { h: "Signed in", c: (x) => <Time at={x.created_at} /> },
           { h: "Last active", c: (x) => <Time at={x.last_seen_at} /> },
           { h: "", cls: "right", c: (x) => x.id === s.data?.current ? null : <Confirm label="Sign out" question="End this session?" onConfirm={async () => { await api.del(`/api/v1/me/sessions/${enc(x.id)}`); s.reload(); }} /> },
+        ]} />
+      </Card>
+      <h3 style={{ margin: "24px 0 4px" }}>Known devices</h3>
+      <p className="muted small" style={{ marginTop: 0 }}>Browsers you have signed in from. A sign-in from any other browser counts as a new device. Remove any you don't recognise.</p>
+      <ErrorText error={d.error} />
+      <Card flush>
+        <Table rows={d.data} rowKey={(x) => x.id} empty="No known devices yet." cols={[
+          { h: "Device", c: (x) => <div><div>{describeAgent(x.user_agent)}</div><div className="muted small">{x.network ?? ""}</div></div> },
+          { h: "First seen", c: (x) => <Time at={x.first_seen} /> },
+          { h: "Last seen", c: (x) => <Time at={x.last_seen} /> },
+          { h: "", cls: "right", c: (x) => <Confirm label="Remove" question="Forget this device? Its next sign-in counts as new." onConfirm={async () => { await api.del(`/api/v1/me/devices/${enc(x.id)}`); d.reload(); }} /> },
         ]} />
       </Card>
     </>

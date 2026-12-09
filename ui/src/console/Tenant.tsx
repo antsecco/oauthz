@@ -22,7 +22,7 @@ export function TenantSettings() {
         <>
           <TenantName tenant={tenant.data.tenant} reload={tenant.reload} />
           <Card title="Branding">
-            <BrandingEditor value={tenant.data.tenant.branding} onSave={async (branding) => { await api.patch("/api/v1/tenant", { branding }); tenant.reload(); }} />
+            <BrandingEditor tenant value={tenant.data.tenant.branding} onSave={async (branding) => { await api.patch("/api/v1/tenant", { branding }); tenant.reload(); }} />
           </Card>
         </>
       ) : null}
@@ -114,6 +114,21 @@ function SettingsForm({ value, onSaved }: { value: any; onSaved: () => void }) {
             <Check label="Refuse passwords found in known breaches (Have I Been Pwned, k-anonymity)" checked={!!s.password_check_breached} onChange={(v) => setS({ ...s, password_check_breached: v })} />
           </div>
         </div>
+        <h3 style={{ margin: "8px 0 0" }}>Sign-in risk</h3>
+        <p className="muted small" style={{ margin: 0 }}>Each sign-in scores 40 for a device the user hasn't used, 30 for a network none of their devices used and 10 per recent failed attempt (up to 30). A user's first device scores nothing.</p>
+        <div className="grid2">
+          <Field label="When the score reaches the threshold">
+            <select value={s.risk?.action ?? "allow"} onChange={(e) => setS({ ...s, risk: { ...s.risk, action: e.target.value } })}>
+              <option value="allow">Allow</option>
+              <option value="mfa">Ask for a second factor</option>
+              <option value="block">Block the sign-in</option>
+            </select>
+          </Field>
+          <Field label="Threshold" hint="1 to 100.">
+            <input type="number" min={1} max={100} value={s.risk?.threshold ?? 60} onChange={(e) => setS({ ...s, risk: { ...s.risk, threshold: Number(e.target.value) } })} />
+          </Field>
+        </div>
+        <Check label="Email users when they sign in from a new device" checked={!!s.risk?.notify_new_device} onChange={(v) => setS({ ...s, risk: { ...s.risk, notify_new_device: v } })} />
         <Field label="Shared passkey domain" hint="Optional. One host (this tenant's host or a verified domain) that passkeys bind to on all of your sign-in domains, via WebAuthn related origins. Changing it makes existing passkeys unusable.">
           <input value={s.passkey_rp_id ?? ""} onChange={(e) => setS({ ...s, passkey_rp_id: e.target.value.trim() || null })} placeholder="login.example.com" />
         </Field>
@@ -525,7 +540,7 @@ export function SystemTenants() {
               <input style={{ maxWidth: 360 }} value={name} onChange={(e) => setName(e.target.value)} />
               <Button type="submit" kind="primary">Rename</Button>
             </form>
-            <BrandingEditor value={edit.branding} onSave={async (branding) => { await api.patch(`/api/v1/system/tenants/${enc(edit.id)}`, { branding }); t.reload(); }} />
+            <BrandingEditor tenant value={edit.branding} onSave={async (branding) => { await api.patch(`/api/v1/system/tenants/${enc(edit.id)}`, { branding }); t.reload(); }} />
           </div>
         </Modal>
       ) : null}

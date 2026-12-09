@@ -247,6 +247,8 @@ pub struct Flow {
     pub events: Vec<AuthEvent>,
     pub session_id: Option<SessionId>,
     pub state: Value,
+    /// A custom login page's handle has driven this flow.
+    pub handle_used: bool,
 }
 
 pub struct NewFlow<'a> {
@@ -281,12 +283,12 @@ pub async fn create_flow(pool: &PgPool, n: NewFlow<'_>) -> Result<FlowId> {
     Ok(fid)
 }
 
-type FlowRow = (String, String, String, Vec<u8>, Value, i32, bool, bool, Option<String>, sqlx::types::Json<Vec<AuthEvent>>, Option<String>, Value);
+type FlowRow = (String, String, String, Vec<u8>, Value, i32, bool, bool, Option<String>, sqlx::types::Json<Vec<AuthEvent>>, Option<String>, Value, bool);
 
 pub async fn get_flow(pool: &PgPool, tenant_id: TenantId, fid: FlowId) -> Result<Flow> {
     let r: FlowRow = sqlx::query_as(
         "SELECT id, tenant_id, kind, binding_hash, request, attempts, completed_at IS NOT NULL, expires_at <= now(),
-                user_id, events, session_id, state
+                user_id, events, session_id, state, handle_used
            FROM login_flows WHERE id = $1 AND tenant_id = $2",
     )
     .bind(fid.to_string())
@@ -306,7 +308,14 @@ pub async fn get_flow(pool: &PgPool, tenant_id: TenantId, fid: FlowId) -> Result
         events: r.9.0,
         session_id: r.10.as_deref().map(id).transpose()?,
         state: r.11,
+        handle_used: r.12,
     })
+}
+
+/// Records that a custom login page's handle has driven the flow.
+pub async fn mark_flow_handle_used(pool: &PgPool, fid: FlowId) -> Result<()> {
+    sqlx::query("UPDATE login_flows SET handle_used = true WHERE id = $1").bind(fid.to_string()).execute(pool).await?;
+    Ok(())
 }
 
 /// Records a completed authentication step: binds the user (first factor

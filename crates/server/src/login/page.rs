@@ -33,6 +33,23 @@ fn shell(title: &str, body: &str) -> Html<String> {
     ))
 }
 
+/// The resume page of a flow a custom login page drove: the user confirms
+/// the account before the session is created (see `super::resume`).
+pub fn confirm_account(s: &AppState, t: &Tenancy, flow: &str, who: &str) -> Html<String> {
+    let id = url::form_urlencoded::byte_serialize(flow.as_bytes()).collect::<String>();
+    let action = html_escape(&s.config.routes.public_url(&t.issuer, &format!("/login/flows/{id}/resume")));
+    let cancel = html_escape(&s.config.routes.public_url(&t.issuer, &format!("/login/flows/{id}/cancel")));
+    shell(
+        "Continue signing in",
+        &format!(
+            "<h1>Continue signing in</h1><p>Continue as <strong>{}</strong>?</p>{}\
+             <form method=post action=\"{cancel}\"><button type=submit class=alt>This isn't me</button></form>",
+            html_escape(who),
+            form(&action, "", "Continue"),
+        ),
+    )
+}
+
 fn form(action: &str, fields: &str, button: &str) -> String {
     format!("<form method=post action=\"{action}\">{fields}<button type=submit>{button}</button></form>")
 }
@@ -41,6 +58,15 @@ pub async fn page(State(s): State<AppState>, t: Tenancy, Meta(meta): Meta, heade
     let Some(flow) = q.flow else {
         return Redirect::to(&s.config.routes.public("/login/start")).into_response();
     };
+    // A tenant's custom login page comes first, for the browser that holds
+    // the flow (errors stay on the fallback page).
+    if q.error.is_none()
+        && let Some(page) = super::custom_login_page(&s, &t).await
+        && let Ok(ctx) = load(&s, &t, &headers, &flow).await
+        && let Some(url) = super::custom_login_url(&s, &t, &page, &ctx.id(), &ctx.flow.binding_hash)
+    {
+        return Redirect::to(&url).into_response();
+    }
     // Prefer the hosted UI when installed (keep errors on the fallback).
     if s.config.ui_dir.is_some() && q.error.is_none() {
         return Redirect::to(&login_page_url(&s, &flow)).into_response();
