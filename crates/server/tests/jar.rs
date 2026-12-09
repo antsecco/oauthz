@@ -129,6 +129,15 @@ async fn signed_request_objects() {
     let mut c = claims(&cid);
     c["exp"] = json!(now() - 60);
     assert_eq!(page_error(&by_value(&cid, &sign(&key, &c), "").await), "invalid_request_object", "expired");
+    // An authorization parameter of the wrong type is refused, not dropped:
+    // dropping it would skip the re-authentication these ask for.
+    for (k, v) in [("prompt", json!(["login"])), ("max_age", json!(true)), ("scope", json!(null))] {
+        let mut c = claims(&cid);
+        c[k] = v;
+        let r = by_value(&cid, &sign(&key, &c), "").await;
+        assert_eq!(page_error(&r), "invalid_request_object", "{k}");
+        assert!(String::from_utf8_lossy(&r.body).contains(&format!("{k} must be a string or a number")), "{k}");
+    }
     for nested in ["request", "request_uri"] {
         let mut c = claims(&cid);
         c[nested] = json!("x");
