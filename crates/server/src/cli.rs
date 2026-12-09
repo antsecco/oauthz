@@ -1,0 +1,899 @@
+//! `oauthz <group> <command>`: the management API from the command line.
+//!
+//! The commands come from the `openapi.json` compiled into the binary, so
+//! they match the server they ship with: path parameters are positional
+//! arguments, query parameters and request body fields are `--name value`
+//! options, and the summary of each operation is its help. [`COMMANDS`]
+//! names every operation; a test fails when a route has no command.
+//!
+//! The tenant and the credentials come from the environment: `OAUTHZ_URL`
+//! (the tenant's host) and `OAUTHZ_TOKEN` or `OAUTHZ_TOKEN_FILE` (a personal
+//! or service-account token). The token is never taken as an argument, where
+//! other users of the machine could read it in the process list.
+
+use std::collections::BTreeMap;
+use std::io::{Read as _, Write};
+use std::net::IpAddr;
+
+use serde_json::{Map, Value};
+
+/// Where the CLI reads its settings (the process environment in production).
+pub type Env<'a> = &'a dyn Fn(&str) -> Option<String>;
+
+/// `(group, command, operationId)`, in the order the help lists them.
+pub const COMMANDS: &[(&str, &str, &str)] = &[
+    ("actions", "events", "actions_catalog"),
+    ("actions", "list-targets", "actions_list_targets"),
+    ("actions", "create-target", "actions_create_target"),
+    ("actions", "get-target", "actions_get_target"),
+    ("actions", "delete-target", "actions_delete_target"),
+    ("actions", "deliveries", "actions_deliveries"),
+    ("actions", "list-executions", "actions_list_executions"),
+    ("actions", "set-execution", "actions_set_execution"),
+    ("apps", "list", "projects_list_all_apps"),
+    ("apps", "get", "projects_get_app"),
+    ("apps", "update", "projects_update_app"),
+    ("apps", "delete", "projects_delete_app"),
+    ("apps", "rotate-secret", "projects_rotate_secret"),
+    ("audit", "list", "audit_list"),
+    ("audit", "export", "audit_export"),
+    ("audit", "verify", "audit_verify"),
+    ("authz", "check", "authz_check"),
+    ("authz", "write", "authz_write"),
+    ("discovery", "context", "context"),
+    ("discovery", "branding", "branding"),
+    ("discovery", "openapi", "openapi"),
+    ("domains", "list", "domains_list"),
+    ("domains", "create", "domains_create"),
+    ("domains", "get", "domains_get_one"),
+    ("domains", "delete", "domains_delete"),
+    ("domains", "verify", "domains_verify"),
+    ("idps", "list", "idps_list"),
+    ("idps", "create", "idps_create"),
+    ("idps", "get", "idps_get_one"),
+    ("idps", "update", "idps_update"),
+    ("idps", "delete", "idps_remove"),
+    ("impersonations", "list", "impersonation_list"),
+    ("impersonations", "revoke", "impersonation_revoke"),
+    ("impersonations", "start", "impersonation_start"),
+    ("impersonations", "check", "impersonation_check"),
+    ("impersonations", "current", "impersonation_current"),
+    ("impersonations", "stop", "impersonation_stop"),
+    ("keys", "list", "keys_list"),
+    ("keys", "rotate", "keys_rotate"),
+    ("me", "get", "me_me"),
+    ("me", "update", "me_update"),
+    ("me", "audit", "me_my_audit"),
+    ("me", "consents", "me_consents"),
+    ("me", "revoke-consent", "me_revoke_consent"),
+    ("me", "credentials", "me_list_credentials"),
+    ("me", "remove-credential", "me_remove_credential"),
+    ("me", "devices", "me_devices"),
+    ("me", "remove-device", "me_remove_device"),
+    ("me", "identities", "me_identities"),
+    ("me", "unlink-identity", "me_unlink_identity"),
+    ("me", "start-passkey", "me_passkey_start"),
+    ("me", "finish-passkey", "me_passkey_finish"),
+    ("me", "change-password", "me_change_password"),
+    ("me", "regenerate-recovery-codes", "me_regenerate_recovery"),
+    ("me", "sessions", "me_sessions"),
+    ("me", "end-session", "me_end_session"),
+    ("me", "end-other-sessions", "me_end_other_sessions"),
+    ("me", "tokens", "principals_my_tokens"),
+    ("me", "create-token", "principals_create_my_token"),
+    ("me", "revoke-token", "principals_revoke_my_token"),
+    ("me", "start-totp", "me_totp_start"),
+    ("me", "confirm-totp", "me_totp_confirm"),
+    ("me", "send-verification", "me_verify_send"),
+    ("me", "confirm-verification", "me_verify_confirm"),
+    ("orgs", "list", "orgs_list"),
+    ("orgs", "create", "orgs_create"),
+    ("orgs", "get", "orgs_get_one"),
+    ("orgs", "update", "orgs_update"),
+    ("orgs", "delete", "orgs_remove"),
+    ("orgs", "members", "members_list"),
+    ("orgs", "add-member", "members_add"),
+    ("orgs", "set-member-roles", "members_set_roles"),
+    ("orgs", "remove-member", "members_remove"),
+    ("projects", "list", "projects_list_projects"),
+    ("projects", "create", "projects_create_project"),
+    ("projects", "get", "projects_get_project"),
+    ("projects", "update", "projects_update_project"),
+    ("projects", "delete", "projects_delete_project"),
+    ("projects", "list-apps", "projects_list_apps"),
+    ("projects", "create-app", "projects_create_app"),
+    ("roles", "list", "roles_list"),
+    ("roles", "create", "roles_create"),
+    ("roles", "permissions", "roles_permissions"),
+    ("roles", "get", "roles_get_one"),
+    ("roles", "update", "roles_update"),
+    ("roles", "delete", "roles_remove"),
+    ("roles", "assignees", "roles_assignees"),
+    ("roles", "assign", "roles_assign"),
+    ("roles", "unassign", "roles_unassign"),
+    ("scim-tokens", "list", "scim_tokens_list"),
+    ("scim-tokens", "create", "scim_tokens_create"),
+    ("scim-tokens", "revoke", "scim_tokens_revoke"),
+    ("service-accounts", "list", "principals_list_sa"),
+    ("service-accounts", "create", "principals_create_sa"),
+    ("service-accounts", "get", "principals_get_sa"),
+    ("service-accounts", "update", "principals_update_sa"),
+    ("service-accounts", "delete", "principals_delete_sa"),
+    ("service-accounts", "tokens", "principals_list_tokens"),
+    ("service-accounts", "create-token", "principals_create_token"),
+    ("service-accounts", "revoke-token", "principals_revoke_token"),
+    ("system", "list-tenants", "system_list"),
+    ("system", "create-tenant", "system_create"),
+    ("system", "get-tenant", "system_get_one"),
+    ("system", "update-tenant", "system_update"),
+    ("system", "delete-tenant", "system_remove"),
+    ("system", "impersonate", "impersonation_start_platform"),
+    ("system", "list-impersonators", "impersonation_list_platform_impersonators"),
+    ("system", "grant-impersonator", "impersonation_grant_platform"),
+    ("system", "revoke-impersonator", "impersonation_revoke_platform"),
+    ("teams", "list", "teams_list"),
+    ("teams", "create", "teams_create"),
+    ("teams", "get", "teams_get_one"),
+    ("teams", "update", "teams_update"),
+    ("teams", "delete", "teams_remove"),
+    ("teams", "members", "teams_members"),
+    ("teams", "add-member", "teams_add_member"),
+    ("teams", "remove-member", "teams_remove_member"),
+    ("tenant", "get", "tenant_get_tenant"),
+    ("tenant", "update", "tenant_update_tenant"),
+    ("tenant", "settings", "tenant_get_settings"),
+    ("tenant", "set-settings", "tenant_put_settings"),
+    ("tenant", "providers", "tenant_list_providers"),
+    ("tenant", "set-provider", "tenant_put_provider"),
+    ("tenant", "delete-provider", "tenant_delete_provider"),
+    ("tenant", "test-provider", "tenant_test_provider"),
+    ("users", "list", "users_list"),
+    ("users", "create", "users_create"),
+    ("users", "get", "users_get_one"),
+    ("users", "update", "users_update"),
+    ("users", "delete", "users_remove"),
+    ("users", "set-state", "users_set_state"),
+    ("users", "set-password", "users_set_password"),
+    ("users", "invite", "users_invite"),
+    ("users", "unlock", "users_unlock"),
+    ("users", "reset-mfa", "users_reset_mfa"),
+    ("users", "credentials", "users_list_credentials"),
+    ("users", "remove-credential", "users_remove_credential"),
+    ("users", "identities", "users_identities"),
+    ("users", "memberships", "users_memberships"),
+    ("users", "sessions", "users_sessions"),
+    ("users", "end-session", "users_end_session"),
+    ("users", "end-sessions", "users_end_sessions"),
+    ("users", "tokens", "users_tokens"),
+    ("users", "revoke-token", "users_revoke_token"),
+];
+
+/// A request failed, or the server refused it.
+const FAILED: i32 = 1;
+/// The command line is wrong.
+const USAGE: i32 = 2;
+
+/// Whether `first` (the binary's first argument) starts a management command.
+pub fn handles(first: &str) -> bool {
+    matches!(first, "help" | "-h" | "--help" | "api") || first.starts_with("--") || COMMANDS.iter().any(|(g, _, _)| *g == first)
+}
+
+/// Runs the command line `args` (without the binary's name) and returns the
+/// exit code: 0, [`FAILED`] or [`USAGE`].
+pub async fn run(args: &[String], env: Env<'_>, out: &mut dyn Write, err: &mut dyn Write) -> i32 {
+    match dispatch(args, env, out).await {
+        Ok(()) => 0,
+        Err((code, msg)) => {
+            let _ = writeln!(err, "oauthz: {msg}");
+            code
+        }
+    }
+}
+
+type Failure = (i32, String);
+
+fn usage(msg: impl Into<String>) -> Failure {
+    (USAGE, msg.into())
+}
+
+fn failed(msg: impl Into<String>) -> Failure {
+    (FAILED, msg.into())
+}
+
+/// One operation of the API, as the command line needs it.
+#[derive(Debug, Default, Clone)]
+struct Op {
+    method: String,
+    path: String,
+    summary: String,
+    /// Path parameters, in order: the positional arguments.
+    args: Vec<String>,
+    /// Query parameters: name → JSON type.
+    query: BTreeMap<String, String>,
+    /// Request body fields (name → JSON type, empty when the schema gives
+    /// none), or `None` when the operation takes no body.
+    body: Option<BTreeMap<String, String>>,
+}
+
+impl Op {
+    fn pages(&self) -> bool {
+        self.query.contains_key("after") || self.query.contains_key("offset")
+    }
+}
+
+/// The JSON type a schema names, ignoring `null`; empty when it names none.
+fn kind(schema: &Value) -> String {
+    match &schema["type"] {
+        Value::Array(ts) => ts.iter().filter_map(Value::as_str).find(|t| *t != "null").unwrap_or_default().to_owned(),
+        t => t.as_str().unwrap_or_default().to_owned(),
+    }
+}
+
+/// Every operation of `spec`, by operation id.
+fn operations(spec: &Value) -> BTreeMap<String, Op> {
+    let mut ops = BTreeMap::new();
+    for (path, item) in spec["paths"].as_object().into_iter().flatten() {
+        for (method, o) in item.as_object().into_iter().flatten() {
+            let mut op =
+                Op { method: method.to_uppercase(), path: path.clone(), summary: o["summary"].as_str().unwrap_or_default().to_owned(), ..Op::default() };
+            for p in o["parameters"].as_array().into_iter().flatten() {
+                let p = match p["$ref"].as_str().and_then(|r| r.strip_prefix("#/components/parameters/")) {
+                    Some(name) => &spec["components"]["parameters"][name],
+                    None => p,
+                };
+                let name = p["name"].as_str().unwrap_or_default().to_owned();
+                if p["in"] == "path" {
+                    op.args.push(name);
+                } else {
+                    op.query.insert(name, kind(&p["schema"]));
+                }
+            }
+            if let Some(schema) = o["requestBody"]["content"].get("application/json").map(|c| &c["schema"]) {
+                op.body = Some(schema["properties"].as_object().into_iter().flatten().map(|(k, v)| (k.clone(), kind(v))).collect());
+            }
+            ops.insert(o["operationId"].as_str().unwrap_or_default().to_owned(), op);
+        }
+    }
+    ops
+}
+
+/// The value of option `--name raw` for a field of type `kind`. An array
+/// field takes a JSON array, or one item per option (`prev` holds the items
+/// so far); a field of no known type takes JSON, or else the text.
+fn value(kind: &str, raw: &str, prev: Option<Value>) -> Result<Value, String> {
+    match kind {
+        "string" => Ok(Value::String(raw.to_owned())),
+        "boolean" => raw.parse().map(Value::Bool).map_err(|_| format!("expects true or false, not {raw:?}")),
+        "integer" | "number" => serde_json::from_str(raw).map(Value::Number).map_err(|_| format!("expects a number, not {raw:?}")),
+        "array" => match serde_json::from_str(raw) {
+            Ok(Value::Array(items)) => Ok(Value::Array(items)),
+            _ => {
+                let mut items = match prev {
+                    Some(Value::Array(items)) => items,
+                    _ => Vec::new(),
+                };
+                items.push(Value::String(raw.to_owned()));
+                Ok(Value::Array(items))
+            }
+        },
+        _ => Ok(serde_json::from_str(raw).unwrap_or_else(|_| Value::String(raw.to_owned()))),
+    }
+}
+
+/// A command's arguments and options.
+#[derive(Debug, Default)]
+struct Call {
+    args: Vec<String>,
+    query: Vec<(String, String)>,
+    fields: Map<String, Value>,
+    data: Option<String>,
+    paginate: bool,
+    help: bool,
+}
+
+/// Parses the words after the command against `op`. Options may come in
+/// any order, as `--name value` or `--name=value`, with `-` for `_` in
+/// names; `--` ends them.
+fn parse(op: &Op, words: &[String]) -> Result<Call, String> {
+    let mut c = Call::default();
+    let mut words = words.iter();
+    let mut options = true;
+    while let Some(w) = words.next() {
+        match w.as_str() {
+            "--" if options => options = false,
+            "-h" | "--help" if options => c.help = true,
+            "--paginate" if options => c.paginate = true,
+            w if options && w.starts_with("--") => {
+                let (name, inline) = match w[2..].split_once('=') {
+                    Some((name, v)) => (name, Some(v.to_owned())),
+                    None => (&w[2..], None),
+                };
+                let raw = match inline {
+                    Some(v) => v,
+                    None => words.next().cloned().ok_or_else(|| format!("--{name} needs a value"))?,
+                };
+                let key = name.replace('-', "_");
+                match &op.body {
+                    _ if op.query.contains_key(&key) => c.query.push((key, raw)),
+                    Some(_) if key == "data" => c.data = Some(raw),
+                    Some(fields) => {
+                        let v = value(fields.get(&key).map_or("", String::as_str), &raw, c.fields.remove(&key)).map_err(|e| format!("--{name} {e}"))?;
+                        c.fields.insert(key, v);
+                    }
+                    None => return Err(format!("unknown option --{name}")),
+                }
+            }
+            w => c.args.push(w.to_owned()),
+        }
+    }
+    if !c.help && c.args.len() != op.args.len() {
+        return Err(match op.args.len() {
+            0 => format!("takes no arguments, got {:?}", c.args[0]),
+            n => format!("expects {n} argument(s) ({}), got {}", placeholders(op), c.args.len()),
+        });
+    }
+    if c.paginate && !op.pages() {
+        return Err("--paginate: this command does not page".into());
+    }
+    Ok(c)
+}
+
+fn placeholders(op: &Op) -> String {
+    op.args.iter().map(|a| format!("<{a}>")).collect::<Vec<_>>().join(" ")
+}
+
+/// The request body: `--data` (JSON, `@file` or `@-` for standard input),
+/// with the field options set over it.
+fn body(c: &Call) -> Result<Value, String> {
+    let mut body = match c.data.as_deref() {
+        None => Map::new(),
+        Some(data) => {
+            let text = match data.strip_prefix('@') {
+                Some("-") => {
+                    let mut s = String::new();
+                    std::io::stdin().read_to_string(&mut s).map_err(|e| format!("--data @-: {e}"))?;
+                    s
+                }
+                Some(path) => std::fs::read_to_string(path).map_err(|e| format!("--data @{path}: {e}"))?,
+                None => data.to_owned(),
+            };
+            match serde_json::from_str(&text) {
+                Ok(Value::Object(m)) => m,
+                _ => return Err("--data must be a JSON object".into()),
+            }
+        }
+    };
+    body.extend(c.fields.clone());
+    Ok(Value::Object(body))
+}
+
+/// The settings that say where to send requests and how.
+#[derive(Debug, Default)]
+struct Target {
+    url: Option<String>,
+    token_file: Option<String>,
+    ca_file: Option<String>,
+    resolve: Vec<(String, IpAddr)>,
+}
+
+/// Splits the options before the group off `args`.
+fn target(args: &[String]) -> Result<(Target, &[String]), Failure> {
+    let mut t = Target::default();
+    let mut i = 0;
+    while let Some(flag) = args.get(i).filter(|a| a.starts_with("--") && !matches!(a.as_str(), "--help")) {
+        let v = args.get(i + 1).cloned().ok_or_else(|| usage(format!("{flag} needs a value")))?;
+        match flag.as_str() {
+            "--url" => t.url = Some(v),
+            "--token-file" => t.token_file = Some(v),
+            "--ca-file" => t.ca_file = Some(v),
+            "--resolve" => {
+                let bad = || usage(format!("--resolve expects HOST:ADDRESS, not {v:?}"));
+                let (host, addr) = v.split_once(':').ok_or_else(bad)?;
+                t.resolve.push((host.to_ascii_lowercase(), addr.parse().map_err(|_| bad())?));
+            }
+            _ => return Err(usage(format!("unknown option {flag} (run `oauthz help`)"))),
+        }
+        i += 2;
+    }
+    Ok((t, &args[i..]))
+}
+
+/// An HTTP client for the tenant at `t.url` (or `OAUTHZ_URL`).
+struct Client {
+    http: reqwest::Client,
+    base: url::Url,
+    token: Option<String>,
+}
+
+impl Client {
+    fn new(t: &Target, env: Env<'_>) -> Result<Self, Failure> {
+        let var = |k: &str| env(k).filter(|v| !v.is_empty());
+        let raw = t
+            .url
+            .clone()
+            .or_else(|| var("OAUTHZ_URL"))
+            .ok_or_else(|| usage("set OAUTHZ_URL (or --url) to the tenant's URL, e.g. https://acme.auth.example.com"))?;
+        let base = url::Url::parse(&raw).map_err(|e| usage(format!("{raw:?} is not a URL: {e}")))?;
+        let host = base.host_str().unwrap_or_default().to_owned();
+        let loopback = match base.host() {
+            Some(url::Host::Ipv4(ip)) => ip.is_loopback(),
+            Some(url::Host::Ipv6(ip)) => ip.is_loopback(),
+            _ => host == "localhost" || host.ends_with(".localhost") || t.resolve.iter().any(|(h, a)| *h == host && a.is_loopback()),
+        };
+        match base.scheme() {
+            "https" => {}
+            "http" if loopback => {}
+            "http" => return Err(usage(format!("refusing to send a token over plain http to {host}: use https (plain http is allowed only to this machine)"))),
+            s => return Err(usage(format!("{raw:?}: the URL must be https, not {s}"))),
+        }
+        let token_file = t.token_file.clone().or_else(|| var("OAUTHZ_TOKEN_FILE"));
+        let token = match token_file {
+            Some(path) => Some(std::fs::read_to_string(&path).map_err(|e| usage(format!("cannot read the token file {path}: {e}")))?.trim().to_owned()),
+            None => var("OAUTHZ_TOKEN"),
+        };
+        let policy = oauthz_tls::Policy::from_vars(var).map_err(|e| usage(e.to_string()))?;
+        let files = crate::config::ClientTlsFiles { ca_file: t.ca_file.clone().or_else(|| var("OAUTHZ_CA_FILE")).map(Into::into), ..Default::default() };
+        let tls = crate::client_tls::ClientTls::load(&files, policy).and_then(|tls| tls.config(None)).map_err(|e| usage(format!("{e:#}")))?;
+        let mut http = reqwest::Client::builder()
+            .use_preconfigured_tls(tls)
+            .redirect(reqwest::redirect::Policy::none())
+            .user_agent(concat!("oauthz-cli/", env!("CARGO_PKG_VERSION")))
+            .connect_timeout(std::time::Duration::from_secs(10));
+        for (h, addr) in &t.resolve {
+            http = http.resolve(h, std::net::SocketAddr::new(*addr, 0));
+        }
+        let http = http.build().map_err(|e| failed(e.to_string()))?;
+        Ok(Self { http, base, token })
+    }
+
+    /// The URL of `path` (an API path, its `{parameters}` filled from `args`
+    /// in order) under the base URL, which may carry a path prefix.
+    fn url(&self, path: &str, args: &[String], query: &[(String, String)]) -> url::Url {
+        let mut u = self.base.clone();
+        {
+            // `new` accepts only http(s) URLs, which always have a path.
+            let mut segments = u.path_segments_mut().expect("an http(s) URL");
+            segments.pop_if_empty();
+            let mut args = args.iter();
+            for s in path.split('/').filter(|s| !s.is_empty()) {
+                segments.push(if s.starts_with('{') { args.next().map_or("", String::as_str) } else { s });
+            }
+        }
+        u.set_query(None);
+        if !query.is_empty() {
+            u.query_pairs_mut().extend_pairs(query);
+        }
+        u
+    }
+
+    async fn send(&self, method: &str, url: url::Url, body: Option<&Value>) -> Result<Reply, Failure> {
+        let method = reqwest::Method::from_bytes(method.as_bytes()).map_err(|_| usage(format!("{method:?} is not an HTTP method")))?;
+        let mut req = self.http.request(method, url.clone());
+        if let Some(t) = &self.token {
+            req = req.bearer_auth(t);
+        }
+        if let Some(b) = body {
+            req = req.json(b);
+        }
+        let res = req.send().await.map_err(|e| failed(format!("{url}: {}", chain(&e))))?;
+        let status = res.status().as_u16();
+        let json = res.headers().get(reqwest::header::CONTENT_TYPE).and_then(|v| v.to_str().ok()).is_some_and(|v| v.contains("json"));
+        let bytes = res.bytes().await.map_err(|e| failed(format!("{url}: {}", chain(&e))))?;
+        Ok(Reply { status, json, body: bytes.to_vec() })
+    }
+}
+
+/// An error and its causes, which name what actually went wrong (refused
+/// connection, certificate, handshake).
+fn chain(e: &dyn std::error::Error) -> String {
+    let mut s = e.to_string();
+    let mut cause = e.source();
+    while let Some(c) = cause {
+        s = format!("{s}: {c}");
+        cause = c.source();
+    }
+    s
+}
+
+#[derive(Debug)]
+struct Reply {
+    status: u16,
+    json: bool,
+    body: Vec<u8>,
+}
+
+impl Reply {
+    fn ok(&self) -> bool {
+        (200..300).contains(&self.status)
+    }
+
+    /// The server's refusal: status, title, detail and code of a problem
+    /// document, else the status and the body.
+    fn refusal(&self, authenticated: bool) -> Failure {
+        let p: Value = serde_json::from_slice(&self.body).unwrap_or_default();
+        let mut msg = match (p["title"].as_str(), p["detail"].as_str()) {
+            (Some(title), Some(detail)) => format!("{} {title}: {detail}", self.status),
+            _ => format!("{} {}", self.status, String::from_utf8_lossy(&self.body).trim()),
+        };
+        if let Some(code) = p["type"].as_str().and_then(|t| t.rsplit('/').next()) {
+            msg = format!("{msg} ({code})");
+        }
+        if self.status == 401 && !authenticated {
+            msg = format!("{msg}; set OAUTHZ_TOKEN or OAUTHZ_TOKEN_FILE to a personal or service-account token");
+        }
+        failed(msg)
+    }
+
+    fn write(&self, out: &mut dyn Write) -> std::io::Result<()> {
+        match serde_json::from_slice::<Value>(&self.body) {
+            Ok(v) if self.json => writeln!(out, "{}", serde_json::to_string_pretty(&v)?),
+            _ => out.write_all(&self.body),
+        }
+    }
+}
+
+async fn dispatch(args: &[String], env: Env<'_>, out: &mut dyn Write) -> Result<(), Failure> {
+    let (t, args) = target(args)?;
+    let spec: Value = serde_json::from_str(crate::routes::OPENAPI).expect("the bundled openapi.json is JSON");
+    let ops = operations(&spec);
+    let Some(group) = args.first().map(String::as_str).filter(|g| !matches!(*g, "help" | "-h" | "--help")) else {
+        return write(out, &overview());
+    };
+    let rest = &args[1..];
+    if group == "api" {
+        return raw(&t, env, rest, out).await;
+    }
+    let commands: Vec<_> = COMMANDS.iter().filter(|(g, _, _)| *g == group).collect();
+    if commands.is_empty() {
+        return Err(usage(format!("unknown command {group:?} (run `oauthz help`)")));
+    }
+    let Some(name) = rest.first().map(String::as_str).filter(|n| !matches!(*n, "help" | "-h" | "--help")) else {
+        let mut s = format!("Usage: oauthz {group} <command> [arguments] [options]\n\nCommands:\n");
+        for (_, n, id) in &commands {
+            s.push_str(&format!("  {n:<26}{}\n", ops[*id].summary));
+        }
+        s.push_str(&format!("\nRun `oauthz {group} <command> --help` for a command's arguments and options.\n"));
+        return write(out, &s);
+    };
+    let Some((_, _, id)) = commands.iter().find(|(_, n, _)| *n == name) else {
+        return Err(usage(format!("unknown command {group} {name:?} (run `oauthz {group}`)")));
+    };
+    let op = &ops[*id];
+    let c = parse(op, &rest[1..]).map_err(|e| usage(format!("{group} {name}: {e}")))?;
+    if c.help {
+        return write(out, &help(group, name, op));
+    }
+    let body = op.body.as_ref().map(|_| body(&c)).transpose().map_err(usage)?;
+    let client = Client::new(&t, env)?;
+    let mut query = c.query;
+    let first = client.send(&op.method, client.url(&op.path, &c.args, &query), body.as_ref()).await?;
+    if !first.ok() {
+        return Err(first.refusal(client.token.is_some()));
+    }
+    if !c.paginate {
+        return first.write(out).map_err(|e| failed(e.to_string()));
+    }
+    // Every page, as one response: the list holds every page's items.
+    let mut all: Value = serde_json::from_slice(&first.body).map_err(|e| failed(format!("the response is not JSON: {e}")))?;
+    let key = all.as_object().and_then(|o| o.iter().find(|(_, v)| v.is_array())).map(|(k, _)| k.clone()).unwrap_or_default();
+    let start: u64 = query.iter().find(|(k, _)| k == "offset").and_then(|(_, v)| v.parse().ok()).unwrap_or(0);
+    let mut page = all.clone();
+    loop {
+        let seen = start + all[&key].as_array().map_or(0, |a| a.len() as u64);
+        let got = page[&key].as_array().map_or(0, Vec::len);
+        let next = match page["next"].as_str() {
+            Some(cursor) => ("after", cursor.to_owned()),
+            None if got > 0 && page["total"].as_u64().is_some_and(|total| total > seen) => ("offset", seen.to_string()),
+            None => break,
+        };
+        query.retain(|(k, _)| k != next.0);
+        query.push((next.0.to_owned(), next.1));
+        let r = client.send(&op.method, client.url(&op.path, &c.args, &query), None).await?;
+        if !r.ok() {
+            return Err(r.refusal(client.token.is_some()));
+        }
+        page = serde_json::from_slice(&r.body).map_err(|e| failed(format!("the response is not JSON: {e}")))?;
+        let items = page[&key].as_array().cloned().unwrap_or_default();
+        if let Some(list) = all[&key].as_array_mut() {
+            list.extend(items);
+        }
+    }
+    if all.get("next").is_some() {
+        all["next"] = Value::Null;
+    }
+    write(out, &format!("{}\n", serde_json::to_string_pretty(&all).map_err(|e| failed(e.to_string()))?))
+}
+
+/// `oauthz api METHOD PATH [--data …] [--field value …]`: any request, for
+/// what the commands do not cover. Fields go in the query of a GET or
+/// DELETE and in the JSON body of the other methods.
+async fn raw(t: &Target, env: Env<'_>, words: &[String], out: &mut dyn Write) -> Result<(), Failure> {
+    const HELP: &str = "Usage: oauthz api <METHOD> <PATH> [--data JSON|@file|@-] [--field value ...]
+
+Sends any request to the management API, e.g. `oauthz api GET /api/v1/users --q ann`.
+Fields go in the query of a GET, HEAD or DELETE and in the JSON body of other methods.
+";
+    // Every option is a field (`op.body` takes any name) until the method says where it goes.
+    let op = Op { body: Some(BTreeMap::new()), ..Op::default() };
+    let mut c = parse(&op, words.get(2..).unwrap_or_default()).map_err(|e| usage(format!("api: {e}")))?;
+    let (Some(method), Some(path)) = (words.first(), words.get(1)) else {
+        return if words.first().is_some_and(|w| w == "--help" || w == "-h") {
+            write(out, HELP)
+        } else {
+            Err(usage("api: expects a method and a path, e.g. `oauthz api GET /api/v1/users`"))
+        };
+    };
+    if c.help {
+        return write(out, HELP);
+    }
+    let method = method.to_ascii_uppercase();
+    let in_query = matches!(method.as_str(), "GET" | "HEAD" | "DELETE");
+    if in_query {
+        if c.data.is_some() {
+            return Err(usage(format!("api: {method} takes no body: give fields as options")));
+        }
+        c.query = c.fields.iter().map(|(k, v)| (k.clone(), v.as_str().map_or_else(|| v.to_string(), str::to_owned))).collect();
+    }
+    let body = (!in_query).then(|| body(&c)).transpose().map_err(usage)?;
+    let client = Client::new(t, env)?;
+    let mut url = client.url("", &[], &[]);
+    let (p, q) = path.split_once('?').unwrap_or((path, ""));
+    // A leading `//` would name another host: the path stays under the base URL.
+    url.set_path(&format!("{}/{}", url.path().trim_end_matches('/'), p.trim_start_matches('/')));
+    url.set_query(Some(q).filter(|q| !q.is_empty()));
+    if !c.query.is_empty() {
+        url.query_pairs_mut().extend_pairs(&c.query);
+    }
+    let r = client.send(&method, url, body.as_ref()).await?;
+    if !r.ok() {
+        return Err(r.refusal(client.token.is_some()));
+    }
+    r.write(out).map_err(|e| failed(e.to_string()))
+}
+
+fn write(out: &mut dyn Write, s: &str) -> Result<(), Failure> {
+    out.write_all(s.as_bytes()).map_err(|e| failed(e.to_string()))
+}
+
+fn overview() -> String {
+    let mut groups: Vec<&str> = COMMANDS.iter().map(|(g, _, _)| *g).collect();
+    groups.dedup();
+    format!(
+        "Usage: oauthz <command>
+
+Server:
+  serve                 run the server (the default)
+  healthcheck           exit 0 when the local server is ready
+  rekey                 re-seal stored secrets under the current master key
+  bootstrap-token       print the first-start super-admin token
+  version               print the version
+
+Management API:
+  oauthz [options] <group> <command> [arguments] [--field value ...]
+  oauthz [options] api <METHOD> <PATH> [--data JSON|@file|@-] [--field value ...]
+
+Groups: {}
+
+Options (before the group):
+  --url URL             the tenant's URL (default: OAUTHZ_URL)
+  --token-file PATH     a file holding the token (default: OAUTHZ_TOKEN_FILE, else OAUTHZ_TOKEN)
+  --ca-file PATH        extra CA certificates, PEM (default: OAUTHZ_CA_FILE)
+  --resolve HOST:ADDR   connect to ADDR for HOST, skipping DNS
+
+Run `oauthz <group>` for its commands, `oauthz <group> <command> --help` for one command.
+Responses are printed as JSON; errors go to standard error with exit code 1 (2 for a wrong command line).
+",
+        groups.join(", ")
+    )
+}
+
+fn help(group: &str, name: &str, op: &Op) -> String {
+    let args = placeholders(op);
+    let mut s = format!("Usage: oauthz {group} {name}{}{} [options]\n\n", if args.is_empty() { "" } else { " " }, args);
+    s.push_str(&format!("{} ({} {})\n", op.summary, op.method, op.path));
+    let option = |name: &str, kind: &str| format!("  --{name} {}\n", if kind.is_empty() { "JSON" } else { kind });
+    if !op.query.is_empty() {
+        s.push_str("\nQuery options:\n");
+        for (name, kind) in &op.query {
+            s.push_str(&option(name, kind));
+        }
+    }
+    if let Some(fields) = &op.body {
+        s.push_str("\nRequest body (fields not listed here are sent too; values are JSON, or else text):\n");
+        for (name, kind) in fields {
+            s.push_str(&option(name, kind));
+        }
+        s.push_str("  --data JSON|@file|@-  the whole body; field options are set over it\n");
+    }
+    if op.pages() {
+        s.push_str("\n  --paginate            fetch every page and print them as one list\n");
+    }
+    s
+}
+
+#[cfg(test)]
+mod internal_tests {
+    use super::*;
+
+    fn spec() -> Value {
+        serde_json::from_str(crate::routes::OPENAPI).unwrap()
+    }
+
+    fn words(s: &str) -> Vec<String> {
+        s.split_whitespace().map(str::to_owned).collect()
+    }
+
+    /// Every operation has exactly one command, and every command an
+    /// operation: a new route fails here until it is named.
+    #[test]
+    fn every_operation_has_a_command() {
+        let ops = operations(&spec());
+        let mut named = std::collections::BTreeSet::new();
+        for (g, n, id) in COMMANDS {
+            assert!(ops.contains_key(*id), "{g} {n}: no operation {id}");
+            assert!(named.insert(*id), "{id} has two commands");
+            assert_eq!(COMMANDS.iter().filter(|(g2, n2, _)| g2 == g && n2 == n).count(), 1, "{g} {n} is listed twice");
+            assert!(!handles_server_command(g), "{g} shadows a server command");
+        }
+        let missing: Vec<_> = ops.keys().filter(|id| !named.contains(id.as_str())).collect();
+        assert!(missing.is_empty(), "operations without a command: {missing:?}");
+        // A group's commands are listed together.
+        let mut groups: Vec<&str> = COMMANDS.iter().map(|(g, _, _)| *g).collect();
+        groups.dedup();
+        let distinct: std::collections::BTreeSet<_> = groups.iter().collect();
+        assert_eq!(groups.len(), distinct.len(), "{groups:?}");
+        // No option a command could take is one of the CLI's own.
+        for op in ops.values() {
+            for name in op.query.keys().chain(op.body.iter().flat_map(|b| b.keys())) {
+                assert!(!["data", "paginate", "help"].contains(&name.as_str()), "{} {}: --{name}", op.method, op.path);
+            }
+        }
+    }
+
+    fn handles_server_command(g: &str) -> bool {
+        ["serve", "healthcheck", "rekey", "bootstrap-token", "version"].contains(&g)
+    }
+
+    #[test]
+    fn operations_are_read_from_the_spec() {
+        let ops = operations(&spec());
+        let apps = &ops["projects_list_apps"];
+        assert_eq!((apps.method.as_str(), apps.path.as_str(), apps.summary.as_str()), ("GET", "/api/v1/projects/{id}/apps", "List apps"));
+        assert_eq!(apps.args, ["id"]);
+        assert_eq!(apps.query.get("after").map(String::as_str), Some("string"));
+        assert_eq!(apps.query.get("limit").map(String::as_str), Some("integer"));
+        assert!(apps.body.is_none() && apps.pages());
+        let update = &ops["users_update"];
+        let body = update.body.as_ref().unwrap();
+        assert_eq!(body["email_verified"], "boolean");
+        assert_eq!(body["metadata"], "");
+        assert!(!update.pages());
+        assert_eq!(kind(&serde_json::json!({"type": ["null", "array"]})), "array");
+        assert_eq!(kind(&serde_json::json!({})), "");
+    }
+
+    #[test]
+    fn option_values_follow_the_field_type() {
+        assert_eq!(value("string", "123", None), Ok(Value::from("123")));
+        assert_eq!(value("boolean", "true", None), Ok(Value::Bool(true)));
+        assert!(value("boolean", "yes", None).unwrap_err().contains("true or false"));
+        assert_eq!(value("integer", "42", None), Ok(Value::from(42)));
+        assert!(value("number", "x", None).unwrap_err().contains("a number"));
+        assert_eq!(value("array", r#"["a","b"]"#, Some(Value::from(vec!["z"]))), Ok(Value::from(vec!["a", "b"])));
+        let one = value("array", "a", Some(Value::Null)).unwrap();
+        assert_eq!(value("array", "b", Some(one)), Ok(Value::from(vec!["a", "b"])));
+        assert_eq!(value("", r#"{"k":1}"#, None), Ok(serde_json::json!({"k": 1})));
+        assert_eq!(value("", "plain text", None), Ok(Value::from("plain text")));
+    }
+
+    #[test]
+    fn command_lines_are_parsed() {
+        let ops = operations(&spec());
+        let c = parse(&ops["users_update"], &words("u1 --display-name Ann --email_verified=true --metadata {\"a\":1}")).unwrap();
+        assert_eq!(c.args, ["u1"]);
+        assert_eq!(Value::Object(c.fields), serde_json::json!({"display_name": "Ann", "email_verified": true, "metadata": {"a": 1}}));
+        let c = parse(&ops["teams_list"], &words("--q ann --limit 5 --paginate")).unwrap();
+        assert_eq!(c.query, [("q".to_owned(), "ann".to_owned()), ("limit".to_owned(), "5".to_owned())]);
+        assert!(c.paginate);
+        // `--` ends the options: what follows is an argument even if it looks like one.
+        assert_eq!(parse(&ops["users_get_one"], &words("-- --odd")).unwrap().args, ["--odd"]);
+        assert!(parse(&ops["users_get_one"], &words("--help")).unwrap().help);
+        assert!(parse(&ops["users_get_one"], &words("-h")).unwrap().help);
+        let c = parse(&ops["users_update"], &words("u1 --data {\"email\":\"a@b.c\"} --email d@e.f")).unwrap();
+        assert_eq!(body(&c).unwrap(), serde_json::json!({"email": "d@e.f"}));
+
+        let e = |op: &str, s: &str| parse(&ops[op], &words(s)).unwrap_err();
+        assert_eq!(e("users_get_one", ""), "expects 1 argument(s) (<id>), got 0");
+        assert_eq!(e("users_get_one", "a b"), "expects 1 argument(s) (<id>), got 2");
+        assert_eq!(e("users_get_one", "a --q x"), "unknown option --q");
+        assert_eq!(e("keys_list", "extra"), "takes no arguments, got \"extra\"");
+        assert_eq!(e("users_get_one", "a --data {}"), "unknown option --data");
+        assert_eq!(e("users_update", "a --email"), "--email needs a value");
+        assert_eq!(e("users_update", "a --email_verified maybe"), "--email_verified expects true or false, not \"maybe\"");
+        assert_eq!(e("users_get_one", "a --paginate"), "--paginate: this command does not page");
+    }
+
+    #[test]
+    fn request_bodies_come_from_data_and_fields() {
+        let call = |data: &str| Call { data: Some(data.to_owned()), ..Call::default() };
+        assert_eq!(body(&Call::default()).unwrap(), serde_json::json!({}));
+        assert_eq!(body(&call("[1]")).unwrap_err(), "--data must be a JSON object");
+        assert!(body(&call("@/nonexistent/body.json")).unwrap_err().starts_with("--data @/nonexistent/body.json: "));
+        let file = std::env::temp_dir().join(format!("oauthz-cli-body-{}.json", rand::random::<u32>()));
+        std::fs::write(&file, r#"{"name":"from file"}"#).unwrap();
+        assert_eq!(body(&call(&format!("@{}", file.display()))).unwrap(), serde_json::json!({"name": "from file"}));
+        let _ = std::fs::remove_file(file);
+    }
+
+    #[test]
+    fn leading_options_say_where_requests_go() {
+        let args = words("--url https://a.example --token-file /t --ca-file /ca --resolve A.example:127.0.0.1 users list");
+        let (t, rest) = target(&args).unwrap();
+        assert_eq!((t.url.as_deref(), t.token_file.as_deref(), t.ca_file.as_deref()), (Some("https://a.example"), Some("/t"), Some("/ca")));
+        assert_eq!(t.resolve, [("a.example".to_owned(), "127.0.0.1".parse().unwrap())]);
+        assert_eq!(rest, ["users", "list"]);
+        assert_eq!(target(&words("--help")).unwrap().1, ["--help"]);
+        let e = |s: &str| target(&words(s)).unwrap_err();
+        assert_eq!(e("--url"), (USAGE, "--url needs a value".into()));
+        assert_eq!(e("--frob x"), (USAGE, "unknown option --frob (run `oauthz help`)".into()));
+        assert_eq!(e("--resolve a.example"), (USAGE, "--resolve expects HOST:ADDRESS, not \"a.example\"".into()));
+        assert_eq!(e("--resolve a.example:nope"), (USAGE, "--resolve expects HOST:ADDRESS, not \"a.example:nope\"".into()));
+    }
+
+    #[test]
+    fn urls_fill_parameters_and_keep_the_base_path() {
+        let t = Target { url: Some("https://a.example/prefix/?x=1".into()), ..Target::default() };
+        let client = Client::new(&t, &|_| None).unwrap();
+        let u = client.url("/api/v1/orgs/{id}/members/{principal}", &["o 1".into(), "p/2".into()], &[("after".into(), "c&d".into())]);
+        assert_eq!(u.as_str(), "https://a.example/prefix/api/v1/orgs/o%201/members/p%2F2?after=c%26d");
+        assert_eq!(client.url("/api/v1/users", &[], &[]).as_str(), "https://a.example/prefix/api/v1/users");
+    }
+
+    #[test]
+    fn tokens_go_only_over_https_or_to_this_machine() {
+        let client =
+            |url: &str, resolve: Vec<(String, IpAddr)>| Client::new(&Target { url: Some(url.into()), resolve, ..Target::default() }, &|_| None).map(|_| ());
+        for ok in ["https://a.example", "http://localhost:8080", "http://auth.localhost", "http://127.0.0.1:1", "http://[::1]:1"] {
+            assert_eq!(client(ok, vec![]), Ok(()), "{ok}");
+        }
+        assert_eq!(client("http://a.example", vec![("a.example".into(), "127.0.0.1".parse().unwrap())]), Ok(()));
+        let e = client("http://a.example", vec![("a.example".into(), "10.0.0.1".parse().unwrap())]).unwrap_err();
+        assert!(e.1.starts_with("refusing to send a token over plain http to a.example"), "{e:?}");
+        assert_eq!(client("ftp://a.example", vec![]).unwrap_err().1, "\"ftp://a.example\": the URL must be https, not ftp");
+        assert!(client("not a url", vec![]).unwrap_err().1.starts_with("\"not a url\" is not a URL"));
+        let none = Client::new(&Target::default(), &|_| None).err().unwrap();
+        assert!(none.1.starts_with("set OAUTHZ_URL"), "{none:?}");
+    }
+
+    #[test]
+    fn refusals_name_the_status_and_the_problem() {
+        let r = |status, body: &str| Reply { status, json: true, body: body.as_bytes().to_vec() };
+        let p = r(404, r#"{"type":"https://oauthz.dev/problems/not_found","title":"Not Found","status":404,"detail":"no such user"}"#);
+        assert_eq!(p.refusal(true), (FAILED, "404 Not Found: no such user (not_found)".into()));
+        assert_eq!(r(502, "bad gateway\n").refusal(true), (FAILED, "502 bad gateway".into()));
+        let unauth = r(401, r#"{"type":"https://oauthz.dev/problems/unauthorized","title":"Unauthorized","status":401,"detail":"a token is required"}"#);
+        assert!(unauth.refusal(false).1.ends_with("; set OAUTHZ_TOKEN or OAUTHZ_TOKEN_FILE to a personal or service-account token"));
+        assert!(!unauth.refusal(true).1.contains("OAUTHZ_TOKEN"));
+        let mut out = Vec::new();
+        Reply { status: 200, json: false, body: b"{\"a\":1}\n".to_vec() }.write(&mut out).unwrap();
+        assert_eq!(out, b"{\"a\":1}\n", "only JSON responses are pretty-printed");
+    }
+
+    #[test]
+    fn errors_name_their_causes() {
+        #[derive(Debug)]
+        struct Outer(std::fmt::Error);
+        impl std::fmt::Display for Outer {
+            fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                f.write_str("outer")
+            }
+        }
+        impl std::error::Error for Outer {
+            fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+                Some(&self.0)
+            }
+        }
+        assert_eq!(chain(&Outer(std::fmt::Error)), "outer: an error occurred when formatting an argument");
+        assert_eq!(chain(&std::fmt::Error), "an error occurred when formatting an argument");
+    }
+}

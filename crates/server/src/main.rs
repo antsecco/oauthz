@@ -36,7 +36,11 @@ async fn main() -> anyhow::Result<()> {
             println!("oauthz {}", env!("CARGO_PKG_VERSION"));
             return Ok(());
         }
-        Some(other) => anyhow::bail!("unknown command {other:?} (expected: serve, healthcheck, rekey, bootstrap-token, version)"),
+        Some(first) if oauthz_server::cli::handles(first) => {
+            // The management API's commands: nothing but their output on stdout.
+            management_cli().await;
+        }
+        Some(other) => anyhow::bail!("unknown command {other:?} (run `oauthz help`)"),
     }
     let config = oauthz_server::Config::from_env()?;
     // Before anything sets up TLS (the OTLP exporter below included).
@@ -104,6 +108,13 @@ async fn main() -> anyhow::Result<()> {
     oauthz_server::shutdown::drain(workers, &db, otel, std::time::Duration::from_secs(10)).await;
     tracing::info!("stopped");
     Ok(())
+}
+
+/// `oauthz <group> <command>` and `oauthz help`: exits with the command's code.
+async fn management_cli() -> ! {
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    let code = oauthz_server::cli::run(&args, &|k| std::env::var(k).ok(), &mut std::io::stdout(), &mut std::io::stderr()).await;
+    std::process::exit(code)
 }
 
 /// `oauthz healthcheck`: exits 0 when `/readyz` on the local listener answers

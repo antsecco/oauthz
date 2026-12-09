@@ -7,6 +7,12 @@ automatically on start).
 
 ## Unreleased
 
+- Added: a management CLI. `oauthz <group> <command>` calls the management
+  API of a tenant (`OAUTHZ_URL`, with `OAUTHZ_TOKEN` or `OAUTHZ_TOKEN_FILE`):
+  a command for every operation, built from the bundled OpenAPI document,
+  with typed options, `--data`, `--paginate` and `oauthz api` for any
+  request. Tokens go only over HTTPS or to this machine. See `docs/CLI.md`.
+
 - Added: signed request objects (JAR, RFC 9101). Clients may send the
   authorization request as a JWT signed with one of their registered ML-DSA
   keys, in `request` at `/oauth/authorize` or pushed to `/oauth/par`; only
