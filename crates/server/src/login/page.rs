@@ -254,7 +254,9 @@ mod tests {
             hint: "ann@example.com",
             client: "Portal & Co",
             scopes: &scopes,
-            details: if stage == StageName::Consent { &details } else { &[] },
+            // Consent shows authorization details unless `otp_sent` (which
+            // consent ignores) asks for a consent without them.
+            details: if stage == StageName::Consent && !otp_sent { &details } else { &[] },
             a: &a,
         })
     }
@@ -285,6 +287,8 @@ mod tests {
         assert!(consent.contains("<b>Portal &amp; Co</b>") && consent.contains("<li>email</li>") && consent.contains("value=false"), "{consent}");
         assert!(consent.contains("<li><b>Pay &lt;once&gt;</b><pre>") && consent.contains("&quot;amount&quot;: &quot;&lt;9&gt;&quot;"), "{consent}");
         assert!(!show(StageName::Identify, &all, false).contains("and to be allowed to"));
+        let plain = show(StageName::Consent, &[], true);
+        assert!(plain.contains("<li>email</li>") && !plain.contains("and to be allowed to"), "{plain}");
         assert!(show(StageName::Complete, &[], false).contains("/continue"));
         // Nothing offered: only the cancel button.
         assert!(!show(StageName::Identify, &[], false).contains("/password"));
