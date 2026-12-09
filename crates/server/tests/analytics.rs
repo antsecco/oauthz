@@ -13,13 +13,13 @@ use serde_json::{Value, json};
 
 const PASSWORD: &str = "a long enough password";
 
-/// Adds a sign-in event `days_ago` days back (UTC noon, so the day is
-/// unambiguous), as the login flow would have recorded it.
-async fn event(db: &sqlx::PgPool, tenant: &str, kind: &str, user: &str, days_ago: i32, data: Value) {
+/// Adds a sign-in event `days_ago` days before `base` (a UTC date, at noon so
+/// the day is unambiguous), as the login flow would have recorded it.
+async fn event(db: &sqlx::PgPool, base: &str, tenant: &str, kind: &str, user: &str, days_ago: i32, data: Value) {
     sqlx::query(
         "INSERT INTO audit_events (id, tenant_id, event_type, actor_type, resource_type, resource_id, data, created_at)
          VALUES ($1, $2, $3, 'anonymous', 'user', $4, $5,
-                 (((now() AT TIME ZONE 'UTC')::date - $6)::timestamp + interval '12 hours') AT TIME ZONE 'UTC')",
+                 (($7::date - $6)::timestamp + interval '12 hours') AT TIME ZONE 'UTC')",
     )
     .bind(format!("ev_{}", rand::random::<u64>()))
     .bind(tenant)
@@ -27,24 +27,14 @@ async fn event(db: &sqlx::PgPool, tenant: &str, kind: &str, user: &str, days_ago
     .bind(user)
     .bind(data)
     .bind(days_ago)
+    .bind(base)
     .execute(db)
     .await
     .unwrap();
 }
 
-/// The real sign-ins and the seeded events must fall on one UTC day: close
-/// to midnight, wait for the next day to start.
-async fn clear_of_midnight() {
-    let now = time::OffsetDateTime::now_utc();
-    let left = 86_400 - i64::from(now.hour()) * 3600 - i64::from(now.minute()) * 60 - i64::from(now.second());
-    if left < 120 {
-        tokio::time::sleep(std::time::Duration::from_secs(left as u64 + 2)).await;
-    }
-}
-
 #[tokio::test]
 async fn sign_in_figures_come_from_the_audit_log() {
-    clear_of_midnight().await;
     let Ctx { app, state, super_token, _guard: _g, .. } = skip_without_db!();
     let su = Some(super_token.as_str());
     let tenant: String = sqlx::query_scalar("SELECT id FROM tenants WHERE is_default").fetch_one(&state.db).await.unwrap();
@@ -67,27 +57,37 @@ async fn sign_in_figures_come_from_the_audit_log() {
     let r = step(&app, &flow, &fc, "password", json!({"username": "ada", "password": "not the password"})).await;
     assert!(!r.status.is_success(), "{}", String::from_utf8_lossy(&r.body));
 
+    // The day the real sign-in was recorded on: the seeded events are placed
+    // relative to it, and the expected buckets follow from it, so a run that
+    // crosses UTC midnight still adds up.
+    let day: String = sqlx::query_scalar(
+        "SELECT (created_at AT TIME ZONE 'UTC')::date::text FROM audit_events WHERE event_type = 'session.login_succeeded' ORDER BY created_at DESC LIMIT 1",
+    )
+    .fetch_one(&state.db)
+    .await
+    .unwrap();
+
     // Earlier events, and the shapes the log may hold.
-    event(&state.db, &tenant, "session.login_succeeded", "u_a", 0, json!({"methods": ["pwd", "otp"]})).await;
-    event(&state.db, &tenant, "session.login_succeeded", "u_a", 0, json!({"methods": ["pwd", "pwd"]})).await;
-    event(&state.db, &tenant, "session.login_succeeded", "u_b", 0, json!({"methods": ["hwk"]})).await;
-    event(&state.db, &tenant, "session.login_succeeded", "u_b", 0, json!({"methods": ["otp"], "step_up": true})).await;
-    event(&state.db, &tenant, "session.login_succeeded", "u_c", 0, json!({})).await;
-    event(&state.db, &tenant, "session.login_succeeded", "u_c", 0, json!({"methods": "pwd"})).await;
-    event(&state.db, &tenant, "session.login_failed", "u_c", 0, json!({})).await;
+    event(&state.db, &day, &tenant, "session.login_succeeded", "u_a", 0, json!({"methods": ["pwd", "otp"]})).await;
+    event(&state.db, &day, &tenant, "session.login_succeeded", "u_a", 0, json!({"methods": ["pwd", "pwd"]})).await;
+    event(&state.db, &day, &tenant, "session.login_succeeded", "u_b", 0, json!({"methods": ["hwk"]})).await;
+    event(&state.db, &day, &tenant, "session.login_succeeded", "u_b", 0, json!({"methods": ["otp"], "step_up": true})).await;
+    event(&state.db, &day, &tenant, "session.login_succeeded", "u_c", 0, json!({})).await;
+    event(&state.db, &day, &tenant, "session.login_succeeded", "u_c", 0, json!({"methods": "pwd"})).await;
+    event(&state.db, &day, &tenant, "session.login_failed", "u_c", 0, json!({})).await;
     // A failed step-up is no failed sign-in.
-    event(&state.db, &tenant, "session.login_failed", "u_b", 0, json!({"reason": "bad_password", "step_up": true})).await;
-    event(&state.db, &tenant, "session.login_succeeded", "u_d", 2, json!({"methods": ["fed", "otp"]})).await;
-    event(&state.db, &tenant, "session.login_failed", "u_d", 2, json!({"reason": "account_locked"})).await;
+    event(&state.db, &day, &tenant, "session.login_failed", "u_b", 0, json!({"reason": "bad_password", "step_up": true})).await;
+    event(&state.db, &day, &tenant, "session.login_succeeded", "u_d", 2, json!({"methods": ["fed", "otp"]})).await;
+    event(&state.db, &day, &tenant, "session.login_failed", "u_d", 2, json!({"reason": "account_locked"})).await;
     // Outside a 30-day window.
-    event(&state.db, &tenant, "session.login_succeeded", "u_e", 40, json!({"methods": ["pwd"]})).await;
-    event(&state.db, &tenant, "session.login_failed", "u_e", 40, json!({"reason": "bad_password"})).await;
+    event(&state.db, &day, &tenant, "session.login_succeeded", "u_e", 40, json!({"methods": ["pwd"]})).await;
+    event(&state.db, &day, &tenant, "session.login_failed", "u_e", 40, json!({"reason": "bad_password"})).await;
     // Another tenant's sign-ins never count.
     let (s, other) = call(&app, Method::POST, BASE, "/api/v1/system/tenants", su, Some(json!({"slug": "acme", "name": "Acme"}))).await;
     assert_eq!(s, StatusCode::CREATED, "{other}");
     let other_tenant = other["tenant"]["id"].as_str().unwrap();
-    event(&state.db, other_tenant, "session.login_succeeded", "u_x", 0, json!({"methods": ["pwd", "otp"]})).await;
-    event(&state.db, other_tenant, "session.login_failed", "u_x", 0, json!({"reason": "bad_password"})).await;
+    event(&state.db, &day, other_tenant, "session.login_succeeded", "u_x", 0, json!({"methods": ["pwd", "otp"]})).await;
+    event(&state.db, &day, other_tenant, "session.login_failed", "u_x", 0, json!({"reason": "bad_password"})).await;
 
     let (s, b) = call(&app, Method::GET, BASE, "/api/v1/analytics/sign-ins", su, None).await;
     assert_eq!(s, StatusCode::OK, "{b}");
@@ -109,10 +109,13 @@ async fn sign_in_figures_come_from_the_audit_log() {
     assert_eq!(daily.len(), 30);
     assert_eq!(daily.first().unwrap()["date"], b["from"]);
     assert_eq!(daily.last().unwrap()["date"], b["to"]);
-    assert_eq!(daily[29], json!({"date": b["to"], "succeeded": 6, "failed": 2}));
-    assert_eq!(daily[27]["succeeded"], 1);
-    assert_eq!(daily[27]["failed"], 1);
-    assert_eq!(daily[28], json!({"date": daily[28]["date"], "succeeded": 0, "failed": 0}));
+    let at = daily.iter().position(|d| d["date"] == day.as_str()).expect("the sign-in day is in the window");
+    assert!(at >= 28, "the sign-in day is today or, past midnight, yesterday");
+    assert_eq!(daily[at], json!({"date": day, "succeeded": 6, "failed": 2}));
+    assert_eq!(daily[at - 2]["succeeded"], 1);
+    assert_eq!(daily[at - 2]["failed"], 1);
+    assert_eq!(daily[at - 1], json!({"date": daily[at - 1]["date"], "succeeded": 0, "failed": 0}));
+    let crossed = at == 28;
 
     // A longer window reaches the older events; a one-day window only today.
     let (_, year) = call(&app, Method::GET, BASE, "/api/v1/analytics/sign-ins?days=366", su, None).await;
@@ -120,7 +123,7 @@ async fn sign_in_figures_come_from_the_audit_log() {
     assert_eq!(year["totals"]["failed"], 4);
     assert_eq!(year["daily"].as_array().unwrap().len(), 366);
     let (_, today) = call(&app, Method::GET, BASE, "/api/v1/analytics/sign-ins?days=1", su, None).await;
-    assert_eq!(today["totals"]["succeeded"], 6);
+    assert_eq!(today["totals"]["succeeded"], if crossed { 0 } else { 6 });
     assert_eq!(today["from"], today["to"]);
 
     // The window is bounded.
