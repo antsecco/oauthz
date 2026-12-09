@@ -620,7 +620,9 @@ async fn dispatch(args: &[String], env: Env<'_>, out: &mut dyn Write) -> Result<
     let start: u64 = query.iter().find(|(k, _)| k == "offset").and_then(|(_, v)| v.parse().ok()).unwrap_or(0);
     let mut items = all[&key].as_array().cloned().unwrap_or_default();
     let mut page = all.clone();
-    let mut asked = std::collections::BTreeSet::new();
+    // The first request's own cursor counts too: a page that points back to it repeats it.
+    let mut asked: std::collections::BTreeSet<(&str, String)> =
+        query.iter().filter_map(|(k, v)| ["after", "before_seq", "offset"].into_iter().find(|p| p == k).map(|p| (p, v.clone()))).collect();
     loop {
         let seen = start + items.len() as u64;
         let got = page[&key].as_array().map_or(0, Vec::len);

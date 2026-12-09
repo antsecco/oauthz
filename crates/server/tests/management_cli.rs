@@ -237,6 +237,17 @@ async fn broken_pages_stop_pagination() {
             }),
         )
         .route("/api/v1/teams", get(|| async { "not json" }))
+        // Points back to the cursor the command started from, then ends.
+        .route(
+            "/api/v1/orgs/{id}/members",
+            get({
+                let calls = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+                move || {
+                    let first = calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst) == 0;
+                    async move { axum::Json(if first { json!({"members": [1], "next": "a"}) } else { json!({"members": [2]}) }) }
+                }
+            }),
+        )
         .route("/api/v1/service-accounts", get(|| async { axum::Json(json!([1, 2])) }))
         // A cursor that never advances, and a later page without the list.
         .route("/api/v1/system/tenants", get(|| async { axum::Json(json!({"tenants": [1], "next": "a"})) }))
@@ -260,6 +271,8 @@ async fn broken_pages_stop_pagination() {
     assert_eq!((r.code, r.err.as_str(), r.out.as_str()), (1, "oauthz: the server sent the same page again (after=a)\n", ""));
     let r = cli(&env, &["apps", "list", "--paginate"]).await;
     assert_eq!((r.code, r.err.as_str(), r.out.as_str()), (1, "oauthz: a page holds no \"apps\" list\n", ""));
+    let r = cli(&env, &["orgs", "members", "zid:eu1:org:01", "--after", "a", "--paginate"]).await;
+    assert_eq!((r.code, r.err.as_str(), r.out.as_str()), (1, "oauthz: the server sent the same page again (after=a)\n", ""));
 }
 
 /// A writer that refuses every write, as a closed pipe does.
