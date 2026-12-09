@@ -347,11 +347,12 @@ Federation errors and form errors are shown on oauthz's own sign-in page.
 A browser that comes back to oauthz with steps still to do (after
 federation, for example) is sent on to your page with the same handle.
 
-Passkeys are bound to oauthz's host (or to the tenant's shared passkey
-domain), so a page on another origin can offer them only if that origin is
-listed for the passkey domain under WebAuthn related origins (see the
-shared passkey domain in the tenant settings); otherwise leave passkeys to
-a page on oauthz's own host.
+Passkeys cannot be completed from a custom page on another origin. oauthz
+verifies a passkey ceremony only against its own issuer origin (and, when
+the tenant sets a shared passkey domain, `https://` that domain); listing
+your page's origin under WebAuthn related origins does not make oauthz
+accept it. Leave passkeys to oauthz's own page, or host your custom page
+on one of those origins.
 
 ## Paths
 
