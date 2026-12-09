@@ -1,7 +1,8 @@
 import { useState } from "react";
 import { Link, useNavigate, useParams } from "react-router";
-import { api, enc, qs } from "../lib/api";
-import { Badge, Button, Card, Check, Confirm, Copy, ErrorText, Field, Id, Loading, Modal, PageHead, SecretOnce, Table, lines, useAction, useLoad } from "../components/ui";
+import { ApiError, api, enc, qs } from "../lib/api";
+import { items } from "../lib/me";
+import { Badge, Button, Card, Check, Confirm, Copy, ErrorText, Field, Id, Loading, Modal, PageHead, SecretOnce, Table, Time, lines, useAction, useLoad } from "../components/ui";
 import { FormModal, slugify } from "./forms";
 import { OrgSelect, useOrgs } from "./Orgs";
 
@@ -85,6 +86,7 @@ export function ProjectDetail() {
           { h: "Grants", c: (x) => <div className="chips">{x.grant_types.map((g: string) => <Badge key={g}>{grantLabel(g)}</Badge>)}</div> },
         ]} />
       </Card>
+      <RegistrationTokens projectId={id} />
       <Card title="Settings">
         <form className="row" onSubmit={async (e) => { e.preventDefault(); if (await a.run(() => api.patch(`/api/v1/projects/${enc(id)}`, { name }))) { setName(null); p.reload(); } }}>
           <input style={{ maxWidth: 360 }} value={name ?? p.data.name} onChange={(e) => setName(e.target.value)} required />
@@ -93,6 +95,68 @@ export function ProjectDetail() {
           <Confirm label="Delete project" confirmText={p.data.slug} question="Delete this project and all of its applications? Their clients stop working immediately." onConfirm={async () => { await api.del(`/api/v1/projects/${enc(id)}`); nav("/console/projects"); }} />
         </form>
         <ErrorText error={a.error} />
+      </Card>
+    </>
+  );
+}
+
+/** Initial access tokens for dynamic client registration (RFC 7591). */
+function RegistrationTokens({ projectId }: { projectId: string }) {
+  const l = useLoad(() => api.get(`/api/v1/projects/${enc(projectId)}/registration-tokens`), [projectId]);
+  const [f, setF] = useState({ name: "", days: "", uses: "" });
+  const [secret, setSecret] = useState<string | null>(null);
+  const endpoint: string = l.data?.registration_endpoint ?? `${window.location.origin}/oauth/register`;
+  const status = (x: any) => {
+    if (x.revoked_at) return <Badge tone="bad">revoked</Badge>;
+    if (x.expires_at && new Date(x.expires_at) <= new Date()) return <Badge tone="bad">expired</Badge>;
+    if (x.max_uses !== null && x.uses >= x.max_uses) return <Badge>used up</Badge>;
+    return <Badge tone="good">active</Badge>;
+  };
+  // Only project editors manage registration tokens.
+  if (l.error instanceof ApiError && l.error.status === 403) return null;
+  return (
+    <>
+      {secret ? (
+        <Modal title="New registration token" onClose={() => setSecret(null)}>
+          <div className="stack">
+            <SecretOnce label="registration token" value={secret} />
+            <div className="kv"><div>Registration endpoint</div><div><code>{endpoint}</code></div></div>
+            <div className="row end"><Button kind="primary" onClick={() => setSecret(null)}>Done</Button></div>
+          </div>
+        </Modal>
+      ) : null}
+      <Card flush title="Registration tokens" actions={
+        <FormModal label="New registration token" title="New registration token" submit={async () => {
+          const r = await api.post(`/api/v1/projects/${enc(projectId)}/registration-tokens`, {
+            name: f.name,
+            expires_in: f.days ? Number(f.days) * 86400 : undefined,
+            max_uses: f.uses ? Number(f.uses) : undefined,
+          });
+          setSecret(r.token);
+          setF({ name: "", days: "", uses: "" });
+          l.reload();
+        }}>
+          {() => (
+            <>
+              <Field label="Name"><input autoFocus required value={f.name} onChange={(e) => setF({ ...f, name: e.target.value })} placeholder="Partner onboarding" /></Field>
+              <Field label="Expires after (days)" hint="Leave empty for a token that does not expire."><input type="number" min={1} max={366} value={f.days} onChange={(e) => setF({ ...f, days: e.target.value })} /></Field>
+              <Field label="Registrations allowed" hint="Leave empty for no limit."><input type="number" min={1} value={f.uses} onChange={(e) => setF({ ...f, uses: e.target.value })} /></Field>
+            </>
+          )}
+        </FormModal>
+      }>
+        <div className="card-note muted small">
+          Apps register themselves at <code>{endpoint}</code> <Copy text={endpoint} /> with a token as <code>Authorization: Bearer &lt;token&gt;</code> (RFC 7591), and land in this project.
+        </div>
+        <ErrorText error={l.error} />
+        <Table rows={l.data ? items<any>(l.data, "registration_tokens") : undefined} rowKey={(x) => x.id} empty="No registration tokens." cols={[
+          { h: "Name", c: (x) => x.name },
+          { h: "Status", c: status },
+          { h: "Uses", c: (x) => (x.max_uses === null ? `${x.uses}` : `${x.uses} / ${x.max_uses}`) },
+          { h: "Expires", c: (x) => (x.expires_at ? <Time at={x.expires_at} /> : "never") },
+          { h: "Last used", c: (x) => <Time at={x.last_used_at} /> },
+          { h: "", cls: "right", c: (x) => (x.revoked_at ? null : <Confirm label="Revoke" question="Revoke this token? Apps it registered keep working." onConfirm={async () => { await api.del(`/api/v1/registration-tokens/${enc(x.id)}`); l.reload(); }} />) },
+        ]} />
       </Card>
     </>
   );

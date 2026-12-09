@@ -15,6 +15,20 @@ automatically on start).
   (`OAUTHZ_CERT_FILE`, `OAUTHZ_KEY_FILE`) reaches servers under mutual TLS.
   See `docs/CLI.md`.
 
+- Added: dynamic client registration (RFC 7591) and client management
+  (RFC 7592). Project editors create initial access tokens (console:
+  project → Registration tokens, or
+  `/api/v1/projects/{id}/registration-tokens`), optionally expiring or
+  limited in uses; apps register at `/oauth/register` (advertised as
+  `registration_endpoint`) under the console's rules and manage themselves
+  with their registration access token. New route name: `register`.
+- Changed: the logos in `assets/` are under the
+  [Ant Security brand licence](https://github.com/antsecco/brand/blob/main/LICENSE),
+  not the Elastic License 2.0 (`assets/LICENSE`).
+- Added: sign-in analytics. `GET /api/v1/analytics/sign-ins?days=N` and a
+  console page (Security → Sign-in analytics) show successful and failed
+  sign-ins, the success rate, MFA adoption, the method mix, failure reasons
+  and a daily trend, counted from the audit log. Step-ups are counted apart.
 - Added: signed request objects (JAR, RFC 9101). Clients may send the
   authorization request as a JWT signed with one of their registered ML-DSA
   keys, in `request` at `/oauth/authorize` or pushed to `/oauth/par`; only

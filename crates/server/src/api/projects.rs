@@ -112,7 +112,7 @@ async fn check_privileged_scopes(s: &AppState, auth: &Auth, scopes: &[String], b
 
 /// Plain-http `localhost` redirects are allowed only when the deployment
 /// itself runs on plain http (development).
-fn dev_mode(s: &AppState) -> bool {
+pub(crate) fn dev_mode(s: &AppState) -> bool {
     s.config.public_url.scheme() == "http"
 }
 
@@ -227,10 +227,15 @@ async fn rotate_secret(State(s): State<AppState>, auth: Auth, Path(id): Path<App
 /// front-channel: loaded in the user's browser) must be absolute https URLs (plain http only in development) without
 /// a fragment.
 fn check_logout_uri(s: &AppState, field: &str, u: &str) -> Result<(), ApiError> {
-    let url = url::Url::parse(u).map_err(|_| ApiError::bad_request(format!("{field} must be an absolute URL")))?;
+    logout_uri_problem(s, field, u).map_err(ApiError::bad_request)
+}
+
+/// The rule behind [`check_logout_uri`], shared with dynamic client registration.
+pub(crate) fn logout_uri_problem(s: &AppState, field: &str, u: &str) -> Result<(), String> {
+    let url = url::Url::parse(u).map_err(|_| format!("{field} must be an absolute URL"))?;
     let ok_scheme = url.scheme() == "https" || (url.scheme() == "http" && dev_mode(s));
     if !ok_scheme || url.fragment().is_some() || url.host_str().is_none() {
-        return Err(ApiError::bad_request(format!("{field} must be an https URL without a fragment")));
+        return Err(format!("{field} must be an https URL without a fragment"));
     }
     Ok(())
 }

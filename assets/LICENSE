@@ -1,0 +1,6 @@
+The logos, marks and wordmarks in this directory (and their copies in the
+hosted UI: ui/public/favicon.svg and the Mark in ui/src/components/Brand.tsx)
+are not covered by the Elastic License 2.0 that applies to the rest of this
+repository. They are licensed under the Ant Security brand licence:
+
+https://github.com/antsecco/brand/blob/main/LICENSE

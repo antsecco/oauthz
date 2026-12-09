@@ -28,6 +28,9 @@
       "name": "Actions"
     },
     {
+      "name": "Analytics"
+    },
+    {
       "name": "Audit"
     },
     {
@@ -570,6 +573,143 @@
                   },
                   "required": [
                     "deliveries"
+                  ]
+                }
+              }
+            }
+          },
+          "default": {
+            "$ref": "#/components/responses/Problem"
+          }
+        }
+      }
+    },
+    "/api/v1/analytics/sign-ins": {
+      "get": {
+        "operationId": "analytics_sign_ins",
+        "tags": [
+          "Analytics"
+        ],
+        "summary": "Success and failure counts, MFA adoption, the method mix, failure reasons and the daily trend",
+        "description": "Success and failure counts, MFA adoption, the method mix, failure reasons and the daily trend. Tenant-wide only, for those who may read the audit log: failed attempts carry no org.",
+        "parameters": [
+          {
+            "name": "days",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "OK",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "properties": {
+                    "daily": {
+                      "type": "array",
+                      "items": {
+                        "type": "object",
+                        "properties": {
+                          "date": {
+                            "type": "string"
+                          },
+                          "failed": {
+                            "type": "integer"
+                          },
+                          "succeeded": {
+                            "type": "integer"
+                          }
+                        },
+                        "required": [
+                          "date",
+                          "failed",
+                          "succeeded"
+                        ]
+                      }
+                    },
+                    "failure_reasons": {
+                      "type": "object",
+                      "additionalProperties": {
+                        "type": "integer"
+                      }
+                    },
+                    "from": {
+                      "type": "string"
+                    },
+                    "methods": {
+                      "type": "object",
+                      "additionalProperties": {
+                        "type": "integer"
+                      }
+                    },
+                    "to": {
+                      "type": "string"
+                    },
+                    "totals": {
+                      "type": "object",
+                      "properties": {
+                        "failed": {
+                          "type": "integer"
+                        },
+                        "mfa_adoption": {
+                          "type": [
+                            "number",
+                            "null"
+                          ]
+                        },
+                        "mfa_rate": {
+                          "type": [
+                            "number",
+                            "null"
+                          ]
+                        },
+                        "mfa_sign_ins": {
+                          "type": "integer"
+                        },
+                        "mfa_users": {
+                          "type": "integer"
+                        },
+                        "step_ups": {
+                          "type": "integer"
+                        },
+                        "succeeded": {
+                          "type": "integer"
+                        },
+                        "success_rate": {
+                          "type": [
+                            "number",
+                            "null"
+                          ]
+                        },
+                        "users": {
+                          "type": "integer"
+                        }
+                      },
+                      "required": [
+                        "failed",
+                        "mfa_adoption",
+                        "mfa_rate",
+                        "mfa_sign_ins",
+                        "mfa_users",
+                        "step_ups",
+                        "succeeded",
+                        "success_rate",
+                        "users"
+                      ]
+                    }
+                  },
+                  "required": [
+                    "daily",
+                    "failure_reasons",
+                    "from",
+                    "methods",
+                    "to",
+                    "totals"
                   ]
                 }
               }
@@ -6436,6 +6576,252 @@
                 }
               }
             }
+          },
+          "default": {
+            "$ref": "#/components/responses/Problem"
+          }
+        }
+      }
+    },
+    "/api/v1/projects/{id}/registration-tokens": {
+      "get": {
+        "operationId": "registration_tokens_list",
+        "tags": [
+          "registration_tokens"
+        ],
+        "summary": "List registration tokens",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "OK",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "properties": {
+                    "registration_endpoint": {
+                      "type": "string"
+                    },
+                    "registration_tokens": {
+                      "type": "array",
+                      "items": {
+                        "type": "object",
+                        "properties": {
+                          "created_at": {
+                            "type": "string",
+                            "format": "date-time"
+                          },
+                          "expires_at": {
+                            "type": [
+                              "string",
+                              "null"
+                            ]
+                          },
+                          "id": {
+                            "type": "string"
+                          },
+                          "last_used_at": {
+                            "type": [
+                              "string",
+                              "null"
+                            ]
+                          },
+                          "max_uses": {
+                            "type": [
+                              "integer",
+                              "null"
+                            ]
+                          },
+                          "name": {
+                            "type": "string"
+                          },
+                          "project_id": {
+                            "type": "string"
+                          },
+                          "revoked_at": {
+                            "type": [
+                              "string",
+                              "null"
+                            ]
+                          },
+                          "uses": {
+                            "type": "integer"
+                          }
+                        },
+                        "required": [
+                          "created_at",
+                          "expires_at",
+                          "id",
+                          "last_used_at",
+                          "max_uses",
+                          "name",
+                          "project_id",
+                          "revoked_at",
+                          "uses"
+                        ]
+                      }
+                    }
+                  },
+                  "required": [
+                    "registration_endpoint",
+                    "registration_tokens"
+                  ]
+                }
+              }
+            }
+          },
+          "default": {
+            "$ref": "#/components/responses/Problem"
+          }
+        }
+      },
+      "post": {
+        "operationId": "registration_tokens_create",
+        "tags": [
+          "registration_tokens"
+        ],
+        "summary": "Create registration token",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "properties": {
+                  "name": {
+                    "type": "string"
+                  },
+                  "expires_in": {
+                    "type": "integer"
+                  },
+                  "max_uses": {
+                    "type": "integer"
+                  }
+                },
+                "required": [
+                  "name"
+                ]
+              }
+            }
+          }
+        },
+        "responses": {
+          "201": {
+            "description": "Created",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "properties": {
+                    "created_at": {
+                      "type": "string",
+                      "format": "date-time"
+                    },
+                    "expires_at": {
+                      "type": [
+                        "string",
+                        "null"
+                      ]
+                    },
+                    "id": {
+                      "type": "string"
+                    },
+                    "last_used_at": {
+                      "type": [
+                        "string",
+                        "null"
+                      ]
+                    },
+                    "max_uses": {
+                      "type": [
+                        "integer",
+                        "null"
+                      ]
+                    },
+                    "name": {
+                      "type": "string"
+                    },
+                    "project_id": {
+                      "type": "string"
+                    },
+                    "registration_endpoint": {
+                      "type": "string"
+                    },
+                    "revoked_at": {
+                      "type": [
+                        "string",
+                        "null"
+                      ]
+                    },
+                    "token": {
+                      "type": "string"
+                    },
+                    "uses": {
+                      "type": "integer"
+                    }
+                  },
+                  "required": [
+                    "created_at",
+                    "expires_at",
+                    "id",
+                    "last_used_at",
+                    "max_uses",
+                    "name",
+                    "project_id",
+                    "registration_endpoint",
+                    "revoked_at",
+                    "token",
+                    "uses"
+                  ]
+                }
+              }
+            }
+          },
+          "default": {
+            "$ref": "#/components/responses/Problem"
+          }
+        }
+      }
+    },
+    "/api/v1/registration-tokens/{id}": {
+      "delete": {
+        "operationId": "registration_tokens_revoke",
+        "tags": [
+          "registration_tokens"
+        ],
+        "summary": "Revoke a SCIM token",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "204": {
+            "description": "Done"
           },
           "default": {
             "$ref": "#/components/responses/Problem"

@@ -226,6 +226,7 @@ OAUTHZ_ROUTES='{"api": "/manage/v1", "login": "/auth"}'   # merged; OAUTHZ_ROUTE
 | `userinfo` | `/oauth/userinfo` | UserInfo |
 | `end_session` | `/oauth/logout` | RP-initiated logout |
 | `jwks` | `/oauth/jwks` | signing keys |
+| `register` | `/oauth/register` (prefix) | dynamic client registration (RFC 7591/7592) |
 | `login` | `/login` (prefix) | sign-in flows, federation callbacks, SAML ACS |
 | `api` | `/api/v1` (prefix) | management API |
 | `scim` | `/scim/v2` (prefix) | SCIM 2.0 |

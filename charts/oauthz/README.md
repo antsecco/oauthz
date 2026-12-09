@@ -129,8 +129,8 @@ routes:
 ```
 
 Names: `authorize`, `token`, `par`, `device_authorization`, `device`,
-`introspect`, `revoke`, `userinfo`, `end_session`, `jwks`, `login`, `api`,
-`scim`, `ui`, `healthz`, `readyz`, `metrics`, `tls_ask`. See
+`introspect`, `revoke`, `userinfo`, `end_session`, `jwks`, `register`, `login`,
+`api`, `scim`, `ui`, `healthz`, `readyz`, `metrics`, `tls_ask`. See
 [docs/OPERATIONS.md](../../docs/OPERATIONS.md#routes).
 
 ## Values

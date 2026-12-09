@@ -567,6 +567,28 @@ independently with libxml2's exclusive C14N and Python `cryptography`
 | REQ-RISK-004 | **Where** `risk.notify_new_device` is set, **when** a user with a verified email and at least one other known device signs in from a new device, the system shall email them the time, browser and network; a failing mail provider shall not fail the sign-in. | T: `risk::known_devices_and_new_sign_in_emails` |
 | REQ-RISK-005 | The system shall let a user list their known devices (`GET /api/v1/me/devices`, never the cookie hash) and remove one (`DELETE /api/v1/me/devices/{id}`, audited `user.device_removed`), and answer 404 for another user's device. | T: `risk::known_devices_and_new_sign_in_emails` |
 
+### 25.12 Sign-in analytics (ANA)
+
+| ID | Requirement | Verification |
+|---|---|---|
+| REQ-ANA-001 | The system shall answer `GET /api/v1/analytics/sign-ins?days=N` (1–366, default 30) for principals with `can_view_audit` on the tenant, counting only that tenant's `session.login_succeeded` and `session.login_failed` audit events from UTC midnight `N-1` days ago: successful and failed sign-ins, the success rate, sign-ins with two or more distinct factors, distinct users and those who used a second factor (MFA adoption), each method (`amr`) once per sign-in, failure reasons, and a day-by-day series with every day present. Step-up re-authentications shall be counted apart and left out of the other figures, as shall failed ones, and a rate with nothing to divide by shall be `null`. All figures shall come from one snapshot of the log. | T: `analytics::sign_in_figures_come_from_the_audit_log`, unit `analytics::tests::rates_need_something_to_divide_by` |
+| REQ-ANA-004 | The system shall mark every `session.login_failed` event with `step_up`, true when the flow re-verifies an existing session, as `session.login_succeeded` events are. | T: `flows::*` (re-verifying a session) |
+| REQ-ANA-002 | **If** `days` is not a whole number from 1 to 366, **then** the system shall answer 400; without a credential 401, and without `can_view_audit` on the tenant 403. | T: `analytics::sign_in_figures_come_from_the_audit_log` |
+| REQ-ANA-003 | The console shall show the figures as tiles, a daily chart of successful and failed sign-ins with a legend, per-day tooltips and a table view, and method and failure-reason tables, over a 7, 30 or 90 day window. | T (browser): `ui/e2e/console.spec.ts` (sign-in analytics) |
+
+### 25.13 Dynamic client registration (DCR)
+
+| ID | Requirement | Verification |
+|---|---|---|
+| REQ-DCR-001 | The system shall let principals with `can_edit` on a project create (`name`, optional `expires_in` of 1 s to 366 days and `max_uses` of at least 1), list and revoke initial access tokens for it under `/api/v1/projects/{id}/registration-tokens` and `/api/v1/registration-tokens/{id}`, show a token's secret (`oaz_iat_…`) once and store it hashed, audit `registration.token_created` and `registration.token_revoked`, refuse impersonators creating one, answer 403 to anyone else and 404 for another tenant's token. | T: `registration::initial_access_tokens_are_managed_per_project`, `impersonation::tickets_restore_and_expiry` |
+| REQ-DCR-002 | **When** `POST /oauth/register` presents a live initial access token of the tenant as a Bearer token (not revoked, not expired, uses left), the system shall create an app in the token's project from the RFC 7591 metadata under the console's rules, spend one use of the token in the same transaction, audit `app.created` with the token as the actor's credential, and answer 201 with the client information: `client_id`, `client_id_issued_at`, the `client_secret` with `client_secret_expires_at` 0 for confidential clients, a `registration_access_token` (`oaz_rat_…`, stored hashed) and the `registration_client_uri`. Discovery shall advertise the endpoint as `registration_endpoint`. | T: `registration::registration_creates_apps_under_the_console_rules` |
+| REQ-DCR-003 | The system shall map metadata onto the client type: `token_endpoint_auth_method` `none` gives a native app with `application_type: native`, a device client when only the device grant is asked for, and a single-page app otherwise; an authenticating client is a service when it only uses `client_credentials`, otherwise a web app. Omitted grant types and authentication method shall default to `authorization_code` and `client_secret_basic`; metadata oauthz does not store shall be ignored. | T: `registration::registration_creates_apps_under_the_console_rules` |
+| REQ-DCR-004 | **If** registration metadata is not a JSON object, carries a software statement or `jwks_uri`, asks for a response type other than `code` (or `code` without the `authorization_code` grant), a native client that authenticates, an unknown `application_type`, an invalid logout or post-logout URI, an invalid scope or the `oauthz:api` scope, or breaks a rule the console enforces, **then** the system shall answer 400 `invalid_client_metadata`; an invalid redirect URI shall be 400 `invalid_redirect_uri`. Neither shall spend a use of the token. | T: `registration::registration_creates_apps_under_the_console_rules`, `registration::initial_access_tokens_expire_run_out_and_stay_in_their_tenant` |
+| REQ-DCR-005 | **If** the initial access token is missing, unknown, of another tenant, revoked, expired or used up, **then** the system shall answer 401 `invalid_token` with a `Bearer` challenge. Revoking a token shall leave the apps it registered. A storage failure shall be a 500 `server_error` and spend no use. | T: `registration::initial_access_tokens_expire_run_out_and_stay_in_their_tenant` |
+| REQ-DCR-006 | **When** a request to `/oauth/register/{client_id}` presents that client's registration access token, the system shall return the client's metadata (`GET`, without its secret), replace it (`PUT`, with omitted fields reset to their defaults, audited `app.updated` with the app as the actor) or delete the app (`DELETE`, 204). A `PUT` shall carry the client's `client_id`, a `client_secret` only if it matches, and shall not switch the client between public and confidential or native and web; otherwise 400 `invalid_client_metadata`. | T: `registration::registered_clients_are_managed_with_their_registration_access_token` |
+| REQ-DCR-007 | **If** the registration access token is missing or wrong, the client is unknown, deleted, of another tenant or was created in the console, **then** the system shall answer 401 `invalid_token` alike. | T: `registration::registered_clients_are_managed_with_their_registration_access_token`, `registration::initial_access_tokens_expire_run_out_and_stay_in_their_tenant` |
+| REQ-DCR-008 | The console shall let project editors create initial access tokens (showing the secret once), list them with their uses and expiry, and revoke them. | T (browser): `ui/e2e/console.spec.ts` (registration tokens) |
+
 ---
 
 # Part B — Combination requirements (flows that interact)
@@ -796,6 +818,8 @@ under proof.
 | `acme::*` (in-process ACME CA) | OPS-010, OPS-011 |
 | `custom_login::*` | UI-006, UI-007, UI-008 |
 | `risk::*` | RISK-001…005 |
+| `analytics::sign_in_figures_come_from_the_audit_log` | ANA-001, ANA-002 |
+| `flows::*` (re-verifying a session) | ANA-004 |
 | `flows::*` | CAP-003, LOGIN-003, LOGIN-009, PRIV-010, PRIV-019, STEP-001 |
 | `audit_stream::workers_ship_and_retry` | AUD-009 (workers, TLS and stdout sinks, retries) |
 | `cli::*` (the real binary) | OPS-016, OPS-011 (`serve` with built-in TLS), OPS-020 |
@@ -824,6 +848,10 @@ under proof.
 | `passwords::breach_check_fails_open` | ACCT-003 |
 | `principals::service_accounts_and_tokens` | PAT-003, PAT-005, PAT-006 |
 | `principals::tenants_and_projects_go_away` | SYS-006 |
+| `registration::initial_access_tokens_are_managed_per_project` | DCR-001 |
+| `registration::initial_access_tokens_expire_run_out_and_stay_in_their_tenant` | DCR-004, DCR-005, DCR-007 |
+| `registration::registered_clients_are_managed_with_their_registration_access_token` | DCR-006, DCR-007 |
+| `registration::registration_creates_apps_under_the_console_rules` | DCR-002, DCR-003, DCR-004 |
 | `roles::impersonators_cannot_hand_out_impersonation` | ROLE-002 |
 | `roles::role_lifecycle_and_assignees` | ROLE-001, ROLE-002 |
 | `tenant::providers_keep_secrets_send_and_go` | TEN-008 |
@@ -836,7 +864,7 @@ under proof.
 | `userinfo::userinfo_and_logout_edges` | OAUTH-UI-001, OAUTH-UI-002, OAUTH-LOGOUT-002, CMB-05-1, CMB-05-2, CMB-05-3, CMB-05-4 |
 | `users::administering_users` | USR-003, USR-007 |
 | `users::impersonators_find_users` | USR-003 |
-| `ui/e2e/console.spec.ts` (Playwright, `scripts/e2e.sh`) | UI-003 (password, refusal, reset), ACCT-001, ACCT-002, OPS-001, DEV-001, DEV-002 (hosted device page), FCL-002 |
+| `ui/e2e/console.spec.ts` (Playwright, `scripts/e2e.sh`) | UI-003 (password, refusal, reset), ACCT-001, ACCT-002, OPS-001, DEV-001, DEV-002 (hosted device page), FCL-002, DCR-008 |
 | `ui/e2e/stages.spec.ts` | UI-003 (TOTP enrollment and step-up, recovery code, email code, passkey with a virtual authenticator, consent) |
 | `ui/e2e/admin.spec.ts` | UI-002, UI-005, IMP-007, UI-003 (external OIDC IdP) |
 

@@ -45,9 +45,9 @@ sent) and names the URL to use.
 | `users` | `list`, `create`, `get`, `update`, `delete`, `set-state`, `set-password`, `invite`, `unlock`, `reset-mfa`, `credentials`, `remove-credential`, `identities`, `memberships`, `sessions`, `end-session`, `end-sessions`, `tokens`, `revoke-token` |
 | `orgs` | `list`, `create`, `get`, `update`, `delete`, `members`, `add-member`, `set-member-roles`, `remove-member` |
 | `projects`, `apps` | projects with `list-apps` and `create-app`; apps with `list`, `get`, `update`, `delete`, `rotate-secret` |
-| `teams`, `roles`, `domains`, `idps`, `scim-tokens`, `service-accounts` | `list`, `create` and, where the API has them, `get`, `update`, `delete`, `verify` (domains), `revoke` (SCIM tokens) and their members, assignees or tokens |
+| `teams`, `roles`, `domains`, `idps`, `scim-tokens`, `registration-tokens`, `service-accounts` | `list`, `create` and, where the API has them, `get`, `update`, `delete`, `verify` (domains), `revoke` (SCIM and registration tokens) and their members, assignees or tokens |
 | `tenant` | `get`, `update`, `settings`, `set-settings`, `providers`, `set-provider`, `delete-provider`, `test-provider` |
-| `keys`, `audit`, `authz`, `actions`, `impersonations`, `me`, `discovery` | signing keys, the audit log (`export` prints NDJSON), ReBAC checks and tuples, webhooks, impersonation, your own account, and the context, branding and OpenAPI documents |
+| `keys`, `audit`, `analytics`, `authz`, `actions`, `impersonations`, `me`, `discovery` | signing keys, the audit log (`export` prints NDJSON), sign-in analytics (`sign-ins`), ReBAC checks and tuples, webhooks, impersonation, your own account, and the context, branding and OpenAPI documents |
 | `system` | platform super-admin: tenants and platform impersonators |
 
 * Path parameters are positional arguments, in the order of the path:

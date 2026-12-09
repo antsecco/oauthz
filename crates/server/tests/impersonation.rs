@@ -395,6 +395,11 @@ async fn tickets_restore_and_expiry() {
     let r = step(&app, &flow, &format!("{fc}; {imp}"), "consent", json!({"approve": true})).await;
     assert_eq!(r.status, StatusCode::FORBIDDEN, "{}", String::from_utf8_lossy(&r.body));
     assert!(r.json()["type"].as_str().unwrap().ends_with("impersonation_restricted"), "{}", r.json());
+    // Nor may an impersonation hand out initial access tokens for dynamic
+    // client registration.
+    let r = w.ui(&imp, Method::POST, &format!("/api/v1/projects/{}/registration-tokens", p["id"].as_str().unwrap()), Some(json!({"name": "x"}))).await;
+    assert_eq!(r.status, StatusCode::FORBIDDEN, "{}", String::from_utf8_lossy(&r.body));
+    assert!(r.json()["type"].as_str().unwrap().ends_with("impersonation_restricted"), "{}", r.json());
     assert!(w.ui(&imp, Method::DELETE, "/api/v1/me/impersonation", None).await.status.is_success());
     // … but by the user.
     let al = w.sign_in("alice").await;

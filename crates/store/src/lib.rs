@@ -4,6 +4,7 @@
 //! audit events in the same transaction and enqueues webhook deliveries.
 
 pub mod actions;
+pub mod analytics;
 pub mod apps;
 pub mod audit;
 pub mod credentials;
@@ -22,6 +23,7 @@ pub mod otp;
 pub mod principals;
 pub mod projects;
 pub mod providers;
+pub mod registration;
 pub mod roles;
 pub mod scim;
 pub mod teams;

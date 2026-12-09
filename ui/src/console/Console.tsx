@@ -11,6 +11,7 @@ import { UserDetail, UserList } from "./Users";
 import { IdpList, SaDetail, SaList, ScimTokens, TeamDetail } from "./Access";
 import { Actions, AuthzPlayground, Domains, Keys, Providers, SystemTenants, TenantSettings } from "./Tenant";
 import { ImpersonationsPage, RolesPage } from "./Roles";
+import { AnalyticsPage } from "./Analytics";
 
 export function ConsoleShell() {
   const { me } = useMe();
@@ -50,7 +51,7 @@ export function ConsoleShell() {
     });
   }
   if (p.audit || admin) {
-    sections.push({ title: "Security", items: [{ to: "/console/audit", label: "Audit log" }, { to: "/console/impersonations", label: "Impersonations" }] });
+    sections.push({ title: "Security", items: [{ to: "/console/audit", label: "Audit log" }, { to: "/console/analytics", label: "Sign-in analytics" }, { to: "/console/impersonations", label: "Impersonations" }] });
   }
   if (p.super_admin || p.platform_impersonate) sections.push({ title: "System", items: [{ to: "/console/system", label: "Tenants" }] });
   sections.push({ title: "You", items: [{ to: "/account", label: "My account" }] });
@@ -85,6 +86,7 @@ export const consoleRoutes: RouteObject[] = [
   { path: "roles", element: <AdminOnly><RolesPage /></AdminOnly> },
   { path: "impersonations", element: <ImpersonationsPage /> },
   { path: "audit", element: <AuditPage /> },
+  { path: "analytics", element: <AnalyticsPage /> },
   { path: "system", element: <SystemTenants /> },
 ];
 

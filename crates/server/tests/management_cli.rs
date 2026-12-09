@@ -60,7 +60,7 @@ async fn help_and_usage_need_no_server() {
     for args in [&[][..], &["help"], &["--help"], &["-h"]] {
         let r = cli(&none, args).await;
         assert_eq!(r.code, 0, "{args:?}: {}", r.err);
-        assert!(r.out.contains("Groups: actions, apps, audit, authz, discovery"), "{}", r.out);
+        assert!(r.out.contains("Groups: actions, analytics, apps, audit, authz, discovery"), "{}", r.out);
         assert!(r.out.contains("rekey "), "the server's commands are listed too");
         assert!(r.out.contains("--cert-file PATH"), "{}", r.out);
     }

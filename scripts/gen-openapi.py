@@ -30,6 +30,7 @@ TYPE_SOURCES = sorted((ROOT / "crates/store/src").glob("*.rs")) + sorted((ROOT /
 PREFIX = {"system.rs": "/system"}
 TAGS = {
     "actions": "Actions",
+    "analytics": "Analytics",
     "audit": "Audit",
     "authz": "Authorization",
     "domains": "Domains",

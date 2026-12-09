@@ -654,7 +654,9 @@ async fn advance_as(
                 && let Some(u) = &ctx.user
             {
                 let audit = AuditCtx { tenant_id: t.tenant_id, actor: Actor::anonymous(), meta: meta.clone() };
-                let ev = Event::new(EventType::LoginFailed).resource(u.id).data(json!({"reason": "risk_blocked", "flow_id": ctx.flow.id}));
+                let ev = Event::new(EventType::LoginFailed)
+                    .resource(u.id)
+                    .data(json!({"reason": "risk_blocked", "flow_id": ctx.flow.id, "step_up": ctx.flow.session_id.is_some()}));
                 // Best effort, like the denial itself.
                 let _ = oauthz_store::audit::record(&s.db, audit, vec![ev]).await;
             }
@@ -1008,7 +1010,8 @@ pub async fn fail_step(s: &AppState, t: &Tenancy, ctx: &FlowCtx, meta: &RequestM
         _ => None,
     };
     let audit = AuditCtx { tenant_id: t.tenant_id, actor: Actor::anonymous(), meta: meta.clone() };
-    let mut ev = Event::new(EventType::LoginFailed).data(json!({"reason": reason, "flow_id": ctx.flow.id, "method": method}));
+    let mut ev =
+        Event::new(EventType::LoginFailed).data(json!({"reason": reason, "flow_id": ctx.flow.id, "method": method, "step_up": ctx.flow.session_id.is_some()}));
     let mut events = Vec::with_capacity(2);
     if let Some(u) = user {
         ev = ev.resource(u.id);
@@ -1064,7 +1067,9 @@ pub async fn refuse_if_locked(s: &AppState, t: &Tenancy, ctx: &FlowCtx, meta: &R
         let _ = s.verify_password("locked".into(), None).await;
     }
     let audit = AuditCtx { tenant_id: t.tenant_id, actor: Actor::anonymous(), meta: meta.clone() };
-    let ev = Event::new(EventType::LoginFailed).resource(u.id).data(json!({"reason": "account_locked", "flow_id": ctx.flow.id, "method": method}));
+    let ev = Event::new(EventType::LoginFailed)
+        .resource(u.id)
+        .data(json!({"reason": "account_locked", "flow_id": ctx.flow.id, "method": method, "step_up": ctx.flow.session_id.is_some()}));
     oauthz_store::audit::record(&s.db, audit, vec![ev]).await?;
     Err(failed(ctx, method))
 }

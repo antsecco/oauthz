@@ -72,6 +72,7 @@ async fn discovery(State(s): State<AppState>, t: Tenancy) -> Json<Value> {
         "userinfo_endpoint": u("userinfo"),
         "jwks_uri": u("jwks"),
         "revocation_endpoint": u("revoke"),
+        "registration_endpoint": u("register"),
         "introspection_endpoint": u("introspect"),
         "end_session_endpoint": u("end_session"),
         "pushed_authorization_request_endpoint": u("par"),
@@ -195,6 +196,7 @@ mod tests {
     const SOURCES: &[(&str, &str)] = &[
         ("", include_str!("api/actions.rs")),
         ("", include_str!("api/audit.rs")),
+        ("", include_str!("api/analytics.rs")),
         ("", include_str!("api/authz.rs")),
         ("", include_str!("api/domains.rs")),
         ("", include_str!("api/idps.rs")),
@@ -206,6 +208,7 @@ mod tests {
         ("", include_str!("api/projects.rs")),
         ("", include_str!("api/roles.rs")),
         ("", include_str!("api/scim_tokens.rs")),
+        ("", include_str!("api/registration_tokens.rs")),
         ("/system", include_str!("api/system.rs")),
         ("", include_str!("api/teams.rs")),
         ("", include_str!("api/tenant.rs")),

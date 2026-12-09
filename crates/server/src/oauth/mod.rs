@@ -17,6 +17,7 @@ mod exchange;
 mod issue;
 mod jar;
 mod par;
+mod register;
 mod token;
 pub(crate) mod userinfo;
 
@@ -55,6 +56,8 @@ pub fn router() -> Router<AppState> {
         .route("/oauth/userinfo", get(userinfo::userinfo).post(userinfo::userinfo))
         .route("/oauth/logout", get(userinfo::logout))
         .route("/oauth/jwks", get(userinfo::jwks))
+        .route("/oauth/register", post(register::register))
+        .route("/oauth/register/{client_id}", get(register::read).put(register::update).delete(register::delete))
 }
 
 /// The authorization request, validated and frozen into a login flow.
