@@ -66,8 +66,8 @@ pqc:
 
 # Serve well-known routes under other public paths (OAUTHZ_ROUTE_<NAME>).
 # Names: authorize, token, par, device_authorization, device, introspect,
-# revoke, userinfo, end_session, jwks, login, api, scim, ui, healthz, readyz,
-# metrics, tls_ask. The internal paths keep working.
+# revoke, userinfo, end_session, jwks, register, login, api, scim, ui, healthz,
+# readyz, metrics, tls_ask. The internal paths keep working.
 routes: {}
 #  token: /connect/token
 #  authorize: /connect/authorize

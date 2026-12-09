@@ -87,6 +87,8 @@ event_types! {
     IdentityLinked         => "user.identity_linked",      "An external identity was linked to a user";
     ScimTokenCreated       => "scim.token_created",        "A SCIM token was created";
     ScimTokenRevoked       => "scim.token_revoked",        "A SCIM token was revoked";
+    RegistrationTokenCreated => "registration.token_created", "An initial access token for dynamic client registration was created";
+    RegistrationTokenRevoked => "registration.token_revoked", "An initial access token for dynamic client registration was revoked";
     SessionRevoked         => "session.revoked",           "A session was revoked";
     LoginSucceeded         => "session.login_succeeded",   "A user signed in";
     LoginFailed            => "session.login_failed",      "A sign-in attempt failed";

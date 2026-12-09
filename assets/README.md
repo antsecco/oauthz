@@ -21,6 +21,11 @@ The antennae are as thick as the head's ring. The wordmarks are drawn as
 strokes, so they need no font. The PNGs are rendered from the SVGs;
 re-export them after changing one.
 
+The logos and marks are not covered by the repository's Elastic License
+2.0: they are under the
+[Ant Security brand licence](https://github.com/antsecco/brand/blob/main/LICENSE)
+(see [LICENSE](LICENSE)).
+
 The hosted UI carries its own copies of the oauthz mark:
 `ui/public/favicon.svg` and the inline `Mark` in
 `ui/src/components/Brand.tsx`. Update them with `icon.svg`.

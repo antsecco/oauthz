@@ -3342,6 +3342,80 @@
    ]
   }
  },
+ "get /api/v1/projects/{id}/registration-tokens": {
+  "status": 200,
+  "schema": {
+   "type": "object",
+   "properties": {
+    "registration_endpoint": {
+     "type": "string"
+    },
+    "registration_tokens": {
+     "type": "array",
+     "items": {
+      "type": "object",
+      "properties": {
+       "created_at": {
+        "type": "string",
+        "format": "date-time"
+       },
+       "expires_at": {
+        "type": [
+         "string",
+         "null"
+        ]
+       },
+       "id": {
+        "type": "string"
+       },
+       "last_used_at": {
+        "type": [
+         "string",
+         "null"
+        ]
+       },
+       "max_uses": {
+        "type": [
+         "integer",
+         "null"
+        ]
+       },
+       "name": {
+        "type": "string"
+       },
+       "project_id": {
+        "type": "string"
+       },
+       "revoked_at": {
+        "type": [
+         "string",
+         "null"
+        ]
+       },
+       "uses": {
+        "type": "integer"
+       }
+      },
+      "required": [
+       "created_at",
+       "expires_at",
+       "id",
+       "last_used_at",
+       "max_uses",
+       "name",
+       "project_id",
+       "revoked_at",
+       "uses"
+      ]
+     }
+    }
+   },
+   "required": [
+    "registration_endpoint",
+    "registration_tokens"
+   ]
+  }
+ },
  "get /api/v1/roles": {
   "status": 200,
   "schema": {
@@ -6435,6 +6509,73 @@
     "resource_uri",
     "tenant_id",
     "token_endpoint_auth_method"
+   ]
+  }
+ },
+ "post /api/v1/projects/{id}/registration-tokens": {
+  "status": 201,
+  "schema": {
+   "type": "object",
+   "properties": {
+    "created_at": {
+     "type": "string",
+     "format": "date-time"
+    },
+    "expires_at": {
+     "type": [
+      "string",
+      "null"
+     ]
+    },
+    "id": {
+     "type": "string"
+    },
+    "last_used_at": {
+     "type": [
+      "string",
+      "null"
+     ]
+    },
+    "max_uses": {
+     "type": [
+      "integer",
+      "null"
+     ]
+    },
+    "name": {
+     "type": "string"
+    },
+    "project_id": {
+     "type": "string"
+    },
+    "registration_endpoint": {
+     "type": "string"
+    },
+    "revoked_at": {
+     "type": [
+      "string",
+      "null"
+     ]
+    },
+    "token": {
+     "type": "string"
+    },
+    "uses": {
+     "type": "integer"
+    }
+   },
+   "required": [
+    "created_at",
+    "expires_at",
+    "id",
+    "last_used_at",
+    "max_uses",
+    "name",
+    "project_id",
+    "registration_endpoint",
+    "revoked_at",
+    "token",
+    "uses"
    ]
   }
  },

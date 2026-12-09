@@ -23,6 +23,7 @@ pub mod otp;
 pub mod principals;
 pub mod projects;
 pub mod providers;
+pub mod registration;
 pub mod roles;
 pub mod scim;
 pub mod teams;

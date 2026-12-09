@@ -8,7 +8,7 @@ issuer.
 
 | Path | |
 |---|---|
-| `/.well-known/openid-configuration`, `/oauth/{authorize,par,token,device_authorization,userinfo,introspect,revoke,logout,jwks}` | OIDC provider (per issuer host) |
+| `/.well-known/openid-configuration`, `/oauth/{authorize,par,token,device_authorization,userinfo,introspect,revoke,logout,jwks,register}` | OIDC provider (per issuer host) |
 | `/login/start`, `/login/flows/{id}/…`, `/login/callback` | browser login flow JSON API (drives the hosted UI or your own) |
 | `/api/v1/…` | management API (PAT, `oauthz:api` access token, or the browser session with `X-OAuthz-CSRF`) |
 | `/scim/v2/…` | SCIM 2.0 |
@@ -23,7 +23,7 @@ path with `OAUTHZ_ROUTE_<NAME>` or `OAUTHZ_ROUTES` (JSON); discovery, links, coo
 
 The management API covers tenants, tenant settings and providers, orgs (+ members, policy, branding),
 domains, users (+ state, password, sessions, credentials, MFA reset, memberships, identities, tokens),
-teams, custom roles, impersonation, projects, apps, service accounts and tokens, IdPs, SCIM tokens, signing keys, ReBAC,
+teams, custom roles, impersonation, projects, apps, registration tokens, service accounts and tokens, IdPs, SCIM tokens, signing keys, ReBAC,
 Actions, audit and sign-in analytics (`GET /api/v1/analytics/sign-ins?days=N`: success and failure counts, MFA adoption,
 method mix, failure reasons and a daily series, from the audit log, for principals who may read the tenant's audit log). Its OpenAPI 3.1 document is served at `/api/v1/openapi.json`; it is generated from the router
 and every response in the test suite is checked against it.
@@ -39,6 +39,39 @@ and every response in the test suite is checked against it.
 Errors are [RFC 9457](https://www.rfc-editor.org/rfc/rfc9457) problem
 documents (`application/problem+json`); OAuth endpoints answer OAuth error
 objects. List endpoints use cursor pagination (`limit`, `after` → `next`).
+
+## Dynamic client registration
+
+Apps can register themselves (RFC 7591) with an **initial access token**,
+created per project in the console or with `POST
+/api/v1/projects/{id}/registration-tokens` (`name`, optional `expires_in`
+seconds up to a year and `max_uses`; the token is shown once). Listing and
+revoking (`DELETE /api/v1/registration-tokens/{id}`) need the same right to
+edit the project.
+
+```bash
+curl -X POST https://auth.example.com/oauth/register \
+  -H "Authorization: Bearer $INITIAL_ACCESS_TOKEN" -H 'Content-Type: application/json' \
+  -d '{"client_name": "My app", "redirect_uris": ["https://app.example.com/cb"]}'
+```
+
+The app lands in the token's project and follows the console's rules:
+`authorization_code` needs redirect URIs, `private_key_jwt` needs `jwks` of
+ML-DSA keys (`jwks_uri` and software statements are refused), and the
+`oauthz:api` scope cannot be registered. The client type follows from the
+metadata: `token_endpoint_auth_method: none` makes a public client (`native`
+with `application_type: native`, a device client with only the device grant,
+otherwise a single-page app); a client that authenticates is a web app, or a
+service if it only uses `client_credentials`. Defaults are RFC 7591's:
+`authorization_code`, `client_secret_basic`. A refused registration does not
+spend a use of the token.
+
+The response carries the `client_secret` (confidential clients), a
+`registration_access_token` and the `registration_client_uri`, where the
+client reads (`GET`), replaces (`PUT`, with its `client_id`; omitted fields
+take their defaults, and it cannot switch between public and confidential or
+native and web) or deletes (`DELETE`) itself (RFC 7592). Revoking the initial
+access token leaves the apps it registered in place.
 
 ## Login flow API
 

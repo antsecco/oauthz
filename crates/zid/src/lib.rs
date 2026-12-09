@@ -174,6 +174,7 @@ kinds! {
     Impersonation  => "imp",     ImpersonationId,  ImpersonationM;
     Invitation     => "invite",  InvitationId,     InvitationM;
     Device         => "device",  DeviceId,         DeviceM;
+    Registration   => "regtoken", RegistrationTokenId, RegistrationM;
 }
 
 impl fmt::Display for Kind {
