@@ -24,7 +24,8 @@ path with `OAUTHZ_ROUTE_<NAME>` or `OAUTHZ_ROUTES` (JSON); discovery, links, coo
 The management API covers tenants, tenant settings and providers, orgs (+ members, policy, branding),
 domains, users (+ state, password, sessions, credentials, MFA reset, memberships, identities, tokens),
 teams, custom roles, impersonation, projects, apps, service accounts and tokens, IdPs, SCIM tokens, signing keys, ReBAC,
-Actions and audit. Its OpenAPI 3.1 document is served at `/api/v1/openapi.json`; it is generated from the router
+Actions, audit and sign-in analytics (`GET /api/v1/analytics/sign-ins?days=N`: success and failure counts, MFA adoption,
+method mix, failure reasons and a daily series, from the audit log, for principals who may read the tenant's audit log). Its OpenAPI 3.1 document is served at `/api/v1/openapi.json`; it is generated from the router
 and every response in the test suite is checked against it.
 
 ## Authentication

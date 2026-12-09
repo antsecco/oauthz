@@ -116,3 +116,28 @@ test("a device is signed in by entering its code in the browser", async ({ page,
   expect((await token.json()).id_token).toBeTruthy();
   expect(user_code).toMatch(/^[B-Z]{4}-[B-Z]{4}$/);
 });
+
+test("an administrator reads sign-in analytics as a chart and as a table", async ({ page }) => {
+  // The failed attempt and this sign-in both land in the audit log the page reads.
+  await page.goto("/ui/");
+  await page.getByLabel("Email or username").fill("e2e-admin");
+  await page.getByLabel("Password", { exact: true }).fill("not the password");
+  await page.getByRole("button", { name: "Sign in", exact: true }).click();
+  await expect(page.getByRole("alert")).toBeVisible();
+  await signIn(page, "e2e-admin", PASSWORD);
+  await page.goto("/ui/console");
+  await page.getByRole("link", { name: "Sign-in analytics" }).click();
+  await expect(page.getByRole("heading", { name: "Sign-in analytics" })).toBeVisible();
+  await expect(page.getByRole("img", { name: /Sign-ins per day/ })).toBeVisible();
+  await expect(page.getByRole("cell", { name: /Password/ })).toBeVisible();
+  await expect(page.getByRole("cell", { name: "bad password" })).toBeVisible();
+
+  await page.getByLabel("Window").selectOption("7");
+  await page.getByRole("button", { name: "Show table" }).click();
+  const today = new Date().toISOString().slice(0, 10);
+  const daily = page.locator("table").first();
+  await expect(daily.locator("tbody tr")).toHaveCount(7);
+  await expect(daily.getByRole("row", { name: new RegExp(today) })).toBeVisible();
+  await page.getByRole("button", { name: "Show chart" }).click();
+  await expect(page.getByRole("img", { name: /Sign-ins per day/ })).toBeVisible();
+});

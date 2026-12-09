@@ -278,6 +278,114 @@
    ]
   }
  },
+ "get /api/v1/analytics/sign-ins": {
+  "status": 200,
+  "schema": {
+   "type": "object",
+   "properties": {
+    "daily": {
+     "type": "array",
+     "items": {
+      "type": "object",
+      "properties": {
+       "date": {
+        "type": "string"
+       },
+       "failed": {
+        "type": "integer"
+       },
+       "succeeded": {
+        "type": "integer"
+       }
+      },
+      "required": [
+       "date",
+       "failed",
+       "succeeded"
+      ]
+     }
+    },
+    "failure_reasons": {
+     "type": "object",
+     "additionalProperties": {
+      "type": "integer"
+     }
+    },
+    "from": {
+     "type": "string"
+    },
+    "methods": {
+     "type": "object",
+     "additionalProperties": {
+      "type": "integer"
+     }
+    },
+    "to": {
+     "type": "string"
+    },
+    "totals": {
+     "type": "object",
+     "properties": {
+      "failed": {
+       "type": "integer"
+      },
+      "mfa_adoption": {
+       "type": [
+        "number",
+        "null"
+       ]
+      },
+      "mfa_rate": {
+       "type": [
+        "number",
+        "null"
+       ]
+      },
+      "mfa_sign_ins": {
+       "type": "integer"
+      },
+      "mfa_users": {
+       "type": "integer"
+      },
+      "step_ups": {
+       "type": "integer"
+      },
+      "succeeded": {
+       "type": "integer"
+      },
+      "success_rate": {
+       "type": [
+        "number",
+        "null"
+       ]
+      },
+      "users": {
+       "type": "integer"
+      }
+     },
+     "required": [
+      "failed",
+      "mfa_adoption",
+      "mfa_rate",
+      "mfa_sign_ins",
+      "mfa_users",
+      "step_ups",
+      "succeeded",
+      "success_rate",
+      "users"
+     ]
+    }
+   },
+   "required": [
+    "daily",
+    "failure_reasons",
+    "from",
+    "methods",
+    "to",
+    "totals"
+   ]
+  }
+ },
  "get /api/v1/apps": {
   "status": 200,
   "schema": {

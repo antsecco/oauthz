@@ -7,6 +7,10 @@ automatically on start).
 
 ## Unreleased
 
+- Added: sign-in analytics. `GET /api/v1/analytics/sign-ins?days=N` and a
+  console page (Security → Sign-in analytics) show successful and failed
+  sign-ins, the success rate, MFA adoption, the method mix, failure reasons
+  and a daily trend, counted from the audit log. Step-ups are counted apart.
 - Added: signed request objects (JAR, RFC 9101). Clients may send the
   authorization request as a JWT signed with one of their registered ML-DSA
   keys, in `request` at `/oauth/authorize` or pushed to `/oauth/par`; only
