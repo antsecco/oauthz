@@ -72,7 +72,7 @@ pub fn router() -> Router<AppState> {
         .route("/login/flows/{id}/password/reset", post(factors::password_reset))
         .route("/login/flows/{id}/cancel", post(cancel))
         .route("/login/flows/{id}/continue", post(continue_flow))
-        .route("/login/flows/{id}/resume", get(resume))
+        .route("/login/flows/{id}/resume", get(resume).post(resume_confirmed))
         .route("/login/flows/{id}/consent", post(consent))
         .route("/login/flows/{id}/idp/{idp}", get(federation::start))
         .route("/login/callback", get(federation::callback).post(federation::callback_form_post))
@@ -672,9 +672,10 @@ async fn deny(s: &AppState, t: &Tenancy, ctx: &FlowCtx, reply: Reply, message: &
 async fn complete(s: &AppState, t: &Tenancy, ctx: FlowCtx, meta: &RequestMeta, reply: Reply, extra: Option<Value>) -> Response {
     if ctx.via_handle {
         // A custom login page drove the flow. The session is created on
-        // oauthz instead, by a top-level navigation that carries the binding
-        // cookie: so a stolen handle cannot sign anyone in, and the session
-        // cookie is set first-party.
+        // oauthz instead, after the browser holding the binding cookie
+        // confirms the account ([`resume`]): so a stolen handle can neither
+        // sign anyone in nor choose the account a browser signs in to, and
+        // the session cookie is set first-party.
         let id = url::form_urlencoded::byte_serialize(ctx.id().as_bytes()).collect::<String>();
         return redirect_reply(reply, &s.config.routes.public_url(&t.issuer, &format!("/login/flows/{id}/resume")), Vec::new(), extra);
     }
@@ -796,7 +797,28 @@ async fn continue_flow(State(s): State<AppState>, t: Tenancy, Meta(meta): Meta, 
 /// the binding cookie counts here, never a handle: this is the browser that
 /// started the flow, so the session is created for it. A flow with steps
 /// left goes back to the login page.
+///
+/// A finished flow is not completed on this GET: whoever holds the handle
+/// chose the account, and a leaked handle could otherwise sign this browser
+/// in to the holder's account (login CSRF) by luring it here. The user
+/// confirms the account with a same-origin POST ([`resume_confirmed`]).
 async fn resume(State(s): State<AppState>, t: Tenancy, Meta(meta): Meta, mut headers: HeaderMap, Path(id): Path<String>) -> Response {
+    headers.remove(FLOW_HANDLE_HEADER);
+    let ctx = match load(&s, &t, &headers, &id).await {
+        Ok(c) => c,
+        Err(e) => return Reply::Form.error(&s, &id, e),
+    };
+    match (assess(&s, &t, &ctx, &meta).await, &ctx.user) {
+        (Ok(a), Some(user)) if a.stage == StageName::Complete => page::confirm_account(&s, &t, &id, &mask_user(user)).into_response(),
+        _ => advance(&s, &t, &id, &headers, &meta, Reply::Form, None).await,
+    }
+}
+
+/// The user confirmed the account on the resume page: complete the flow.
+async fn resume_confirmed(State(s): State<AppState>, t: Tenancy, Meta(meta): Meta, mut headers: HeaderMap, Path(id): Path<String>) -> Response {
+    if !same_origin_form(&t, &headers) {
+        return ApiError::forbidden("cross-site request refused").into_response();
+    }
     headers.remove(FLOW_HANDLE_HEADER);
     advance(&s, &t, &id, &headers, &meta, Reply::Form, None).await
 }

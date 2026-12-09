@@ -87,7 +87,7 @@ fn preflight_headers(origin: &str) -> Vec<(&'static str, String)> {
 
 #[tokio::test]
 async fn only_the_tenant_sets_a_safe_custom_login_page() {
-    let Ctx { app, super_token, _guard: _g, .. } = skip_without_db!();
+    let Ctx { app, state, super_token, _guard: _g, .. } = skip_without_db!();
     let w = World::new(&app, &super_token).await;
 
     // Orgs cannot send their members' tenant-wide passwords to a page of their own.
@@ -109,6 +109,33 @@ async fn only_the_tenant_sets_a_safe_custom_login_page() {
     w.custom_page(&format!("{PAGE}/signin")).await;
     let (s, b) = get(&app, BASE, "/api/v1/branding").await;
     assert_eq!((s, b["custom_login_url"].as_str()), (StatusCode::OK, Some("https://login.example.net/signin")));
+
+    // Values stored before these rules, when the field was unused: an org's
+    // comes back harmlessly with the rest of its branding and is dropped; a
+    // tenant's that fails the rules is not used.
+    sqlx::query("UPDATE orgs SET branding = jsonb_set(branding, '{custom_login_url}', '\"https://old.example/\"') WHERE id = $1")
+        .bind(&w.org)
+        .execute(&state.db)
+        .await
+        .unwrap();
+    let org = w.api(Method::GET, &format!("/api/v1/orgs/{}", w.org), json!({})).await;
+    let mut branding = org["branding"].clone();
+    assert_eq!(branding["custom_login_url"], "https://old.example/");
+    branding["display_name"] = json!("Corp Inc");
+    let saved = w.api(Method::PATCH, &format!("/api/v1/orgs/{}", w.org), json!({"branding": branding})).await;
+    assert!(saved["branding"]["custom_login_url"].is_null(), "{saved}");
+    let (s, _) = w.call(Method::PATCH, &format!("/api/v1/orgs/{}", w.org), json!({"branding": org_page})).await;
+    assert_eq!(s, StatusCode::BAD_REQUEST);
+
+    sqlx::query("UPDATE tenants SET branding = jsonb_set(branding, '{custom_login_url}', '\"http://login.example.net/\"') WHERE is_default")
+        .execute(&state.db)
+        .await
+        .unwrap();
+    state.caches.tenancy.clear();
+    let (_, b) = get(&app, BASE, "/api/v1/branding").await;
+    assert!(b["custom_login_url"].is_null(), "{b}");
+    let (r, _) = w.authorize().await;
+    assert!(!r.location().as_str().starts_with("http://login.example.net"), "{}", r.location());
 }
 
 #[tokio::test]
@@ -170,8 +197,24 @@ async fn a_custom_page_drives_the_flow_and_oauthz_finishes_it() {
     assert!(query(&r.location(), "error").is_some_and(|e| e.contains("another browser")), "{}", r.location());
     assert!(r.cookies().iter().all(|c| !c.starts_with("__Host-oauthz_session=")));
 
-    // The browser that started the flow finishes it: a session, and the code.
+    // The browser that started the flow is asked to confirm the account
+    // first: whoever held the handle chose it, and luring a browser here must
+    // not sign it in to someone else's account.
     let r = raw(&app, Method::GET, resume_path, &[("cookie", fc.clone())], None).await;
+    assert_eq!(r.status, StatusCode::OK, "{}", String::from_utf8_lossy(&r.body));
+    let page = String::from_utf8_lossy(&r.body).into_owned();
+    assert!(page.contains("Continue as <strong>a***@example.com</strong>"), "{page}");
+    assert!(page.contains(&format!("action=\"{resume}\"")) && page.contains("/cancel\""), "{page}");
+    assert!(r.cookies().iter().all(|c| !c.starts_with("__Host-oauthz_session=")));
+    // The confirmation must be a same-origin form post.
+    let form = |origin: &str| vec![("cookie", fc.clone()), ("content-type", FORM.to_owned()), ("origin", origin.to_owned())];
+    let r = raw(&app, Method::POST, resume_path, &form(PAGE), Some(String::new())).await;
+    assert_eq!(r.status, StatusCode::FORBIDDEN);
+    let r = raw(&app, Method::POST, resume_path, &[("cookie", fc.clone())], Some(String::new())).await;
+    assert_eq!(r.status, StatusCode::FORBIDDEN);
+
+    // Confirmed: a session, and the code.
+    let r = raw(&app, Method::POST, resume_path, &form(ISSUER), Some(String::new())).await;
     assert_eq!(r.status, StatusCode::SEE_OTHER, "{}", String::from_utf8_lossy(&r.body));
     let back = r.location();
     assert_eq!((back.host_str(), back.path()), (Some("app.example"), "/cb"));

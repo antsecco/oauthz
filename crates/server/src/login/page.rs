@@ -33,6 +33,23 @@ fn shell(title: &str, body: &str) -> Html<String> {
     ))
 }
 
+/// The resume page of a flow a custom login page drove: the user confirms
+/// the account before the session is created (see `super::resume`).
+pub fn confirm_account(s: &AppState, t: &Tenancy, flow: &str, who: &str) -> Html<String> {
+    let id = url::form_urlencoded::byte_serialize(flow.as_bytes()).collect::<String>();
+    let action = html_escape(&s.config.routes.public_url(&t.issuer, &format!("/login/flows/{id}/resume")));
+    let cancel = html_escape(&s.config.routes.public_url(&t.issuer, &format!("/login/flows/{id}/cancel")));
+    shell(
+        "Continue signing in",
+        &format!(
+            "<h1>Continue signing in</h1><p>Continue as <strong>{}</strong>?</p>{}\
+             <form method=post action=\"{cancel}\"><button type=submit class=alt>This isn't me</button></form>",
+            html_escape(who),
+            form(&action, "", "Continue"),
+        ),
+    )
+}
+
 fn form(action: &str, fields: &str, button: &str) -> String {
     format!("<form method=post action=\"{action}\">{fields}<button type=submit>{button}</button></form>")
 }

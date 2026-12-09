@@ -32,9 +32,14 @@ function ThemeFields({ theme, onChange }: { theme: any; onChange: (t: any) => vo
   );
 }
 
-/** Edits a `Branding` value (tenant or org). Unset fields inherit. */
-export function BrandingEditor({ value, onSave }: { value: any; onSave: (b: any) => Promise<unknown> }) {
-  const [b, setB] = useState<any>(() => ({ theme: {}, texts: {}, templates: {}, ...value }));
+/** Edits a `Branding` value (tenant or org). Unset fields inherit. Only a
+ * tenant has a custom login page (users are tenant-wide). */
+export function BrandingEditor({ value, onSave, tenant = false }: { value: any; onSave: (b: any) => Promise<unknown>; tenant?: boolean }) {
+  const [b, setB] = useState<any>(() => {
+    const init = { theme: {}, texts: {}, templates: {}, ...value };
+    if (!tenant) delete init.custom_login_url;
+    return init;
+  });
   const a = useAction();
   const [saved, setSaved] = useState(false);
   const set = (k: string) => (e: React.ChangeEvent<HTMLInputElement | HTMLTextAreaElement>) => {
@@ -54,7 +59,7 @@ export function BrandingEditor({ value, onSave }: { value: any; onSave: (b: any)
         <Field label="Logo URL"><input type="url" value={b.logo_url ?? ""} onChange={set("logo_url")} /></Field>
         <Field label="Logo URL (dark mode)"><input type="url" value={b.logo_dark_url ?? ""} onChange={set("logo_dark_url")} /></Field>
         <Field label="Favicon URL"><input type="url" value={b.favicon_url ?? ""} onChange={set("favicon_url")} /></Field>
-        <Field label="Custom login page URL" hint="Tenant only: sign-in is sent to this page, which drives the flow with the handle in its URL fragment."><input type="url" value={b.custom_login_url ?? ""} onChange={set("custom_login_url")} /></Field>
+        {tenant ? <Field label="Custom login page URL" hint="Sign-in is sent to this page, which drives the flow with the handle in its URL fragment."><input type="url" value={b.custom_login_url ?? ""} onChange={set("custom_login_url")} /></Field> : null}
         <Field label="Terms URL"><input type="url" value={b.terms_url ?? ""} onChange={set("terms_url")} /></Field>
         <Field label="Privacy URL"><input type="url" value={b.privacy_url ?? ""} onChange={set("privacy_url")} /></Field>
       </div>

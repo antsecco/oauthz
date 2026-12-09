@@ -102,10 +102,15 @@ async fn list(State(s): State<AppState>, auth: Auth, Query(q): Query<ListQuery>)
     Ok(Json(json!({"orgs": out, "next": next})))
 }
 
-async fn update(State(s): State<AppState>, auth: Auth, Path(id): Path<OrgId>, Json(req): Json<OrgPatch>) -> Result<Json<Value>, ApiError> {
-    orgs::get(&s.db, auth.tenancy.tenant_id, id).await?;
+async fn update(State(s): State<AppState>, auth: Auth, Path(id): Path<OrgId>, Json(mut req): Json<OrgPatch>) -> Result<Json<Value>, ApiError> {
+    let current = orgs::get(&s.db, auth.tenancy.tenant_id, id).await?;
     auth.require(&s, &ObjectRef::from_zid(id), "can_manage").await?;
-    if let Some(b) = &req.branding {
+    if let Some(b) = &mut req.branding {
+        // A value stored before the rule (and ignored since) may come back
+        // with the rest of the branding: drop it rather than refuse the save.
+        if b.custom_login_url.is_some() && b.custom_login_url == current.branding.custom_login_url {
+            b.custom_login_url = None;
+        }
         org_branding_ok(b)?;
     }
     let mut tx = auth.begin(&s).await?;

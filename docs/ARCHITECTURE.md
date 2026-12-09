@@ -338,7 +338,8 @@ Implemented in `crates/authz`. Zanzibar-style:
   same origin. A tenant can instead set `custom_login_url`: flows are sent to that page,
   which drives the flow API cross-origin with a flow handle (an HMAC of the flow and its
   browser binding, carried in the URL fragment), and the flow is finished back on oauthz
-  at `/login/flows/{id}/resume`, where only the binding cookie counts. Only the tenant
+  at `/login/flows/{id}/resume`, where only the binding cookie counts and the user
+  confirms the account (so a leaked handle cannot pick it). Only the tenant
   sets it, because users are tenant-wide; see
   [UI_CUSTOMIZATION.md](UI_CUSTOMIZATION.md#a-login-page-on-another-origin).
 - The UI fetches `GET /api/v1/branding` (resolved for the current host) at boot, so a

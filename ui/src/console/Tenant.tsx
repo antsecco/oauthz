@@ -22,7 +22,7 @@ export function TenantSettings() {
         <>
           <TenantName tenant={tenant.data.tenant} reload={tenant.reload} />
           <Card title="Branding">
-            <BrandingEditor value={tenant.data.tenant.branding} onSave={async (branding) => { await api.patch("/api/v1/tenant", { branding }); tenant.reload(); }} />
+            <BrandingEditor tenant value={tenant.data.tenant.branding} onSave={async (branding) => { await api.patch("/api/v1/tenant", { branding }); tenant.reload(); }} />
           </Card>
         </>
       ) : null}
@@ -525,7 +525,7 @@ export function SystemTenants() {
               <input style={{ maxWidth: 360 }} value={name} onChange={(e) => setName(e.target.value)} />
               <Button type="submit" kind="primary">Rename</Button>
             </form>
-            <BrandingEditor value={edit.branding} onSave={async (branding) => { await api.patch(`/api/v1/system/tenants/${enc(edit.id)}`, { branding }); t.reload(); }} />
+            <BrandingEditor tenant value={edit.branding} onSave={async (branding) => { await api.patch(`/api/v1/system/tenants/${enc(edit.id)}`, { branding }); t.reload(); }} />
           </div>
         </Modal>
       ) : null}

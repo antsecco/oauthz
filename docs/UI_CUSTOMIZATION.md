@@ -336,11 +336,22 @@ Your page:
 3. When an answer has `"status": "complete"`, sends the browser to its
    `redirect_to` (`<issuer>/login/flows/<flow>/resume`).
 
-oauthz finishes the flow there, creates the session and redirects to the
-app. It finishes only for the browser holding the flow's cookie, which was
-set before the browser left for your page: a leaked handle can drive the
-steps but cannot sign anyone in. Federation and form errors come back to
-oauthz and are sent on to your page with the same handle.
+oauthz shows a short "Continue as …" page there; when the user confirms,
+it creates the session and redirects to the app. It finishes only for the
+browser holding the flow's cookie, which was set before the browser left
+for your page, and only after that browser's user confirmed the account: a
+leaked handle can drive the steps, but can neither sign anyone in nor sign
+a browser in to the handle holder's account.
+
+Federation errors and form errors are shown on oauthz's own sign-in page.
+A browser that comes back to oauthz with steps still to do (after
+federation, for example) is sent on to your page with the same handle.
+
+Passkeys are bound to oauthz's host (or to the tenant's shared passkey
+domain), so a page on another origin can offer them only if that origin is
+listed for the passkey domain under WebAuthn related origins (see the
+shared passkey domain in the tenant settings); otherwise leave passkeys to
+a page on oauthz's own host.
 
 ## Paths
 

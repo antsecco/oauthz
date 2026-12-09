@@ -56,8 +56,10 @@ calls the same endpoints on the issuer with the handle in the
 `X-OAuthz-Flow-Handle` header and no cookies; CORS allows only the page's
 origin. When the last step is done the answer is `{"status": "complete",
 "redirect_to": "<issuer>/login/flows/{id}/resume"}`: the page sends the
-browser there, and oauthz finishes the flow only with the flow cookie of the
-browser that started it, so a stolen handle cannot sign anyone in.
+browser there, where the user confirms the account and oauthz finishes the
+flow (a same-origin `POST` to the same URL) only with the flow cookie of the
+browser that started it. A stolen handle can neither sign anyone in nor
+choose the account a browser signs in to.
 
 ## Signed webhooks (Actions)
 

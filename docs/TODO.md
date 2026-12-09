@@ -32,4 +32,5 @@ Status: **next** is being worked on; **later** waits for prioritisation.
   default, or left out.
 
 Localisation of the hosted UI (built-in translations) is out of scope for
-now; tenants can already override every text per language.
+now; tenants can already override the hosted UI's text keys per language
+(see [UI_CUSTOMIZATION.md](UI_CUSTOMIZATION.md#texts-and-translations)).
