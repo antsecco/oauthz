@@ -253,6 +253,10 @@ async fn start(s: &AppState, t: &Tenancy, meta: RequestMeta, headers: &HeaderMap
         let _ = store::withdraw(&s.db, t.tenant_id, &id).await.inspect_err(|e| tracing::error!(error = %e, "backchannel authentication request not withdrawn"));
         return Err(OAuthError::server_error("the user could not be notified"));
     }
+    // Counted again once opened, so a slow opening is not reported as lifetime
+    // the request no longer has. Opening succeeded only before expiry, and an
+    // open request is never withdrawn, so it is reported with at least a second.
+    let left = ((expires_at - now()).as_seconds_f64().ceil() as i64).max(1);
     let mut v = json!({"auth_req_id": auth_req_id, "expires_in": left});
     if !ping {
         v["interval"] = json!(POLL_INTERVAL_SECS);
