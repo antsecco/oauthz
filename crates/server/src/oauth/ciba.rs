@@ -209,6 +209,7 @@ async fn start(s: &AppState, t: &Tenancy, meta: RequestMeta, headers: &HeaderMap
             binding_message: message.as_deref(),
             interval_secs: POLL_INTERVAL_SECS,
             ping_sealed: ping_sealed.as_deref(),
+            announced: notify == CibaNotify::Actions,
             expires_at,
         },
         MAX_PENDING,
@@ -233,12 +234,19 @@ async fn start(s: &AppState, t: &Tenancy, meta: RequestMeta, headers: &HeaderMap
         return Err(OAuthError::invalid_request("this user already has too many pending requests from this client"));
     }
     tx.commit().await.map_err(server_error)?;
-    // Delivery happens outside the transaction (it may be slow); a request
-    // the user was not told about in time is withdrawn.
+    // Delivery happens outside the transaction (it may be slow). Only a
+    // request the user was told about in time is opened to their answer;
+    // any other is withdrawn, and stays unanswerable if that fails too.
     let sent = notify_user(s, t, notify, &user, &app.app.name, message.as_deref(), &approval_url).await;
     // Whole seconds left, rounded up: a prompt delivery reports the full lifetime.
     let left = (expires_at - now()).as_seconds_f64().ceil() as i64;
-    if sent.is_err() || left <= 0 {
+    let opened = sent.is_ok()
+        && left > 0
+        && store::announce(&s.db, t.tenant_id, &id)
+            .await
+            .inspect_err(|e| tracing::error!(error = %e, "backchannel authentication request not opened"))
+            .unwrap_or(false);
+    if !opened {
         let _ = store::withdraw(&s.db, t.tenant_id, &id).await.inspect_err(|e| tracing::error!(error = %e, "backchannel authentication request not withdrawn"));
         return Err(OAuthError::server_error("the user could not be notified"));
     }

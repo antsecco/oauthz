@@ -485,8 +485,22 @@ async fn what_is_refused() {
     let r = w.start(&kiosk, &[("login_hint", "gina")]).await;
     assert_eq!(r.1["error_description"].as_str(), Some("the user could not be notified"), "{}", r.1);
     assert_eq!(pending(w.users["gina"].clone()).await, gina_before + 1);
-    w.sql("DROP TRIGGER keep_row ON ciba_requests", &[]).await;
+    // It was never opened, so even its handle cannot answer it.
+    let kept = w.newest_request("gina").await;
+    assert_eq!(w.lookup(&g, &kept).await.status, StatusCode::NOT_FOUND);
+    assert_eq!(w.decide(&g, &kept, true).await.status, StatusCode::NOT_FOUND);
     w.api(Method::DELETE, "/api/v1/tenant/providers/email", None).await;
+    // Delivered, but not opened (and not withdrawn): the link the user got
+    // leads nowhere, as the client was told.
+    w.sql("CREATE TRIGGER keep_closed BEFORE UPDATE OF announced ON ciba_requests FOR EACH ROW EXECUTE FUNCTION keep_row()", &[]).await;
+    let r = w.start(&kiosk, &[("login_hint", "gina")]).await;
+    assert_eq!((r.0, r.1["error_description"].as_str()), (StatusCode::INTERNAL_SERVER_ERROR, Some("the user could not be notified")), "{}", r.1);
+    let mailed = w.request_id("gina@example.com");
+    assert_eq!(mailed, w.newest_request("gina").await);
+    assert_eq!(w.lookup(&g, &mailed).await.status, StatusCode::NOT_FOUND);
+    assert_eq!(w.decide(&g, &mailed, true).await.status, StatusCode::NOT_FOUND);
+    w.sql("DROP TRIGGER keep_closed ON ciba_requests", &[]).await;
+    w.sql("DROP TRIGGER keep_row ON ciba_requests", &[]).await;
 
     // Storage failures.
     w.sql("ALTER TABLE ciba_requests ADD CONSTRAINT no_rows CHECK (false) NOT VALID", &[]).await;
@@ -589,6 +603,28 @@ async fn ping_mode_and_client_settings() {
     assert_eq!(w.decide(&a, &w.request_id("alice@example.com"), false).await.status, StatusCode::NO_CONTENT);
     assert_eq!(calls(&seen, 2).await[1].1, json!({"auth_req_id": denied}));
     assert_eq!(err(&w.poll(&bank, &denied).await), "access_denied");
+    // A request whose email failed, and whose withdrawal failed too, cannot
+    // be approved by its handle, so its auth_req_id is never pinged to a
+    // client that was told the request failed.
+    let (s, _) = w
+        .api(
+            Method::PUT,
+            "/api/v1/tenant/providers/email",
+            Some(json!({"provider": "http", "endpoint": "http://127.0.0.1:1/x", "signing_key": "k".repeat(32)})),
+        )
+        .await;
+    assert_eq!(s, StatusCode::OK);
+    w.sql("CREATE FUNCTION keep_row() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN RAISE EXCEPTION 'kept'; END $$", &[]).await;
+    w.sql("CREATE TRIGGER keep_row BEFORE DELETE ON ciba_requests FOR EACH ROW EXECUTE FUNCTION keep_row()", &[]).await;
+    let r = w.start(&bank, &[("login_hint", "alice"), ("client_notification_token", "tok-lost")]).await;
+    assert_eq!((r.0, r.1["error_description"].as_str()), (StatusCode::INTERNAL_SERVER_ERROR, Some("the user could not be notified")), "{}", r.1);
+    let lost = w.newest_request("alice").await;
+    assert_eq!(w.lookup(&a, &lost).await.status, StatusCode::NOT_FOUND);
+    assert_eq!(w.decide(&a, &lost, true).await.status, StatusCode::NOT_FOUND);
+    w.sql("DROP TRIGGER keep_row ON ciba_requests", &[]).await;
+    w.api(Method::DELETE, "/api/v1/tenant/providers/email", None).await;
+    tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+    assert_eq!(seen.lock().unwrap().len(), 2, "nothing pinged");
 
     // Endpoints refused by the outbound policy, unreachable, or removed
     // since: the answer stands, and nothing is sent.

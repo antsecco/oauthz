@@ -28,6 +28,7 @@ CREATE TABLE ciba_requests (
     interval_secs    INT NOT NULL,
     last_polled_at   TIMESTAMPTZ,
     ping_sealed      BYTEA,
+    announced        BOOLEAN NOT NULL DEFAULT false,
     expires_at       TIMESTAMPTZ NOT NULL,
     created_at       TIMESTAMPTZ NOT NULL DEFAULT now()
 );

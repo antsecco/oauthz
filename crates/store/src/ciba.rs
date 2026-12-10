@@ -47,6 +47,9 @@ pub struct NewRequest<'a> {
     pub binding_message: Option<&'a str>,
     pub interval_secs: i32,
     pub ping_sealed: Option<&'a [u8]>,
+    /// Whether the user is already asked once this commits (Actions);
+    /// otherwise [`announce`] opens it after delivery.
+    pub announced: bool,
     pub expires_at: OffsetDateTime,
 }
 
@@ -75,8 +78,8 @@ pub async fn create(tx: &mut AuditedTx, r: &NewRequest<'_>, max_pending: i64, da
         return Ok(false);
     }
     sqlx::query(
-        "INSERT INTO ciba_requests (id, tenant_id, app_id, auth_req_id_hash, user_id, scopes, org_id, binding_message, interval_secs, ping_sealed, expires_at)
-         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11)",
+        "INSERT INTO ciba_requests (id, tenant_id, app_id, auth_req_id_hash, user_id, scopes, org_id, binding_message, interval_secs, ping_sealed, announced, expires_at)
+         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12)",
     )
     .bind(r.id)
     .bind(tenant_id.to_string())
@@ -88,11 +91,26 @@ pub async fn create(tx: &mut AuditedTx, r: &NewRequest<'_>, max_pending: i64, da
     .bind(r.binding_message)
     .bind(r.interval_secs)
     .bind(r.ping_sealed)
+    .bind(r.announced)
     .bind(r.expires_at)
     .execute(tx.conn())
     .await?;
     tx.record(Event::new(EventType::CibaRequested).resource(r.user_id).data(data));
     Ok(true)
+}
+
+/// Opens a request to the user's answer once they were told about it;
+/// `false` if it is no longer pending. Until then neither the link nor a
+/// guessed or leaked handle can answer it, so a request whose delivery
+/// failed stays unusable even if withdrawing it fails too. Not audited:
+/// `user.ciba_requested` is the record.
+pub async fn announce(pool: &PgPool, tenant_id: TenantId, id: &str) -> Result<bool> {
+    let r = sqlx::query("UPDATE ciba_requests SET announced = true WHERE tenant_id = $1 AND id = $2 AND status = 'pending' AND expires_at > now()")
+        .bind(tenant_id.to_string())
+        .bind(id)
+        .execute(pool)
+        .await?;
+    Ok(r.rows_affected() == 1)
 }
 
 /// Removes a request the user could not be told about. Not audited: it was
@@ -102,11 +120,11 @@ pub async fn withdraw(pool: &PgPool, tenant_id: TenantId, id: &str) -> Result<()
     Ok(())
 }
 
-/// An undecided, unexpired request by its approval handle.
+/// An undecided, unexpired, announced request by its approval handle.
 pub async fn pending(pool: &PgPool, tenant_id: TenantId, id: &str) -> Result<Option<CibaRequest>> {
     // Only the code-defined column list is interpolated; values are bound.
     Ok(sqlx::query_as(sqlx::AssertSqlSafe(format!(
-        "SELECT {COLS} FROM ciba_requests WHERE tenant_id = $1 AND id = $2 AND status = 'pending' AND expires_at > now()"
+        "SELECT {COLS} FROM ciba_requests WHERE tenant_id = $1 AND id = $2 AND status = 'pending' AND announced AND expires_at > now()"
     )))
     .bind(tenant_id.to_string())
     .bind(id)
@@ -118,7 +136,7 @@ pub async fn pending(pool: &PgPool, tenant_id: TenantId, id: &str) -> Result<Opt
 pub async fn decide(conn: &mut PgConnection, tenant_id: TenantId, id: &str, d: &Decision<'_>) -> Result<bool> {
     let r = sqlx::query(
         "UPDATE ciba_requests SET status = $3, session_id = $4, auth_time = $5, amr = $6
-          WHERE tenant_id = $1 AND id = $2 AND user_id = $7 AND status = 'pending' AND expires_at > now()",
+          WHERE tenant_id = $1 AND id = $2 AND user_id = $7 AND status = 'pending' AND announced AND expires_at > now()",
     )
     .bind(tenant_id.to_string())
     .bind(id)
