@@ -38,7 +38,7 @@ async fn create(State(s): State<AppState>, auth: Auth, Json(req): Json<CreateTok
         oauthz_store::orgs::get(&s.db, auth.tenancy.tenant_id, o).await?;
     }
     let mut tx = auth.begin(&s).await?;
-    let (t, secret) = scim::create(&mut tx, req.org_id, &req.name).await?;
+    let (t, secret) = scim::create(&mut tx, req.org_id, &req.name, None).await?;
     tx.commit().await?;
     let mut v = serde_json::to_value(&t).unwrap_or_default();
     // Shown once.

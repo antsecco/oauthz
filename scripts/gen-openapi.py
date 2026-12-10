@@ -43,6 +43,7 @@ TAGS = {
     "projects": "Projects and apps",
     "roles": "Roles",
     "scim_tokens": "SCIM",
+    "setup_links": "Organizations",
     "system": "Platform",
     "teams": "Teams",
     "tenant": "Tenant",

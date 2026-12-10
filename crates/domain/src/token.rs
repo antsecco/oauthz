@@ -30,6 +30,8 @@ pub enum SecretKind {
     Iat,
     /// RFC 7592 registration access token.
     Rat,
+    /// Self-service setup link for a customer's IT admin.
+    Setup,
 }
 
 impl SecretKind {
@@ -41,6 +43,7 @@ impl SecretKind {
             Self::Scim => "oaz_scim_",
             Self::Iat => "oaz_iat_",
             Self::Rat => "oaz_rat_",
+            Self::Setup => "oaz_setup_",
         }
     }
 }
@@ -115,5 +118,6 @@ mod tests {
         assert!(!format!("{s:?}").contains(&s.plaintext));
         assert!(generate_secret(SecretKind::Iat).plaintext.starts_with("oaz_iat_"));
         assert!(generate_secret(SecretKind::Rat).plaintext.starts_with("oaz_rat_"));
+        assert!(generate_secret(SecretKind::Setup).plaintext.starts_with("oaz_setup_"));
     }
 }

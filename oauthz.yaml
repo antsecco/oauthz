@@ -204,6 +204,7 @@ OAUTHZ_ROUTE_REGISTER: null  # /oauth/register
 OAUTHZ_ROUTE_LOGIN: null  # /login
 OAUTHZ_ROUTE_API: null  # /api/v1
 OAUTHZ_ROUTE_SCIM: null  # /scim/v2
+OAUTHZ_ROUTE_SETUP: null  # /setup
 OAUTHZ_ROUTE_UI: null  # /ui
 OAUTHZ_ROUTE_HEALTHZ: null  # /healthz
 OAUTHZ_ROUTE_READYZ: null  # /readyz

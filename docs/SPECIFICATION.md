@@ -599,7 +599,17 @@ independently with libxml2's exclusive C14N and Python `cryptography`
 | REQ-RAR-004 | **When** a code or refresh token with authorization details is redeemed, the system shall put the details in the access token's `authorization_details` claim (protected from Actions) and the token response; a token request's `authorization_details` shall narrow them to a non-empty subset of those granted (each detail exactly as granted), else 400 `invalid_authorization_details` without spending the code or rotating the refresh token. The refresh token shall keep the whole grant, and introspection shall report a refresh token's grant and an access token's details. | T: `rar::authorization_code_and_refresh` |
 | REQ-RAR-005 | **When** a client credentials request carries `authorization_details`, the system shall check them as at the authorization endpoint and put them in the token; the device grant, its device authorization request and token exchange shall refuse them with `invalid_authorization_details`. | T: `rar::client_credentials`, `rar::refusals` |
 
-### 25.15 Client libraries: TypeScript SDK (SDK) and Terraform provider (TF)
+### 25.15 Setup links (SETUP)
+
+| ID | Requirement | Verification |
+|---|---|---|
+| REQ-SETUP-001 | The system shall let principals with `can_manage` on an org create (`name` of 1–200 characters, `sso` and `scim` defaulting to true but not both false, optional `expires_in` of one hour to 30 days, default 7 days), list and revoke setup links under `/api/v1/orgs/{id}/setup-links` and `/api/v1/setup-links/{id}`, show the link's token (`oaz_setup_…`) once, inside a hosted UI URL's fragment, and store it hashed, audit `setup.link_created` and `setup.link_revoked`, refuse impersonators creating one, answer 403 to anyone else (other members, another org's admins) and 404 for another tenant's org or link. Revoking a revoked link shall be 404. | T: `setup_links::org_admins_create_list_and_revoke_setup_links`, `impersonation::tickets_restore_and_expiry` |
+| REQ-SETUP-002 | **When** a request to `/setup` presents a live setup link of the tenant as a Bearer token (not revoked, not expired), the system shall record its use and answer with no-store: `GET /setup` returns the org, the link's expiry and permissions, and, where allowed, the identity provider kinds offered, the service-provider values to enter at the IdP (SAML entity ID, ACS and metadata URLs, OIDC redirect URI, all under the public routes), the org's IdP configured through the link, the SCIM base URL and the link's SCIM tokens. **If** the token is missing, unknown, of another tenant, revoked or expired, **then** the system shall answer 401 alike. | T: `setup_links::only_live_setup_links_are_accepted`, `setup_links::a_setup_link_configures_the_orgs_identity_provider` |
+| REQ-SETUP-003 | **When** a link that allows SSO puts an identity provider (`PUT /setup/idp`, kind `saml`, `oidc`, `microsoft`, `google`, `okta`, `onelogin` or `auth0`), the system shall validate it under the console's rules and create the org's IdP under the id reserved for the link (201) or replace it (200), keep the stored client secret when none is sent, remove it when an empty one is sent and seal a new one, audit `idp.created` / `idp.updated` with the link as the actor's credential, and let `DELETE /setup/idp` remove it (404 when there is none). The IdP shall be owned by the org and so only sign in accounts confined to the org. **If** the link does not allow SSO, **then** these requests shall be 403. | T: `setup_links::a_setup_link_configures_the_orgs_identity_provider` |
+| REQ-SETUP-004 | **When** a link that allows SCIM creates a SCIM token (`POST /setup/scim-tokens`), the system shall create a token bound to the link's org, show it once with the SCIM base URL, and record the link on it; the link shall list and revoke (`DELETE /setup/scim-tokens/{id}`) only the tokens it created (else 404). **If** the link does not allow SCIM, **then** these requests shall be 403. Revoking or expiring the link shall leave what it configured. | T: `setup_links::a_setup_link_creates_the_orgs_scim_tokens` |
+| REQ-SETUP-005 | The console shall let org admins create setup links (showing the URL once), list them with their status and revoke them; the hosted UI page `/ui/setup` shall read the token from the URL fragment and let the holder configure the IdP and create and revoke SCIM tokens. | T (browser): `ui/e2e/console.spec.ts` (setup link) |
+
+### 25.16 Client libraries: TypeScript SDK (SDK) and Terraform provider (TF)
 
 | ID | Requirement | Verification |
 |---|---|---|
@@ -836,6 +846,10 @@ under proof.
 | `http::saml_sign_in`, `saml::tests` (authn) | SAML-001 … SAML-006 |
 | `http::saml_encryption_and_single_logout`, `saml::tests`, `saml::sp::tests` (authn) | SAML-003, SAML-007 … SAML-011 |
 | `scim::scim_discovery_and_tenant_wide_users`, `scim::scim_groups_and_org_bound_tokens` | SCIM-001 … SCIM-004 |
+| `setup_links::org_admins_create_list_and_revoke_setup_links` | SETUP-001 |
+| `setup_links::a_setup_link_configures_the_orgs_identity_provider` | SETUP-002, SETUP-003 |
+| `setup_links::a_setup_link_creates_the_orgs_scim_tokens` | SETUP-004 |
+| `setup_links::only_live_setup_links_are_accepted` | SETUP-002 |
 | `federation::*` (mock OpenID provider) | FED-001, FED-003, FED-007, FED-008, FED-009, FED-010 |
 | `login_page::fallback_page`, `login_page::hosted_ui_takes_over` | LOGIN-008 |
 | `me::*` (software passkey authenticator) | ACCT-008, contact verification, sessions, consents |
@@ -861,7 +875,7 @@ under proof.
 | `http::ldap_sign_in` | FED-006 |
 | `http::mtls_requires_a_client_certificate_from_the_ca` | OPS-014, OPS-015 |
 | `http::remapped_routes_are_served_and_advertised` | OPS-012 |
-| `impersonation::tickets_restore_and_expiry` | IMP-004, IMP-005, IMP-006, IMP-008 |
+| `impersonation::tickets_restore_and_expiry` | IMP-004, IMP-005, IMP-006, IMP-008, DCR-001, SETUP-001 |
 | `impersonation::who_may_impersonate_whom` | IMP-002, IMP-003, IMP-009 |
 | `logout::a_password_change_logs_out_the_other_sessions` | BCL-001 |
 | `logout::apps_get_a_logout_token` | BCL-001 |

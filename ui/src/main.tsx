@@ -11,6 +11,7 @@ import { ImpersonationBanner, ImpersonationBannerLoader } from "./components/Imp
 import Login from "./login/Login";
 import Invite from "./login/Invite";
 import Device from "./login/Device";
+import Setup from "./setup/Setup";
 import { pub, routes } from "./lib/routes";
 import { accountRoutes, AccountShell } from "./account/Account";
 import { consoleRoutes, ConsoleShell } from "./console/Console";
@@ -73,6 +74,7 @@ const router = createBrowserRouter(
     },
     { path: "/invite", element: <Invite /> },
     { path: "/device", element: <Device /> },
+    { path: "/setup", element: <Setup /> },
     {
       element: <Authed />,
       children: [

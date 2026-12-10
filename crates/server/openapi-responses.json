@@ -3101,6 +3101,87 @@
    ]
   }
  },
+ "get /api/v1/orgs/{id}/setup-links": {
+  "status": 200,
+  "schema": {
+   "type": "object",
+   "properties": {
+    "setup_links": {
+     "type": "array",
+     "items": {
+      "type": "object",
+      "properties": {
+       "created_at": {
+        "type": "string",
+        "format": "date-time"
+       },
+       "expires_at": {
+        "type": [
+         "string",
+         "null"
+        ],
+        "format": "date-time"
+       },
+       "id": {
+        "type": "string"
+       },
+       "idp_id": {
+        "type": [
+         "string",
+         "null"
+        ]
+       },
+       "last_used_at": {
+        "type": [
+         "string",
+         "null"
+        ]
+       },
+       "name": {
+        "type": "string"
+       },
+       "org_id": {
+        "type": "string"
+       },
+       "revoked_at": {
+        "type": [
+         "string",
+         "null"
+        ]
+       },
+       "scim": {
+        "type": [
+         "boolean",
+         "null"
+        ]
+       },
+       "sso": {
+        "type": [
+         "boolean",
+         "null"
+        ]
+       }
+      },
+      "required": [
+       "created_at",
+       "expires_at",
+       "id",
+       "idp_id",
+       "last_used_at",
+       "name",
+       "org_id",
+       "revoked_at",
+       "scim",
+       "sso"
+      ]
+     }
+    }
+   },
+   "required": [
+    "setup_links"
+   ]
+  }
+ },
  "get /api/v1/projects": {
   "status": 200,
   "schema": {
@@ -6376,6 +6457,87 @@
     "slug",
     "tenant_id",
     "urls"
+   ]
+  }
+ },
+ "post /api/v1/orgs/{id}/setup-links": {
+  "status": 201,
+  "schema": {
+   "type": "object",
+   "properties": {
+    "created_at": {
+     "type": "string",
+     "format": "date-time"
+    },
+    "expires_at": {
+     "type": [
+      "string",
+      "null"
+     ],
+     "format": "date-time"
+    },
+    "id": {
+     "type": "string"
+    },
+    "idp_id": {
+     "type": [
+      "string",
+      "null"
+     ]
+    },
+    "last_used_at": {
+     "type": [
+      "string",
+      "null"
+     ]
+    },
+    "name": {
+     "type": "string"
+    },
+    "org_id": {
+     "type": "string"
+    },
+    "revoked_at": {
+     "type": [
+      "string",
+      "null"
+     ]
+    },
+    "scim": {
+     "type": [
+      "boolean",
+      "null"
+     ]
+    },
+    "sso": {
+     "type": [
+      "boolean",
+      "null"
+     ]
+    },
+    "token": {
+     "type": "string"
+    },
+    "url": {
+     "type": [
+      "string",
+      "null"
+     ]
+    }
+   },
+   "required": [
+    "created_at",
+    "expires_at",
+    "id",
+    "idp_id",
+    "last_used_at",
+    "name",
+    "org_id",
+    "revoked_at",
+    "scim",
+    "sso",
+    "token",
+    "url"
    ]
   }
  },

@@ -25,6 +25,7 @@ pub mod paths;
 pub mod providers;
 pub mod routes;
 pub mod scim;
+pub mod setup;
 pub mod shutdown;
 pub mod signing;
 pub mod state;

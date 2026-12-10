@@ -41,7 +41,7 @@ async fn store_validation_and_missing_rows() {
     // Names.
     invalid(oauthz_store::tenants::update(&mut tx, t.id, Some(" "), None).await, "1-200 characters");
     invalid(oauthz_store::principals::create_service_account(&mut tx, None, "", None).await, "1-200 characters");
-    invalid(oauthz_store::scim::create(&mut tx, None, &long).await, "1-200 characters");
+    invalid(oauthz_store::scim::create(&mut tx, None, &long, None).await, "1-200 characters");
     let org = oauthz_store::orgs::create(
         &mut tx,
         oauthz_store::orgs::NewOrg { parent_id: None, slug: "acme", name: "Acme", branding: Default::default(), policy: Default::default() },

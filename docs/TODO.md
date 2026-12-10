@@ -17,7 +17,7 @@ Status: **next** is being worked on; **later** waits for prioritisation.
 | 4 | mTLS client authentication and certificate-bound tokens (RFC 8705) | later | Built-in TLS or a forwarded-certificate header from an explicitly trusted proxy. |
 | 7 | Client-initiated backchannel authentication (CIBA) | later | Poll and ping modes; notification by email, SMS or an Actions webhook. |
 | 8 | Sign-in analytics | done | Success and failure rates, MFA adoption, method mix, failed-login trend, from the audit log. |
-| 9 | Self-service SSO and SCIM setup for a customer's IT admin | later | A time-limited setup link scoped to one org's IdP and SCIM token. |
+| 9 | Self-service SSO and SCIM setup for a customer's IT admin | done | A time-limited setup link scoped to one org's IdP and SCIM token. |
 | 10 | Management CLI | done | `oauthz` subcommands over the management API. |
 | 11 | TypeScript SDK and Terraform provider | done | `sdk/typescript`, generated from `openapi.json`; `terraform/`, in this repository until it moves to a `terraform-provider-oauthz` repository for the registry. |
 | 12 | Logo licence | done | `assets/` logos point at the [brand licence](https://github.com/antsecco/brand/blob/main/LICENSE). |

@@ -26,6 +26,7 @@ pub mod providers;
 pub mod registration;
 pub mod roles;
 pub mod scim;
+pub mod setup;
 pub mod teams;
 pub mod tenants;
 pub mod tuples;

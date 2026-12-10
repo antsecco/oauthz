@@ -1295,6 +1295,54 @@ export interface Operations {
     required: true;
     response: void;
   };
+  /** List setup links (GET /api/v1/orgs/{id}/setup-links) */
+  setupLinksList: {
+    args: {
+      id: string;
+    };
+    required: true;
+    response: {
+      setup_links: Array<{
+        created_at: string;
+        expires_at: string | null;
+        id: string;
+        idp_id: string | null;
+        last_used_at: string | null;
+        name: string;
+        org_id: string;
+        revoked_at: string | null;
+        scim: boolean | null;
+        sso: boolean | null;
+      }>;
+    };
+  };
+  /** Create setup link (POST /api/v1/orgs/{id}/setup-links) */
+  setupLinksCreate: {
+    args: {
+      id: string;
+      body: {
+        expires_in?: number | null;
+        name: string;
+        scim?: boolean | null;
+        sso?: boolean | null;
+      };
+    };
+    required: true;
+    response: {
+      created_at: string;
+      expires_at: string | null;
+      id: string;
+      idp_id: string | null;
+      last_used_at: string | null;
+      name: string;
+      org_id: string;
+      revoked_at: string | null;
+      scim: boolean | null;
+      sso: boolean | null;
+      token: string;
+      url: string | null;
+    };
+  };
   /** List projects (GET /api/v1/projects) */
   projectsListProjects: {
     args: {
@@ -1876,6 +1924,14 @@ export interface Operations {
     args: {
       id: string;
       tid: string;
+    };
+    required: true;
+    response: void;
+  };
+  /** Revoke a SCIM token (DELETE /api/v1/setup-links/{id}) */
+  setupLinksRevoke: {
+    args: {
+      id: string;
     };
     required: true;
     response: void;
@@ -2778,6 +2834,8 @@ export const operations: { readonly [K in keyof Operations]: { method: string; p
   membersAdd: { method: "POST", path: "/api/v1/orgs/{id}/members", status: 204, response: "none" },
   membersSetRoles: { method: "PUT", path: "/api/v1/orgs/{id}/members/{principal}", status: 204, response: "none" },
   membersRemove: { method: "DELETE", path: "/api/v1/orgs/{id}/members/{principal}", status: 204, response: "none" },
+  setupLinksList: { method: "GET", path: "/api/v1/orgs/{id}/setup-links", status: 200, response: "json" },
+  setupLinksCreate: { method: "POST", path: "/api/v1/orgs/{id}/setup-links", status: 201, response: "json" },
   projectsListProjects: { method: "GET", path: "/api/v1/projects", status: 200, response: "json" },
   projectsCreateProject: { method: "POST", path: "/api/v1/projects", status: 201, response: "json" },
   projectsGetProject: { method: "GET", path: "/api/v1/projects/{id}", status: 200, response: "json" },
@@ -2808,6 +2866,7 @@ export const operations: { readonly [K in keyof Operations]: { method: string; p
   principalsListTokens: { method: "GET", path: "/api/v1/service-accounts/{id}/tokens", status: 200, response: "json" },
   principalsCreateToken: { method: "POST", path: "/api/v1/service-accounts/{id}/tokens", status: 201, response: "json" },
   principalsRevokeToken: { method: "DELETE", path: "/api/v1/service-accounts/{id}/tokens/{tid}", status: 204, response: "none" },
+  setupLinksRevoke: { method: "DELETE", path: "/api/v1/setup-links/{id}", status: 204, response: "none" },
   impersonationListPlatformImpersonators: { method: "GET", path: "/api/v1/system/impersonators", status: 200, response: "json" },
   impersonationGrantPlatform: { method: "PUT", path: "/api/v1/system/impersonators/{principal}", status: 204, response: "none" },
   impersonationRevokePlatform: { method: "DELETE", path: "/api/v1/system/impersonators/{principal}", status: 204, response: "none" },
