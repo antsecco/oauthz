@@ -11,15 +11,19 @@ and [BUILDING.md](BUILDING.md) how to build and test.
 2. Branch from `main`, make the change with tests, and open a pull request.
 3. CI must be green: formatting, clippy with `-D warnings`, the OpenAPI
    check, the Rust tests (twice: with and without caches), the UI build and
-   `npm audit`, the browser tests, `cargo audit`, Kani proofs, the Helm chart
-   (lint, render, install into kind) and the image build.
+   `npm audit`, the TypeScript SDK (generated table, lint, types, tests at
+   100% coverage, `npm audit`), the Terraform provider (`gofmt`, `go vet`,
+   tests at 100% coverage, `govulncheck`), the browser tests (with the
+   provider against the same server and the `terraform` CLI applying its
+   example), `cargo audit`, Kani proofs, the Helm chart (lint, render,
+   install into kind) and the image build.
 4. Pull requests are squash-merged. Every merge publishes a `dev` build (see
    [RELEASING.md](RELEASING.md)).
 
 Before pushing:
 
 ```bash
-make check           # fmt check, clippy, OpenAPI check, tsc, cargo test
+make check           # make lint, cargo test, make sdk, make terraform
 ```
 
 ## What a change needs

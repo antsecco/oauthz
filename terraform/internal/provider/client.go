@@ -28,6 +28,9 @@ type Settings struct {
 	Version  string
 }
 
+// systemRoots is the system's CA pool; tests replace it.
+var systemRoots = x509.SystemCertPool
+
 // Client calls one tenant's management API with a bearer token.
 type Client struct {
 	base  string
@@ -59,8 +62,11 @@ func NewClient(s Settings) (*Client, error) {
 		if err != nil {
 			return nil, fmt.Errorf("reading ca_file: %w", err)
 		}
-		// Only this CA is trusted, as for a server with a private CA.
-		pool := x509.NewCertPool()
+		// Trusted next to the public roots, as the CLI does.
+		pool, err := systemRoots()
+		if err != nil {
+			return nil, fmt.Errorf("reading the system's CA certificates: %w", err)
+		}
 		if !pool.AppendCertsFromPEM(pem) {
 			return nil, fmt.Errorf("ca_file %s holds no PEM certificate", s.CAFile)
 		}

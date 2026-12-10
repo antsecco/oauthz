@@ -19,13 +19,11 @@ Status: **next** is being worked on; **later** waits for prioritisation.
 | 8 | Sign-in analytics | done | Success and failure rates, MFA adoption, method mix, failed-login trend, from the audit log. |
 | 9 | Self-service SSO and SCIM setup for a customer's IT admin | later | A time-limited setup link scoped to one org's IdP and SCIM token. |
 | 10 | Management CLI | done | `oauthz` subcommands over the management API. |
-| 11 | TypeScript SDK and Terraform provider | later | SDK generated from `openapi.json`; the Terraform registry expects a separate `terraform-provider-oauthz` repository. |
+| 11 | TypeScript SDK and Terraform provider | done | `sdk/typescript`, generated from `openapi.json`; `terraform/`, in this repository until it moves to a `terraform-provider-oauthz` repository for the registry. |
 | 12 | Logo licence | done | `assets/` logos point at the [brand licence](https://github.com/antsecco/brand/blob/main/LICENSE). |
 
 ## Open decisions
 
-- Terraform provider: separate repository (as the registry expects) or in
-  this repository for now.
 - ML-DSA as an opt-in signing algorithm for oauthz's own tokens (RS256 stays
   the default), or classical only.
 - IP geolocation for impossible-travel detection: optional and off by

@@ -11,6 +11,8 @@
 | [OPERATIONS.md](OPERATIONS.md) | operations: TLS, routes, backups, key rotation, upgrades, monitoring, audit streaming |
 | [API.md](API.md) | endpoints, management API, authentication, errors, pagination |
 | [CLI.md](CLI.md) | the management API from the command line (`oauthz users list`, …) |
+| [SDK.md](SDK.md) | the TypeScript SDK for the management API (`sdk/typescript`) |
+| [TERRAFORM.md](TERRAFORM.md) | the Terraform provider for organizations, projects and apps (`terraform/`) |
 | [SECURITY.md](SECURITY.md) | reporting vulnerabilities, supported versions, scan reports |
 | [CHANGELOG.md](CHANGELOG.md) | changes by release |
 | **Working on oauthz** | |

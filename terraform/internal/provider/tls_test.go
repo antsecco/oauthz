@@ -150,6 +150,14 @@ func TestTLSSettingsRefused(t *testing.T) {
 		}
 		contains(t, "refusal", err.Error(), c.want)
 	}
+	saved := systemRoots
+	systemRoots = func() (*x509.CertPool, error) { return nil, os.ErrPermission }
+	_, err := NewClient(Settings{URL: "https://a.example", Token: "t", CAFile: p.path("ca.pem")})
+	systemRoots = saved
+	if err == nil {
+		t.Fatal("an unreadable system pool was ignored")
+	}
+	contains(t, "system pool", err.Error(), "reading the system's CA certificates: permission denied")
 	for _, ok := range []string{"http://127.0.0.1:8080", "http://[::1]:8080", "http://localhost:8080", "http://api.localhost", "https://auth.example.com"} {
 		if _, err := NewClient(Settings{URL: ok, Token: "t"}); err != nil {
 			t.Fatalf("%s: %v", ok, err)

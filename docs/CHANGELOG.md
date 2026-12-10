@@ -7,6 +7,16 @@ automatically on start).
 
 ## Unreleased
 
+- Added: a TypeScript SDK (`sdk/typescript`, `@oauthz/sdk`) with a typed
+  method for every management API operation, generated from `openapi.json`,
+  cursor pagination and RFC 9457 errors as `OauthzError`. See `docs/SDK.md`.
+- Added: a Terraform provider (`terraform/`) for organizations, projects and
+  apps, with import and drift detection. It reads the CLI's settings
+  (`OAUTHZ_URL`, `OAUTHZ_TOKEN[_FILE]`, client certificates for mutual TLS).
+  It is built from this repository until it moves to a
+  `terraform-provider-oauthz` repository for the registry. See
+  `docs/TERRAFORM.md`.
+
 - Added: a management CLI. `oauthz <group> <command>` calls the management
   API of a tenant (`OAUTHZ_URL`, with `OAUTHZ_TOKEN` or `OAUTHZ_TOKEN_FILE`):
   a command for every operation, built from the bundled OpenAPI document,
