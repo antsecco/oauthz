@@ -12,6 +12,7 @@ issuer.
 | `/login/start`, `/login/flows/{id}/…`, `/login/callback` | browser login flow JSON API (drives the hosted UI or your own) |
 | `/api/v1/…` | management API (PAT, `oauthz:api` access token, or the browser session with `X-OAuthz-CSRF`) |
 | `/scim/v2/…` | SCIM 2.0 |
+| `/setup/…` | self-service SSO and SCIM setup, authenticated by a setup link |
 | `/ui/…` | hosted UI (`/ui/login`, `/ui/account`, `/ui/console`) |
 | `/healthz`, `/readyz`, `/metrics`, `/tls/ask?domain=` | probes, Prometheus, on-demand TLS check for reverse proxies |
 
@@ -73,6 +74,31 @@ client reads (`GET`), replaces (`PUT`, with its `client_id`; omitted fields
 take their defaults, and it cannot switch between public and confidential or
 native and web) or deletes (`DELETE`) itself (RFC 7592). Revoking the initial
 access token leaves the apps it registered in place.
+
+## Setup links
+
+An org admin can hand the org's single sign-on and SCIM setup to a
+customer's IT admin who has no account: **Setup links** in the org's console
+page, or `POST /api/v1/orgs/{id}/setup-links` (`name`, optional `expires_in`
+seconds from an hour to 30 days, default 7 days, and `sso` / `scim`, both
+true by default). The response's `url` (shown once) opens the hosted UI's
+setup page with the token in the URL fragment, so it never reaches a server
+log or a `Referer`. Listing and revoking (`DELETE /api/v1/setup-links/{id}`)
+need the same `can_manage` on the org.
+
+The page calls `/setup` with the token as a Bearer token:
+
+| Request | |
+|---|---|
+| `GET /setup` | the org, expiry, permissions, service-provider values to enter at the IdP, the configured IdP and the link's SCIM tokens |
+| `PUT /setup/idp` | create or replace the org's IdP (`saml`, `oidc`, `microsoft`, `google`, `okta`, `onelogin`, `auth0`); omit `client_secret` to keep it |
+| `DELETE /setup/idp` | remove it |
+| `POST /setup/scim-tokens`, `DELETE /setup/scim-tokens/{id}` | create (shown once) and revoke org-bound SCIM tokens |
+
+What a link configures belongs to the org: its IdP only signs in accounts
+confined to the org, and its SCIM tokens only reach the org's members. It
+stays when the link expires or is revoked, and audit events name the link as
+the actor's credential.
 
 ## Rich authorization requests
 

@@ -52,6 +52,7 @@ pub const ROUTES: &[Route] = &[
     Route { name: "login", internal: "/login", kind: Kind::Prefix, description: "browser login flow, IdP callbacks, SAML" },
     Route { name: "api", internal: "/api/v1", kind: Kind::Prefix, description: "management API" },
     Route { name: "scim", internal: "/scim/v2", kind: Kind::Prefix, description: "SCIM 2.0" },
+    Route { name: "setup", internal: "/setup", kind: Kind::Prefix, description: "self-service SSO and SCIM setup (setup links)" },
     Route { name: "ui", internal: "/ui", kind: Kind::Prefix, description: "hosted UI" },
     Route { name: "healthz", internal: "/healthz", kind: Kind::Exact, description: "liveness probe" },
     Route { name: "readyz", internal: "/readyz", kind: Kind::Exact, description: "readiness probe" },
@@ -199,7 +200,7 @@ impl Routes {
     /// The public paths the hosted UI needs, as JSON.
     pub fn for_ui(&self) -> serde_json::Value {
         serde_json::json!({
-            "ui": self.get("ui"), "api": self.get("api"), "login": self.get("login"), "device": self.get("device"),
+            "ui": self.get("ui"), "api": self.get("api"), "login": self.get("login"), "device": self.get("device"), "setup": self.get("setup"),
         })
     }
 }

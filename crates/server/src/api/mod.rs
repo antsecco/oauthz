@@ -5,7 +5,7 @@ mod analytics;
 mod audit;
 mod authz;
 mod domains;
-mod idps;
+pub(crate) mod idps;
 mod keys;
 pub(crate) mod me;
 mod members;
@@ -15,6 +15,7 @@ pub(crate) mod projects;
 mod registration_tokens;
 mod roles;
 mod scim_tokens;
+mod setup_links;
 mod system;
 mod teams;
 mod tenant;
@@ -45,6 +46,7 @@ pub fn router() -> Router<AppState> {
         .merge(idps::router())
         .merge(scim_tokens::router())
         .merge(registration_tokens::router())
+        .merge(setup_links::router())
         .merge(roles::router())
         .merge(crate::impersonation::api_router())
 }

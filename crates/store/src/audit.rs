@@ -89,6 +89,8 @@ event_types! {
     ScimTokenRevoked       => "scim.token_revoked",        "A SCIM token was revoked";
     RegistrationTokenCreated => "registration.token_created", "An initial access token for dynamic client registration was created";
     RegistrationTokenRevoked => "registration.token_revoked", "An initial access token for dynamic client registration was revoked";
+    SetupLinkCreated       => "setup.link_created",        "A self-service SSO and SCIM setup link was created";
+    SetupLinkRevoked       => "setup.link_revoked",        "A self-service SSO and SCIM setup link was revoked";
     SessionRevoked         => "session.revoked",           "A session was revoked";
     LoginSucceeded         => "session.login_succeeded",   "A user signed in";
     LoginFailed            => "session.login_failed",      "A sign-in attempt failed";

@@ -400,6 +400,10 @@ async fn tickets_restore_and_expiry() {
     let r = w.ui(&imp, Method::POST, &format!("/api/v1/projects/{}/registration-tokens", p["id"].as_str().unwrap()), Some(json!({"name": "x"}))).await;
     assert_eq!(r.status, StatusCode::FORBIDDEN, "{}", String::from_utf8_lossy(&r.body));
     assert!(r.json()["type"].as_str().unwrap().ends_with("impersonation_restricted"), "{}", r.json());
+    // Nor setup links that hand an org's SSO and SCIM to someone else.
+    let r = w.ui(&imp, Method::POST, &format!("/api/v1/orgs/{org}/setup-links"), Some(json!({"name": "x"}))).await;
+    assert_eq!(r.status, StatusCode::FORBIDDEN, "{}", String::from_utf8_lossy(&r.body));
+    assert!(r.json()["type"].as_str().unwrap().ends_with("impersonation_restricted"), "{}", r.json());
     assert!(w.ui(&imp, Method::DELETE, "/api/v1/me/impersonation", None).await.status.is_success());
     // … but by the user.
     let al = w.sign_in("alice").await;

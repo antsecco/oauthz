@@ -2,9 +2,9 @@
 // them into the page (<meta name="oauthz-routes">) when an operator has
 // remapped any; without it the defaults apply.
 
-export type Routes = { ui: string; api: string; login: string; device: string };
+export type Routes = { ui: string; api: string; login: string; device: string; setup: string };
 
-const DEFAULTS: Routes = { ui: "/ui", api: "/api/v1", login: "/login", device: "/oauth/device" };
+const DEFAULTS: Routes = { ui: "/ui", api: "/api/v1", login: "/login", device: "/oauth/device", setup: "/setup" };
 
 function load(): Routes {
   if (typeof document === "undefined") return DEFAULTS;

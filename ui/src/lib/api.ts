@@ -34,8 +34,8 @@ function messageOf(body: unknown, status: number): string {
   return `Request failed (${status})`;
 }
 
-export async function request<T = any>(method: string, path: string, body?: unknown, opts: { redirectOn401?: boolean } = {}): Promise<T> {
-  const headers: Record<string, string> = { [CSRF_HEADER]: "1", Accept: "application/json" };
+export async function request<T = any>(method: string, path: string, body?: unknown, opts: { redirectOn401?: boolean; headers?: Record<string, string> } = {}): Promise<T> {
+  const headers: Record<string, string> = { [CSRF_HEADER]: "1", Accept: "application/json", ...opts.headers };
   if (body !== undefined) headers["Content-Type"] = "application/json";
   const res = await fetch(pub(path), {
     method,

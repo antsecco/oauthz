@@ -7,6 +7,12 @@ automatically on start).
 
 ## Unreleased
 
+- Added: setup links. An org admin creates a time-limited link (Setup links
+  in the org's console page, or `/api/v1/orgs/{id}/setup-links`) that lets a
+  customer's IT admin, without an account, configure the org's SAML or OIDC
+  identity provider and create its SCIM tokens on the hosted UI's setup
+  page. The token stays in the URL fragment; links can be revoked, and what
+  they configured stays. New route name `setup` (`/setup`).
 - Added: a management CLI. `oauthz <group> <command>` calls the management
   API of a tenant (`OAUTHZ_URL`, with `OAUTHZ_TOKEN` or `OAUTHZ_TOKEN_FILE`):
   a command for every operation, built from the bundled OpenAPI document,

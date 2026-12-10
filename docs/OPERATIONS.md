@@ -230,6 +230,7 @@ OAUTHZ_ROUTES='{"api": "/manage/v1", "login": "/auth"}'   # merged; OAUTHZ_ROUTE
 | `login` | `/login` (prefix) | sign-in flows, federation callbacks, SAML ACS |
 | `api` | `/api/v1` (prefix) | management API |
 | `scim` | `/scim/v2` (prefix) | SCIM 2.0 |
+| `setup` | `/setup` (prefix) | self-service SSO and SCIM setup (setup links) |
 | `ui` | `/ui` (prefix) | hosted UI |
 | `healthz`, `readyz`, `metrics` | `/healthz`, `/readyz`, `/metrics` | probes and metrics |
 | `tls_ask` | `/tls/ask` | on-demand TLS check for a fronting proxy |

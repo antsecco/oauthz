@@ -7,6 +7,7 @@ import { Badge, Button, Card, Confirm, ErrorText, Field, Id, Loading, PageHead, 
 import { BrandingEditor, FormModal, PolicyEditor, PrincipalPicker, slugify } from "./forms";
 import { ProjectsPanel } from "./Apps";
 import { IdpPanel, SaPanel, ScimPanel, TeamsPanel } from "./Access";
+import { SetupLinksPanel } from "./SetupLinks";
 import { DomainsPanel } from "./Tenant";
 import { RolesPanel } from "./Roles";
 import { ImpersonateButton } from "../components/Impersonation";
@@ -116,7 +117,7 @@ export function OrgDetail() {
   const base = `/console/orgs/${enc(id)}`;
   const tabs: [string, string][] = [
     ["", "Overview"], ["members", "Members"], ["roles", "Roles"], ["teams", "Teams"], ["projects", "Projects"], ["service-accounts", "Service accounts"],
-    ["policy", "Access policy"], ["branding", "Branding"], ["domains", "Domains"], ["sso", "SSO"], ["scim", "SCIM"], ["audit", "Audit"],
+    ["policy", "Access policy"], ["branding", "Branding"], ["domains", "Domains"], ["sso", "SSO"], ["scim", "SCIM"], ["setup-links", "Setup links"], ["audit", "Audit"],
   ];
   return (
     <>
@@ -141,6 +142,7 @@ export function OrgDetail() {
         <Route path="domains" element={<DomainsPanel orgId={o.id} />} />
         <Route path="sso" element={<IdpPanel orgId={o.id} />} />
         <Route path="scim" element={<ScimPanel orgId={o.id} />} />
+        <Route path="setup-links" element={<SetupLinksPanel orgId={o.id} />} />
         <Route path="audit" element={<AuditTable path="/api/v1/audit" fixed={{ org_id: o.id }} filters />} />
       </Routes>
     </>
