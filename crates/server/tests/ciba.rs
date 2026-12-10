@@ -563,6 +563,9 @@ async fn ping_mode_and_client_settings() {
     config.master_key = format!("{},{}", oauthz_domain::crypto::Sealer::generate_key(), w.state.config.master_key);
     let report = oauthz_server::rekey(&config).await.unwrap();
     assert!(report.resealed.get("ciba_requests").copied().unwrap_or(0) >= 1, "{report:?}");
+    // A second run finds them already under the primary key.
+    let again = oauthz_server::rekey(&config).await.unwrap();
+    assert!(!again.resealed.contains_key("ciba_requests"), "{again:?}");
     assert_eq!(w.decide(&a, &w.request_id("alice@example.com"), true).await.status, StatusCode::NO_CONTENT);
     tokio::time::sleep(std::time::Duration::from_millis(200)).await;
     assert_eq!(seen.lock().unwrap().len(), 2);
