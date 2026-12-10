@@ -219,7 +219,8 @@ async fn poll_mode_end_to_end() {
     let kinds: Vec<(&str, &str)> = events.iter().map(|(e, a, _)| (e.as_str(), a.as_str())).collect();
     assert_eq!(kinds, [("user.ciba_requested", "app"), ("user.ciba_decided", "user"), ("user.ciba_requested", "app"), ("user.ciba_decided", "user")]);
     assert_eq!(events[0].2["binding_message"], "Order 42");
-    assert_eq!(events[0].2["approval_url"], format!("https://{BASE}/ui/ciba?request={request}"));
+    assert_eq!(events[0].2["request_id"], request.as_str());
+    assert!(events[0].2.get("approval_url").is_none(), "the link goes only to webhooks that ask the user: {}", events[0].2);
     assert_eq!((events[1].2["approved"].as_bool(), events[3].2["approved"].as_bool()), (Some(true), Some(false)));
 
     assert_eq!(w.start(&kiosk, &[("login_hint", "alice@example.com"), ("requested_expiry", "60")]).await.0, StatusCode::OK, "a verified email");
@@ -477,6 +478,14 @@ async fn what_is_refused() {
     let r = w.start(&kiosk, &[("login_hint", "gina")]).await;
     assert_eq!((r.0, r.1["error_description"].as_str()), (StatusCode::INTERNAL_SERVER_ERROR, Some("the user could not be notified")), "{}", r.1);
     assert_eq!(pending(w.users["gina"].clone()).await, gina_before);
+    // If even the withdrawal fails, the client still gets the error; the
+    // request stays until it expires, with no link and no auth_req_id out.
+    w.sql("CREATE FUNCTION keep_row() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN RAISE EXCEPTION 'kept'; END $$", &[]).await;
+    w.sql("CREATE TRIGGER keep_row BEFORE DELETE ON ciba_requests FOR EACH ROW EXECUTE FUNCTION keep_row()", &[]).await;
+    let r = w.start(&kiosk, &[("login_hint", "gina")]).await;
+    assert_eq!(r.1["error_description"].as_str(), Some("the user could not be notified"), "{}", r.1);
+    assert_eq!(pending(w.users["gina"].clone()).await, gina_before + 1);
+    w.sql("DROP TRIGGER keep_row ON ciba_requests", &[]).await;
     w.api(Method::DELETE, "/api/v1/tenant/providers/email", None).await;
 
     // Storage failures.

@@ -212,11 +212,20 @@ async fn start(s: &AppState, t: &Tenancy, meta: RequestMeta, headers: &HeaderMap
             expires_at,
         },
         MAX_PENDING,
-        // What an Actions webhook needs to ask the user itself.
-        json!({
-            "request_id": id, "client_id": client_id, "client_name": app.app.name, "scopes": scopes, "org_id": org,
-            "binding_message": message, "approval_url": approval_url, "expires_at": expires_at.unix_timestamp(),
-        }),
+        // What an Actions webhook needs to ask the user itself. The link is
+        // only in the event when a webhook is how the user is asked: an email
+        // or SMS that fails withdraws the request, and a webhook must not
+        // deliver a link to it.
+        {
+            let mut data = json!({
+                "request_id": id, "client_id": client_id, "client_name": app.app.name, "scopes": scopes, "org_id": org,
+                "binding_message": message, "expires_at": expires_at.unix_timestamp(),
+            });
+            if notify == CibaNotify::Actions {
+                data["approval_url"] = json!(approval_url);
+            }
+            data
+        },
     )
     .await
     .map_err(server_error)?;
