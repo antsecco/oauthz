@@ -5,10 +5,11 @@
 | | |
 |---|---|
 | Rust | stable, 1.97 or newer (`rustup`) |
-| Node.js | 22, for the hosted UI |
+| Node.js | 22, for the hosted UI and the TypeScript SDK |
+| Go | 1.26 or newer, for the Terraform provider |
 | Docker | for Postgres/Redis in development and for the image |
 | Postgres | 14 or newer (16 in development) |
-| Optional | Helm 3 (chart), Playwright's Chromium (browser tests), [Kani](https://model-checking.github.io/kani/) (proofs), `cargo-audit` |
+| Optional | Helm 3 (chart), Playwright's Chromium (browser tests), [Kani](https://model-checking.github.io/kani/) (proofs), `cargo-audit`, the `terraform` CLI (applying the provider's example) |
 
 `make help` lists every shorthand used below.
 
@@ -98,8 +99,10 @@ The HTTP tests create a throwaway database per test on a Postgres server:
 export OAUTHZ_TEST_DATABASE_URL=postgres://oauthz:oauthz@localhost:5432/postgres
 make test            # cargo test --workspace
 make test-cached     # the HTTP tests again with in-process caches on
-make lint            # fmt check, clippy -D warnings, OpenAPI freshness, tsc
-make e2e             # Playwright browser tests against a fresh server
+make lint            # fmt check, clippy -D warnings, OpenAPI and SDK freshness, oxlint, tsc, gofmt, go vet
+make e2e             # Playwright browser tests against a fresh server, then the Terraform scenario
+make sdk             # TypeScript SDK tests (fail below 100% coverage) and build
+make terraform       # Terraform provider tests (fail below 100% coverage) and build
 make audit           # cargo audit and npm audit
 make kani            # formal proofs of the security decisions and identifiers
 make helm-lint       # lint and render the chart
@@ -107,7 +110,10 @@ make helm-lint       # lint and render the chart
 
 Without `OAUTHZ_TEST_DATABASE_URL` the HTTP tests pass without running, so set
 it. `OAUTHZ_TEST_REDIS_URL=redis://localhost:6379` adds the shared rate-limit
-test. Browser tests need `(cd ui && npx playwright install chromium)` once.
+test. Browser tests need `(cd ui && npx playwright install chromium)` once;
+`make e2e` then runs the Terraform provider's scenario against the same
+server (`E2E_TERRAFORM=0` skips it, `E2E_TERRAFORM_CLI=1` also applies the
+example with the `terraform` CLI).
 
 ## Repository layout
 
@@ -121,9 +127,11 @@ crates/logic    Kani-verified security decisions (no dependencies)
 crates/oidc     keys, JWKS, JWT, PKCE, redirect/scope rules
 crates/server   HTTP server (binary `oauthz`)
 ui/             hosted UI (React, Vite, React Router; Playwright tests in ui/e2e)
+sdk/typescript/ TypeScript SDK (operations generated from openapi.json)
+terraform/      Terraform provider (Go)
 migrations/     Postgres migrations, applied at start-up
 charts/oauthz/  Helm chart
 examples/       deployment and integration samples
-scripts/        OpenAPI generation, schema inference, e2e runner, SAML fixtures
+scripts/        OpenAPI and SDK generation, schema inference, e2e runner, SAML fixtures
 docs/           documentation
 ```

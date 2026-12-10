@@ -104,7 +104,7 @@ the full report (coverage per crate, open alerts), rebuilt on every merge.
 | [UI customization](docs/UI_CUSTOMIZATION.md) | branding, themes, custom CSS, translations, your own UI |
 | [Self-hosting](docs/SELF_HOSTING.md) | Helm, Docker Compose, Kustomize, binaries, going live |
 | [Operations](docs/OPERATIONS.md) | TLS, routes, providers, backups, upgrades, monitoring |
-| [API](docs/API.md) | endpoints, management API, authentication |
+| [API](docs/API.md) · [CLI](docs/CLI.md) · [SDK](docs/SDK.md) · [Terraform](docs/TERRAFORM.md) | endpoints, management API, authentication; the command line, TypeScript and Terraform clients |
 | [Building](docs/BUILDING.md) | build, run and test from source |
 | [Contributing](docs/CONTRIBUTING.md) | how to send a change |
 | [Releasing](docs/RELEASING.md) | dev builds, releases, image tags, vulnerability scans |

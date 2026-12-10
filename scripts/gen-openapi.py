@@ -81,13 +81,15 @@ def handler(src: str, name: str):
 def struct_fields(sources: list[str], name: str):
     """Fields of `struct name { ... }`: (name, type, optional, flatten)."""
     for src in sources:
-        m = re.search(r"struct " + re.escape(name) + r"\s*\{(.*?)\n\}", src, re.S)
+        m = re.search(r"((?:#\[[^\n]*\]\s*)*)(?:pub(?:\([a-z]+\))? )?struct " + re.escape(name) + r"\s*\{(.*?)\n\}", src, re.S)
         if m:
             break
     else:
         return None
+    # `#[serde(default)]` on the struct makes every field optional.
+    all_default = re.search(r"serde\([^)]*\bdefault\b", m.group(1)) is not None
     out, attrs = [], []
-    for line in m.group(1).splitlines():
+    for line in m.group(2).splitlines():
         line = line.strip()
         if line.startswith("#["):
             attrs.append(line)
@@ -99,7 +101,7 @@ def struct_fields(sources: list[str], name: str):
             a = " ".join(attrs)
             rename = re.search(r'rename\s*=\s*"([^"]+)"', a)
             ty = fm.group(2).rstrip(",")
-            optional = ty.startswith("Option<") or "default" in a
+            optional = all_default or ty.startswith("Option<") or "default" in a
             out.append((rename.group(1) if rename else fm.group(1), ty, optional, "flatten" in a))
         attrs = []
     return out
@@ -107,6 +109,10 @@ def struct_fields(sources: list[str], name: str):
 
 def schema(ty: str):
     ty = ty.strip()
+    if ty.startswith("Option<Option<"):
+        # A patch field: absent leaves the value, null clears it.
+        inner = schema(ty[7:-1])
+        return {**inner, "type": [inner["type"], "null"]} if isinstance(inner.get("type"), str) else inner
     if ty.startswith("Option<"):
         return schema(ty[7:-1])
     if ty.startswith("Vec<"):
@@ -135,8 +141,16 @@ def object_schema(sources, name, page_params=False):
     props, required = {}, []
     for n, ty, optional, flatten in fields:
         if flatten:
+            # `#[serde(flatten)]` puts the inner struct's fields at the top level.
+            inner = object_schema(sources, ty.removeprefix("Option<").removesuffix(">"))
+            props.update(inner.get("properties", {}))
+            if not optional:
+                required += inner.get("required", [])
             continue
         props[n] = schema(ty)
+        if ty.startswith("Option<") and isinstance(props[n].get("type"), str):
+            # serde reads null as None.
+            props[n] = {**props[n], "type": [props[n]["type"], "null"]}
         if not optional:
             required.append(n)
     s = {"type": "object", "properties": props}
