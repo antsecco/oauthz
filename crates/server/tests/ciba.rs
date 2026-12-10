@@ -252,6 +252,14 @@ async fn poll_mode_end_to_end() {
     let last = audit(&w.state, "user.ciba_requested").await.pop().unwrap().2;
     assert_eq!(last["approval_url"], format!("https://{BASE}/ui/ciba?request={}", w.newest_request("carol").await));
     assert_eq!(last["client_name"], "Kiosk");
+    // A webhook's user may answer before the endpoint has replied (here, at
+    // once): the answer stands, and the client still gets its auth_req_id.
+    w.sql("CREATE FUNCTION answered_at_once() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN NEW.status := 'denied'; RETURN NEW; END $$", &[]).await;
+    w.sql("CREATE TRIGGER answered_at_once BEFORE INSERT ON ciba_requests FOR EACH ROW EXECUTE FUNCTION answered_at_once()", &[]).await;
+    let (s, r) = w.start(&kiosk, &[("login_hint", "carol")]).await;
+    w.sql("DROP TRIGGER answered_at_once ON ciba_requests", &[]).await;
+    assert_eq!(s, StatusCode::OK, "{r}");
+    assert_eq!(err(&w.poll(&kiosk, r["auth_req_id"].as_str().unwrap()).await), "access_denied");
 
     // How long a request waits: as asked, up to ten minutes.
     let expires = |r: (StatusCode, Value)| r.1["expires_in"].as_i64();

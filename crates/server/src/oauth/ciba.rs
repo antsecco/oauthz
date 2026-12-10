@@ -236,16 +236,19 @@ async fn start(s: &AppState, t: &Tenancy, meta: RequestMeta, headers: &HeaderMap
     tx.commit().await.map_err(server_error)?;
     // Delivery happens outside the transaction (it may be slow). Only a
     // request the user was told about in time is opened to their answer;
-    // any other is withdrawn, and stays unanswerable if that fails too.
+    // any other is withdrawn, and stays unanswerable if that fails too. An
+    // Actions request is open from its commit (the event asks the user), so
+    // it may already be answered here and is neither opened nor withdrawn.
     let sent = notify_user(s, t, notify, &user, &app.app.name, message.as_deref(), &approval_url).await;
     // Whole seconds left, rounded up: a prompt delivery reports the full lifetime.
     let left = (expires_at - now()).as_seconds_f64().ceil() as i64;
     let opened = sent.is_ok()
         && left > 0
-        && store::announce(&s.db, t.tenant_id, &id)
-            .await
-            .inspect_err(|e| tracing::error!(error = %e, "backchannel authentication request not opened"))
-            .unwrap_or(false);
+        && (notify == CibaNotify::Actions
+            || store::announce(&s.db, t.tenant_id, &id)
+                .await
+                .inspect_err(|e| tracing::error!(error = %e, "backchannel authentication request not opened"))
+                .unwrap_or(false));
     if !opened {
         let _ = store::withdraw(&s.db, t.tenant_id, &id).await.inspect_err(|e| tracing::error!(error = %e, "backchannel authentication request not withdrawn"));
         return Err(OAuthError::server_error("the user could not be notified"));

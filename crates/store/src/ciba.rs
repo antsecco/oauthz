@@ -115,8 +115,9 @@ pub async fn announce(pool: &PgPool, tenant_id: TenantId, id: &str) -> Result<bo
 
 /// Removes a request the user could not be told about. Not audited: it was
 /// never usable, and its `user.ciba_requested` event stays as the record.
+/// An open request (which may have been answered) is never removed.
 pub async fn withdraw(pool: &PgPool, tenant_id: TenantId, id: &str) -> Result<()> {
-    sqlx::query("DELETE FROM ciba_requests WHERE tenant_id = $1 AND id = $2").bind(tenant_id.to_string()).bind(id).execute(pool).await?;
+    sqlx::query("DELETE FROM ciba_requests WHERE tenant_id = $1 AND id = $2 AND NOT announced").bind(tenant_id.to_string()).bind(id).execute(pool).await?;
     Ok(())
 }
 
