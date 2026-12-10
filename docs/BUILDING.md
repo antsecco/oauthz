@@ -6,7 +6,7 @@
 |---|---|
 | Rust | stable, 1.97 or newer (`rustup`) |
 | Node.js | 22, for the hosted UI and the TypeScript SDK |
-| Go | 1.24 or newer, for the Terraform provider |
+| Go | 1.26 or newer, for the Terraform provider |
 | Docker | for Postgres/Redis in development and for the image |
 | Postgres | 14 or newer (16 in development) |
 | Optional | Helm 3 (chart), Playwright's Chromium (browser tests), [Kani](https://model-checking.github.io/kani/) (proofs), `cargo-audit`, the `terraform` CLI (applying the provider's example) |
