@@ -30,7 +30,7 @@ async fn require(s: &AppState, auth: &Auth, org: Option<OrgId>) -> Result<(), Ap
     }
 }
 
-fn render(s: &AppState, t: &Tenancy, i: &Idp) -> Value {
+pub(crate) fn render(s: &AppState, t: &Tenancy, i: &Idp) -> Value {
     let saml = (i.kind == "saml").then(|| {
         let (entity, acs) = federation::saml_sp(s, t, i.id);
         json!({"sp_entity_id": entity, "acs_url": acs, "metadata_url": format!("{entity}/metadata"), "slo_url": format!("{entity}/slo")})
@@ -49,7 +49,7 @@ fn render(s: &AppState, t: &Tenancy, i: &Idp) -> Value {
     })
 }
 
-fn check_domains(d: &[String]) -> Result<Vec<String>, ApiError> {
+pub(crate) fn check_domains(d: &[String]) -> Result<Vec<String>, ApiError> {
     d.iter()
         .map(|x| {
             let x = x.trim().trim_start_matches('@').to_ascii_lowercase();

@@ -5761,6 +5761,249 @@
         }
       }
     },
+    "/api/v1/orgs/{id}/setup-links": {
+      "get": {
+        "operationId": "setup_links_list",
+        "tags": [
+          "Organizations"
+        ],
+        "summary": "List setup links",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "OK",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "properties": {
+                    "setup_links": {
+                      "type": "array",
+                      "items": {
+                        "type": "object",
+                        "properties": {
+                          "created_at": {
+                            "type": "string",
+                            "format": "date-time"
+                          },
+                          "expires_at": {
+                            "type": [
+                              "string",
+                              "null"
+                            ],
+                            "format": "date-time"
+                          },
+                          "id": {
+                            "type": "string"
+                          },
+                          "idp_id": {
+                            "type": [
+                              "string",
+                              "null"
+                            ]
+                          },
+                          "last_used_at": {
+                            "type": [
+                              "string",
+                              "null"
+                            ]
+                          },
+                          "name": {
+                            "type": "string"
+                          },
+                          "org_id": {
+                            "type": "string"
+                          },
+                          "revoked_at": {
+                            "type": [
+                              "string",
+                              "null"
+                            ]
+                          },
+                          "scim": {
+                            "type": [
+                              "boolean",
+                              "null"
+                            ]
+                          },
+                          "sso": {
+                            "type": [
+                              "boolean",
+                              "null"
+                            ]
+                          }
+                        },
+                        "required": [
+                          "created_at",
+                          "expires_at",
+                          "id",
+                          "idp_id",
+                          "last_used_at",
+                          "name",
+                          "org_id",
+                          "revoked_at",
+                          "scim",
+                          "sso"
+                        ]
+                      }
+                    }
+                  },
+                  "required": [
+                    "setup_links"
+                  ]
+                }
+              }
+            }
+          },
+          "default": {
+            "$ref": "#/components/responses/Problem"
+          }
+        }
+      },
+      "post": {
+        "operationId": "setup_links_create",
+        "tags": [
+          "Organizations"
+        ],
+        "summary": "Create setup link",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "properties": {
+                  "name": {
+                    "type": "string"
+                  },
+                  "expires_in": {
+                    "type": "integer"
+                  },
+                  "sso": {
+                    "type": "boolean"
+                  },
+                  "scim": {
+                    "type": "boolean"
+                  }
+                },
+                "required": [
+                  "name"
+                ]
+              }
+            }
+          }
+        },
+        "responses": {
+          "201": {
+            "description": "Created",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "properties": {
+                    "created_at": {
+                      "type": "string",
+                      "format": "date-time"
+                    },
+                    "expires_at": {
+                      "type": [
+                        "string",
+                        "null"
+                      ],
+                      "format": "date-time"
+                    },
+                    "id": {
+                      "type": "string"
+                    },
+                    "idp_id": {
+                      "type": [
+                        "string",
+                        "null"
+                      ]
+                    },
+                    "last_used_at": {
+                      "type": [
+                        "string",
+                        "null"
+                      ]
+                    },
+                    "name": {
+                      "type": "string"
+                    },
+                    "org_id": {
+                      "type": "string"
+                    },
+                    "revoked_at": {
+                      "type": [
+                        "string",
+                        "null"
+                      ]
+                    },
+                    "scim": {
+                      "type": [
+                        "boolean",
+                        "null"
+                      ]
+                    },
+                    "sso": {
+                      "type": [
+                        "boolean",
+                        "null"
+                      ]
+                    },
+                    "token": {
+                      "type": "string"
+                    },
+                    "url": {
+                      "type": [
+                        "string",
+                        "null"
+                      ]
+                    }
+                  },
+                  "required": [
+                    "created_at",
+                    "expires_at",
+                    "id",
+                    "idp_id",
+                    "last_used_at",
+                    "name",
+                    "org_id",
+                    "revoked_at",
+                    "scim",
+                    "sso",
+                    "token",
+                    "url"
+                  ]
+                }
+              }
+            }
+          },
+          "default": {
+            "$ref": "#/components/responses/Problem"
+          }
+        }
+      }
+    },
     "/api/v1/projects": {
       "get": {
         "operationId": "projects_list_projects",
@@ -8370,6 +8613,33 @@
           },
           {
             "name": "tid",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "204": {
+            "description": "Done"
+          },
+          "default": {
+            "$ref": "#/components/responses/Problem"
+          }
+        }
+      }
+    },
+    "/api/v1/setup-links/{id}": {
+      "delete": {
+        "operationId": "setup_links_revoke",
+        "tags": [
+          "Organizations"
+        ],
+        "summary": "Revoke a SCIM token",
+        "parameters": [
+          {
+            "name": "id",
             "in": "path",
             "required": true,
             "schema": {

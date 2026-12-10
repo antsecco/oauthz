@@ -232,3 +232,53 @@ test("authorization detail types are declared in the console, and consent lists 
   expect(token.status()).toBe(200);
   expect((await token.json()).authorization_details).toEqual([detail]);
 });
+
+test("an org admin sends a setup link, and the customer's IT admin configures SSO and SCIM with it", async ({ browser, page, request }) => {
+  const org = await admin(request, "POST", "/api/v1/orgs", { slug: `setup${Date.now()}`, name: "Acme" });
+  expect(org.status).toBe(201);
+  await signIn(page, "e2e-admin", PASSWORD);
+  await page.goto(`/ui/console/orgs/${encodeURIComponent(org.body.id)}/setup-links`);
+  await page.getByRole("button", { name: "New setup link" }).click();
+  await page.getByLabel("For").fill("Acme IT");
+  await page.getByRole("button", { name: "Save" }).click();
+  const secret = page.locator(".secret span").first();
+  await expect(secret).toHaveText(/\/ui\/setup#oaz_setup_/);
+  const url = (await secret.textContent()) ?? "";
+  await page.getByRole("button", { name: "Done" }).click();
+  await expect(page.getByRole("cell", { name: "Acme IT" })).toBeVisible();
+  await expect(page.getByText("active", { exact: true })).toBeVisible();
+
+  // The IT admin has no account: a fresh browser context, no session.
+  const it = await browser.newContext();
+  const p = await it.newPage();
+  await p.goto(url);
+  await expect(p.getByRole("heading", { name: "Set up Acme" })).toBeVisible();
+  await p.getByRole("combobox").selectOption("okta");
+  await expect(p.getByText(/\/login\/callback$/)).toBeVisible();
+  await p.getByLabel("Client ID").fill("acme-client");
+  await p.getByLabel("Client secret").fill("acme-secret");
+  await p.getByPlaceholder("example.okta.com").fill("acme.okta.com");
+  await p.getByLabel("Email domains").fill("acme.example");
+  await p.getByRole("button", { name: "Create", exact: true }).click();
+  await expect(p.getByText("configured", { exact: true })).toBeVisible();
+  await expect(p.getByLabel("Client secret")).toHaveValue("");
+  await expect(p.getByText("Leave empty to keep the current secret.")).toBeVisible();
+
+  await p.getByLabel("Token name").fill("Okta provisioning");
+  await p.getByRole("button", { name: "Create token" }).click();
+  const scim = p.locator(".secret span").first();
+  await expect(scim).toHaveText(/^oaz_scim_/);
+  const token = (await scim.textContent()) ?? "";
+  await expect(p.getByRole("cell", { name: "Okta provisioning" })).toBeVisible();
+  const users = await request.get("/scim/v2/Users", { headers: { authorization: `Bearer ${token}` } });
+  expect(users.status()).toBe(200);
+
+  // The org's console shows what the link configured; revoking the link ends it.
+  await page.goto(`/ui/console/orgs/${encodeURIComponent(org.body.id)}/setup-links`);
+  await page.getByRole("button", { name: "Revoke" }).click();
+  await page.getByRole("dialog").getByRole("button", { name: "Confirm" }).click();
+  await expect(page.getByText("revoked", { exact: true })).toBeVisible();
+  await p.reload();
+  await expect(p.getByRole("alert")).toContainText("invalid, expired or revoked");
+  await it.close();
+});

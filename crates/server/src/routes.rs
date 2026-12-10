@@ -25,7 +25,8 @@ pub fn router(state: AppState) -> Router {
         .merge(crate::oauth::router())
         .merge(crate::login::router())
         .merge(crate::impersonation::login_router())
-        .merge(crate::scim::router());
+        .merge(crate::scim::router())
+        .merge(crate::setup::router());
     if let Some(dir) = ui {
         let home = format!("{}/", state.config.routes.get("ui"));
         r = r.merge(crate::hardening::ui_service(&dir, &state.config.routes)).route("/", get(move || async move { axum::response::Redirect::to(&home) }));
@@ -214,6 +215,7 @@ mod tests {
         ("", include_str!("api/projects.rs")),
         ("", include_str!("api/roles.rs")),
         ("", include_str!("api/scim_tokens.rs")),
+        ("", include_str!("api/setup_links.rs")),
         ("", include_str!("api/registration_tokens.rs")),
         ("/system", include_str!("api/system.rs")),
         ("", include_str!("api/teams.rs")),

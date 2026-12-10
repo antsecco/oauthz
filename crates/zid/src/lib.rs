@@ -175,6 +175,7 @@ kinds! {
     Invitation     => "invite",  InvitationId,     InvitationM;
     Device         => "device",  DeviceId,         DeviceM;
     Registration   => "regtoken", RegistrationTokenId, RegistrationM;
+    SetupLink      => "setup",   SetupLinkId,      SetupLinkM;
 }
 
 impl fmt::Display for Kind {

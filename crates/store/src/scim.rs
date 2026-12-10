@@ -2,7 +2,7 @@
 //! org-bound tokens provision members of that org and its teams.
 
 use oauthz_domain::token::{NewSecret, SecretKind, generate_secret, hash_secret};
-use oauthz_zid::{OrgId, ScimTokenId, TenantId, UserId};
+use oauthz_zid::{OrgId, ScimTokenId, SetupLinkId, TenantId, UserId};
 use serde::Serialize;
 use serde_json::json;
 use sqlx::{PgConnection, PgPool};
@@ -30,7 +30,9 @@ fn token(r: Row) -> Result<ScimToken> {
     Ok(ScimToken { id: id(&r.0)?, org_id: r.1.as_deref().map(id).transpose()?, name: r.2, last_used_at: r.3, revoked_at: r.4, created_at: r.5 })
 }
 
-pub async fn create(tx: &mut AuditedTx, org_id: Option<OrgId>, name: &str) -> Result<(ScimToken, NewSecret)> {
+/// Creates a SCIM token; `setup_link` names the setup link creating it,
+/// which may then list and revoke it.
+pub async fn create(tx: &mut AuditedTx, org_id: Option<OrgId>, name: &str, setup_link: Option<SetupLinkId>) -> Result<(ScimToken, NewSecret)> {
     if name.trim().is_empty() || name.len() > 200 {
         return Err(StoreError::Invalid("name must be 1-200 characters".into()));
     }
@@ -38,8 +40,8 @@ pub async fn create(tx: &mut AuditedTx, org_id: Option<OrgId>, name: &str) -> Re
     let tid = ScimTokenId::generate();
     let created_by = tx.ctx().actor.id.map(|z| z.to_string());
     let r: Row = sqlx::query_as(
-        "INSERT INTO scim_tokens (id, tenant_id, org_id, name, token_hash, created_by)
-         VALUES ($1, $2, $3, $4, $5, $6)
+        "INSERT INTO scim_tokens (id, tenant_id, org_id, name, token_hash, created_by, setup_link_id)
+         VALUES ($1, $2, $3, $4, $5, $6, $7)
          RETURNING id, org_id, name, last_used_at, revoked_at, created_at",
     )
     .bind(tid.to_string())
@@ -48,9 +50,14 @@ pub async fn create(tx: &mut AuditedTx, org_id: Option<OrgId>, name: &str) -> Re
     .bind(name)
     .bind(&secret.hash[..])
     .bind(created_by)
+    .bind(setup_link.map(|l| l.to_string()))
     .fetch_one(tx.conn())
     .await?;
-    tx.record(Event::new(EventType::ScimTokenCreated).resource(tid).org_opt(org_id).data(json!({"name": name})));
+    let mut data = json!({"name": name});
+    if let Some(l) = setup_link {
+        data["setup_link_id"] = json!(l);
+    }
+    tx.record(Event::new(EventType::ScimTokenCreated).resource(tid).org_opt(org_id).data(data));
     Ok((token(r)?, secret))
 }
 
@@ -61,6 +68,19 @@ pub async fn list(pool: &PgPool, tenant_id: TenantId, org_id: Option<OrgId>) -> 
     )
     .bind(tenant_id.to_string())
     .bind(org_id.map(|o| o.to_string()))
+    .fetch_all(pool)
+    .await?;
+    rows.into_iter().map(token).collect()
+}
+
+/// The SCIM tokens a setup link created.
+pub async fn list_for_link(pool: &PgPool, tenant_id: TenantId, setup_link: SetupLinkId) -> Result<Vec<ScimToken>> {
+    let rows: Vec<Row> = sqlx::query_as(
+        "SELECT id, org_id, name, last_used_at, revoked_at, created_at FROM scim_tokens
+          WHERE tenant_id = $1 AND setup_link_id = $2 ORDER BY created_at DESC",
+    )
+    .bind(tenant_id.to_string())
+    .bind(setup_link.to_string())
     .fetch_all(pool)
     .await?;
     rows.into_iter().map(token).collect()
