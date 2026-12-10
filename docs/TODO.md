@@ -15,7 +15,7 @@ Status: **next** is being worked on; **later** waits for prioritisation.
 | 2 | Signed request objects (JAR, RFC 9101) | done | `request` and PAR `request_uri`, signed with the app's ML-DSA key; optional per-app requirement. |
 | 3 | Rich authorization requests (RAR, RFC 9396) | done | `authorization_details` at authorize, PAR and token; tenant-declared types; consent shows each detail. |
 | 4 | mTLS client authentication and certificate-bound tokens (RFC 8705) | later | Built-in TLS or a forwarded-certificate header from an explicitly trusted proxy. |
-| 7 | Client-initiated backchannel authentication (CIBA) | later | Poll and ping modes; notification by email, SMS or an Actions webhook. |
+| 7 | Client-initiated backchannel authentication (CIBA) | done | Poll and ping modes; notification by email, SMS or an Actions webhook. |
 | 8 | Sign-in analytics | done | Success and failure rates, MFA adoption, method mix, failed-login trend, from the audit log. |
 | 9 | Self-service SSO and SCIM setup for a customer's IT admin | done | A time-limited setup link scoped to one org's IdP and SCIM token. |
 | 10 | Management CLI | done | `oauthz` subcommands over the management API. |

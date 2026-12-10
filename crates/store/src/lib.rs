@@ -7,6 +7,7 @@ pub mod actions;
 pub mod analytics;
 pub mod apps;
 pub mod audit;
+pub mod ciba;
 pub mod credentials;
 pub mod deployment;
 pub mod device;

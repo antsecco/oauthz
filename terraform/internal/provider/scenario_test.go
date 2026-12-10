@@ -79,22 +79,24 @@ func scenario(t *testing.T, endpoint, token string) {
 
 	// A confidential app with every argument; its secret is kept from the create.
 	full := map[string]any{
-		"project_id":                    projectID,
-		"name":                          "Back office",
-		"app_type":                      "web",
-		"description":                   "Staff tools",
-		"redirect_uris":                 []string{"https://office.example/cb", "https://office.example/cb2"},
-		"post_logout_redirect_uris":     []string{"https://office.example/bye"},
-		"allowed_scopes":                []string{"orders:read"},
-		"grant_types":                   []string{"authorization_code"},
-		"allowed_orgs":                  []string{orgID},
-		"require_consent":               true,
-		"require_dpop":                  false,
-		"require_par":                   true,
-		"require_signed_request_object": false,
-		"backchannel_logout_uri":        "https://office.example/logout/back",
-		"frontchannel_logout_uri":       "https://office.example/logout/front",
-		"resource_uri":                  "https://api.office.example",
+		"project_id":                      projectID,
+		"name":                            "Back office",
+		"app_type":                        "web",
+		"description":                     "Staff tools",
+		"redirect_uris":                   []string{"https://office.example/cb", "https://office.example/cb2"},
+		"post_logout_redirect_uris":       []string{"https://office.example/bye"},
+		"allowed_scopes":                  []string{"orders:read"},
+		"grant_types":                     []string{"authorization_code", "urn:openid:params:grant-type:ciba"},
+		"allowed_orgs":                    []string{orgID},
+		"require_consent":                 true,
+		"require_dpop":                    false,
+		"require_par":                     true,
+		"require_signed_request_object":   false,
+		"backchannel_logout_uri":          "https://office.example/logout/back",
+		"frontchannel_logout_uri":         "https://office.example/logout/front",
+		"resource_uri":                    "https://api.office.example",
+		"backchannel_token_delivery_mode": "ping",
+		"backchannel_client_notification_endpoint": "https://office.example/ciba",
 	}
 	h.apply("web", "oauthz_app", full)
 	secret := h.get("web", "client_secret")
@@ -104,6 +106,7 @@ func scenario(t *testing.T, endpoint, token string) {
 	eq(t, "confidential", h.get("web", "confidential"), true)
 	eq(t, "require_par", h.get("web", "require_par"), true)
 	eq(t, "require_dpop", h.get("web", "require_dpop"), false)
+	eq(t, "backchannel_token_delivery_mode", h.get("web", "backchannel_token_delivery_mode"), "ping")
 
 	// Update in place: change some, empty the lists, clear the strings, turn flags off.
 	changed := map[string]any{
@@ -119,6 +122,7 @@ func scenario(t *testing.T, endpoint, token string) {
 	}
 	eq(t, "post_logout_redirect_uris", h.get("web", "post_logout_redirect_uris"), []string{})
 	eq(t, "backchannel_logout_uri", h.get("web", "backchannel_logout_uri"), nil)
+	eq(t, "backchannel_client_notification_endpoint", h.get("web", "backchannel_client_notification_endpoint"), nil)
 	eq(t, "description", h.get("web", "description"), "")
 	var got appJSON
 	if err := client.Do(ctx, http.MethodGet, "/api/v1/apps/"+h.str("web", "id"), nil, &got); err != nil {

@@ -267,6 +267,14 @@ pub struct App {
     /// send `authorization_details`.
     #[serde(default)]
     pub authorization_details_types: Vec<String>,
+    /// OpenID CIBA: how the client learns that the user decided, `poll`
+    /// (the default) or `ping`.
+    #[serde(default)]
+    pub backchannel_token_delivery_mode: Option<String>,
+    /// OpenID CIBA ping mode: where the client is told that a request was
+    /// decided.
+    #[serde(default)]
+    pub backchannel_client_notification_endpoint: Option<String>,
     #[serde(default)]
     pub description: Option<String>,
 }

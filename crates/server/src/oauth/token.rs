@@ -83,6 +83,16 @@ pub struct TokenForm {
     /// RFC 9396: details for client_credentials, or a subset of those
     /// granted for authorization_code and refresh_token.
     pub(super) authorization_details: Option<String>,
+    // Backchannel authentication (OpenID CIBA Core 1.0 §7.1, §10.1).
+    pub(super) login_hint: Option<String>,
+    pub(super) id_token_hint: Option<String>,
+    pub(super) login_hint_token: Option<String>,
+    pub(super) binding_message: Option<String>,
+    pub(super) user_code: Option<String>,
+    pub(super) requested_expiry: Option<String>,
+    pub(super) client_notification_token: Option<String>,
+    pub(super) request: Option<String>,
+    pub(super) auth_req_id: Option<String>,
 }
 
 fn form_decode(s: &str) -> String {
@@ -128,8 +138,11 @@ pub async fn authenticate_client(s: &AppState, t: &Tenancy, headers: &HeaderMap,
         let keys: Vec<Value> = app.app.jwks.as_ref().and_then(|j| j.get("keys")).and_then(Value::as_array).cloned().unwrap_or_default();
         let base = t.issuer.trim_end_matches('/');
         // The endpoint URLs as advertised, and their internal aliases.
-        let mut endpoints: Vec<String> = ["token", "par", "introspect", "revoke", "device_authorization"].iter().map(|e| format!("{base}/oauth/{e}")).collect();
-        endpoints.extend(["token", "par", "introspect", "revoke", "device_authorization"].iter().map(|e| s.config.routes.url(base, e)));
+        let mut endpoints: Vec<String> =
+            ["token", "par", "introspect", "revoke", "device_authorization", "bc-authorize"].iter().map(|e| format!("{base}/oauth/{e}")).collect();
+        endpoints.extend(
+            ["token", "par", "introspect", "revoke", "device_authorization", "backchannel_authentication"].iter().map(|e| s.config.routes.url(base, e)),
+        );
         endpoints.dedup();
         let mut audiences: Vec<&str> = endpoints.iter().map(String::as_str).collect();
         audiences.push(&t.issuer);
@@ -180,7 +193,7 @@ fn unverified_claim(jwt: &str, claim: &str) -> Option<String> {
     v.get(claim).and_then(Value::as_str).map(str::to_owned)
 }
 
-fn audit_ctx(t: &Tenancy, app: &AppRecord, meta: RequestMeta) -> AuditCtx {
+pub(super) fn audit_ctx(t: &Tenancy, app: &AppRecord, meta: RequestMeta) -> AuditCtx {
     AuditCtx { tenant_id: t.tenant_id, actor: Actor { kind: ActorKind::App, id: Some(app.app.id.into()), cred_id: None, impersonator: None }, meta }
 }
 
@@ -210,7 +223,7 @@ async fn token_inner(s: &AppState, t: &Tenancy, meta: RequestMeta, headers: &Hea
     if app.app.require_dpop && dpop.is_none() {
         return Err(OAuthError::new(OAuthErrorCode::InvalidDpopProof, "this client must send a DPoP proof"));
     }
-    if f.authorization_details.is_some() && matches!(kind, GrantKind::Device | GrantKind::Exchange) {
+    if f.authorization_details.is_some() && matches!(kind, GrantKind::Device | GrantKind::Exchange | GrantKind::Ciba) {
         return Err(super::rar::unsupported());
     }
     let ctx = audit_ctx(t, &app, meta);
@@ -220,6 +233,7 @@ async fn token_inner(s: &AppState, t: &Tenancy, meta: RequestMeta, headers: &Hea
         GrantKind::Refresh => refresh_grant(s, t, ctx, &app, f, dpop).await,
         GrantKind::ClientCredentials => client_credentials(s, t, ctx, &app, f, dpop).await,
         GrantKind::Device => super::device::device_grant(s, t, ctx, &app, f.device_code.as_deref(), dpop).await,
+        GrantKind::Ciba => super::ciba::ciba_grant(s, t, ctx, &app, f.auth_req_id.as_deref(), dpop).await,
         GrantKind::Exchange => {
             super::exchange::exchange(
                 s,
@@ -250,6 +264,7 @@ enum GrantKind {
     ClientCredentials,
     Device,
     Exchange,
+    Ciba,
 }
 
 impl GrantKind {
@@ -260,6 +275,7 @@ impl GrantKind {
             "client_credentials" => Self::ClientCredentials,
             apps::DEVICE_CODE => Self::Device,
             apps::TOKEN_EXCHANGE => Self::Exchange,
+            apps::CIBA => Self::Ciba,
             _ => return None,
         })
     }

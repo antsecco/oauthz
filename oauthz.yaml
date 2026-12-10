@@ -195,6 +195,8 @@ OAUTHZ_ROUTE_TOKEN: null  # /oauth/token
 OAUTHZ_ROUTE_PAR: null  # /oauth/par
 OAUTHZ_ROUTE_DEVICE_AUTHORIZATION: null  # /oauth/device_authorization
 OAUTHZ_ROUTE_DEVICE: null  # /oauth/device
+OAUTHZ_ROUTE_BACKCHANNEL_AUTHENTICATION: null  # /oauth/bc-authorize
+OAUTHZ_ROUTE_CIBA: null  # /oauth/ciba
 OAUTHZ_ROUTE_INTROSPECT: null  # /oauth/introspect
 OAUTHZ_ROUTE_REVOKE: null  # /oauth/revoke
 OAUTHZ_ROUTE_USERINFO: null  # /oauth/userinfo

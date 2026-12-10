@@ -71,7 +71,7 @@ async fn discovery(State(s): State<AppState>, t: Tenancy) -> Json<Value> {
         .await
         .map(|v| v.authorization_details_types.into_iter().map(|d| d.kind).collect())
         .unwrap_or_default();
-    Json(json!({
+    let mut v = json!({
         "issuer": i,
         "authorization_endpoint": u("authorize"),
         "token_endpoint": u("token"),
@@ -116,7 +116,12 @@ async fn discovery(State(s): State<AppState>, t: Tenancy) -> Json<Value> {
         "request_object_signing_alg_values_supported": algs,
         "request_uri_parameter_supported": false,
         "claims_parameter_supported": false
-    }))
+    });
+    // OpenID CIBA Core 1.0 §4.
+    v["backchannel_authentication_endpoint"] = json!(u("backchannel_authentication"));
+    v["backchannel_token_delivery_modes_supported"] = json!(oauthz_store::apps::DELIVERY_MODES);
+    v["backchannel_user_code_parameter_supported"] = json!(false);
+    Json(v)
 }
 
 #[derive(Serialize)]

@@ -39,6 +39,8 @@ type appModel struct {
 	RequireSignedRequestObject types.Bool   `tfsdk:"require_signed_request_object"`
 	BackchannelLogoutURI       types.String `tfsdk:"backchannel_logout_uri"`
 	FrontchannelLogoutURI      types.String `tfsdk:"frontchannel_logout_uri"`
+	BackchannelDeliveryMode    types.String `tfsdk:"backchannel_token_delivery_mode"`
+	BackchannelNotifyEndpoint  types.String `tfsdk:"backchannel_client_notification_endpoint"`
 	ResourceURI                types.String `tfsdk:"resource_uri"`
 	TokenEndpointAuthMethod    types.String `tfsdk:"token_endpoint_auth_method"`
 	JWKS                       types.String `tfsdk:"jwks"`
@@ -65,6 +67,8 @@ type appJSON struct {
 	RequireSignedRequestObject *bool           `json:"require_signed_request_object"`
 	BackchannelLogoutURI       *string         `json:"backchannel_logout_uri"`
 	FrontchannelLogoutURI      *string         `json:"frontchannel_logout_uri"`
+	BackchannelDeliveryMode    *string         `json:"backchannel_token_delivery_mode"`
+	BackchannelNotifyEndpoint  *string         `json:"backchannel_client_notification_endpoint"`
 	ResourceURI                *string         `json:"resource_uri"`
 	TokenEndpointAuthMethod    *string         `json:"token_endpoint_auth_method"`
 	JWKS                       json.RawMessage `json:"jwks"`
@@ -111,18 +115,20 @@ func (r *appResource) Schema(_ context.Context, _ resource.SchemaRequest, resp *
 				Computed:      true,
 				PlanModifiers: []planmodifier.List{listplanmodifier.UseStateForUnknown()},
 			},
-			"allowed_orgs":                  strs("Organization ids whose members may sign in; empty allows every organization."),
-			"authorization_details_types":   strs("authorization_details types (RFC 9396) the app may request; the tenant must declare them."),
-			"require_consent":               flag("Ask users to consent on every sign-in."),
-			"require_dpop":                  flag("Accept only DPoP-bound tokens (RFC 9449)."),
-			"require_par":                   flag("Accept only pushed authorization requests (RFC 9126)."),
-			"require_signed_request_object": flag("Accept only signed request objects (RFC 9101)."),
-			"backchannel_logout_uri":        opt("Back-channel logout URI."),
-			"frontchannel_logout_uri":       opt("Front-channel logout URI."),
-			"resource_uri":                  opt("Resource indicator (RFC 8707) tokens for this app are issued to."),
-			"token_endpoint_auth_method":    opt("Client authentication at the token endpoint, e.g. private_key_jwt."),
-			"jwks":                          opt("The app's public keys as a JWK Set (JSON), e.g. jsonencode({ keys = [...] })."),
-			"client_id":                     schema.StringAttribute{Description: "The OAuth client_id.", Computed: true, PlanModifiers: keep},
+			"allowed_orgs":                             strs("Organization ids whose members may sign in; empty allows every organization."),
+			"authorization_details_types":              strs("authorization_details types (RFC 9396) the app may request; the tenant must declare them."),
+			"require_consent":                          flag("Ask users to consent on every sign-in."),
+			"require_dpop":                             flag("Accept only DPoP-bound tokens (RFC 9449)."),
+			"require_par":                              flag("Accept only pushed authorization requests (RFC 9126)."),
+			"require_signed_request_object":            flag("Accept only signed request objects (RFC 9101)."),
+			"backchannel_logout_uri":                   opt("Back-channel logout URI."),
+			"frontchannel_logout_uri":                  opt("Front-channel logout URI."),
+			"backchannel_token_delivery_mode":          opt("CIBA token delivery: poll (the default) or ping."),
+			"backchannel_client_notification_endpoint": opt("CIBA ping callback URL; required with ping delivery."),
+			"resource_uri":                             opt("Resource indicator (RFC 8707) tokens for this app are issued to."),
+			"token_endpoint_auth_method":               opt("Client authentication at the token endpoint, e.g. private_key_jwt."),
+			"jwks":                                     opt("The app's public keys as a JWK Set (JSON), e.g. jsonencode({ keys = [...] })."),
+			"client_id":                                schema.StringAttribute{Description: "The OAuth client_id.", Computed: true, PlanModifiers: keep},
 			"client_secret": schema.StringAttribute{
 				Description:   "The client secret of a confidential app, known only to the run that created it (null after import).",
 				Computed:      true,
@@ -142,21 +148,23 @@ func (r *appResource) Schema(_ context.Context, _ resource.SchemaRequest, resp *
 // as empty (lists, flags) or null (strings), so removing one clears it.
 func (m *appModel) body(create bool) (map[string]any, error) {
 	b := map[string]any{
-		"name":                          m.Name.ValueString(),
-		"redirect_uris":                 orEmpty(values(m.RedirectURIs)),
-		"post_logout_redirect_uris":     orEmpty(values(m.PostLogoutRedirectURIs)),
-		"allowed_scopes":                orEmpty(values(m.AllowedScopes)),
-		"allowed_orgs":                  orEmpty(values(m.AllowedOrgs)),
-		"authorization_details_types":   orEmpty(values(m.AuthorizationDetailsTypes)),
-		"require_consent":               m.RequireConsent.ValueBool(),
-		"require_dpop":                  m.RequireDPoP.ValueBool(),
-		"require_par":                   m.RequirePAR.ValueBool(),
-		"require_signed_request_object": m.RequireSignedRequestObject.ValueBool(),
-		"description":                   nullable(m.Description),
-		"backchannel_logout_uri":        nullable(m.BackchannelLogoutURI),
-		"frontchannel_logout_uri":       nullable(m.FrontchannelLogoutURI),
-		"resource_uri":                  nullable(m.ResourceURI),
-		"token_endpoint_auth_method":    nullable(m.TokenEndpointAuthMethod),
+		"name":                                     m.Name.ValueString(),
+		"redirect_uris":                            orEmpty(values(m.RedirectURIs)),
+		"post_logout_redirect_uris":                orEmpty(values(m.PostLogoutRedirectURIs)),
+		"allowed_scopes":                           orEmpty(values(m.AllowedScopes)),
+		"allowed_orgs":                             orEmpty(values(m.AllowedOrgs)),
+		"authorization_details_types":              orEmpty(values(m.AuthorizationDetailsTypes)),
+		"require_consent":                          m.RequireConsent.ValueBool(),
+		"require_dpop":                             m.RequireDPoP.ValueBool(),
+		"require_par":                              m.RequirePAR.ValueBool(),
+		"require_signed_request_object":            m.RequireSignedRequestObject.ValueBool(),
+		"description":                              nullable(m.Description),
+		"backchannel_logout_uri":                   nullable(m.BackchannelLogoutURI),
+		"frontchannel_logout_uri":                  nullable(m.FrontchannelLogoutURI),
+		"backchannel_token_delivery_mode":          nullable(m.BackchannelDeliveryMode),
+		"backchannel_client_notification_endpoint": nullable(m.BackchannelNotifyEndpoint),
+		"resource_uri":                             nullable(m.ResourceURI),
+		"token_endpoint_auth_method":               nullable(m.TokenEndpointAuthMethod),
 	}
 	if create {
 		b["app_type"] = m.AppType.ValueString()
@@ -220,6 +228,8 @@ func (m *appModel) set(a appJSON) {
 	m.RequireSignedRequestObject = boolean(m.RequireSignedRequestObject, a.RequireSignedRequestObject)
 	m.BackchannelLogoutURI = str(m.BackchannelLogoutURI, a.BackchannelLogoutURI)
 	m.FrontchannelLogoutURI = str(m.FrontchannelLogoutURI, a.FrontchannelLogoutURI)
+	m.BackchannelDeliveryMode = str(m.BackchannelDeliveryMode, a.BackchannelDeliveryMode)
+	m.BackchannelNotifyEndpoint = str(m.BackchannelNotifyEndpoint, a.BackchannelNotifyEndpoint)
 	m.ResourceURI = str(m.ResourceURI, a.ResourceURI)
 	m.TokenEndpointAuthMethod = str(m.TokenEndpointAuthMethod, a.TokenEndpointAuthMethod)
 	m.JWKS = jwks(m.JWKS, a.JWKS)

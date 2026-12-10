@@ -48,6 +48,11 @@ struct Metadata {
     /// RFC 9396 §10.
     #[serde(default)]
     authorization_details_types: Vec<String>,
+    /// OpenID CIBA §4.
+    backchannel_token_delivery_mode: Option<String>,
+    backchannel_client_notification_endpoint: Option<String>,
+    backchannel_authentication_request_signing_alg: Option<String>,
+    backchannel_user_code_parameter: Option<bool>,
     /// RFC 7592 §2.2: an update repeats the client's id and may repeat its secret.
     client_id: Option<String>,
     client_secret: Option<String>,
@@ -69,6 +74,8 @@ struct Plan {
     backchannel_logout_uri: Option<String>,
     frontchannel_logout_uri: Option<String>,
     authorization_details_types: Vec<String>,
+    backchannel_token_delivery_mode: Option<String>,
+    backchannel_client_notification_endpoint: Option<String>,
 }
 
 fn metadata_error(d: impl Into<String>) -> OAuthError {
@@ -139,6 +146,19 @@ fn plan(s: &AppState, settings: &oauthz_domain::TenantSettings, m: Metadata) -> 
             logout_uri_problem(s, field, u).map_err(metadata_error)?;
         }
     }
+    // CIBA: poll or ping, unsigned requests, no user codes.
+    if m.backchannel_token_delivery_mode.as_deref().is_some_and(|d| !apps::DELIVERY_MODES.contains(&d)) {
+        return Err(metadata_error("backchannel_token_delivery_mode must be poll or ping"));
+    }
+    if m.backchannel_authentication_request_signing_alg.is_some() {
+        return Err(metadata_error("signed backchannel authentication requests are not supported"));
+    }
+    if m.backchannel_user_code_parameter == Some(true) {
+        return Err(metadata_error("backchannel_user_code_parameter is not supported"));
+    }
+    if let Some(u) = &m.backchannel_client_notification_endpoint {
+        logout_uri_problem(s, "backchannel_client_notification_endpoint", u).map_err(metadata_error)?;
+    }
     let scopes = oauthz_oidc::scope::parse(m.scope.as_deref().unwrap_or_default()).map_err(metadata_error)?;
     // Tokens with this scope act on the management API: tenant
     // administrators grant it in the console, never a registration.
@@ -160,6 +180,8 @@ fn plan(s: &AppState, settings: &oauthz_domain::TenantSettings, m: Metadata) -> 
         backchannel_logout_uri: m.backchannel_logout_uri,
         frontchannel_logout_uri: m.frontchannel_logout_uri,
         authorization_details_types: m.authorization_details_types,
+        backchannel_token_delivery_mode: m.backchannel_token_delivery_mode,
+        backchannel_client_notification_endpoint: m.backchannel_client_notification_endpoint,
     })
 }
 
@@ -200,6 +222,8 @@ fn render(s: &AppState, t: &Tenancy, app: &App) -> Value {
         ("backchannel_logout_uri", app.backchannel_logout_uri.clone().map(Value::from)),
         ("frontchannel_logout_uri", app.frontchannel_logout_uri.clone().map(Value::from)),
         ("authorization_details_types", (!app.authorization_details_types.is_empty()).then(|| json!(app.authorization_details_types))),
+        ("backchannel_token_delivery_mode", app.backchannel_token_delivery_mode.clone().map(Value::from)),
+        ("backchannel_client_notification_endpoint", app.backchannel_client_notification_endpoint.clone().map(Value::from)),
     ] {
         if let Some(val) = val {
             v[k] = val;
@@ -215,6 +239,8 @@ fn logout_patch(p: &Plan) -> AppPatch {
         backchannel_logout_uri: Some(p.backchannel_logout_uri.clone()),
         frontchannel_logout_uri: Some(p.frontchannel_logout_uri.clone()),
         authorization_details_types: Some(p.authorization_details_types.clone()),
+        backchannel_token_delivery_mode: Some(p.backchannel_token_delivery_mode.clone()),
+        backchannel_client_notification_endpoint: Some(p.backchannel_client_notification_endpoint.clone()),
         ..Default::default()
     }
 }

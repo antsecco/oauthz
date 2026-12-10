@@ -34,6 +34,8 @@ struct Row {
     require_signed_request_object: bool,
     resource_uri: Option<String>,
     authorization_details_types: Vec<String>,
+    backchannel_token_delivery_mode: Option<String>,
+    backchannel_client_notification_endpoint: Option<String>,
     description: Option<String>,
 }
 
@@ -85,6 +87,8 @@ impl TryFrom<Row> for AppRecord {
                 require_signed_request_object: r.require_signed_request_object,
                 resource_uri: r.resource_uri,
                 authorization_details_types: r.authorization_details_types,
+                backchannel_token_delivery_mode: r.backchannel_token_delivery_mode,
+                backchannel_client_notification_endpoint: r.backchannel_client_notification_endpoint,
                 description: r.description,
             },
             secret_hash,
@@ -95,15 +99,21 @@ impl TryFrom<Row> for AppRecord {
 const COLS: &str = "id, tenant_id, project_id, name, app_type, client_secret_hash, redirect_uris, \
                     post_logout_redirect_uris, allowed_scopes, grant_types, allowed_orgs, require_consent, \
                     backchannel_logout_uri, frontchannel_logout_uri, jwks, token_endpoint_auth_method, \
-                    require_dpop, require_par, require_signed_request_object, resource_uri, authorization_details_types, description";
+                    require_dpop, require_par, require_signed_request_object, resource_uri, authorization_details_types, \
+                    backchannel_token_delivery_mode, backchannel_client_notification_endpoint, description";
 
 pub const DEVICE_CODE: &str = "urn:ietf:params:oauth:grant-type:device_code";
 pub const TOKEN_EXCHANGE: &str = "urn:ietf:params:oauth:grant-type:token-exchange";
-pub const GRANT_TYPES: [&str; 5] = ["authorization_code", "refresh_token", "client_credentials", DEVICE_CODE, TOKEN_EXCHANGE];
+/// OpenID CIBA Core 1.0 §10.1.
+pub const CIBA: &str = "urn:openid:params:grant-type:ciba";
+pub const GRANT_TYPES: [&str; 6] = ["authorization_code", "refresh_token", "client_credentials", DEVICE_CODE, TOKEN_EXCHANGE, CIBA];
+/// CIBA token delivery modes (push is not offered).
+pub const DELIVERY_MODES: [&str; 2] = ["poll", "ping"];
 pub const AUTH_METHODS: [&str; 4] = ["client_secret_basic", "client_secret_post", "private_key_jwt", "none"];
 
-/// Grant types only confidential clients may use.
-const CONFIDENTIAL_GRANTS: [&str; 2] = ["client_credentials", TOKEN_EXCHANGE];
+/// Grant types only confidential clients may use (CIBA §4: the client
+/// authenticates at the backchannel authentication endpoint).
+const CONFIDENTIAL_GRANTS: [&str; 3] = ["client_credentials", TOKEN_EXCHANGE, CIBA];
 
 /// May `app` use `grant`: registered for it, and fit for its kind.
 pub fn may_use_grant(app: &App, grant: &str) -> bool {
@@ -301,6 +311,23 @@ pub struct AppPatch {
     #[serde(default, deserialize_with = "crate::double_option")]
     pub resource_uri: Option<Option<String>>,
     pub authorization_details_types: Option<Vec<String>>,
+    #[serde(default, deserialize_with = "crate::double_option")]
+    pub backchannel_token_delivery_mode: Option<Option<String>>,
+    #[serde(default, deserialize_with = "crate::double_option")]
+    pub backchannel_client_notification_endpoint: Option<Option<String>>,
+}
+
+/// CIBA delivery settings: a known mode, and a notification endpoint
+/// exactly when the mode is ping. The caller checks the endpoint's syntax.
+fn check_delivery(mode: Option<&str>, endpoint: Option<&str>) -> Result<()> {
+    if let Some(m) = mode.filter(|m| !DELIVERY_MODES.contains(m)) {
+        return Err(StoreError::Invalid(format!("unsupported backchannel_token_delivery_mode {m:?}; use poll or ping")));
+    }
+    match (mode == Some("ping"), endpoint.is_some()) {
+        (true, false) => Err(StoreError::Invalid("ping delivery requires backchannel_client_notification_endpoint".into())),
+        (false, true) => Err(StoreError::Invalid("backchannel_client_notification_endpoint is only used with ping delivery".into())),
+        _ => Ok(()),
+    }
 }
 
 /// The most `authorization_details` types an app may list.
@@ -389,6 +416,13 @@ pub async fn update(tx: &mut AuditedTx, app_id: AppId, p: AppPatch) -> Result<Ap
         check_detail_types(&v)?;
         app.authorization_details_types = v;
     }
+    if let Some(v) = p.backchannel_token_delivery_mode {
+        app.backchannel_token_delivery_mode = v;
+    }
+    if let Some(v) = p.backchannel_client_notification_endpoint {
+        app.backchannel_client_notification_endpoint = v;
+    }
+    check_delivery(app.backchannel_token_delivery_mode.as_deref(), app.backchannel_client_notification_endpoint.as_deref())?;
     let confidential = is_confidential(app.app_type);
     if let Some(v) = p.grant_types {
         check_grant_types(confidential, &v)?;
@@ -407,7 +441,8 @@ pub async fn update(tx: &mut AuditedTx, app_id: AppId, p: AppPatch) -> Result<Ap
                 allowed_scopes = $7, grant_types = $8, allowed_orgs = $9, require_consent = $10,
                 backchannel_logout_uri = $11, frontchannel_logout_uri = $12, jwks = $13,
                 token_endpoint_auth_method = $14, require_dpop = $15, require_par = $16, resource_uri = $17,
-                require_signed_request_object = $18, authorization_details_types = $19, updated_at = now()
+                require_signed_request_object = $18, authorization_details_types = $19,
+                backchannel_token_delivery_mode = $20, backchannel_client_notification_endpoint = $21, updated_at = now()
           WHERE id = $1 AND tenant_id = $2",
     )
     .bind(app_id.to_string())
@@ -429,6 +464,8 @@ pub async fn update(tx: &mut AuditedTx, app_id: AppId, p: AppPatch) -> Result<Ap
     .bind(&app.resource_uri)
     .bind(app.require_signed_request_object)
     .bind(&app.authorization_details_types)
+    .bind(&app.backchannel_token_delivery_mode)
+    .bind(&app.backchannel_client_notification_endpoint)
     .execute(tx.conn())
     .await
     .map_err(crate::error::conflict_as(|| "another app already uses this resource_uri".into()))?;
@@ -444,6 +481,8 @@ pub async fn update(tx: &mut AuditedTx, app_id: AppId, p: AppPatch) -> Result<Ap
         "require_signed_request_object": app.require_signed_request_object,
         "resource_uri": app.resource_uri,
         "authorization_details_types": app.authorization_details_types,
+        "backchannel_token_delivery_mode": app.backchannel_token_delivery_mode,
+        "backchannel_client_notification_endpoint": app.backchannel_client_notification_endpoint,
     })));
     Ok(app)
 }

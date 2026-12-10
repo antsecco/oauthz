@@ -284,6 +284,11 @@ Implemented in `crates/authz`. Zanzibar-style:
 - Device grant: `/oauth/device_authorization` issues a device code and a
   short user code; the user approves at `/ui/device` under the same rules as
   an authorization request (account, org restriction, membership, policy).
+- CIBA: `/oauth/bc-authorize` lets a confidential client name a user (login
+  or ID token hint); the user is notified by email, SMS or an Actions
+  webhook (`user.ciba_requested`) and approves at `/ui/ciba` under the
+  device grant's rules. The client polls the token endpoint with its
+  `auth_req_id`, or is pinged at its notification endpoint (secrets sealed).
 - Token exchange (RFC 8693) lets a confidential client trade a user access
   token issued to or for it for one with fewer scopes or another app of the
   tenant (or a registered RFC 8707 resource indicator) as audience. The

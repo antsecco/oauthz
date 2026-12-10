@@ -115,6 +115,7 @@ Exports `id`.
 | `authorization_details_types` | RAR types the app may request ([API.md](API.md#rich-authorization-requests)) |
 | `require_consent`, `require_dpop`, `require_par`, `require_signed_request_object` | flags, false when left out |
 | `backchannel_logout_uri`, `frontchannel_logout_uri`, `resource_uri` | optional URIs |
+| `backchannel_token_delivery_mode`, `backchannel_client_notification_endpoint` | CIBA delivery: `poll` or `ping`, and the ping callback URL |
 | `token_endpoint_auth_method` | e.g. `private_key_jwt` |
 | `jwks` | the app's public keys as JSON, e.g. `jsonencode({ keys = [...] })`; compared by meaning, not text |
 

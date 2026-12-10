@@ -202,6 +202,7 @@ var appPatchable = []string{
 	"name", "description", "redirect_uris", "post_logout_redirect_uris", "allowed_scopes", "grant_types", "allowed_orgs",
 	"authorization_details_types", "require_consent", "require_dpop", "require_par", "require_signed_request_object",
 	"backchannel_logout_uri", "frontchannel_logout_uri", "resource_uri", "token_endpoint_auth_method", "jwks",
+	"backchannel_token_delivery_mode", "backchannel_client_notification_endpoint",
 }
 
 var defaultGrants = map[string][]any{

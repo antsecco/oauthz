@@ -221,6 +221,8 @@ OAUTHZ_ROUTES='{"api": "/manage/v1", "login": "/auth"}'   # merged; OAUTHZ_ROUTE
 | `par` | `/oauth/par` | pushed authorization requests |
 | `device_authorization` | `/oauth/device_authorization` | device authorization endpoint |
 | `device` | `/oauth/device` (prefix) | device verification API |
+| `backchannel_authentication` | `/oauth/bc-authorize` | CIBA backchannel authentication endpoint |
+| `ciba` | `/oauth/ciba` (prefix) | CIBA request lookup and decision (hosted UI) |
 | `introspect` | `/oauth/introspect` | token introspection |
 | `revoke` | `/oauth/revoke` | token revocation |
 | `userinfo` | `/oauth/userinfo` | UserInfo |

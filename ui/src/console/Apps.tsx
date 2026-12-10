@@ -14,14 +14,16 @@ const APP_TYPES: [string, string, string][] = [
 ];
 const DEVICE_GRANT = "urn:ietf:params:oauth:grant-type:device_code";
 const EXCHANGE_GRANT = "urn:ietf:params:oauth:grant-type:token-exchange";
+const CIBA_GRANT = "urn:openid:params:grant-type:ciba";
 const GRANTS: [string, string][] = [
   ["authorization_code", "authorization_code"],
   ["refresh_token", "refresh_token"],
   ["client_credentials", "client_credentials"],
   [DEVICE_GRANT, "device_code"],
   [EXCHANGE_GRANT, "token-exchange"],
+  [CIBA_GRANT, "ciba"],
 ];
-const CONFIDENTIAL_ONLY = ["client_credentials", EXCHANGE_GRANT];
+const CONFIDENTIAL_ONLY = ["client_credentials", EXCHANGE_GRANT, CIBA_GRANT];
 const grantLabel = (g: string) => GRANTS.find(([v]) => v === g)?.[1] ?? g;
 
 export function ProjectsPanel({ orgId }: { orgId?: string }) {
@@ -274,6 +276,8 @@ function AppForm({ app, onSaved }: { app: any; onSaved: () => void }) {
     require_signed_request_object: !!app.require_signed_request_object,
     resource_uri: app.resource_uri ?? "",
     detail_types: (app.authorization_details_types ?? []).join(" "),
+    ciba_mode: app.backchannel_token_delivery_mode ?? "",
+    ciba_endpoint: app.backchannel_client_notification_endpoint ?? "",
   });
   const [jwksError, setJwksError] = useState<string | null>(null);
   const [addOrg, setAddOrg] = useState("");
@@ -313,6 +317,8 @@ function AppForm({ app, onSaved }: { app: any; onSaved: () => void }) {
           require_signed_request_object: f.require_signed_request_object,
           resource_uri: f.resource_uri || null,
           authorization_details_types: f.detail_types.split(/[\s,]+/).filter(Boolean),
+          backchannel_token_delivery_mode: f.grants.includes(CIBA_GRANT) ? f.ciba_mode || null : null,
+          backchannel_client_notification_endpoint: f.grants.includes(CIBA_GRANT) && f.ciba_mode === "ping" ? f.ciba_endpoint.trim() || null : null,
         }));
         if (ok) { setSaved(true); onSaved(); }
       }}>
@@ -327,6 +333,22 @@ function AppForm({ app, onSaved }: { app: any; onSaved: () => void }) {
             ))}
           </div>
         </Field>
+        {f.grants.includes(CIBA_GRANT) && (
+          <div className="grid2">
+            <Field label="CIBA token delivery" hint="Poll: the client polls the token endpoint. Ping: it is called back when the user answers.">
+              <select value={f.ciba_mode} onChange={(e) => setF({ ...f, ciba_mode: e.target.value })}>
+                <option value="">poll (default)</option>
+                <option value="poll">poll</option>
+                <option value="ping">ping</option>
+              </select>
+            </Field>
+            {f.ciba_mode === "ping" && (
+              <Field label="Client notification endpoint" hint="HTTPS; receives the auth_req_id with the client notification token.">
+                <input type="url" required value={f.ciba_endpoint} onChange={(e) => setF({ ...f, ciba_endpoint: e.target.value })} />
+              </Field>
+            )}
+          </div>
+        )}
         <div className="grid2">
           <Field label="Redirect URIs" hint="One per line."><textarea rows={4} value={f.redirect_uris} onChange={(e) => setF({ ...f, redirect_uris: e.target.value })} /></Field>
           <Field label="Post-logout redirect URIs" hint="One per line."><textarea rows={4} value={f.post_logout} onChange={(e) => setF({ ...f, post_logout: e.target.value })} /></Field>

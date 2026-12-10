@@ -7,6 +7,14 @@ automatically on start).
 
 ## Unreleased
 
+- Added: client-initiated backchannel authentication (OpenID CIBA), poll and
+  ping modes. A confidential client names a user at `/oauth/bc-authorize`;
+  the user is asked by email, SMS or an Actions webhook (tenant setting
+  `ciba.notify`) and approves on the hosted UI's `/ui/ciba` page. Apps take
+  `backchannel_token_delivery_mode` and
+  `backchannel_client_notification_endpoint` (API, console, dynamic client
+  registration, Terraform). New route names `backchannel_authentication` and
+  `ciba`.
 - Added: setup links. An org admin creates a time-limited link (Setup links
   in the org's console page, or `/api/v1/orgs/{id}/setup-links`) that lets a
   customer's IT admin, without an account, configure the org's SAML or OIDC
