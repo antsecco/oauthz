@@ -21,7 +21,7 @@ test("the TypeScript SDK manages orgs, projects and apps, pages through lists an
   }
   const seen: string[] = [];
   for await (const app of client.paginate("projectsListApps", { id: project.id, query: { limit: 2 } })) seen.push(app.name);
-  expect(seen.sort()).toEqual([...names].sort());
+  expect(seen.toSorted()).toEqual(names.toSorted());
 
   const anonymous = new Oauthz({ baseUrl });
   const denied = await anonymous.api.orgsGetOne({ id: org.id }).catch((e: unknown) => e);

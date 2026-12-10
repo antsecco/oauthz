@@ -14,3 +14,6 @@ lcov.info
 coverage.json
 coverage-html/
 __pycache__/
+# Terraform provider (terraform/)
+/terraform/cover.out
+/terraform/terraform-provider-oauthz

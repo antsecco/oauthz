@@ -7,6 +7,7 @@ CARGO        ?= cargo
 NPM          ?= npm
 DOCKER       ?= docker
 HELM         ?= helm
+GO           ?= go
 IMAGE        ?= oauthz
 TAG          ?= dev
 CHART        := charts/oauthz
@@ -59,11 +60,25 @@ lint: ## fmt check, clippy, OpenAPI freshness, UI lint (oxlint) and type check
 	$(CARGO) fmt --all -- --check
 	$(CARGO) clippy --workspace --all-targets --locked -- -D warnings
 	python3 scripts/gen-openapi.py --check
+	python3 scripts/gen-sdk.py --check
 	cd ui && npm run lint && npx tsc --noEmit -p .
+	cd sdk/typescript && npm run lint && npm run typecheck
+	cd terraform && test -z "$$(gofmt -l .)" && $(GO) vet ./...
 
 .PHONY: openapi
-openapi: ## Regenerate the OpenAPI document from the router
+openapi: ## Regenerate the OpenAPI document from the router, and the SDK's operations from it
 	python3 scripts/gen-openapi.py
+	python3 scripts/gen-sdk.py
+
+.PHONY: sdk
+sdk: ## TypeScript SDK: tests (fail below 100% coverage) and build (sdk/typescript/dist)
+	cd sdk/typescript && $(NPM) ci --no-audit --no-fund && $(NPM) test && $(NPM) run build
+
+.PHONY: terraform
+terraform: ## Terraform provider: tests (fail below 100% coverage) and build
+	cd terraform && $(GO) test -count=1 -coverprofile=cover.out ./... \
+	  && $(GO) tool cover -func=cover.out | awk '/^total:/ { sub("%", "", $$3); if ($$3 + 0 < 100) { print "coverage below 100%"; exit 1 } }' \
+	  && $(GO) build -o terraform-provider-oauthz .
 
 .PHONY: test
 test: ## Workspace tests (OAUTHZ_TEST_DATABASE_URL, optional OAUTHZ_TEST_REDIS_URL)
@@ -91,6 +106,7 @@ audit: ## Dependency advisories and licences (cargo audit, cargo deny, npm audit
 	$(CARGO) audit
 	$(CARGO) deny check
 	cd ui && $(NPM) audit --omit=dev --audit-level=high
+	cd sdk/typescript && $(NPM) audit --audit-level=high
 
 .PHONY: kani
 kani: ## Formal verification harnesses
@@ -98,7 +114,7 @@ kani: ## Formal verification harnesses
 	$(CARGO) kani -p oauthz-zid
 
 .PHONY: check
-check: lint test ## Everything to run before a commit
+check: lint test sdk terraform ## Everything to run before a commit
 
 ## --- Packaging ---------------------------------------------------------------
 

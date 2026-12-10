@@ -27,9 +27,32 @@ function fake(...replies: Array<{ status?: number; body?: string; type?: string 
 const BASE = "https://auth.example.com";
 
 describe("Oauthz", () => {
-  it("refuses a base URL that is not http(s)", () => {
-    assert.throws(() => new Oauthz({ baseUrl: "ftp://auth.example.com" }), /http\(s\) URL, not ftp:/);
+  it("refuses a base URL that is not https, or plain http to another machine", () => {
+    assert.throws(() => new Oauthz({ baseUrl: "ftp://auth.example.com" }), /https URL, not ftp:/);
     assert.throws(() => new Oauthz({ baseUrl: "not a url" }), TypeError);
+    for (const host of ["auth.example.com", "10.0.0.1", "127.example.com", "localhost.example.com", "[::2]"]) {
+      assert.throws(() => new Oauthz({ baseUrl: `http://${host}` }), /refusing to send a token over plain http to .*plain http is allowed only to this machine/, host);
+    }
+    for (const host of ["localhost:8080", "api.localhost", "LOCALHOST", "127.0.0.1", "127.1.2.3:9", "[::1]:8080"]) new Oauthz({ baseUrl: `http://${host}` });
+  });
+
+  it("does not follow redirects, and names where they point", async () => {
+    let init: RequestInit | undefined;
+    const redirect = (async (_: URL, i: RequestInit) => {
+      init = i;
+      return new Response(null, { status: 308, headers: { location: "https://auth.example.com/api/v1/context" } });
+    }) as unknown as typeof globalThis.fetch;
+    const client = new Oauthz({ baseUrl: "http://localhost:8080", fetch: redirect });
+    await assert.rejects(client.api.context(), (e: unknown) => {
+      assert.ok(e instanceof OauthzError);
+      assert.equal(e.status, 308);
+      assert.match(e.message, /^redirected to https:\/\/auth\.example\.com\/api\/v1\/context; redirects are not followed/);
+      return true;
+    });
+    assert.equal(init?.redirect, "manual");
+    // A browser hides the redirect (an opaque response with status 0).
+    const opaque = (async () => ({ type: "opaqueredirect", status: 0, ok: false, headers: new Headers(), text: async () => "" })) as unknown as typeof globalThis.fetch;
+    await assert.rejects(new Oauthz({ baseUrl: BASE, fetch: opaque }).api.context(), /redirected to another URL/);
   });
 
   it("calls each operation's method and path, with the token, headers and JSON body", async () => {

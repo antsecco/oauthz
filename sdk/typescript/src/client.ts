@@ -61,7 +61,11 @@ export class Oauthz {
 
   constructor(options: ClientOptions) {
     const base = new URL(options.baseUrl);
-    if (base.protocol !== "https:" && base.protocol !== "http:") throw new TypeError(`baseUrl must be an http(s) URL, not ${base.protocol}`);
+    if (base.protocol !== "https:" && base.protocol !== "http:") throw new TypeError(`baseUrl must be an https URL, not ${base.protocol}`);
+    // As the oauthz CLI: the token goes only over HTTPS or to this machine.
+    if (base.protocol === "http:" && !loopback(base.hostname)) {
+      throw new TypeError(`refusing to send a token over plain http to ${base.hostname}: use https (plain http is allowed only to this machine)`);
+    }
     this.#base = base.href.replace(/\/+$/, "");
     this.#token = options.token;
     this.#headers = { ...options.headers };
@@ -92,8 +96,13 @@ export class Oauthz {
       headers["content-type"] = "application/json";
       body = JSON.stringify(given.body);
     }
-    const res = await this.#fetch(url, { method: op.method, headers, body });
+    // Redirects are not followed, so the token is never sent anywhere else.
+    const res = await this.#fetch(url, { method: op.method, headers, body, redirect: "manual" });
     const text = await res.text();
+    if (res.type === "opaqueredirect" || (res.status >= 300 && res.status < 400)) {
+      const to = res.headers.get("location") ?? "another URL";
+      throw new OauthzError(res.status, { status: res.status, title: `redirected to ${to}; redirects are not followed, so the token is not sent there: use that URL as baseUrl` });
+    }
     if (!res.ok) throw new OauthzError(res.status, problem(res.status, res.headers.get("content-type"), text));
     if (op.response === "none" || text === "") return undefined as Result<K>;
     if (op.response === "text") return text as Result<K>;
@@ -125,4 +134,10 @@ function problem(status: number, contentType: string | null, text: string): Prob
     }
   }
   return { status, title: text.trim() || `HTTP ${status}` };
+}
+
+/** Hosts that are this machine: loopback addresses and localhost names (RFC 6761). */
+function loopback(host: string): boolean {
+  const h = host.replace(/^\[|\]$/g, "").toLowerCase();
+  return h === "localhost" || h.endsWith(".localhost") || h === "::1" || /^127(\.\d{1,3}){3}$/.test(h);
 }

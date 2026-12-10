@@ -1,10 +1,13 @@
 #!/usr/bin/env bash
 # Browser tests: starts the server on a fresh database with the built UI,
-# then runs the Playwright suite in ui/e2e against it.
+# then runs the Playwright suite in ui/e2e against it, and the Terraform
+# provider's scenario (terraform/) against the same server unless
+# E2E_TERRAFORM=0.
 #
 #   OAUTHZ_TEST_DATABASE_URL=postgres://postgres@localhost:5432/postgres scripts/e2e.sh
 #
-# Needs: a built UI (ui/dist), Playwright's Chromium, a Postgres admin URL.
+# Needs: a built UI (ui/dist), Playwright's Chromium, a Postgres admin URL,
+# and Go for the Terraform scenario.
 set -euo pipefail
 cd "$(dirname "$0")/.."
 
@@ -47,6 +50,33 @@ for _ in $(seq 1 60); do
 done
 curl -fsS "http://localhost:$port/readyz" >/dev/null
 
-cd ui
-E2E_BASE_URL="http://localhost:$port" E2E_PAT_FILE="../$work/bootstrap.pat" E2E_LOG="../$work/server.log" \
-  npx playwright test "$@"
+(
+  cd ui
+  E2E_BASE_URL="http://localhost:$port" E2E_PAT_FILE="../$work/bootstrap.pat" E2E_LOG="../$work/server.log" \
+    npx playwright test "$@"
+)
+
+if [[ "${E2E_TERRAFORM:-1}" != 0 ]]; then
+  (
+    cd terraform
+    OAUTHZ_TF_URL="http://localhost:$port" OAUTHZ_TF_TOKEN="$(cat "../$work/bootstrap.pat")" \
+      go test -count=1 -run '^TestScenarioAgainstServer$' -v ./internal/provider
+  )
+fi
+
+if [[ "${E2E_TERRAFORM_CLI:-0}" == 1 ]]; then
+  tf="$PWD/$work/tf"
+  mkdir -p "$tf/config" "$tf/bin"
+  (cd terraform && go build -o "$tf/bin/terraform-provider-oauthz" .)
+  cp terraform/examples/basic/main.tf "$tf/config/"
+  printf 'provider_installation {\n  dev_overrides {\n    "antsecco/oauthz" = "%s"\n  }\n  direct {}\n}\n' "$tf/bin" >"$tf/terraformrc"
+  export TF_CLI_CONFIG_FILE="$tf/terraformrc" TF_IN_AUTOMATION=1
+  OAUTHZ_URL="http://localhost:$port" OAUTHZ_TOKEN="$(cat "$work/bootstrap.pat")"
+  export OAUTHZ_URL OAUTHZ_TOKEN
+  vars=(-input=false -var "slug=tfcli$RANDOM")
+  terraform -chdir="$tf/config" apply -auto-approve "${vars[@]}"
+  # A second plan must find nothing to change.
+  terraform -chdir="$tf/config" plan -detailed-exitcode "${vars[@]}"
+  [[ -n "$(terraform -chdir="$tf/config" output -raw back_office_client_secret)" ]]
+  terraform -chdir="$tf/config" destroy -auto-approve "${vars[@]}"
+fi
