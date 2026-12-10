@@ -6,6 +6,7 @@ import (
 	"net/http"
 	"os"
 	"reflect"
+	"sort"
 	"testing"
 	"time"
 )
@@ -16,7 +17,7 @@ func (h *harness) planEmpty(name, typ string, cfg map[string]any) {
 	state := h.states[name]
 	planned, replace, msg := h.plan(typ, state, object(h.schemas[typ], cfg))
 	if msg != "" || replace || !planned.Equal(state) {
-		h.t.Fatalf("%s: plan is not empty (replace %v, %s):\nstate %v\nplan  %v", name, replace, msg, state, planned)
+		h.t.Fatalf("%s: plan is not empty (replace %v, %s): %s", name, replace, msg, differences(state, planned))
 	}
 }
 
@@ -41,6 +42,8 @@ func scenario(t *testing.T, endpoint, token string) {
 	}
 	ctx := context.Background()
 	slug := fmt.Sprintf("tf%d", time.Now().UnixNano())
+	// If an assertion stops the scenario, remove what it made on the server: apps, projects, child orgs, then orgs.
+	t.Cleanup(func() { cleanUp(ctx, client, h) })
 
 	// Organizations: create, rename in place, a child under a parent, replace on slug change.
 	h.apply("org", "oauthz_org", map[string]any{"slug": slug, "name": "Acme"})
@@ -110,7 +113,10 @@ func scenario(t *testing.T, endpoint, token string) {
 		"require_consent": false, "require_par": false, "description": "",
 	}
 	eq(t, "replaced", h.apply("web", "oauthz_app", changed), false)
-	eq(t, "secret after update", h.get("web", "client_secret"), secret)
+	// Compared without printing: a live server's secret must not reach the test log.
+	if h.get("web", "client_secret") != secret {
+		t.Fatal("client_secret changed after an update")
+	}
 	eq(t, "post_logout_redirect_uris", h.get("web", "post_logout_redirect_uris"), []string{})
 	eq(t, "backchannel_logout_uri", h.get("web", "backchannel_logout_uri"), nil)
 	eq(t, "description", h.get("web", "description"), "")
@@ -184,4 +190,32 @@ func TestScenarioAgainstServer(t *testing.T) {
 		return
 	}
 	scenario(t, endpoint, token)
+}
+
+// cleanUp deletes every resource still in the harness's state, children
+// first, carrying on past failures (an object already gone is fine).
+func cleanUp(ctx context.Context, client *Client, h *harness) {
+	paths := map[string]string{"oauthz_app": "/api/v1/apps/", "oauthz_project": "/api/v1/projects/", "oauthz_org": "/api/v1/orgs/"}
+	rank := func(name string) int {
+		switch typ := h.types[name]; {
+		case typ == "oauthz_app":
+			return 0
+		case typ == "oauthz_project":
+			return 1
+		case h.get(name, "parent_id") != nil:
+			return 2
+		default:
+			return 3
+		}
+	}
+	names := make([]string, 0, len(h.states))
+	for name := range h.states {
+		names = append(names, name)
+	}
+	sort.Slice(names, func(i, j int) bool { return rank(names[i]) < rank(names[j]) })
+	for _, name := range names {
+		if err := client.Do(ctx, http.MethodDelete, paths[h.types[name]]+esc(h.str(name, "id")), nil, nil); err != nil && !IsNotFound(err) {
+			h.t.Logf("cleaning up %s: %v", name, err)
+		}
+	}
 }

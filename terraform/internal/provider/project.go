@@ -88,6 +88,9 @@ func (r *projectResource) Read(ctx context.Context, req resource.ReadRequest, re
 		resp.Diagnostics.AddError("Reading the project", err.Error())
 		return
 	}
+	if !sameID(&resp.Diagnostics, "Reading the project", state.ID.ValueString(), out.ID) {
+		return
+	}
 	state.set(out)
 	resp.Diagnostics.Append(resp.State.Set(ctx, state)...)
 }

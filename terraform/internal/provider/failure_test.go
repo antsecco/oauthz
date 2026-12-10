@@ -3,6 +3,7 @@ package provider
 import (
 	"context"
 	"errors"
+	"fmt"
 	"io"
 	"math"
 	"net/http"
@@ -80,11 +81,46 @@ func TestAPIFailuresAreReported(t *testing.T) {
 	for _, r := range [][3]string{{"app", "oauthz_app", "/api/v1/apps/" + appID}, {"project", "oauthz_project", "/api/v1/projects/" + projectID}, {"org", "oauthz_org", "/api/v1/orgs/" + orgID}} {
 		f.fail["DELETE "+r[2]] = 500
 		contains(t, r[0]+" delete", h.destroy(r[0], r[1]), "Deleting the")
+		// A 404 that is not the API's (a proxy's, for a route it does not know) is an error: the object may still be there.
+		f.odd["DELETE "+r[2]] = "proxy404"
+		contains(t, r[0]+" delete behind a proxy", h.destroy(r[0], r[1]), "Deleting the")
 		f.fail["DELETE "+r[2]] = 404
 		if msg := h.destroy(r[0], r[1]); msg != "" {
 			t.Fatalf("deleting a missing %s: %s", r[0], msg)
 		}
 	}
+}
+
+// A refresh keeps the state unless the API itself says the object is gone.
+func TestReadKeepsStateOnOddAnswers(t *testing.T) {
+	f, srv := newFake(t)
+	h := newHarness(t)
+	if msg := h.configure(map[string]any{"url": srv.URL, "token": f.token}); msg != "" {
+		t.Fatal(msg)
+	}
+	h.apply("org", "oauthz_org", map[string]any{"slug": "acme", "name": "Acme"})
+	h.apply("project", "oauthz_project", map[string]any{"org_id": h.str("org", "id"), "slug": "shop", "name": "Shop"})
+	h.apply("app", "oauthz_app", map[string]any{"project_id": h.str("project", "id"), "name": "Shop", "app_type": "service"})
+	for name, path := range map[string]string{"org": "/api/v1/orgs/", "project": "/api/v1/projects/", "app": "/api/v1/apps/"} {
+		key := "GET " + path + h.str(name, "id")
+		for kind, want := range map[string]string{"proxy404": "404 Not Found", "empty": "is empty", "other": `answered with object "other_1"`} {
+			f.odd[key] = kind
+			contains(t, name+" "+kind, h.read(h.types[name], h.states[name]), want)
+		}
+	}
+}
+
+// grant_types = [] is kept as an empty list, not replaced by the type's defaults.
+func TestEmptyGrantTypes(t *testing.T) {
+	f, srv := newFake(t)
+	h := newHarness(t)
+	if msg := h.configure(map[string]any{"url": srv.URL, "token": f.token}); msg != "" {
+		t.Fatal(msg)
+	}
+	h.apply("org", "oauthz_org", map[string]any{"slug": "acme", "name": "Acme"})
+	h.apply("project", "oauthz_project", map[string]any{"org_id": h.str("org", "id"), "slug": "shop", "name": "Shop"})
+	h.apply("app", "oauthz_app", map[string]any{"project_id": h.str("project", "id"), "name": "Svc", "app_type": "service", "grant_types": []string{}})
+	eq(t, "grant_types", h.get("app", "grant_types"), []string{})
 }
 
 // read is ReadResource's errors for state.
@@ -151,6 +187,18 @@ func TestAppJWKS(t *testing.T) {
 	contains(t, "update", msg, "Invalid jwks: jwks is not JSON")
 	_, msg = h.tryApply("app2", "oauthz_app", with("{not json"))
 	contains(t, "create", msg, "Invalid jwks: jwks is not JSON")
+	_, msg = h.tryApply("app2", "oauthz_app", with(`{"keys":[]} {}`))
+	contains(t, "two values", msg, "jwks is not JSON: more than one JSON value")
+	// The JSON null (or anything but an object) is refused: leaving jwks out is how it is cleared.
+	for _, v := range []string{"null", "[]", `"keys"`} {
+		_, msg = h.tryApply("app2", "oauthz_app", with(v))
+		contains(t, v, msg, "jwks must be a JSON object (a JWK Set), not "+v)
+	}
+	// Large integers are sent and compared as written, not rounded through float64.
+	big := `{"keys":[{"kty":"AKP","alg":"ML-DSA-65","pub":"abc","n":9007199254740993}]}`
+	h.apply("app", "oauthz_app", with(big))
+	contains(t, "server jwks", fmt.Sprint(f.apps[appID]["jwks"]), "9007199254740993")
+	eq(t, "rounded jwks differs", jwks(types.StringValue(big), []byte(`{"keys":[{"kty":"AKP","alg":"ML-DSA-65","pub":"abc","n":9007199254740992}]}`)).ValueString(), `{"keys":[{"kty":"AKP","alg":"ML-DSA-65","pub":"abc","n":9007199254740992}]}`)
 }
 
 func TestProviderConfiguration(t *testing.T) {
@@ -162,6 +210,9 @@ func TestProviderConfiguration(t *testing.T) {
 	contains(t, "nothing set", h.configure(map[string]any{}), `url must be the tenant's https URL, such as https://acme.auth.example.com, not ""`)
 	contains(t, "no token", h.configure(map[string]any{"url": srv.URL}), "no token: set token or token_file (or OAUTHZ_TOKEN_FILE or OAUTHZ_TOKEN)")
 	contains(t, "bad scheme", h.configure(map[string]any{"url": "ftp://x", "token": "t"}), `not "ftp://x"`)
+	for _, u := range []string{srv.URL + "/?region=us", srv.URL + "/#frag", srv.URL + "?", srv.URL + "#"} {
+		contains(t, u, h.configure(map[string]any{"url": u, "token": "t"}), "url must not have a query or a fragment")
+	}
 	contains(t, "missing token file", h.configure(map[string]any{"url": srv.URL, "token_file": t.TempDir() + "/none"}), "cannot read the token file")
 
 	// Everything from the environment, the token file winning over the token.
@@ -258,9 +309,10 @@ func TestClient(t *testing.T) {
 	contains(t, "read", answer(200, "", errors.New("reset")).Do(ctx, "GET", "/x", nil, nil).Error(), "reading the answer to GET /x: reset")
 	var out map[string]any
 	contains(t, "decode", answer(200, "{", nil).Do(ctx, "GET", "/x", nil, &out).Error(), "decoding the answer")
-	if err := answer(204, "", nil).Do(ctx, "DELETE", "/x", nil, &out); err != nil {
+	if err := answer(204, "", nil).Do(ctx, "DELETE", "/x", nil, nil); err != nil {
 		t.Fatal(err)
 	}
+	contains(t, "empty", answer(200, "", nil).Do(ctx, "GET", "/x", nil, &out).Error(), "the answer to GET /x is empty")
 	if err := answer(200, `{"a":1}`, nil).Do(ctx, "GET", "/x", nil, nil); err != nil {
 		t.Fatal(err)
 	}
@@ -274,13 +326,14 @@ func TestClient(t *testing.T) {
 		{409, `{"title":"Conflict"}`, "409 Conflict: Conflict"},
 		{500, `{}`, "500 Internal Server Error: {}"},
 		{502, "<html>bad gateway</html>\n", "502 Bad Gateway: <html>bad gateway</html>"},
-		{308, "", "308 redirect: redirected to ; the provider does not follow redirects, so the token is not sent there: use that URL as url"},
+		{308, "", "308 redirect: redirected to ; the provider does not follow redirects, so the token is not sent there: check that url is the tenant's URL"},
+		{404, "<html>404</html>", "404 Not Found: <html>404</html>"},
 	} {
 		err := answer(c.status, c.body, nil).Do(ctx, "GET", "/x", nil, nil)
 		eq(t, "problem", err.Error(), "oauthz API: "+c.want)
 		eq(t, "not found", IsNotFound(err), false)
 	}
-	eq(t, "not found", IsNotFound(answer(404, "", nil).Do(ctx, "GET", "/x", nil, nil)), true)
+	eq(t, "not found", IsNotFound(answer(404, `{"type":"https://oauthz.dev/problems/not_found","status":404}`, nil).Do(ctx, "GET", "/x", nil, nil)), true)
 	eq(t, "plain error", IsNotFound(errors.New("x")), false)
 }
 

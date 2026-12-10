@@ -1,6 +1,7 @@
 package provider
 
 import (
+	"bytes"
 	"encoding/json"
 	"fmt"
 	"net/http"
@@ -23,17 +24,24 @@ type fakeAPI struct {
 	orgs     map[string]map[string]any
 	projects map[string]map[string]any
 	apps     map[string]map[string]any
-	// fail answers "METHOD /path" with this status (once each).
+	// fail answers "METHOD /path" with this status (once each); a 404 is the API's not_found problem.
 	fail map[string]int
+	// odd answers "METHOD /path" (once each) as something other than the API would:
+	// "proxy404" a proxy's HTML 404, "empty" a 200 with no body, "other" another object.
+	odd map[string]string
 	// token is the bearer token every request must carry.
 	token string
 	seen  []string
 }
 
 func newFake(t *testing.T) (*fakeAPI, *httptest.Server) {
-	f := &fakeAPI{t: t, orgs: map[string]map[string]any{}, projects: map[string]map[string]any{}, apps: map[string]map[string]any{}, fail: map[string]int{}, token: "oaz_pat_test"}
+	f := &fakeAPI{t: t, orgs: map[string]map[string]any{}, projects: map[string]map[string]any{}, apps: map[string]map[string]any{}, fail: map[string]int{}, odd: map[string]string{}, token: "oaz_pat_test"}
 	srv := httptest.NewServer(f)
 	t.Cleanup(srv.Close)
+	// The developer's own settings must not reach the provider under test.
+	for _, k := range []string{"OAUTHZ_URL", "OAUTHZ_TOKEN", "OAUTHZ_TOKEN_FILE", "OAUTHZ_CA_FILE", "OAUTHZ_CERT_FILE", "OAUTHZ_KEY_FILE"} {
+		t.Setenv(k, "")
+	}
 	return f, srv
 }
 
@@ -65,12 +73,33 @@ func (f *fakeAPI) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	}
 	if status, ok := f.fail[key]; ok {
 		delete(f.fail, key)
-		problemJSON(w, status, "injected", "injected failure")
+		code := "injected"
+		if status == 404 {
+			code = "not_found"
+		}
+		problemJSON(w, status, code, "injected failure")
+		return
+	}
+	if kind, ok := f.odd[key]; ok {
+		delete(f.odd, key)
+		switch kind {
+		case "proxy404":
+			w.Header().Set("Content-Type", "text/html")
+			w.WriteHeader(404)
+			_, _ = w.Write([]byte("<html>404 Not Found</html>"))
+		case "empty":
+			w.WriteHeader(200)
+		default:
+			reply(w, 200, map[string]any{"id": "other_1"})
+		}
 		return
 	}
 	var body map[string]any
 	if r.Body != nil && r.ContentLength != 0 {
-		if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
+		// Numbers kept exact, as serde_json keeps integers.
+		d := json.NewDecoder(r.Body)
+		d.UseNumber()
+		if err := d.Decode(&body); err != nil {
 			problemJSON(w, 400, "bad_request", err.Error())
 			return
 		}
@@ -197,8 +226,10 @@ func store(k string, v any) any {
 		}
 	case map[string]any:
 		b, _ := json.Marshal(x)
+		d := json.NewDecoder(bytes.NewReader(b))
+		d.UseNumber()
 		var out any
-		_ = json.Unmarshal(b, &out)
+		_ = d.Decode(&out)
 		return out
 	}
 	return v
@@ -227,8 +258,11 @@ func (f *fakeAPI) createApp(w http.ResponseWriter, project string, b map[string]
 	for _, k := range appPatchable {
 		a[k] = store(k, b[k])
 	}
-	if a["grant_types"] == nil {
+	// As the store: the type's grants only when the request leaves them out; an empty list stays empty.
+	if g, given := b["grant_types"]; !given || g == nil {
 		a["grant_types"] = grants
+	} else if a["grant_types"] == nil {
+		a["grant_types"] = []any{}
 	}
 	// The server sets every flag only when one of them (or another late field) is given.
 	late := false

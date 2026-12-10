@@ -71,8 +71,10 @@ if [[ "${E2E_TERRAFORM_CLI:-0}" == 1 ]]; then
   cp terraform/examples/basic/main.tf "$tf/config/"
   printf 'provider_installation {\n  dev_overrides {\n    "antsecco/oauthz" = "%s"\n  }\n  direct {}\n}\n' "$tf/bin" >"$tf/terraformrc"
   export TF_CLI_CONFIG_FILE="$tf/terraformrc" TF_IN_AUTOMATION=1
-  OAUTHZ_URL="http://localhost:$port" OAUTHZ_TOKEN="$(cat "$work/bootstrap.pat")"
-  export OAUTHZ_URL OAUTHZ_TOKEN
+  # The token file wins over OAUTHZ_TOKEN: point it at this run's token, not one the caller may have set.
+  OAUTHZ_URL="http://localhost:$port" OAUTHZ_TOKEN_FILE="$PWD/$work/bootstrap.pat"
+  export OAUTHZ_URL OAUTHZ_TOKEN_FILE
+  unset OAUTHZ_TOKEN OAUTHZ_CA_FILE OAUTHZ_CERT_FILE OAUTHZ_KEY_FILE
   vars=(-input=false -var "slug=tfcli$RANDOM")
   terraform -chdir="$tf/config" apply -auto-approve "${vars[@]}"
   # A second plan must find nothing to change.

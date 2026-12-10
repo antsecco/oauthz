@@ -69,7 +69,7 @@ export interface Operations {
         name: string;
         /** TargetType */
         target_type: unknown;
-        timeout_ms?: number;
+        timeout_ms?: number | null;
       };
     };
     required: true;
@@ -233,23 +233,23 @@ export interface Operations {
     args: {
       id: string;
       body: {
-        allowed_orgs?: Array<string>;
-        allowed_scopes?: Array<string>;
-        authorization_details_types?: Array<string>;
-        backchannel_logout_uri?: string;
-        description?: string;
-        frontchannel_logout_uri?: string;
-        grant_types?: Array<string>;
+        allowed_orgs?: Array<string> | null;
+        allowed_scopes?: Array<string> | null;
+        authorization_details_types?: Array<string> | null;
+        backchannel_logout_uri?: string | null;
+        description?: string | null;
+        frontchannel_logout_uri?: string | null;
+        grant_types?: Array<string> | null;
         jwks?: unknown;
-        name?: string;
-        post_logout_redirect_uris?: Array<string>;
-        redirect_uris?: Array<string>;
-        require_consent?: boolean;
-        require_dpop?: boolean;
-        require_par?: boolean;
-        require_signed_request_object?: boolean;
-        resource_uri?: string;
-        token_endpoint_auth_method?: string;
+        name?: string | null;
+        post_logout_redirect_uris?: Array<string> | null;
+        redirect_uris?: Array<string> | null;
+        require_consent?: boolean | null;
+        require_dpop?: boolean | null;
+        require_par?: boolean | null;
+        require_signed_request_object?: boolean | null;
+        resource_uri?: string | null;
+        token_endpoint_auth_method?: string | null;
       };
     };
     required: true;
@@ -428,7 +428,7 @@ export interface Operations {
       body: {
         hostname: string;
         /** OrgId (a zid) */
-        org_id?: string;
+        org_id?: string | null;
       };
     };
     required: true;
@@ -526,7 +526,7 @@ export interface Operations {
   idpsCreate: {
     args: {
       body: {
-        client_secret?: string;
+        client_secret?: string | null;
         /** IdpConfig */
         config?: unknown;
         email_domains?: Array<string>;
@@ -534,7 +534,7 @@ export interface Operations {
         kind: string;
         name: string;
         /** OrgId (a zid) */
-        org_id?: string;
+        org_id?: string | null;
       };
     };
     required: true;
@@ -580,12 +580,12 @@ export interface Operations {
     args: {
       id: string;
       body: {
-        client_secret?: string;
+        client_secret?: string | null;
         /** IdpConfig */
         config?: unknown;
-        email_domains?: Array<string>;
-        enabled?: boolean;
-        name?: string;
+        email_domains?: Array<string> | null;
+        enabled?: boolean | null;
+        name?: string | null;
       };
     };
     required: true;
@@ -667,7 +667,7 @@ export interface Operations {
   keysRotate: {
     args: {
       body: {
-        alg?: string;
+        alg?: string | null;
       };
     };
     required: true;
@@ -762,17 +762,17 @@ export interface Operations {
   meUpdate: {
     args: {
       body: {
-        display_name?: string;
-        email?: string;
-        email_verified?: boolean;
-        family_name?: string;
-        given_name?: string;
-        locale?: string;
+        display_name?: string | null;
+        email?: string | null;
+        email_verified?: boolean | null;
+        family_name?: string | null;
+        given_name?: string | null;
+        locale?: string | null;
         metadata?: unknown;
-        phone?: string;
-        phone_verified?: boolean;
-        picture?: string;
-        username?: string;
+        phone?: string | null;
+        phone_verified?: boolean | null;
+        picture?: string | null;
+        username?: string | null;
       };
     };
     required: true;
@@ -964,7 +964,7 @@ export interface Operations {
   meChangePassword: {
     args: {
       body: {
-        current_password?: string;
+        current_password?: string | null;
         new_password: string;
       };
     };
@@ -984,7 +984,7 @@ export interface Operations {
     args: {};
     required: false;
     response: {
-      current: string;
+      current: string | null;
       sessions: Array<{
         auth_events: Array<{
           at: string;
@@ -994,7 +994,13 @@ export interface Operations {
         created_at: string;
         expires_at: string | null;
         id: string;
-        impersonated_by: string | null;
+        impersonated_by: {
+          actor_id: string;
+          email: string;
+          impersonation_id: string | null;
+          name: string;
+          reason: string;
+        } | null;
         ip: string;
         last_seen_at: string;
         user_agent: string | null;
@@ -1029,10 +1035,10 @@ export interface Operations {
   principalsCreateMyToken: {
     args: {
       body: {
-        expires_in_days?: number;
+        expires_in_days?: number | null;
         name: string;
         /** OrgId (a zid) */
-        org_id?: string;
+        org_id?: string | null;
         scopes?: Array<string>;
       };
     };
@@ -1139,7 +1145,7 @@ export interface Operations {
         branding?: unknown;
         name: string;
         /** OrgId (a zid) */
-        parent_id?: string;
+        parent_id?: string | null;
         /** MembershipPolicy */
         policy?: unknown;
         slug: string;
@@ -1203,7 +1209,7 @@ export interface Operations {
       body: {
         /** Branding */
         branding?: unknown;
-        name?: string;
+        name?: string | null;
         /** MembershipPolicy */
         policy?: unknown;
       };
@@ -1423,10 +1429,10 @@ export interface Operations {
         /** AppType */
         app_type: unknown;
         authorization_details_types?: Array<string>;
-        backchannel_logout_uri?: string;
-        description?: string;
-        frontchannel_logout_uri?: string;
-        grant_types?: Array<string>;
+        backchannel_logout_uri?: string | null;
+        description?: string | null;
+        frontchannel_logout_uri?: string | null;
+        grant_types?: Array<string> | null;
         jwks?: unknown;
         name: string;
         post_logout_redirect_uris?: Array<string>;
@@ -1435,8 +1441,8 @@ export interface Operations {
         require_dpop?: boolean;
         require_par?: boolean;
         require_signed_request_object?: boolean;
-        resource_uri?: string;
-        token_endpoint_auth_method?: string;
+        resource_uri?: string | null;
+        token_endpoint_auth_method?: string | null;
       };
     };
     required: true;
@@ -1492,8 +1498,8 @@ export interface Operations {
     args: {
       id: string;
       body: {
-        expires_in?: number;
-        max_uses?: number;
+        expires_in?: number | null;
+        max_uses?: number | null;
         name: string;
       };
     };
@@ -1550,11 +1556,11 @@ export interface Operations {
   rolesCreate: {
     args: {
       body: {
-        description?: string;
+        description?: string | null;
         key: string;
         name: string;
         /** OrgId (a zid) */
-        org_id?: string;
+        org_id?: string | null;
         permissions?: Array<string>;
       };
     };
@@ -1614,9 +1620,9 @@ export interface Operations {
     args: {
       id: string;
       body: {
-        description?: string;
-        name?: string;
-        permissions?: Array<string>;
+        description?: string | null;
+        name?: string | null;
+        permissions?: Array<string> | null;
       };
     };
     required: true;
@@ -1702,7 +1708,7 @@ export interface Operations {
       body: {
         name: string;
         /** OrgId (a zid) */
-        org_id?: string;
+        org_id?: string | null;
       };
     };
     required: true;
@@ -1754,10 +1760,10 @@ export interface Operations {
   principalsCreateSa: {
     args: {
       body: {
-        description?: string;
+        description?: string | null;
         name: string;
         /** OrgId (a zid) */
-        org_id?: string;
+        org_id?: string | null;
       };
     };
     required: true;
@@ -1792,9 +1798,9 @@ export interface Operations {
     args: {
       id: string;
       body: {
-        description?: string;
-        disabled?: boolean;
-        name?: string;
+        description?: string | null;
+        disabled?: boolean | null;
+        name?: string | null;
       };
     };
     required: true;
@@ -1841,10 +1847,10 @@ export interface Operations {
     args: {
       id: string;
       body: {
-        expires_in_days?: number;
+        expires_in_days?: number | null;
         name: string;
         /** OrgId (a zid) */
-        org_id?: string;
+        org_id?: string | null;
         scopes?: Array<string>;
       };
     };
@@ -1971,7 +1977,7 @@ export interface Operations {
       body: {
         /** oauthz_domain::Branding */
         branding?: unknown;
-        name?: string;
+        name?: string | null;
       };
     };
     required: true;
@@ -2001,9 +2007,12 @@ export interface Operations {
     args: {
       id: string;
       body: {
-        email?: string;
+        email?: string | null;
+        minutes?: number | null;
+        reason: string;
+        return_to?: string | null;
         /** UserId (a zid) */
-        user_id?: string;
+        user_id?: string | null;
       };
     };
     required: true;
@@ -2061,7 +2070,7 @@ export interface Operations {
   teamsCreate: {
     args: {
       body: {
-        description?: string;
+        description?: string | null;
         name: string;
         /** OrgId (a zid) */
         org_id: string;
@@ -2102,9 +2111,9 @@ export interface Operations {
     args: {
       id: string;
       body: {
-        description?: string;
-        external_id?: string;
-        name?: string;
+        description?: string | null;
+        external_id?: string | null;
+        name?: string | null;
       };
     };
     required: true;
@@ -2181,7 +2190,7 @@ export interface Operations {
       body: {
         /** Branding */
         branding?: unknown;
-        name?: string;
+        name?: string | null;
       };
     };
     required: true;
@@ -2252,6 +2261,13 @@ export interface Operations {
     response: {
       access_token_ttl_secs: number;
       audit_retention_days: number | null;
+      authorization_details_types: Array<{
+        actions: Array<string>;
+        description: string;
+        fields: Array<string>;
+        locations: Array<string>;
+        type: string;
+      }>;
       cors_origins: Array<string>;
       id_token_ttl_secs: number;
       login: {
@@ -2283,27 +2299,34 @@ export interface Operations {
   tenantPutSettings: {
     args: {
       body: {
-        access_token_ttl_secs: number;
-        audit_retention_days?: number;
-        authorization_details_types: Array<unknown>;
-        cors_origins: Array<string>;
-        id_token_ttl_secs: number;
+        access_token_ttl_secs?: number;
+        audit_retention_days?: number | null;
+        authorization_details_types?: Array<unknown>;
+        cors_origins?: Array<string>;
+        id_token_ttl_secs?: number;
         /** LoginSettings */
-        login: unknown;
-        passkey_rp_id?: string;
-        password_check_breached: boolean;
-        password_min_length: number;
-        refresh_token_ttl_secs: number;
+        login?: unknown;
+        passkey_rp_id?: string | null;
+        password_check_breached?: boolean;
+        password_min_length?: number;
+        refresh_token_ttl_secs?: number;
         /** RiskSettings */
-        risk: unknown;
-        session_idle_timeout_secs?: number;
-        session_ttl_secs: number;
+        risk?: unknown;
+        session_idle_timeout_secs?: number | null;
+        session_ttl_secs?: number;
       };
     };
     required: true;
     response: {
       access_token_ttl_secs: number;
       audit_retention_days: number | null;
+      authorization_details_types: Array<{
+        actions: Array<string>;
+        description: string;
+        fields: Array<string>;
+        locations: Array<string>;
+        type: string;
+      }>;
       cors_origins: Array<string>;
       id_token_ttl_secs: number;
       login: {
@@ -2352,7 +2375,16 @@ export interface Operations {
   usersCreate: {
     args: {
       body: {
-        password?: string;
+        display_name?: string | null;
+        email?: string | null;
+        email_verified?: boolean;
+        family_name?: string | null;
+        given_name?: string | null;
+        locale?: string | null;
+        metadata?: unknown;
+        password?: string | null;
+        phone?: string | null;
+        username?: string | null;
       };
     };
     required: true;
@@ -2406,17 +2438,17 @@ export interface Operations {
     args: {
       id: string;
       body: {
-        display_name?: string;
-        email?: string;
-        email_verified?: boolean;
-        family_name?: string;
-        given_name?: string;
-        locale?: string;
+        display_name?: string | null;
+        email?: string | null;
+        email_verified?: boolean | null;
+        family_name?: string | null;
+        given_name?: string | null;
+        locale?: string | null;
         metadata?: unknown;
-        phone?: string;
-        phone_verified?: boolean;
-        picture?: string;
-        username?: string;
+        phone?: string | null;
+        phone_verified?: boolean | null;
+        picture?: string | null;
+        username?: string | null;
       };
     };
     required: true;
@@ -2488,9 +2520,9 @@ export interface Operations {
     args: {
       id: string;
       body: {
-        minutes?: number;
+        minutes?: number | null;
         reason: string;
-        return_to?: string;
+        return_to?: string | null;
       };
     };
     required: true;

@@ -110,7 +110,7 @@ Exports `id`.
 | `description` | optional |
 | `redirect_uris`, `post_logout_redirect_uris` | lists of URIs |
 | `allowed_scopes` | scopes beyond the standard OpenID Connect ones |
-| `grant_types` | defaults to the app type's usual grants (kept when left out later) |
+| `grant_types` | defaults to the app type's usual grants (kept when left out later): `client_credentials` for `service`, otherwise `authorization_code` and `refresh_token`. A `device` app must list `urn:ietf:params:oauth:grant-type:device_code` itself |
 | `allowed_orgs` | organization ids whose members may sign in; empty allows all |
 | `authorization_details_types` | RAR types the app may request ([API.md](API.md#rich-authorization-requests)) |
 | `require_consent`, `require_dpop`, `require_par`, `require_signed_request_object` | flags, false when left out |
@@ -121,8 +121,11 @@ Exports `id`.
 Exports `id`, `client_id`, `confidential` and, for a confidential app,
 `client_secret` (sensitive). The API shows a secret only when the app is
 created, so the secret is in the state of the run that created the app, and
-null after an import; rotate it in the console or with
-`oauthz apps rotate-secret` if you need it again.
+null after an import. Rotating it (in the console or with
+`oauthz apps rotate-secret`) invalidates the old secret at once and does not
+update the state: the state keeps the old value (or null after an import).
+Take the new secret from the rotation's answer and give it to the app's
+deployments yourself.
 
 Leaving an argument out clears it on the next apply (lists become empty,
 flags false, strings unset), except `grant_types`, which keeps the server's

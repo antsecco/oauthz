@@ -31,6 +31,9 @@ type Settings struct {
 // systemRoots is the system's CA pool; tests replace it.
 var systemRoots = x509.SystemCertPool
 
+// dial opens connections; tests replace it to see where the client dials.
+var dial = (&net.Dialer{Timeout: 10 * time.Second}).DialContext
+
 // Client calls one tenant's management API with a bearer token.
 type Client struct {
 	base  string
@@ -46,6 +49,10 @@ func NewClient(s Settings) (*Client, error) {
 	u, err := url.Parse(s.URL)
 	if err != nil || u.Host == "" || (u.Scheme != "https" && u.Scheme != "http") {
 		return nil, fmt.Errorf("url must be the tenant's https URL, such as https://acme.auth.example.com, not %q", s.URL)
+	}
+	// API paths are appended to the URL, so it may hold a path prefix but nothing after it.
+	if u.RawQuery != "" || u.ForceQuery || u.Fragment != "" || strings.ContainsAny(s.URL, "?#") {
+		return nil, fmt.Errorf("url must not have a query or a fragment: %q", s.URL)
 	}
 	host := u.Hostname()
 	ip := net.ParseIP(host)
@@ -82,10 +89,9 @@ func NewClient(s Settings) (*Client, error) {
 		}
 		cfg.Certificates = []tls.Certificate{pair}
 	}
-	dialer := &net.Dialer{Timeout: 10 * time.Second}
 	transport := &http.Transport{
 		TLSClientConfig:     cfg,
-		DialContext:         dialer.DialContext,
+		DialContext:         dial,
 		TLSHandshakeTimeout: 10 * time.Second,
 		ForceAttemptHTTP2:   true,
 		Proxy:               http.ProxyFromEnvironment,
@@ -101,7 +107,7 @@ func NewClient(s Settings) (*Client, error) {
 			port = map[string]string{"http": "80", "https": "443"}[u.Scheme]
 		}
 		transport.DialContext = func(ctx context.Context, network, _ string) (net.Conn, error) {
-			return dialer.DialContext(ctx, network, net.JoinHostPort("127.0.0.1", port))
+			return dial(ctx, network, net.JoinHostPort("127.0.0.1", port))
 		}
 	}
 	hc := &http.Client{
@@ -123,10 +129,12 @@ func (e *APIError) Error() string {
 	return fmt.Sprintf("oauthz API: %d %s: %s", e.Status, e.Code, e.Detail)
 }
 
-// IsNotFound reports whether err is the API saying the object does not exist.
+// IsNotFound reports whether err is the API saying the object does not exist:
+// its not_found problem, not any 404 (a proxy's for an unknown route, say),
+// so that state is not dropped for an object that may still be there.
 func IsNotFound(err error) bool {
 	var api *APIError
-	return errors.As(err, &api) && api.Status == http.StatusNotFound
+	return errors.As(err, &api) && api.Status == http.StatusNotFound && api.Code == "not_found"
 }
 
 // Do sends `in` (when not nil) as JSON and decodes the answer into `out` (when not nil).
@@ -160,13 +168,16 @@ func (c *Client) Do(ctx context.Context, method, path string, in, out any) error
 	}
 	if res.StatusCode >= 300 && res.StatusCode < 400 {
 		return &APIError{Status: res.StatusCode, Code: "redirect", Detail: fmt.Sprintf(
-			"redirected to %s; the provider does not follow redirects, so the token is not sent there: use that URL as url", res.Header.Get("Location"))}
+			"redirected to %s; the provider does not follow redirects, so the token is not sent there: check that url is the tenant's URL", res.Header.Get("Location"))}
 	}
 	if res.StatusCode >= 400 {
 		return problem(res.StatusCode, data)
 	}
-	if out == nil || len(data) == 0 {
+	if out == nil {
 		return nil
+	}
+	if len(data) == 0 {
+		return fmt.Errorf("the answer to %s %s is empty", method, path)
 	}
 	if err := json.Unmarshal(data, out); err != nil {
 		return fmt.Errorf("decoding the answer to %s %s: %w", method, path, err)

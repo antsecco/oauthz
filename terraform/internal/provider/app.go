@@ -1,8 +1,10 @@
 package provider
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"net/http"
 	"reflect"
@@ -164,11 +166,16 @@ func (m *appModel) body(create bool) (map[string]any, error) {
 	}
 	b["jwks"] = nil
 	if s := m.JWKS.ValueString(); s != "" {
-		var v any
-		if err := json.Unmarshal([]byte(s), &v); err != nil {
+		v, err := exact([]byte(s))
+		if err != nil {
 			return nil, fmt.Errorf("jwks is not JSON: %w", err)
 		}
-		b["jwks"] = v
+		if _, ok := v.(map[string]any); !ok {
+			// "null" would clear the keys while the plan says it holds text; leave jwks unset to clear it.
+			return nil, fmt.Errorf("jwks must be a JSON object (a JWK Set), not %s", s)
+		}
+		// The text as written: decoding into float64 would round large integers.
+		b["jwks"] = json.RawMessage(s)
 	}
 	if create {
 		// Create takes no nulls: leave unset strings out.
@@ -227,18 +234,34 @@ func (m *appModel) set(a appJSON) {
 
 // jwks keeps the configured text while it means the same JSON as the API's.
 func jwks(prior types.String, raw json.RawMessage) types.String {
-	var got any
-	if len(raw) == 0 || json.Unmarshal(raw, &got) != nil || got == nil {
+	got, err := exact(raw)
+	if err != nil || got == nil {
 		if !prior.IsUnknown() && prior.ValueString() == "" {
 			return prior
 		}
 		return types.StringNull()
 	}
-	var had any
-	if !prior.IsNull() && !prior.IsUnknown() && json.Unmarshal([]byte(prior.ValueString()), &had) == nil && reflect.DeepEqual(had, got) {
-		return prior
+	if !prior.IsNull() && !prior.IsUnknown() {
+		if had, err := exact([]byte(prior.ValueString())); err == nil && reflect.DeepEqual(had, got) {
+			return prior
+		}
 	}
 	return types.StringValue(string(raw))
+}
+
+// exact decodes JSON keeping numbers as their text, so that values that
+// differ only beyond float64's precision do not compare equal.
+func exact(data []byte) (any, error) {
+	d := json.NewDecoder(bytes.NewReader(data))
+	d.UseNumber()
+	var v any
+	if err := d.Decode(&v); err != nil {
+		return nil, err
+	}
+	if d.More() {
+		return nil, errors.New("more than one JSON value")
+	}
+	return v, nil
 }
 
 func (r *appResource) Create(ctx context.Context, req resource.CreateRequest, resp *resource.CreateResponse) {
@@ -274,6 +297,9 @@ func (r *appResource) Read(ctx context.Context, req resource.ReadRequest, resp *
 			return
 		}
 		resp.Diagnostics.AddError("Reading the app", err.Error())
+		return
+	}
+	if !sameID(&resp.Diagnostics, "Reading the app", state.ID.ValueString(), out.ID) {
 		return
 	}
 	state.set(out)

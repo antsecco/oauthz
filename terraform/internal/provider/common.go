@@ -45,6 +45,16 @@ func importByID(ctx context.Context, req resource.ImportStateRequest, resp *reso
 
 func esc(s string) string { return url.PathEscape(s) }
 
+// sameID reports whether the API answered for the object asked for; state
+// is not overwritten with another object's, or an empty, answer.
+func sameID(diags *diag.Diagnostics, summary, want, got string) bool {
+	if got != want {
+		diags.AddError(summary, fmt.Sprintf("the API answered with object %q, not %q", got, want))
+		return false
+	}
+	return true
+}
+
 // str is the state value of an optional string the API may answer as null or
 // "": an unset value stays null and an empty one stays empty, as configured.
 func str(prior types.String, v *string) types.String {

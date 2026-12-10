@@ -9,12 +9,14 @@ import (
 	"crypto/x509"
 	"crypto/x509/pkix"
 	"encoding/pem"
+	"errors"
 	"math/big"
 	"net"
 	"net/http"
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 	"time"
 )
@@ -174,16 +176,25 @@ func TestLocalhostIsPinnedAndRedirectsAreNotFollowed(t *testing.T) {
 		t.Fatal(msg)
 	}
 	h.apply("org", "oauthz_org", map[string]any{"slug": "local", "name": "Local"})
-	// Without a port, the scheme's: nothing listens on port 80 here.
-	c, err := NewClient(Settings{URL: "http://localhost", Token: "t"})
-	if err != nil {
-		t.Fatal(err)
+	// Without a port, the scheme's: seen at the dialler, whatever listens on this machine.
+	saved := dial
+	t.Cleanup(func() { dial = saved })
+	var dialled []string
+	dial = func(_ context.Context, _, addr string) (net.Conn, error) {
+		dialled = append(dialled, addr)
+		return nil, errors.New("not dialling in this test")
 	}
-	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
-	defer cancel()
-	if err := c.Do(ctx, http.MethodGet, "/api/v1/orgs", nil, nil); err == nil {
-		t.Fatal("port 80 answered")
+	for _, u := range []string{"http://localhost", "https://api.localhost"} {
+		c, err := NewClient(Settings{URL: u, Token: "t"})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := c.Do(context.Background(), http.MethodGet, "/api/v1/orgs", nil, nil); err == nil || !strings.Contains(err.Error(), "not dialling") {
+			t.Fatalf("%s: %v", u, err)
+		}
 	}
+	eq(t, "dialled", dialled, []string{"127.0.0.1:80", "127.0.0.1:443"})
+	dial = saved
 
 	// The plain listener under mutual TLS redirects to HTTPS: the token does not follow.
 	var followed bool

@@ -1,9 +1,13 @@
 # An organization with a project and two apps: a single-page app and a
 # confidential back-office app whose client secret is an output.
 #
+# The provider is not on the Terraform Registry yet: build it and point
+# Terraform at it with a development override (docs/TERRAFORM.md,
+# "Installing"), then, without `terraform init`:
+#
 #   export OAUTHZ_URL=https://acme.auth.example.com
 #   export OAUTHZ_TOKEN=oaz_pat_...
-#   terraform init && terraform apply
+#   terraform apply
 
 terraform {
   required_providers {

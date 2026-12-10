@@ -91,6 +91,9 @@ func (r *orgResource) Read(ctx context.Context, req resource.ReadRequest, resp *
 		resp.Diagnostics.AddError("Reading the organization", err.Error())
 		return
 	}
+	if !sameID(&resp.Diagnostics, "Reading the organization", state.ID.ValueString(), out.ID) {
+		return
+	}
 	state.set(out)
 	resp.Diagnostics.Append(resp.State.Set(ctx, state)...)
 }

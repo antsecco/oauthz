@@ -39,13 +39,20 @@ try {
   `api.orgsCreate`, `projects_list_apps` is `api.projectsListApps`.
   `call("orgsCreate", args)` is the same call by name.
 * **Arguments** are one object: path parameters by name (`{ id }`), query
-  parameters under `query`, the JSON body under `body`. The argument is
-  optional when nothing in it is required.
+  parameters under `query` (empty strings, `null` and `undefined` are left
+  out), the JSON body under `body`. The argument is optional when nothing in
+  it is required. A patch field set to `null` clears it; left out, it is
+  unchanged.
+* **Headers** given in `headers` are merged by name whatever their case: they
+  can replace `Accept`, but not the bearer token or the JSON content type.
 * **Responses** are the decoded JSON, the text of a non-JSON answer
-  (`auditExport` returns NDJSON), or `undefined` for 204.
+  (`auditExport` returns NDJSON, an empty string when there is nothing new),
+  or `undefined` for 204. A JSON operation answered with no body throws.
 * **Pages**: `paginate(name, args)` yields every item of a list operation
   that pages with `after` and `next` (orgs, projects, apps, …), following
-  `next` until the last page; `query.limit` sets the page size.
+  `next` until the last page; `query.limit` sets the page size. It copies the
+  arguments when it starts, so changing them while iterating does not change
+  later pages.
 * **Errors**: a 4xx or 5xx answer throws `OauthzError` with `status`,
   `code` (the last segment of the problem's `type`, e.g. `forbidden`) and
   the whole RFC 9457 `problem`.
@@ -55,7 +62,9 @@ try {
 Like the [CLI](CLI.md), the client sends the token only over HTTPS, or over
 plain http to this machine (`localhost`, `*.localhost`, `127.0.0.0/8`,
 `[::1]`), and does not follow redirects: a 3xx answer throws an
-`OauthzError` naming where it points.
+`OauthzError` naming where it points (also in its `location`). `baseUrl` is
+the tenant's URL, with a path prefix if the server is mounted under one, but
+no query or fragment.
 
 The token may be a function, called before every request, so it can return
 a fresh OAuth access token (with the `oauthz:api` scope) when the last one

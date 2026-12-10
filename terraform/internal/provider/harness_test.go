@@ -2,6 +2,8 @@ package provider
 
 import (
 	"context"
+	"fmt"
+	"sort"
 	"strings"
 	"testing"
 
@@ -22,6 +24,7 @@ type harness struct {
 	schemas  map[string]tftypes.Object
 	computed map[string]map[string]bool
 	states   map[string]tftypes.Value
+	types    map[string]string // resource type of each state
 }
 
 // unknown marks a value as known only after apply.
@@ -33,7 +36,7 @@ func newHarness(t *testing.T) *harness {
 	if err != nil {
 		t.Fatal(err)
 	}
-	h := &harness{t: t, ctx: context.Background(), srv: srv, schemas: map[string]tftypes.Object{}, computed: map[string]map[string]bool{}, states: map[string]tftypes.Value{}}
+	h := &harness{t: t, ctx: context.Background(), srv: srv, schemas: map[string]tftypes.Object{}, computed: map[string]map[string]bool{}, states: map[string]tftypes.Value{}, types: map[string]string{}}
 	resp, err := srv.GetProviderSchema(h.ctx, &tfprotov6.GetProviderSchemaRequest{})
 	if err != nil || len(resp.Diagnostics) > 0 {
 		t.Fatalf("schema: %v %v", err, resp.Diagnostics)
@@ -98,6 +101,29 @@ func undyn(t tftypes.Type, d *tfprotov6.DynamicValue) tftypes.Value {
 		panic(err)
 	}
 	return v
+}
+
+// sensitive attributes are never printed: a failing live test must not log a secret.
+var sensitive = map[string]bool{"client_secret": true, "token": true}
+
+func show(name string, v tftypes.Value) string {
+	if sensitive[name] && !v.IsNull() {
+		return "(sensitive value)"
+	}
+	return v.String()
+}
+
+// differences names each attribute that differs between state and plan, with both values unless sensitive.
+func differences(state, plan tftypes.Value) string {
+	sa, pa := attrs(state), attrs(plan)
+	var out []string
+	for name, s := range sa {
+		if p := pa[name]; !s.Equal(p) {
+			out = append(out, fmt.Sprintf("%s: state %s, plan %s", name, show(name, s), show(name, p)))
+		}
+	}
+	sort.Strings(out)
+	return strings.Join(out, "; ")
 }
 
 func attrs(v tftypes.Value) map[string]tftypes.Value {
@@ -176,7 +202,7 @@ func (h *harness) applyPlanned(typ string, prior, planned, config tftypes.Value)
 	pa, ga := attrs(planned), attrs(got)
 	for name, want := range pa {
 		if want.IsFullyKnown() && !want.Equal(ga[name]) {
-			h.t.Fatalf("%s.%s: provider produced inconsistent result: planned %v, applied %v", typ, name, want, ga[name])
+			h.t.Fatalf("%s.%s: provider produced inconsistent result: planned %s, applied %s", typ, name, show(name, want), show(name, ga[name]))
 		}
 		if !ga[name].IsFullyKnown() {
 			h.t.Fatalf("%s.%s: still unknown after apply", typ, name)
@@ -223,9 +249,10 @@ func (h *harness) tryApply(name, typ string, cfg map[string]any) (bool, string) 
 		return false, msg
 	}
 	h.states[name] = got
+	h.types[name] = typ
 	h.refresh(name, typ)
 	if after, again, msg := h.plan(typ, h.states[name], config); msg != "" || again || !after.Equal(h.states[name]) {
-		h.t.Fatalf("%s: plan after apply is not empty (replace %v, %s):\nstate %v\nplan  %v", name, again, msg, h.states[name], after)
+		h.t.Fatalf("%s: plan after apply is not empty (replace %v, %s): %s", name, again, msg, differences(h.states[name], after))
 	}
 	return replace, ""
 }
@@ -247,6 +274,7 @@ func (h *harness) refresh(name, typ string) bool {
 		return false
 	}
 	h.states[name] = got
+	h.types[name] = typ
 	return true
 }
 
@@ -287,6 +315,7 @@ func (h *harness) importState(name, typ, id string) string {
 		return "imported object does not exist"
 	}
 	h.states[name] = got
+	h.types[name] = typ
 	return ""
 }
 

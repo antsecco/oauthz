@@ -14,7 +14,7 @@ interface Seen {
 function fake(...replies: Array<{ status?: number; body?: string; type?: string | null }>) {
   const seen: Seen[] = [];
   const fetch = (async (url: URL, init: RequestInit) => {
-    seen.push({ url: String(url), method: String(init.method), headers: init.headers as Record<string, string>, body: init.body as string | undefined });
+    seen.push({ url: String(url), method: String(init.method), headers: Object.fromEntries(init.headers as Headers), body: init.body as string | undefined });
     const r = replies.shift() ?? {};
     const headers = new Headers();
     if (r.type !== null) headers.set("content-type", r.type ?? "application/json");
@@ -36,6 +36,12 @@ describe("Oauthz", () => {
     for (const host of ["localhost:8080", "api.localhost", "LOCALHOST", "127.0.0.1", "127.1.2.3:9", "[::1]:8080"]) new Oauthz({ baseUrl: `http://${host}` });
   });
 
+  it("refuses a base URL with a query or a fragment, which would swallow the operation's path", () => {
+    for (const url of [`${BASE}/tenant?region=us`, `${BASE}/#frag`, `${BASE}/?`, `${BASE}#`]) {
+      assert.throws(() => new Oauthz({ baseUrl: url }), /baseUrl must not have a query or a fragment/, url);
+    }
+  });
+
   it("does not follow redirects, and names where they point", async () => {
     let init: RequestInit | undefined;
     const redirect = (async (_: URL, i: RequestInit) => {
@@ -46,13 +52,18 @@ describe("Oauthz", () => {
     await assert.rejects(client.api.context(), (e: unknown) => {
       assert.ok(e instanceof OauthzError);
       assert.equal(e.status, 308);
-      assert.match(e.message, /^redirected to https:\/\/auth\.example\.com\/api\/v1\/context; redirects are not followed/);
+      assert.match(e.message, /^redirected to https:\/\/auth\.example\.com\/api\/v1\/context; redirects are not followed.*check that baseUrl is the tenant's URL$/);
+      assert.equal(e.location, "https://auth.example.com/api/v1/context");
       return true;
     });
     assert.equal(init?.redirect, "manual");
+    // A redirect whose body cannot be read is still reported as the redirect.
+    const broken = (async () =>
+      new Response(new ReadableStream({ pull: (c) => c.error(new Error("reset")) }), { status: 302, headers: { location: "https://elsewhere.example/" } })) as unknown as typeof globalThis.fetch;
+    await assert.rejects(new Oauthz({ baseUrl: BASE, fetch: broken }).api.context(), (e: unknown) => e instanceof OauthzError && e.status === 302 && e.location === "https://elsewhere.example/");
     // A browser hides the redirect (an opaque response with status 0).
     const opaque = (async () => ({ type: "opaqueredirect", status: 0, ok: false, headers: new Headers(), text: async () => "" })) as unknown as typeof globalThis.fetch;
-    await assert.rejects(new Oauthz({ baseUrl: BASE, fetch: opaque }).api.context(), /redirected to another URL/);
+    await assert.rejects(new Oauthz({ baseUrl: BASE, fetch: opaque }).api.context(), (e: unknown) => e instanceof OauthzError && /redirected to another URL/.test(e.message) && e.location === undefined);
   });
 
   it("calls each operation's method and path, with the token, headers and JSON body", async () => {
@@ -81,6 +92,13 @@ describe("Oauthz", () => {
     assert.equal(f.seen[0].body, undefined);
   });
 
+  it("merges headers whatever their case: the caller's Accept wins, the token and body type win over the caller's", async () => {
+    const f = fake({ status: 201, body: "{}" });
+    const headers = { Accept: "application/vnd.x+json", "Content-Type": "text/plain", Authorization: "Basic eA==", "X-Trace": "1" };
+    await new Oauthz({ baseUrl: BASE, token: "oaz_pat_x", headers, fetch: f.fetch }).api.orgsCreate({ body: { slug: "a", name: "A" } });
+    assert.deepEqual(f.seen[0].headers, { accept: "application/vnd.x+json", authorization: "Bearer oaz_pat_x", "content-type": "application/json", "x-trace": "1" });
+  });
+
   it("asks a token function before every request", async () => {
     const f = fake({ body: "{}" }, { body: "{}" }, { body: "{}" });
     let n = 0;
@@ -103,13 +121,15 @@ describe("Oauthz", () => {
     assert.equal(f.seen[0].url, `${BASE}/api/v1/orgs/a%2Fb%20c`);
     await assert.rejects(client.call("orgsGetOne", { id: "" }), /orgsGetOne: missing path parameter id/);
     await assert.rejects(client.call("orgsGetOne", {} as never), /missing path parameter id/);
+    await assert.rejects(client.call("orgsGetOne", { id: "." }), /orgsGetOne: path parameter id must not be "\."/);
+    await assert.rejects(client.call("orgsGetOne", { id: ".." }), /must not be "\.\."/);
     assert.equal(f.seen.length, 1);
   });
 
   it("writes query parameters, repeating arrays and leaving out empty values", async () => {
     const f = fake({ body: JSON.stringify({ next: null, orgs: [] }) });
     const client = new Oauthz({ baseUrl: BASE, fetch: f.fetch });
-    const query = { parent_id: undefined, after: null, limit: 5, tag: ["a", "b"], flag: true } as unknown as Operations["orgsList"]["args"]["query"];
+    const query = { parent_id: undefined, after: null, q: "", limit: 5, tag: ["a", "", "b"], flag: true } as unknown as Operations["orgsList"]["args"]["query"];
     await client.api.orgsList({ query });
     assert.equal(f.seen[0].url, `${BASE}/api/v1/orgs?limit=5&tag=a&tag=b&flag=true`);
   });
@@ -127,12 +147,22 @@ describe("Oauthz", () => {
   });
 
   it("reads each kind of success response", async () => {
-    const f = fake({ status: 204 }, { body: "a\nb\n", type: "application/x-ndjson" }, { body: "" }, { body: "[1]", type: null });
+    const f = fake(
+      { status: 204 },
+      { body: "a\nb\n", type: "application/x-ndjson" },
+      { body: "", type: "application/x-ndjson" },
+      { body: "[1]", type: null },
+      { status: 204 },
+      { body: "" },
+    );
     const client = new Oauthz({ baseUrl: BASE, fetch: f.fetch });
     assert.equal(await client.api.orgsRemove({ id: "org_1" }), undefined);
     assert.equal(await client.api.auditExport(), "a\nb\n");
-    assert.equal(await client.api.context(), undefined);
+    // Resuming after the last event: an empty export, still a string.
+    assert.equal(await client.api.auditExport(), "");
     assert.deepEqual(await client.api.context(), [1]);
+    assert.equal(await client.api.context(), undefined);
+    await assert.rejects(client.api.context(), /context: the response has no JSON body/);
   });
 
   it("throws the API's problem as an OauthzError", async () => {
@@ -146,6 +176,10 @@ describe("Oauthz", () => {
       { status: 400, body: "{not json", type: "application/json" },
       { status: 400, body: "[1,2]", type: "application/json" },
       { status: 400, body: "null", type: "application/json" },
+      { status: 502, body: JSON.stringify({ type: 502 }), type: "application/json" },
+      { status: 502, body: JSON.stringify({ title: ["x"] }), type: "application/json" },
+      { status: 502, body: JSON.stringify({ status: "bad" }), type: "application/json" },
+      { status: 409, body: JSON.stringify({ type: "https://oauthz.dev/errors/conflict", status: 409, instance: "/x", field: "slug" }), type: "application/json" },
     );
     const client = new Oauthz({ baseUrl: BASE, fetch: f.fetch });
     const caught = async () => {
@@ -171,6 +205,13 @@ describe("Oauthz", () => {
     assert.equal((await caught()).message, "{not json");
     assert.equal((await caught()).message, "[1,2]");
     assert.equal((await caught()).message, "null");
+    // Members of the wrong type: a problem built from the answer, not a TypeError.
+    for (const text of ['{"type":502}', '{"title":["x"]}', '{"status":"bad"}']) {
+      const bad = await caught();
+      assert.deepEqual([bad.status, bad.code, bad.message, bad.problem], [502, "502", text, { status: 502, title: text }]);
+    }
+    const conflict = await caught();
+    assert.deepEqual([conflict.code, (conflict.problem as Record<string, unknown>).field], ["conflict", "slug"]);
   });
 
   it("follows next through every page", async () => {
@@ -191,6 +232,17 @@ describe("Oauthz", () => {
     for await (const org of client.paginate("orgsList")) orgs.push(org);
     assert.deepEqual(orgs, [{ id: "o1" }]);
     assert.equal(f.seen[2].url, `${BASE}/api/v1/orgs`);
+  });
+
+  it("keeps the arguments it started with for every page", async () => {
+    const f = fake({ body: JSON.stringify({ orgs: [{ id: "o1" }], next: "c1" }) }, { body: JSON.stringify({ orgs: [{ id: "o2" }], next: null }) });
+    const client = new Oauthz({ baseUrl: BASE, fetch: f.fetch });
+    const args = { query: { parent_id: "org_a" } };
+    for await (const _ of client.paginate("orgsList", args)) args.query.parent_id = "org_b";
+    assert.deepEqual(
+      f.seen.map((s) => s.url),
+      [`${BASE}/api/v1/orgs?parent_id=org_a`, `${BASE}/api/v1/orgs?parent_id=org_a&after=c1`],
+    );
   });
 
   it("refuses to page through a response without a list", async () => {

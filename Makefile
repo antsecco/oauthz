@@ -55,8 +55,12 @@ run: ## Run the server with the development environment
 fmt: ## Format Rust code
 	$(CARGO) fmt --all
 
+.PHONY: sdk-deps
+sdk-deps: ## Install the TypeScript SDK's dependencies (npm ci)
+	cd sdk/typescript && $(NPM) ci --no-audit --no-fund
+
 .PHONY: lint
-lint: ## fmt check, clippy, OpenAPI freshness, UI lint (oxlint) and type check
+lint: sdk-deps ## fmt check, clippy, OpenAPI freshness, UI lint (oxlint) and type check
 	$(CARGO) fmt --all -- --check
 	$(CARGO) clippy --workspace --all-targets --locked -- -D warnings
 	python3 scripts/gen-openapi.py --check
@@ -71,8 +75,8 @@ openapi: ## Regenerate the OpenAPI document from the router, and the SDK's opera
 	python3 scripts/gen-sdk.py
 
 .PHONY: sdk
-sdk: ## TypeScript SDK: tests (fail below 100% coverage) and build (sdk/typescript/dist)
-	cd sdk/typescript && $(NPM) ci --no-audit --no-fund && $(NPM) test && $(NPM) run build
+sdk: sdk-deps ## TypeScript SDK: tests (fail below 100% coverage) and build (sdk/typescript/dist)
+	cd sdk/typescript && $(NPM) test && $(NPM) run build
 
 .PHONY: terraform
 terraform: ## Terraform provider: tests (fail below 100% coverage) and build
