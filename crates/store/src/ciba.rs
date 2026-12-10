@@ -51,9 +51,29 @@ pub struct NewRequest<'a> {
 }
 
 /// Stores a request and records `user.ciba_requested` (with `data`, which
-/// Actions deliver to webhooks) against the user.
-pub async fn create(tx: &mut AuditedTx, r: &NewRequest<'_>, data: Value) -> Result<()> {
+/// Actions deliver to webhooks) against the user, unless the app already
+/// has `max_pending` undecided requests for them: then `false`, nothing
+/// stored.
+pub async fn create(tx: &mut AuditedTx, r: &NewRequest<'_>, max_pending: i64, data: Value) -> Result<bool> {
     let tenant_id = tx.ctx().tenant_id;
+    // Concurrent requests for the same user and app wait here until this
+    // transaction ends, so the count below cannot be raced (there may be no
+    // row yet to lock).
+    sqlx::query("SELECT pg_advisory_xact_lock(hashtextextended($1, 0))")
+        .bind(format!("ciba:{tenant_id}:{}:{}", r.user_id, r.app_id))
+        .execute(tx.conn())
+        .await?;
+    let (n,): (i64,) = sqlx::query_as(
+        "SELECT count(*) FROM ciba_requests WHERE tenant_id = $1 AND user_id = $2 AND app_id = $3 AND status = 'pending' AND expires_at > now()",
+    )
+    .bind(tenant_id.to_string())
+    .bind(r.user_id.to_string())
+    .bind(r.app_id)
+    .fetch_one(tx.conn())
+    .await?;
+    if n >= max_pending {
+        return Ok(false);
+    }
     sqlx::query(
         "INSERT INTO ciba_requests (id, tenant_id, app_id, auth_req_id_hash, user_id, scopes, org_id, binding_message, interval_secs, ping_sealed, expires_at)
          VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11)",
@@ -72,24 +92,19 @@ pub async fn create(tx: &mut AuditedTx, r: &NewRequest<'_>, data: Value) -> Resu
     .execute(tx.conn())
     .await?;
     tx.record(Event::new(EventType::CibaRequested).resource(r.user_id).data(data));
-    Ok(())
+    Ok(true)
 }
 
-/// How many undecided, unexpired requests `app_id` has for `user_id`.
-pub async fn pending_count(pool: &PgPool, tenant_id: TenantId, user_id: &str, app_id: &str) -> Result<i64> {
-    let (n,): (i64,) = sqlx::query_as(
-        "SELECT count(*) FROM ciba_requests WHERE tenant_id = $1 AND user_id = $2 AND app_id = $3 AND status = 'pending' AND expires_at > now()",
-    )
-    .bind(tenant_id.to_string())
-    .bind(user_id)
-    .bind(app_id)
-    .fetch_one(pool)
-    .await?;
-    Ok(n)
+/// Removes a request the user could not be told about. Not audited: it was
+/// never usable, and its `user.ciba_requested` event stays as the record.
+pub async fn withdraw(pool: &PgPool, tenant_id: TenantId, id: &str) -> Result<()> {
+    sqlx::query("DELETE FROM ciba_requests WHERE tenant_id = $1 AND id = $2").bind(tenant_id.to_string()).bind(id).execute(pool).await?;
+    Ok(())
 }
 
 /// An undecided, unexpired request by its approval handle.
 pub async fn pending(pool: &PgPool, tenant_id: TenantId, id: &str) -> Result<Option<CibaRequest>> {
+    // Only the code-defined column list is interpolated; values are bound.
     Ok(sqlx::query_as(sqlx::AssertSqlSafe(format!(
         "SELECT {COLS} FROM ciba_requests WHERE tenant_id = $1 AND id = $2 AND status = 'pending' AND expires_at > now()"
     )))
@@ -119,6 +134,7 @@ pub async fn decide(conn: &mut PgConnection, tenant_id: TenantId, id: &str, d: &
 
 /// Loads and row-locks a request by its `auth_req_id` for redemption.
 pub async fn lock(conn: &mut PgConnection, tenant_id: TenantId, auth_req_id_hash: &[u8; 32]) -> Result<Option<CibaRequest>> {
+    // Only the code-defined column list is interpolated; values are bound.
     Ok(sqlx::query_as(sqlx::AssertSqlSafe(format!("SELECT {COLS} FROM ciba_requests WHERE tenant_id = $1 AND auth_req_id_hash = $2 FOR UPDATE")))
         .bind(tenant_id.to_string())
         .bind(auth_req_id_hash.as_slice())
@@ -126,18 +142,34 @@ pub async fn lock(conn: &mut PgConnection, tenant_id: TenantId, auth_req_id_hash
         .await?)
 }
 
-/// Records a poll; `slow_down` also widens the interval by 5 seconds
-/// (CIBA §11, as RFC 8628 §3.5).
-pub async fn polled(conn: &mut PgConnection, id: &str, slow_down: bool) -> Result<()> {
-    sqlx::query("UPDATE ciba_requests SET last_polled_at = now(), interval_secs = interval_secs + CASE WHEN $2 THEN 5 ELSE 0 END WHERE id = $1")
-        .bind(id)
-        .bind(slow_down)
-        .execute(conn)
-        .await?;
-    Ok(())
+/// Records a poll of a pending request and tells whether it came sooner
+/// than the interval allows: then the interval also widens by 5 seconds
+/// (CIBA §11, as RFC 8628 §3.5). The check and the update hold the row
+/// lock together, so of two concurrent polls the second is the early one.
+/// Not audited, like the device grant's polls.
+pub async fn polled(pool: &PgPool, tenant_id: TenantId, id: &str) -> Result<bool> {
+    let mut tx = pool.begin().await?;
+    let (early,): (bool,) = sqlx::query_as(
+        "SELECT COALESCE(last_polled_at + make_interval(secs => interval_secs) > now(), false) FROM ciba_requests
+          WHERE tenant_id = $1 AND id = $2 FOR UPDATE",
+    )
+    .bind(tenant_id.to_string())
+    .bind(id)
+    .fetch_one(&mut *tx)
+    .await?;
+    sqlx::query(
+        "UPDATE ciba_requests SET last_polled_at = now(), interval_secs = interval_secs + CASE WHEN $3 THEN 5 ELSE 0 END WHERE tenant_id = $1 AND id = $2",
+    )
+    .bind(tenant_id.to_string())
+    .bind(id)
+    .bind(early)
+    .execute(&mut *tx)
+    .await?;
+    tx.commit().await?;
+    Ok(early)
 }
 
-pub async fn consume(conn: &mut PgConnection, id: &str) -> Result<()> {
-    sqlx::query("UPDATE ciba_requests SET status = 'consumed' WHERE id = $1").bind(id).execute(conn).await?;
+pub async fn consume(conn: &mut PgConnection, tenant_id: TenantId, id: &str) -> Result<()> {
+    sqlx::query("UPDATE ciba_requests SET status = 'consumed' WHERE tenant_id = $1 AND id = $2").bind(tenant_id.to_string()).bind(id).execute(conn).await?;
     Ok(())
 }

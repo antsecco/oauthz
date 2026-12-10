@@ -110,9 +110,10 @@ async fn hinted_user(s: &AppState, t: &Tenancy, app: &AppRecord, f: &TokenForm) 
         return Err(OAuthError::invalid_request("login_hint_token is not supported; use login_hint or id_token_hint"));
     }
     let user = if let Some(hint) = &f.id_token_hint {
-        // An ID token issued to this client; it may have expired (CIBA §7.1).
+        // An ID token (not an access token, `at+jwt`) issued to this
+        // client; it may have expired (CIBA §7.1).
         let jwks = oauthz_store::keys::published_jwks(&s.db, t.tenant_id).await.map_err(server_error)?;
-        let v = Validation { issuer: &t.issuer, typ: None, now: i64::MIN, leeway: 0 };
+        let v = Validation { issuer: &t.issuer, typ: Some("JWT"), now: i64::MIN, leeway: 0 };
         let claims = jwt::verify(hint, &jwks, &v).map_err(|_| OAuthError::invalid_request("invalid id_token_hint"))?;
         // oauthz's ID tokens have the client as their single audience.
         if claims.get("aud").and_then(Value::as_str) != Some(app.app.id.to_string().as_str()) {
@@ -154,10 +155,11 @@ async fn start(s: &AppState, t: &Tenancy, meta: RequestMeta, headers: &HeaderMap
         return Err(super::rar::unsupported());
     }
     let requested = scope::parse(f.scope.as_deref().unwrap_or_default()).map_err(OAuthError::invalid_scope)?;
-    if !requested.iter().any(|x| x == "openid") {
-        return Err(OAuthError::invalid_scope("scope must include openid"));
-    }
     let scopes = scope::grant(&requested, &app.app.allowed_scopes);
+    // Checked after the app's scope filter: the grant must end in an ID token.
+    if !scopes.iter().any(|x| x == "openid") {
+        return Err(OAuthError::invalid_scope("scope must include openid, and the app must be allowed it"));
+    }
     if scopes.iter().any(|x| x == crate::auth::API_SCOPE) {
         return Err(OAuthError::invalid_scope(format!("{} cannot be requested with backchannel authentication", crate::auth::API_SCOPE)));
     }
@@ -174,9 +176,6 @@ async fn start(s: &AppState, t: &Tenancy, meta: RequestMeta, headers: &HeaderMap
     let org_id = request_org(s, t, &app, f).await?;
     let user = hinted_user(s, t, &app, f).await?;
     let client_id = app.app.id.to_string();
-    if store::pending_count(&s.db, t.tenant_id, &user.id.to_string(), &client_id).await.map_err(server_error)? >= MAX_PENDING {
-        return Err(OAuthError::invalid_request("this user already has too many pending requests from this client"));
-    }
     let settings = oauthz_store::tenants::settings(&s.db, t.tenant_id).await.map_err(server_error)?;
     let notify = settings.ciba.notify;
     let reachable = match notify {
@@ -198,7 +197,7 @@ async fn start(s: &AppState, t: &Tenancy, meta: RequestMeta, headers: &HeaderMap
     let approval_url = format!("{}?request={id}", s.config.routes.public_url(&t.issuer, "/ui/ciba"));
     let org = org_id.map(|o| o.to_string());
     let mut tx = AuditedTx::begin(&s.db, audit_ctx(t, &app, meta)).await.map_err(server_error)?;
-    store::create(
+    let created = store::create(
         &mut tx,
         &NewRequest {
             id: &id,
@@ -212,6 +211,7 @@ async fn start(s: &AppState, t: &Tenancy, meta: RequestMeta, headers: &HeaderMap
             ping_sealed: ping_sealed.as_deref(),
             expires_at,
         },
+        MAX_PENDING,
         // What an Actions webhook needs to ask the user itself.
         json!({
             "request_id": id, "client_id": client_id, "client_name": app.app.name, "scopes": scopes, "org_id": org,
@@ -220,11 +220,20 @@ async fn start(s: &AppState, t: &Tenancy, meta: RequestMeta, headers: &HeaderMap
     )
     .await
     .map_err(server_error)?;
-    // Asked before the request is committed: a request nobody was told
-    // about is not kept.
-    notify_user(s, t, notify, &user, &app.app.name, message.as_deref(), &approval_url).await?;
+    if !created {
+        return Err(OAuthError::invalid_request("this user already has too many pending requests from this client"));
+    }
     tx.commit().await.map_err(server_error)?;
-    let mut v = json!({"auth_req_id": auth_req_id, "expires_in": ttl});
+    // Delivery happens outside the transaction (it may be slow); a request
+    // the user was not told about in time is withdrawn.
+    let sent = notify_user(s, t, notify, &user, &app.app.name, message.as_deref(), &approval_url).await;
+    // Whole seconds left, rounded up: a prompt delivery reports the full lifetime.
+    let left = (expires_at - now()).as_seconds_f64().ceil() as i64;
+    if sent.is_err() || left <= 0 {
+        let _ = store::withdraw(&s.db, t.tenant_id, &id).await.inspect_err(|e| tracing::error!(error = %e, "backchannel authentication request not withdrawn"));
+        return Err(OAuthError::server_error("the user could not be notified"));
+    }
+    let mut v = json!({"auth_req_id": auth_req_id, "expires_in": left});
     if !ping {
         v["interval"] = json!(POLL_INTERVAL_SECS);
     }
@@ -232,7 +241,7 @@ async fn start(s: &AppState, t: &Tenancy, meta: RequestMeta, headers: &HeaderMap
 }
 
 /// Sends the approval link by email or SMS (Actions deliver the event).
-async fn notify_user(s: &AppState, t: &Tenancy, notify: CibaNotify, user: &User, client: &str, message: Option<&str>, url: &str) -> Result<(), OAuthError> {
+async fn notify_user(s: &AppState, t: &Tenancy, notify: CibaNotify, user: &User, client: &str, message: Option<&str>, url: &str) -> Result<(), ()> {
     let brand = crate::routes::effective_branding(s, t).await.ok().and_then(|b| b.display_name).unwrap_or_else(|| "oauthz".into());
     let check = message.map(|m| format!(" Check that it shows: {m}")).unwrap_or_default();
     let sent = match notify {
@@ -263,10 +272,7 @@ async fn notify_user(s: &AppState, t: &Tenancy, notify: CibaNotify, user: &User,
             crate::providers::send_email(s, t.tenant_id, &msg).await
         }
     };
-    sent.map_err(|e| {
-        tracing::warn!(error = %e.detail, "backchannel authentication notification not sent");
-        OAuthError::server_error("the user could not be notified")
-    })
+    sent.map_err(|e| tracing::warn!(error = %e.detail, "backchannel authentication notification not sent"))
 }
 
 /// The `urn:openid:params:grant-type:ciba` grant.
@@ -283,11 +289,9 @@ pub async fn ciba_grant(s: &AppState, t: &Tenancy, ctx: AuditCtx, app: &AppRecor
     }
     match row.status.as_str() {
         "pending" => {
-            let early = row.last_polled_at.is_some_and(|p| p + time::Duration::seconds(i64::from(row.interval_secs)) > now);
-            // Polls are not audited: record them outside the transaction.
+            // Polls are not audited: recorded outside the transaction.
             drop(tx);
-            let mut c = s.db.acquire().await.map_err(server_error)?;
-            store::polled(&mut c, &row.id, early).await.map_err(server_error)?;
+            let early = store::polled(&s.db, t.tenant_id, &row.id).await.map_err(server_error)?;
             Err(if early {
                 OAuthError::new(OAuthErrorCode::SlowDown, "polling too fast; wait longer between requests")
             } else {
@@ -308,7 +312,12 @@ pub async fn ciba_grant(s: &AppState, t: &Tenancy, ctx: AuditCtx, app: &AppRecor
             if oauthz_store::oauth::live_session(tx.conn(), t.tenant_id, session).await.map_err(server_error)?.is_none() {
                 return Err(OAuthError::invalid_grant("the session has ended"));
             }
-            store::consume(tx.conn(), &row.id).await.map_err(server_error)?;
+            // As for authorization codes (REQ-CMB-09-1): removed from the
+            // org since approving, no org-bound tokens.
+            if !super::token::still_member(s, t, row.org_id.as_deref(), user.id).await {
+                return Err(OAuthError::invalid_grant("no longer a member of the organization"));
+            }
+            store::consume(tx.conn(), t.tenant_id, &row.id).await.map_err(server_error)?;
             let family = row.scopes.iter().any(|x| x == "offline_access").then(|| uuid::Uuid::new_v4().to_string());
             let issued = issue(
                 s,
@@ -372,10 +381,33 @@ async fn pending(s: &AppState, t: &Tenancy, id: &str, user: UserId) -> Result<(C
     Ok((row, app))
 }
 
+/// The pending request, its client and the user, if this session may
+/// answer it: the named user's own (not an impersonation), still active and
+/// allowed in the request's org. Lookup and both answers check the same.
+async fn answerable(
+    s: &AppState,
+    t: &Tenancy,
+    headers: &HeaderMap,
+    meta: &RequestMeta,
+    id: &str,
+) -> Result<(CibaRequest, AppRecord, oauthz_store::oauth::Session, User), ApiError> {
+    let session = browser_session(s, t, headers).await?;
+    let (row, app) = pending(s, t, id, session.user_id).await?;
+    let user = oauthz_store::users::get(&s.db, t.tenant_id, session.user_id).await?;
+    if user.state != UserState::Active {
+        return Err(ApiError::forbidden("account is not active"));
+    }
+    // Someone acting as the user must not sign apps in on their behalf.
+    if session.impersonation_id.is_some() {
+        return Err(ApiError::forbidden("requests cannot be answered while impersonating"));
+    }
+    check_org(s, t, row.org_id.as_deref(), &session, &user, meta, "this app asks for").await?;
+    Ok((row, app, session, user))
+}
+
 /// `POST /oauth/ciba/lookup`: what the client asks for.
-pub async fn lookup(State(s): State<AppState>, t: Tenancy, headers: HeaderMap, Json(l): Json<Lookup>) -> Result<Json<Value>, ApiError> {
-    let session = browser_session(&s, &t, &headers).await?;
-    let (row, app) = pending(&s, &t, &l.request, session.user_id).await?;
+pub async fn lookup(State(s): State<AppState>, t: Tenancy, Meta(meta): Meta, headers: HeaderMap, Json(l): Json<Lookup>) -> Result<Json<Value>, ApiError> {
+    let (row, app, _, _) = answerable(&s, &t, &headers, &meta, &l.request).await?;
     Ok(Json(json!({
         "client_id": app.app.id,
         "client_name": app.app.name,
@@ -388,19 +420,7 @@ pub async fn lookup(State(s): State<AppState>, t: Tenancy, headers: HeaderMap, J
 
 /// `POST /oauth/ciba/decide`: approve or deny.
 pub async fn decide(State(s): State<AppState>, t: Tenancy, Meta(meta): Meta, headers: HeaderMap, Json(d): Json<Decide>) -> Result<StatusCode, ApiError> {
-    let session = browser_session(&s, &t, &headers).await?;
-    let (row, app) = pending(&s, &t, &d.request, session.user_id).await?;
-    let user = oauthz_store::users::get(&s.db, t.tenant_id, session.user_id).await?;
-    if user.state != UserState::Active {
-        return Err(ApiError::forbidden("account is not active"));
-    }
-    // Someone acting as the user must not sign apps in on their behalf.
-    if session.impersonation_id.is_some() {
-        return Err(ApiError::forbidden("requests cannot be answered while impersonating"));
-    }
-    if d.approve {
-        check_org(&s, &t, row.org_id.as_deref(), &session, &user, &meta, "this app asks for").await?;
-    }
+    let (row, app, session, user) = answerable(&s, &t, &headers, &meta, &d.request).await?;
     let at = auth_time(&session.auth_events).ok_or_else(|| ApiError::unauthorized("sign in again"))?;
     let actor = oauthz_store::Actor { kind: oauthz_store::ActorKind::User, id: Some(user.id.into()), cred_id: None, impersonator: None };
     let mut tx = AuditedTx::begin(&s.db, AuditCtx { tenant_id: t.tenant_id, actor, meta }).await?;

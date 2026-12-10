@@ -107,6 +107,7 @@ func scenario(t *testing.T, endpoint, token string) {
 	eq(t, "require_par", h.get("web", "require_par"), true)
 	eq(t, "require_dpop", h.get("web", "require_dpop"), false)
 	eq(t, "backchannel_token_delivery_mode", h.get("web", "backchannel_token_delivery_mode"), "ping")
+	eq(t, "backchannel_client_notification_endpoint", h.get("web", "backchannel_client_notification_endpoint"), "https://office.example/ciba")
 
 	// Update in place: change some, empty the lists, clear the strings, turn flags off.
 	changed := map[string]any{

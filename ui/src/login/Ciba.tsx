@@ -1,6 +1,6 @@
 import { useEffect, useState } from "react";
 import { useSearchParams } from "react-router";
-import { ApiError, request, signIn } from "../lib/api";
+import { ApiError, reauthenticate, request, signIn } from "../lib/api";
 import { branding } from "../lib/branding";
 import { Logo } from "../components/Brand";
 import { Alert, Button, errMsg } from "../components/ui";
@@ -25,13 +25,18 @@ export default function Ciba() {
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(id ? null : "This link is incomplete. Open the link you were sent again.");
   const [done, setDone] = useState<"approved" | "denied" | null>(null);
+  // Refused for this session (another account, or a sign-in the org's policy
+  // does not accept): a fresh sign-in may help, so offer one.
+  const [refused, setRefused] = useState(false);
+  const here = pub(`/ui/ciba?request=${encodeURIComponent(id)}`);
 
   const call = async <T,>(path: string, body: unknown) => {
     try {
       return await request<T>("POST", path, body, { redirectOn401: false });
     } catch (e) {
       // Not signed in: sign in first, then come back to the same request.
-      if (e instanceof ApiError && e.status === 401) signIn(pub(`/ui/ciba?request=${encodeURIComponent(id)}`));
+      if (e instanceof ApiError && e.status === 401) signIn(here);
+      setRefused(e instanceof ApiError && e.status === 403);
       throw e;
     }
   };
@@ -67,6 +72,10 @@ export default function Ciba() {
           <h1>Sign-in request</h1>
         </div>
         {error ? <Alert>{error}</Alert> : null}
+        {refused && !done ? (
+          // `prompt=login`: an ordinary sign-in would return with this same session.
+          <Button block onClick={() => reauthenticate(here)}>Sign in again</Button>
+        ) : null}
         {done === "approved" ? (
           <Alert kind="success">Approved. You can return to the app now.</Alert>
         ) : done === "denied" ? (

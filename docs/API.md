@@ -156,9 +156,12 @@ redeems the request at the token endpoint with
 `grant_type=urn:openid:params:grant-type:ciba&auth_req_id=…`
 (`authorization_pending`, `slow_down`, `access_denied`, `expired_token` until
 then). With `backchannel_token_delivery_mode: ping` the app also sends a
-`client_notification_token` and is called at its
-`backchannel_client_notification_endpoint` with `{"auth_req_id"}` once the
-user answers.
+`client_notification_token`; once the user answers, the server tries once
+(no retry, 5 s timeout, through the outbound policy) to POST
+`{"auth_req_id"}` to its `backchannel_client_notification_endpoint` with
+`Authorization: Bearer <client_notification_token>`. The callback is a hint:
+the app may still poll, and redeems the request at the token endpoint either
+way.
 
 ## Login flow API
 

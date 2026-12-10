@@ -292,7 +292,7 @@ async fn active_user(s: &AppState, t: &Tenancy, id: &str) -> Result<Option<oauth
     }
 }
 
-async fn still_member(s: &AppState, t: &Tenancy, org: Option<&str>, user: UserId) -> bool {
+pub(super) async fn still_member(s: &AppState, t: &Tenancy, org: Option<&str>, user: UserId) -> bool {
     let Some(org) = org else { return true };
     let Ok(org_id) = org.parse::<OrgId>() else { return false };
     s.authz(t.tenant_id).check(&ObjectRef::from_zid(org_id), "member", &ObjectRef::from_zid(user).subject()).await.unwrap_or(false)

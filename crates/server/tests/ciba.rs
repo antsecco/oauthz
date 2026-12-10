@@ -131,8 +131,13 @@ impl W {
         ui_call(&self.app, BASE, Method::POST, "/oauth/ciba/decide", cookie, Some(json!({"request": request, "approve": approve}))).await
     }
 
-    async fn sql(&self, q: &str) {
-        sqlx::query(sqlx::AssertSqlSafe(q.to_owned())).execute(&self.state.db).await.unwrap();
+    /// A fixture statement: fixed SQL, values bound.
+    async fn sql(&self, q: &'static str, binds: &[&str]) {
+        let mut query = sqlx::query(q);
+        for b in binds {
+            query = query.bind(*b);
+        }
+        query.execute(&self.state.db).await.unwrap();
     }
 
     async fn set_notify(&self, notify: &str) {
@@ -221,10 +226,10 @@ async fn poll_mode_end_to_end() {
 
     // By SMS: only to a verified phone.
     w.set_notify("sms").await;
-    w.sql(&format!("UPDATE users SET phone = '+15550100' WHERE id = '{}'", w.users["bob"])).await;
+    w.sql("UPDATE users SET phone = '+15550100' WHERE id = $1", &[&w.users["bob"]]).await;
     let r = w.start(&kiosk, &[("login_hint", "bob")]).await;
     assert_eq!((err(&r), r.1["error_description"].as_str()), ("invalid_request".into(), Some("the user has no verified address to be asked at")));
-    w.sql(&format!("UPDATE users SET phone_verified = true WHERE id = '{}'", w.users["bob"])).await;
+    w.sql("UPDATE users SET phone_verified = true WHERE id = $1", &[&w.users["bob"]]).await;
     // An unverified email address does not name anyone.
     assert_eq!(err(&w.start(&kiosk, &[("login_hint", "bob@example.com")]).await), "unknown_user_id");
     assert_eq!(w.start(&kiosk, &[("login_hint", "bob"), ("binding_message", "Till 3")]).await.0, StatusCode::OK);
@@ -299,9 +304,12 @@ async fn what_is_refused() {
         assert_eq!(err(&r), error, "{extra:?}: {}", r.1);
     }
     assert_eq!(err(&w.start(&admin, &[("login_hint", "alice"), ("scope", "openid oauthz:api")]).await), "invalid_scope");
+    let narrow = w.client(json!({"name": "Narrow", "allowed_scopes": ["profile"]})).await;
+    let r = w.start(&narrow, &[("login_hint", "alice"), ("scope", "openid profile")]).await;
+    assert_eq!(err(&r), "invalid_scope", "openid filtered out by the app's scopes: {}", r.1);
     // A user id works as a hint; a locked user is unknown.
     assert_eq!(w.start(&kiosk, &[("login_hint", &alice)]).await.0, StatusCode::OK);
-    w.sql(&format!("UPDATE users SET state = 'locked' WHERE id = '{}'", w.users["erin"])).await;
+    w.sql("UPDATE users SET state = 'locked' WHERE id = $1", &[&w.users["erin"]]).await;
     assert_eq!(err(&w.start(&kiosk, &[("login_hint", "erin")]).await), "unknown_user_id");
 
     // ID tokens: only this client's, and only of a user who still exists.
@@ -310,6 +318,8 @@ async fn what_is_refused() {
     assert_eq!(w.decide(&z, &w.request_id("zed@example.com"), true).await.status, StatusCode::NO_CONTENT);
     let (_, t) = w.poll(&kiosk, r["auth_req_id"].as_str().unwrap()).await;
     let zed_token = t["id_token"].as_str().unwrap().to_owned();
+    let r = w.start(&kiosk, &[("id_token_hint", t["access_token"].as_str().unwrap())]).await;
+    assert_eq!((err(&r), r.1["error_description"].as_str()), ("invalid_request".into(), Some("invalid id_token_hint")), "an access token is no ID token");
     let r = w.start(&other, &[("id_token_hint", &zed_token)]).await;
     assert_eq!((err(&r), r.1["error_description"].as_str()), ("invalid_request".into(), Some("id_token_hint was not issued to this client")));
     let zed = w.users["zed"].clone();
@@ -322,14 +332,23 @@ async fn what_is_refused() {
     let org_host = format!("alpha.{}.auth.example.com", c["tenant_slug"].as_str().unwrap());
     assert_eq!(w.start_at(&org_host, &kiosk, &[("login_hint", "gina")]).await.0, StatusCode::OK);
     let g = browser_sign_in(&w.app, BASE, "gina", &pw("gina")).await;
-    let r = w.decide(&g, &w.request_id("gina@example.com"), true).await;
+    let gina_handle = w.request_id("gina@example.com");
+    let r = w.decide(&g, &gina_handle, true).await;
     assert_eq!(r.status, StatusCode::FORBIDDEN);
     assert!(r.json()["detail"].as_str().unwrap().contains("not a member of the organization this app asks for"), "{}", r.json());
+    // Neither seen nor denied from outside the org.
+    assert_eq!(w.lookup(&g, &gina_handle).await.status, StatusCode::FORBIDDEN);
+    assert_eq!(w.decide(&g, &gina_handle, false).await.status, StatusCode::FORBIDDEN);
 
     // A client cannot flood a user with requests.
-    for _ in 0..5 {
+    for _ in 0..4 {
         assert_eq!(w.start(&kiosk, &[("login_hint", "dave")]).await.0, StatusCode::OK);
     }
+    // Two at once for the last place: one gets it.
+    let (x, y) = tokio::join!(w.start(&kiosk, &[("login_hint", "dave")]), w.start(&kiosk, &[("login_hint", "dave")]));
+    let mut got = [x.0, y.0];
+    got.sort();
+    assert_eq!(got, [StatusCode::OK, StatusCode::BAD_REQUEST], "{} {}", x.1, y.1);
     let r = w.start(&kiosk, &[("login_hint", "dave")]).await;
     assert!(r.1["error_description"].as_str().unwrap().contains("too many pending requests"), "{}", r.1);
     assert_eq!(w.start(&other, &[("login_hint", "dave")]).await.0, StatusCode::OK, "another client may still ask");
@@ -337,6 +356,14 @@ async fn what_is_refused() {
     // Redeeming: the client's own, live requests only.
     let (_, r) = w.start(&kiosk, &[("login_hint", "hank")]).await;
     let hank_req = r["auth_req_id"].as_str().unwrap().to_owned();
+    // Two polls at once: the second is too soon, and widens the interval.
+    let (x, y) = tokio::join!(w.poll(&kiosk, &hank_req), w.poll(&kiosk, &hank_req));
+    let mut got = [err(&x), err(&y)];
+    got.sort();
+    assert_eq!(got, ["authorization_pending", "slow_down"]);
+    let (interval,): (i32,) =
+        sqlx::query_as("SELECT interval_secs FROM ciba_requests WHERE user_id = $1").bind(&w.users["hank"]).fetch_one(&w.state.db).await.unwrap();
+    assert_eq!(interval, 10);
     let r = w.form_at(BASE, "/oauth/token", &[("grant_type", CIBA), ("client_id", &kiosk.0), ("client_secret", &kiosk.1)]).await;
     assert_eq!(err(&r), "invalid_request");
     assert_eq!(err(&w.poll(&kiosk, "nope").await), "invalid_grant");
@@ -349,7 +376,7 @@ async fn what_is_refused() {
         )
         .await;
     assert_eq!(err(&r), "invalid_authorization_details");
-    w.sql(&format!("UPDATE ciba_requests SET expires_at = now() - interval '1 second' WHERE user_id = '{}'", w.users["hank"])).await;
+    w.sql("UPDATE ciba_requests SET expires_at = now() - interval '1 second' WHERE user_id = $1", &[&w.users["hank"]]).await;
     assert_eq!(err(&w.poll(&kiosk, &hank_req).await), "expired_token");
 
     // Answering: a live request, a session, the user themself.
@@ -379,30 +406,39 @@ async fn what_is_refused() {
     let r = w.decide(&imp, &alice_handle, true).await;
     assert_eq!(r.status, StatusCode::FORBIDDEN);
     assert!(r.json()["detail"].as_str().unwrap().contains("impersonating"), "{}", r.json());
+    assert_eq!(w.lookup(&imp, &alice_handle).await.status, StatusCode::FORBIDDEN);
     // Not once the account is locked.
     let f = browser_sign_in(&w.app, BASE, "frank", &pw("frank")).await;
     w.start(&kiosk, &[("login_hint", "frank")]).await;
-    w.sql(&format!("UPDATE users SET state = 'locked' WHERE id = '{}'", w.users["frank"])).await;
+    w.sql("UPDATE users SET state = 'locked' WHERE id = $1", &[&w.users["frank"]]).await;
     assert_eq!(w.decide(&f, &w.request_id("frank@example.com"), true).await.status, StatusCode::FORBIDDEN);
+
+    // An org-bound approval is not redeemed once the user left the org.
+    let (_, r) = w.start_at(&org_host, &kiosk, &[("login_hint", "alice")]).await;
+    let in_org = r["auth_req_id"].as_str().unwrap().to_owned();
+    assert_eq!(w.decide(&a, &w.request_id("alice@example.com"), true).await.status, StatusCode::NO_CONTENT);
+    assert_eq!(w.api(Method::DELETE, &format!("/api/v1/orgs/{}/members/{alice}", w.org), None).await.0, StatusCode::NO_CONTENT);
+    let r = w.poll(&kiosk, &in_org).await;
+    assert_eq!(r.1["error_description"].as_str(), Some("no longer a member of the organization"), "{}", r.1);
 
     // An approval outlived by its session, or by the account, is refused.
     let a2 = browser_sign_in(&w.app, BASE, "alice", &pw("alice")).await;
     assert_eq!(w.decide(&a2, &alice_handle, true).await.status, StatusCode::NO_CONTENT);
-    w.sql(&format!("UPDATE sessions SET expires_at = now() - interval '1 second' WHERE user_id = '{alice}'")).await;
+    w.sql("UPDATE sessions SET expires_at = now() - interval '1 second' WHERE user_id = $1", &[&alice]).await;
     let r = w.poll(&kiosk, &alice_req).await;
     assert!(r.1["error_description"].as_str().unwrap().contains("session has ended"), "{}", r.1);
     let a3 = browser_sign_in(&w.app, BASE, "alice", &pw("alice")).await;
     let (_, r) = w.start(&kiosk, &[("login_hint", "alice")]).await;
     let later = r["auth_req_id"].as_str().unwrap().to_owned();
     assert_eq!(w.decide(&a3, &w.request_id("alice@example.com"), true).await.status, StatusCode::NO_CONTENT);
-    w.sql(&format!("UPDATE users SET state = 'disabled' WHERE id = '{alice}'")).await;
+    w.sql("UPDATE users SET state = 'disabled' WHERE id = $1", &[&alice]).await;
     let r = w.poll(&kiosk, &later).await;
     assert!(r.1["error_description"].as_str().unwrap().contains("no longer active"), "{}", r.1);
-    w.sql(&format!("UPDATE users SET state = 'active' WHERE id = '{alice}'")).await;
+    w.sql("UPDATE users SET state = 'active' WHERE id = $1", &[&alice]).await;
     // An approval without a session (not written by oauthz).
     let (_, r) = w.start(&kiosk, &[("login_hint", "alice")]).await;
     let odd = r["auth_req_id"].as_str().unwrap().to_owned();
-    w.sql(&format!("UPDATE ciba_requests SET status = 'approved' WHERE id = '{}'", w.request_id("alice@example.com"))).await;
+    w.sql("UPDATE ciba_requests SET status = 'approved' WHERE id = $1", &[&w.request_id("alice@example.com")]).await;
     assert_eq!(err(&w.poll(&kiosk, &odd).await), "invalid_grant");
 
     // A request whose app does not read back; an answer a concurrent
@@ -410,15 +446,15 @@ async fn what_is_refused() {
     let a4 = browser_sign_in(&w.app, BASE, "alice", &pw("alice")).await;
     w.start(&kiosk, &[("login_hint", "alice")]).await;
     let handle = w.request_id("alice@example.com");
-    w.sql("ALTER TABLE ciba_requests DROP CONSTRAINT ciba_requests_app_id_fkey").await;
-    w.sql(&format!("UPDATE ciba_requests SET app_id = 'not-an-app' WHERE id = '{handle}'")).await;
+    w.sql("ALTER TABLE ciba_requests DROP CONSTRAINT ciba_requests_app_id_fkey", &[]).await;
+    w.sql("UPDATE ciba_requests SET app_id = 'not-an-app' WHERE id = $1", &[&handle]).await;
     assert_eq!(w.lookup(&a4, &handle).await.status, StatusCode::NOT_FOUND);
-    w.sql(&format!("UPDATE ciba_requests SET app_id = '{}' WHERE id = '{handle}'", kiosk.0)).await;
-    w.sql("CREATE FUNCTION skip_row() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN RETURN NULL; END $$").await;
-    w.sql("CREATE TRIGGER skip_row BEFORE UPDATE ON ciba_requests FOR EACH ROW EXECUTE FUNCTION skip_row()").await;
+    w.sql("UPDATE ciba_requests SET app_id = $1 WHERE id = $2", &[&kiosk.0, &handle]).await;
+    w.sql("CREATE FUNCTION skip_row() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN RETURN NULL; END $$", &[]).await;
+    w.sql("CREATE TRIGGER skip_row BEFORE UPDATE ON ciba_requests FOR EACH ROW EXECUTE FUNCTION skip_row()", &[]).await;
     assert_eq!(w.decide(&a4, &handle, false).await.status, StatusCode::NOT_FOUND);
-    w.sql("DROP TRIGGER skip_row ON ciba_requests").await;
-    w.sql(&format!("UPDATE sessions SET auth_events = '[]' WHERE user_id = '{alice}' AND revoked_at IS NULL AND expires_at > now()")).await;
+    w.sql("DROP TRIGGER skip_row ON ciba_requests", &[]).await;
+    w.sql("UPDATE sessions SET auth_events = '[]' WHERE user_id = $1 AND revoked_at IS NULL AND expires_at > now()", &[&alice]).await;
     assert_eq!(w.decide(&a4, &handle, false).await.status, StatusCode::UNAUTHORIZED);
 
     // A user who cannot be notified gets no request.
@@ -444,10 +480,10 @@ async fn what_is_refused() {
     w.api(Method::DELETE, "/api/v1/tenant/providers/email", None).await;
 
     // Storage failures.
-    w.sql("ALTER TABLE ciba_requests ADD CONSTRAINT no_rows CHECK (false) NOT VALID").await;
+    w.sql("ALTER TABLE ciba_requests ADD CONSTRAINT no_rows CHECK (false) NOT VALID", &[]).await;
     let r = w.start(&kiosk, &[("login_hint", "gina")]).await;
     assert_eq!((r.0, r.1["error_description"].as_str()), (StatusCode::INTERNAL_SERVER_ERROR, Some("internal error")), "{}", r.1);
-    w.sql("ALTER TABLE users RENAME TO users_gone").await;
+    w.sql("ALTER TABLE users RENAME TO users_gone", &[]).await;
     for extra in [("login_hint", alice.as_str()), ("id_token_hint", zed_token.as_str())] {
         assert_eq!(w.start(&kiosk, &[extra]).await.0, StatusCode::INTERNAL_SERVER_ERROR, "{extra:?}");
     }
@@ -521,7 +557,7 @@ async fn ping_mode_and_client_settings() {
 
     // Ping clients send a token to be called back with, and are not told to poll.
     let (hook, seen) = receiver(json!({})).await;
-    w.sql(&format!("UPDATE apps SET backchannel_client_notification_endpoint = '{hook}' WHERE id = '{}'", bank.0)).await;
+    w.sql("UPDATE apps SET backchannel_client_notification_endpoint = $1 WHERE id = $2", &[&hook, &bank.0]).await;
     for tok in [None, Some("has space"), Some("")] {
         let mut extra = vec![("login_hint", "alice")];
         extra.extend(tok.map(|t| ("client_notification_token", t)));
@@ -547,22 +583,35 @@ async fn ping_mode_and_client_settings() {
 
     // Endpoints refused by the outbound policy, unreachable, or removed
     // since: the answer stands, and nothing is sent.
-    for endpoint in ["'ftp://rp.example/ping'", "'http://127.0.0.1:1/ping'", "NULL"] {
-        w.sql(&format!("UPDATE apps SET backchannel_client_notification_endpoint = {endpoint} WHERE id = '{}'", bank.0)).await;
+    for endpoint in [Some("ftp://rp.example/ping"), Some("http://127.0.0.1:1/ping"), None] {
+        sqlx::query("UPDATE apps SET backchannel_client_notification_endpoint = $1 WHERE id = $2")
+            .bind(endpoint)
+            .bind(&bank.0)
+            .execute(&w.state.db)
+            .await
+            .unwrap();
         w.start(&bank, &[("login_hint", "alice"), ("client_notification_token", "tok")]).await;
-        assert_eq!(w.decide(&a, &w.request_id("alice@example.com"), true).await.status, StatusCode::NO_CONTENT, "{endpoint}");
+        assert_eq!(w.decide(&a, &w.request_id("alice@example.com"), true).await.status, StatusCode::NO_CONTENT, "{endpoint:?}");
     }
     tokio::time::sleep(std::time::Duration::from_millis(200)).await;
     assert_eq!(seen.lock().unwrap().len(), 2);
 
     // `oauthz rekey` re-seals the ping secrets; one sealed under a key the
     // server no longer has is not sent.
-    w.sql(&format!("UPDATE apps SET backchannel_client_notification_endpoint = '{hook}' WHERE id = '{}'", bank.0)).await;
-    w.start(&bank, &[("login_hint", "alice"), ("client_notification_token", "tok")]).await;
+    w.sql("UPDATE apps SET backchannel_client_notification_endpoint = $1 WHERE id = $2", &[&hook, &bank.0]).await;
+    let (_, r) = w.start(&bank, &[("login_hint", "alice"), ("client_notification_token", "tok-789")]).await;
+    let rotated = r["auth_req_id"].as_str().unwrap().to_owned();
     let mut config = (*w.state.config).clone();
-    config.master_key = format!("{},{}", oauthz_domain::crypto::Sealer::generate_key(), w.state.config.master_key);
+    let new_key = oauthz_domain::crypto::Sealer::generate_key();
+    config.master_key = format!("{new_key},{}", w.state.config.master_key);
     let report = oauthz_server::rekey(&config).await.unwrap();
     assert!(report.resealed.get("ciba_requests").copied().unwrap_or(0) >= 1, "{report:?}");
+    let handle = w.request_id("alice@example.com");
+    let (sealed,): (Vec<u8>,) = sqlx::query_as("SELECT ping_sealed FROM ciba_requests WHERE id = $1").bind(&handle).fetch_one(&w.state.db).await.unwrap();
+    let opened =
+        oauthz_domain::crypto::Sealer::from_base64(&new_key).unwrap().open(&format!("ciba_ping:{handle}"), &sealed).expect("opens under the new key alone");
+    let ping: Value = serde_json::from_slice(&opened).unwrap();
+    assert!(ping["auth_req_id"] == rotated.as_str() && ping["token"] == "tok-789", "the re-sealed payload is the request's");
     // A second run finds them already under the primary key.
     let again = oauthz_server::rekey(&config).await.unwrap();
     assert!(!again.resealed.contains_key("ciba_requests"), "{again:?}");

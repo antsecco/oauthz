@@ -331,4 +331,25 @@ test("an app asks to sign a user in over the backchannel, and the user approves 
   const saved = await admin(request, "GET", `/api/v1/apps/${encodeURIComponent(app.body.id)}`);
   expect(saved.body.backchannel_token_delivery_mode).toBe("ping");
   expect(saved.body.backchannel_client_notification_endpoint).toBe("https://desk.example/ciba");
+
+  // Another account's request: the page offers a fresh sign-in, which comes back to it.
+  const other = await admin(request, "POST", "/api/v1/users", { username: "ciba-other", email: "ciba-other@example.com", email_verified: true, password: PASSWORD });
+  expect(other.status).toBe(201);
+  const again = await request.post("/oauth/bc-authorize", {
+    form: { ...client, scope: "openid", login_hint: "ciba-other", client_notification_token: "desk-notify-1" },
+  });
+  expect(again.status()).toBe(200);
+  const link2 = /https?:\/\/\S+\/ui\/ciba\?request=[A-Za-z0-9_-]+/.exec(lastEmail("ciba-other@example.com"))?.[0];
+  expect(link2).toBeTruthy();
+  await page.goto(new URL(link2!).pathname + new URL(link2!).search);
+  await expect(page.getByText("another account")).toBeVisible();
+  await page.getByRole("button", { name: "Sign in again" }).click();
+  await expect(page).toHaveURL(/\/login/);
+  await page.getByLabel("Email or username").fill("ciba-other");
+  await page.getByLabel("Password", { exact: true }).fill(PASSWORD);
+  await page.getByRole("button", { name: "Sign in", exact: true }).click();
+  await expect(page).toHaveURL(/\/ui\/ciba/);
+  await expect(page.getByText("Help desk")).toBeVisible();
+  await page.getByRole("button", { name: "Deny" }).click();
+  await expect(page.getByText("The request was denied.")).toBeVisible();
 });
