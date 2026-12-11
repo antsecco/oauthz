@@ -236,7 +236,9 @@ export interface Operations {
         allowed_orgs?: Array<string> | null;
         allowed_scopes?: Array<string> | null;
         authorization_details_types?: Array<string> | null;
+        backchannel_client_notification_endpoint?: string | null;
         backchannel_logout_uri?: string | null;
+        backchannel_token_delivery_mode?: string | null;
         description?: string | null;
         frontchannel_logout_uri?: string | null;
         grant_types?: Array<string> | null;
@@ -1477,7 +1479,9 @@ export interface Operations {
         /** AppType */
         app_type: unknown;
         authorization_details_types?: Array<string>;
+        backchannel_client_notification_endpoint?: string | null;
         backchannel_logout_uri?: string | null;
+        backchannel_token_delivery_mode?: string | null;
         description?: string | null;
         frontchannel_logout_uri?: string | null;
         grant_types?: Array<string> | null;
@@ -2358,6 +2362,8 @@ export interface Operations {
         access_token_ttl_secs?: number;
         audit_retention_days?: number | null;
         authorization_details_types?: Array<unknown>;
+        /** CibaSettings */
+        ciba?: unknown;
         cors_origins?: Array<string>;
         id_token_ttl_secs?: number;
         /** LoginSettings */

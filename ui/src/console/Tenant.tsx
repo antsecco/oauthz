@@ -178,6 +178,13 @@ function SettingsForm({ value, onSaved }: { value: any; onSaved: () => void }) {
           </Field>
         </div>
         <Check label="Email users when they sign in from a new device" checked={!!s.risk?.notify_new_device} onChange={(v) => setS({ ...s, risk: { ...s.risk, notify_new_device: v } })} />
+        <Field label="Backchannel sign-in requests (CIBA)" hint="How users are asked to approve an app's backchannel sign-in request. Actions: an Actions webhook on user.ciba_requested delivers the approval link.">
+          <select value={s.ciba?.notify ?? "email"} onChange={(e) => setS({ ...s, ciba: { ...s.ciba, notify: e.target.value } })}>
+            <option value="email">Email the user</option>
+            <option value="sms">Text the user (verified phone)</option>
+            <option value="actions">Leave it to an Actions webhook</option>
+          </select>
+        </Field>
         <Field label="Shared passkey domain" hint="Optional. One host (this tenant's host or a verified domain) that passkeys bind to on all of your sign-in domains, via WebAuthn related origins. Changing it makes existing passkeys unusable.">
           <input value={s.passkey_rp_id ?? ""} onChange={(e) => setS({ ...s, passkey_rp_id: e.target.value.trim() || null })} placeholder="login.example.com" />
         </Field>

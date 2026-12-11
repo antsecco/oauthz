@@ -12,6 +12,7 @@
 //! matching, PKCE syntax, code/refresh redemption, token time windows).
 
 pub mod authorize;
+mod ciba;
 mod device;
 mod exchange;
 mod issue;
@@ -52,6 +53,9 @@ pub fn router() -> Router<AppState> {
         .route("/oauth/device_authorization", post(device::device_authorization))
         .route("/oauth/device/lookup", post(device::lookup))
         .route("/oauth/device/decide", post(device::decide))
+        .route("/oauth/bc-authorize", post(ciba::backchannel_authentication))
+        .route("/oauth/ciba/lookup", post(ciba::lookup))
+        .route("/oauth/ciba/decide", post(ciba::decide))
         .route("/oauth/introspect", post(token::introspect))
         .route("/oauth/revoke", post(token::revoke))
         .route("/oauth/userinfo", get(userinfo::userinfo).post(userinfo::userinfo))

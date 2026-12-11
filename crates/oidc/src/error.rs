@@ -36,6 +36,10 @@ pub enum OAuthErrorCode {
     InvalidClientMetadata,
     /// RFC 9396 §5: `authorization_details` is malformed or not allowed.
     InvalidAuthorizationDetails,
+    /// OpenID CIBA §13: the hint names no (active) user.
+    UnknownUserId,
+    /// OpenID CIBA §13: the binding message is invalid.
+    InvalidBindingMessage,
 }
 
 impl OAuthErrorCode {
@@ -97,5 +101,7 @@ mod tests {
         assert_eq!(serde_json::to_value(&e).unwrap()["error"], "invalid_client_metadata");
         assert_eq!(serde_json::to_value(OAuthErrorCode::InvalidRedirectUri).unwrap(), "invalid_redirect_uri");
         assert_eq!(serde_json::to_value(OAuthErrorCode::InvalidAuthorizationDetails).unwrap(), "invalid_authorization_details");
+        assert_eq!(serde_json::to_value(OAuthErrorCode::UnknownUserId).unwrap(), "unknown_user_id");
+        assert_eq!(serde_json::to_value(OAuthErrorCode::InvalidBindingMessage).unwrap(), "invalid_binding_message");
     }
 }

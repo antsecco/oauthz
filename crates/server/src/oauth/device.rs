@@ -74,15 +74,7 @@ async fn start(s: &AppState, t: &Tenancy, headers: &HeaderMap, f: &TokenForm) ->
     if scopes.iter().any(|x| x == crate::auth::API_SCOPE) {
         return Err(OAuthError::invalid_scope(format!("{} cannot be requested with the device grant", crate::auth::API_SCOPE)));
     }
-    let org_id = match (t.org_id, f.org_id.as_deref()) {
-        (Some(o), _) => Some(o),
-        (None, Some(raw)) => match raw.parse::<OrgId>() {
-            Ok(o) if oauthz_store::orgs::get(&s.db, t.tenant_id, o).await.is_ok() => Some(o),
-            _ => return Err(OAuthError::invalid_request("unknown org_id")),
-        },
-        (None, None) => None,
-    };
-    check_allowed_org(s, t, &app, org_id).await?;
+    let org_id = request_org(s, t, &app, f).await?;
     let device_code = random_token();
     let device_hash = hash(&device_code);
     let org = org_id.map(|o| o.to_string());
@@ -111,6 +103,21 @@ async fn start(s: &AppState, t: &Tenancy, headers: &HeaderMap, f: &TokenForm) ->
         }
     }
     Err(OAuthError::server_error("could not allocate a user code"))
+}
+
+/// The org a backchannel request is for: the host's org, or `org_id`; the
+/// client must be allowed there.
+pub(super) async fn request_org(s: &AppState, t: &Tenancy, app: &AppRecord, f: &TokenForm) -> Result<Option<OrgId>, OAuthError> {
+    let org_id = match (t.org_id, f.org_id.as_deref()) {
+        (Some(o), _) => Some(o),
+        (None, Some(raw)) => match raw.parse::<OrgId>() {
+            Ok(o) if oauthz_store::orgs::get(&s.db, t.tenant_id, o).await.is_ok() => Some(o),
+            _ => return Err(OAuthError::invalid_request("unknown org_id")),
+        },
+        (None, None) => None,
+    };
+    check_allowed_org(s, t, app, org_id).await?;
+    Ok(org_id)
 }
 
 fn server_error(e: impl std::fmt::Display) -> OAuthError {
@@ -214,7 +221,7 @@ pub struct Decide {
 }
 
 /// The signed-in session of the hosted UI (cookie plus CSRF header).
-async fn browser_session(s: &AppState, t: &Tenancy, headers: &HeaderMap) -> Result<oauthz_store::oauth::Session, ApiError> {
+pub(super) async fn browser_session(s: &AppState, t: &Tenancy, headers: &HeaderMap) -> Result<oauthz_store::oauth::Session, ApiError> {
     if !crate::auth::has_csrf_header(headers) {
         return Err(ApiError::forbidden("cookie-authenticated requests need the X-OAuthz-CSRF header"));
     }
@@ -255,7 +262,7 @@ pub async fn decide(State(s): State<AppState>, t: Tenancy, Meta(meta): Meta, hea
         return Err(ApiError::forbidden("devices cannot be approved while impersonating"));
     }
     if d.approve {
-        check_org(&s, &t, &row, &session, &user, &meta).await?;
+        check_org(&s, &t, row.org_id.as_deref(), &session, &user, &meta, "this device asks for").await?;
     }
     let at = auth_time(&session.auth_events).ok_or_else(|| ApiError::unauthorized("sign in again"))?;
     let actor = oauthz_store::Actor { kind: oauthz_store::ActorKind::User, id: Some(user.id.into()), cred_id: None, impersonator: None };
@@ -283,19 +290,22 @@ pub async fn decide(State(s): State<AppState>, t: Tenancy, Meta(meta): Meta, hea
     Ok(StatusCode::NO_CONTENT)
 }
 
-async fn check_org(
+/// Approving for an org needs membership and the org's sign-in policy;
+/// `asks` completes the refusal ("the organization {asks}").
+pub(super) async fn check_org(
     s: &AppState,
     t: &Tenancy,
-    row: &store::DeviceCode,
+    org: Option<&str>,
     session: &oauthz_store::oauth::Session,
     user: &oauthz_domain::User,
     meta: &RequestMeta,
+    asks: &str,
 ) -> Result<(), ApiError> {
-    let Some(org) = &row.org_id else { return Ok(()) };
+    let Some(org) = org else { return Ok(()) };
     let org_id: OrgId = org.parse().map_err(|_| ApiError::bad_request("bad org"))?;
     let member = s.authz(t.tenant_id).check(&ObjectRef::from_zid(org_id), "member", &ObjectRef::from_zid(user.id).subject()).await?;
     if !member {
-        return Err(ApiError::forbidden("you are not a member of the organization this device asks for"));
+        return Err(ApiError::forbidden(format!("you are not a member of the organization {asks}")));
     }
     let unmet = effective_policy(s, t, org_id).await?.evaluate(&SessionContext {
         events: &session.auth_events,

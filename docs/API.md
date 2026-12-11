@@ -8,7 +8,7 @@ issuer.
 
 | Path | |
 |---|---|
-| `/.well-known/openid-configuration`, `/oauth/{authorize,par,token,device_authorization,userinfo,introspect,revoke,logout,jwks,register}` | OIDC provider (per issuer host) |
+| `/.well-known/openid-configuration`, `/oauth/{authorize,par,token,device_authorization,bc-authorize,userinfo,introspect,revoke,logout,jwks,register}` | OIDC provider (per issuer host) |
 | `/login/start`, `/login/flows/{id}/…`, `/login/callback` | browser login flow JSON API (drives the hosted UI or your own) |
 | `/api/v1/…` | management API (PAT, `oauthz:api` access token, or the browser session with `X-OAuthz-CSRF`) |
 | `/scim/v2/…` | SCIM 2.0 |
@@ -133,6 +133,35 @@ granted), for the code or on refresh, and the refresh token keeps the whole
 grant. Introspection reports them. Client credentials requests may carry
 details too (checked the same way, no consent); the device grant and token
 exchange refuse them.
+
+### Backchannel authentication (CIBA)
+
+A confidential app registered for `urn:openid:params:grant-type:ciba`
+(OpenID CIBA Core 1.0) asks to sign a user in without a browser redirect:
+
+```bash
+curl -u "$CLIENT_ID:$CLIENT_SECRET" https://auth.example.com/oauth/bc-authorize \
+  -d scope="openid email" -d login_hint=alice -d binding_message="Ticket 4711"
+# {"auth_req_id": "…", "expires_in": 300, "interval": 5}
+```
+
+The hint is `login_hint` (a user id, username or verified email) or
+`id_token_hint` (an ID token issued to the app); `login_hint_token` and user
+codes are not supported. `requested_expiry` shortens or lengthens the wait up
+to 600 seconds. The user is asked according to the tenant setting
+`ciba.notify`: an email (default) or SMS with the binding message and a link
+to `/ui/ciba`, or nothing but the `user.ciba_requested` event, whose data
+carries `approval_url` for an Actions webhook to deliver. The app then
+redeems the request at the token endpoint with
+`grant_type=urn:openid:params:grant-type:ciba&auth_req_id=…`
+(`authorization_pending`, `slow_down`, `access_denied`, `expired_token` until
+then). With `backchannel_token_delivery_mode: ping` the app also sends a
+`client_notification_token`; once the user answers, the server tries once
+(no retry, 5 s timeout, through the outbound policy) to POST
+`{"auth_req_id"}` to its `backchannel_client_notification_endpoint` with
+`Authorization: Bearer <client_notification_token>`. The callback is a hint:
+the app may still poll, and redeems the request at the token endpoint either
+way.
 
 ## Login flow API
 

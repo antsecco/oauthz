@@ -61,6 +61,28 @@ impl Default for RiskSettings {
     }
 }
 
+/// How a user is asked to approve a backchannel authentication request
+/// (OpenID CIBA). Every request is also recorded as a
+/// `user.ciba_requested` audit event, which Actions can deliver to a
+/// webhook (for example a push notification service).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum CibaNotify {
+    /// An email with the approval link, to the user's verified address.
+    #[default]
+    Email,
+    /// A text message with the approval link, to the user's verified phone.
+    Sms,
+    /// Only the audit event: the tenant delivers it with Actions.
+    Actions,
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct CibaSettings {
+    pub notify: CibaNotify,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct LoginSettings {
@@ -189,6 +211,8 @@ pub struct TenantSettings {
     pub risk: RiskSettings,
     /// The `authorization_details` types clients may request (RFC 9396).
     pub authorization_details_types: Vec<AuthorizationDetailType>,
+    /// Backchannel authentication (OpenID CIBA).
+    pub ciba: CibaSettings,
 }
 
 pub const MIN_SESSION_TTL: i64 = 300;
@@ -210,6 +234,7 @@ impl Default for TenantSettings {
             password_check_breached: false,
             risk: RiskSettings::default(),
             authorization_details_types: Vec::new(),
+            ciba: CibaSettings::default(),
         }
     }
 }
@@ -324,6 +349,11 @@ mod tests {
         assert_eq!(actions, [Action::Allow, Action::Mfa, Action::Block]);
         let r: RiskSettings = serde_json::from_str(r#"{"action":"block","threshold":70}"#).unwrap();
         assert_eq!(r, RiskSettings { notify_new_device: false, action: RiskAction::Block, threshold: 70 });
+        // CIBA notifications default to email.
+        assert_eq!(TenantSettings::default().ciba.notify, CibaNotify::Email);
+        let c: CibaSettings = serde_json::from_str(r#"{"notify":"actions"}"#).unwrap();
+        assert_eq!(c.notify, CibaNotify::Actions);
+        assert!(serde_json::from_str::<CibaSettings>(r#"{"notify":"pigeon"}"#).is_err());
     }
 
     #[test]

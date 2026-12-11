@@ -282,3 +282,74 @@ test("an org admin sends a setup link, and the customer's IT admin configures SS
   await expect(p.getByRole("alert")).toContainText("invalid, expired or revoked");
   await it.close();
 });
+
+test("an app asks to sign a user in over the backchannel, and the user approves from the emailed link (CIBA)", async ({ page, request }) => {
+  const org = await admin(request, "POST", "/api/v1/orgs", { slug: `ciba${Date.now()}`, name: "Call centre" });
+  expect(org.status).toBe(201);
+  const project = await admin(request, "POST", "/api/v1/projects", { org_id: org.body.id, slug: "desk", name: "Desk" });
+  expect(project.status).toBe(201);
+  const app = await admin(request, "POST", `/api/v1/projects/${encodeURIComponent(project.body.id)}/apps`, {
+    name: "Help desk",
+    app_type: "service",
+    grant_types: ["urn:openid:params:grant-type:ciba"],
+    backchannel_token_delivery_mode: "poll",
+  });
+  expect(app.status).toBe(201);
+  const client = { client_id: app.body.client_id, client_secret: app.body.client_secret };
+
+  const start = await request.post("/oauth/bc-authorize", {
+    form: { ...client, scope: "openid email", login_hint: "e2e-admin", binding_message: "Ticket 4711" },
+  });
+  expect(start.status()).toBe(200);
+  const { auth_req_id, interval } = await start.json();
+  expect(interval).toBe(5);
+  const pending = await request.post("/oauth/token", { form: { ...client, grant_type: "urn:openid:params:grant-type:ciba", auth_req_id } });
+  expect(pending.status()).toBe(400);
+  expect((await pending.json()).error).toBe("authorization_pending");
+
+  const link = /https?:\/\/\S+\/ui\/ciba\?request=[A-Za-z0-9_-]+/.exec(lastEmail("e2e-admin@example.com"))?.[0];
+  expect(link).toBeTruthy();
+  await signIn(page, "e2e-admin", PASSWORD);
+  await page.goto(new URL(link!).pathname + new URL(link!).search);
+  await expect(page.getByText("Help desk")).toBeVisible();
+  await expect(page.getByText("Ticket 4711")).toBeVisible();
+  await page.getByRole("button", { name: "Approve" }).click();
+  await expect(page.getByText("Approved. You can return to the app now.")).toBeVisible();
+
+  // The client waits out its polling interval before asking again.
+  await new Promise((r) => setTimeout(r, interval * 1000));
+  const token = await request.post("/oauth/token", { form: { ...client, grant_type: "urn:openid:params:grant-type:ciba", auth_req_id } });
+  expect(token.status()).toBe(200);
+  expect((await token.json()).id_token).toBeTruthy();
+
+  // The console shows the delivery settings while the CIBA grant is on.
+  await page.goto(`/ui/console/apps/${encodeURIComponent(app.body.id)}`);
+  await page.getByLabel("CIBA token delivery").selectOption("ping");
+  await page.getByLabel("Client notification endpoint").fill("https://desk.example/ciba");
+  await page.getByRole("button", { name: "Save" }).first().click();
+  await expect(page.getByText("Saved.")).toBeVisible();
+  const saved = await admin(request, "GET", `/api/v1/apps/${encodeURIComponent(app.body.id)}`);
+  expect(saved.body.backchannel_token_delivery_mode).toBe("ping");
+  expect(saved.body.backchannel_client_notification_endpoint).toBe("https://desk.example/ciba");
+
+  // Another account's request: the page offers a fresh sign-in, which comes back to it.
+  const other = await admin(request, "POST", "/api/v1/users", { username: "ciba-other", email: "ciba-other@example.com", email_verified: true, password: PASSWORD });
+  expect(other.status).toBe(201);
+  const again = await request.post("/oauth/bc-authorize", {
+    form: { ...client, scope: "openid", login_hint: "ciba-other", client_notification_token: "desk-notify-1" },
+  });
+  expect(again.status()).toBe(200);
+  const link2 = /https?:\/\/\S+\/ui\/ciba\?request=[A-Za-z0-9_-]+/.exec(lastEmail("ciba-other@example.com"))?.[0];
+  expect(link2).toBeTruthy();
+  await page.goto(new URL(link2!).pathname + new URL(link2!).search);
+  await expect(page.getByText("another account")).toBeVisible();
+  await page.getByRole("button", { name: "Sign in again" }).click();
+  await expect(page).toHaveURL(/\/login/);
+  await page.getByLabel("Email or username").fill("ciba-other");
+  await page.getByLabel("Password", { exact: true }).fill(PASSWORD);
+  await page.getByRole("button", { name: "Sign in", exact: true }).click();
+  await expect(page).toHaveURL(/\/ui\/ciba/);
+  await expect(page.getByText("Help desk")).toBeVisible();
+  await page.getByRole("button", { name: "Deny" }).click();
+  await expect(page.getByText("The request was denied.")).toBeVisible();
+});

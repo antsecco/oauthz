@@ -545,6 +545,7 @@ pub async fn purge_expired(pool: &PgPool) -> Result<u64> {
         "DELETE FROM used_jtis WHERE expires_at < now()",
         "DELETE FROM par_requests WHERE expires_at < now() - interval '1 day'",
         "DELETE FROM device_codes WHERE expires_at < now() - interval '1 day'",
+        "DELETE FROM ciba_requests WHERE expires_at < now() - interval '1 day'",
         "DELETE FROM invitations WHERE expires_at < now() - interval '30 days'",
         "DELETE FROM saml_sessions WHERE session_id IS NULL AND created_at < now() - interval '1 day'",
         "DELETE FROM saml_logouts WHERE expires_at < now() - interval '1 day'",

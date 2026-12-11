@@ -99,6 +99,8 @@ struct CreateApp {
     resource_uri: Option<String>,
     #[serde(default)]
     authorization_details_types: Vec<String>,
+    backchannel_token_delivery_mode: Option<String>,
+    backchannel_client_notification_endpoint: Option<String>,
     description: Option<String>,
 }
 
@@ -142,6 +144,9 @@ async fn create_app(
     if let Some(u) = &req.resource_uri {
         check_resource_uri(&s, u)?;
     }
+    if let Some(u) = &req.backchannel_client_notification_endpoint {
+        check_logout_uri(&s, "backchannel_client_notification_endpoint", u)?;
+    }
     let mut tx = auth.begin(&s).await?;
     let (app, secret) = apps::create(
         &mut tx,
@@ -167,6 +172,8 @@ async fn create_app(
         || !req.authorization_details_types.is_empty()
         || req.backchannel_logout_uri.is_some()
         || req.frontchannel_logout_uri.is_some()
+        || req.backchannel_token_delivery_mode.is_some()
+        || req.backchannel_client_notification_endpoint.is_some()
         || req.description.is_some()
     {
         apps::update(
@@ -181,6 +188,8 @@ async fn create_app(
                 require_signed_request_object: Some(req.require_signed_request_object),
                 resource_uri: Some(req.resource_uri),
                 authorization_details_types: Some(req.authorization_details_types),
+                backchannel_token_delivery_mode: Some(req.backchannel_token_delivery_mode),
+                backchannel_client_notification_endpoint: Some(req.backchannel_client_notification_endpoint),
                 description: Some(req.description),
                 ..Default::default()
             },
@@ -301,6 +310,9 @@ async fn update_app(State(s): State<AppState>, auth: Auth, Path(id): Path<AppId>
     }
     if let Some(Some(u)) = &req.resource_uri {
         check_resource_uri(&s, u)?;
+    }
+    if let Some(Some(u)) = &req.backchannel_client_notification_endpoint {
+        check_logout_uri(&s, "backchannel_client_notification_endpoint", u)?;
     }
     let mut tx = auth.begin(&s).await?;
     let app = apps::update(&mut tx, id, req).await?;

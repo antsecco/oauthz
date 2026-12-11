@@ -120,6 +120,15 @@ pub async fn rekey(pool: &PgPool, sealer: &Sealer) -> Result<RekeyReport> {
         }
         report.count("tls_certificates", new.is_some());
     }
+    let rows: Vec<(String, Vec<u8>)> =
+        sqlx::query_as("SELECT id, ping_sealed FROM ciba_requests WHERE ping_sealed IS NOT NULL FOR UPDATE").fetch_all(&mut *tx).await?;
+    for (id, sealed) in rows {
+        let new = sealer.reseal(&format!("ciba_ping:{id}"), &sealed)?;
+        if let Some(n) = &new {
+            sqlx::query("UPDATE ciba_requests SET ping_sealed = $2 WHERE id = $1").bind(&id).bind(n).execute(&mut *tx).await?;
+        }
+        report.count("ciba_requests", new.is_some());
+    }
     // Challenge keys live minutes; stale ones are simply dropped.
     sqlx::query("DELETE FROM acme_challenges").execute(&mut *tx).await?;
     use base64::Engine as _;

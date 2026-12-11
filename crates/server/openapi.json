@@ -1251,6 +1251,18 @@
                     "items": {
                       "type": "string"
                     }
+                  },
+                  "backchannel_token_delivery_mode": {
+                    "type": [
+                      "string",
+                      "null"
+                    ]
+                  },
+                  "backchannel_client_notification_endpoint": {
+                    "type": [
+                      "string",
+                      "null"
+                    ]
                   }
                 }
               }
@@ -6824,6 +6836,18 @@
                       "type": "string"
                     }
                   },
+                  "backchannel_token_delivery_mode": {
+                    "type": [
+                      "string",
+                      "null"
+                    ]
+                  },
+                  "backchannel_client_notification_endpoint": {
+                    "type": [
+                      "string",
+                      "null"
+                    ]
+                  },
                   "description": {
                     "type": [
                       "string",
@@ -10669,6 +10693,9 @@
                     "items": {
                       "description": "AuthorizationDetailType"
                     }
+                  },
+                  "ciba": {
+                    "description": "CibaSettings"
                   }
                 }
               }
