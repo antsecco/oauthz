@@ -1,10 +1,11 @@
 # Releasing
 
 oauthz publishes three kinds of builds: a **dev** build of every commit that
-lands on `main`, **releases**, cut whenever you decide to, and **nightly patch
-releases** that put the newest release on a refreshed base image when that
-fixes vulnerabilities. A release never rebuilds: it adds tags to the images
-that were already built, tested and scanned for its commit.
+lands on `main`, **releases**, cut whenever you decide to, and **nightly
+releases** that publish new `main` commits or put the newest release on a
+refreshed base image when that fixes vulnerabilities. A regular release never
+rebuilds: it adds tags to the images that were already built, tested and
+scanned for its commit.
 
 - [What every merge to main publishes](#what-every-merge-to-main-publishes)
 - [Cutting a release](#cutting-a-release)
@@ -94,26 +95,26 @@ and the GitHub release is updated in place.
 ## Nightly patch releases
 
 `.github/workflows/nightly-patch.yml` runs every night (and from the Actions
-tab, where **force** releases even when nothing would be fixed). It takes the
-newest release and:
+tab, where **force** releases even when neither condition below applies). It
+takes the newest release and checks whether `main` has commits after the commit
+that release points to. It publishes a new release when either `main` has
+advanced or a refreshed runtime base fixes vulnerabilities:
 
-1. builds `main`'s Dockerfile with its `app` stage replaced by that release's
-   image (`--build-context app=docker-image://ghcr.io/antsecco/oauthz:<version>`):
-   the same oauthz binary and UI, already tested and scanned, on the current
-   distroless base. Nothing is compiled, so `oauthz version` still prints the
-   older version;
-2. runs the image against Postgres;
-3. scans both images for vulnerabilities that have a fix, and stops unless
-   the new one has fewer: a quiet night releases nothing;
-4. otherwise tags the next version at the release's commit, `0.1.0` → `0.1.1`
-   or, for pre-releases, `0.1.0-alpha.1` → `0.1.0-alpha.2`, carries the Minimal
-   image over unchanged, and publishes it like any release, with the fixed
-   vulnerabilities listed at the top of its notes.
+1. when `main` has advanced, selects its CI-built, tested image and matching
+   Minimal image; otherwise it puts the latest release's binary and UI on the
+   current runtime base. That second path does not compile anything, so
+   `oauthz version` still prints the older version;
+2. runs the candidate image against Postgres and scans it against the latest
+   release for fixable vulnerabilities;
+3. when publishing, increments the latest release's last numeric component
+   (`0.1.0` → `0.1.1`, or `0.1.0-alpha.1` → `0.1.0-alpha.2`) and publishes the
+   image, chart, and release notes. New main commits trigger a release even if
+   the scan finds no fixes; a security-only refresh triggers one when it fixes
+   vulnerabilities.
 
-Because a patch release takes the next number, the next release from `main`
-needs a version that is still free (the Release workflow refuses an existing
-tag). Vulnerabilities in oauthz's own dependencies are not fixed this way: they
-need a dependency update on `main` and a normal release.
+The generated version comes from the latest release tag, independently of the
+workspace version in `Cargo.toml`. Vulnerabilities in oauthz's own dependencies
+are addressed by releases containing newer commits from `main`.
 
 ## What a release contains
 

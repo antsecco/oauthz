@@ -1,11 +1,8 @@
 name: Nightly patch release
 
-# Every night: if the newest release's container image has vulnerabilities
-# that a refreshed base image fixes, release the next patch version with it.
-# Nothing is compiled: the release's own oauthz binary and UI (already built,
-# tested and scanned) are put on the current base image by building the
-# Dockerfile with the `app` stage taken from the released image. The Minimal
-# image is carried over as it is. See docs/RELEASING.md.
+# Every night: release the newest tested main build when main has advanced
+# since the latest release, or release the latest binary on a refreshed base
+# image when that fixes vulnerabilities. See docs/RELEASING.md.
 #
 # Versions: 0.1.0 -> 0.1.1; pre-releases count up their last number,
 # 0.1.0-alpha.1 -> 0.1.0-alpha.2.
@@ -36,7 +33,7 @@ env:
 jobs:
   candidate:
     runs-on: ubuntu-latest
-    timeout-minutes: 60
+    timeout-minutes: 180
     permissions:
       contents: read
       packages: write
@@ -44,6 +41,7 @@ jobs:
       release: ${{ steps.decide.outputs.release }}
       old: ${{ steps.latest.outputs.old }}
       new: ${{ steps.latest.outputs.new }}
+      new_commits: ${{ steps.latest.outputs.new_commits }}
       commit: ${{ steps.latest.outputs.commit }}
       prerelease: ${{ steps.latest.outputs.prerelease }}
       digest: ${{ steps.build.outputs.digest }}
@@ -74,18 +72,35 @@ jobs:
           if [[ $last =~ ^[0-9]+$ ]]; then new="${old%.*}.$((last + 1))"; else new="$old.1"; fi
           if [[ $old == *-* ]]; then prerelease=true; else prerelease=false; fi
           [[ $new =~ ^[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?$ ]] || { echo "::error::cannot count up $old"; exit 1; }
-          if git rev-parse -q --verify "refs/tags/v$new" > /dev/null; then
-            echo "::error::v$new already exists: release the next version from main, then this continues from it"
+          git fetch -q origin main
+          old_commit=$(git rev-parse "$tag^{commit}")
+          main_commit=$(git rev-parse origin/main)
+          git merge-base --is-ancestor "$old_commit" "$main_commit" || {
+            echo "::error::latest release commit $old_commit is not an ancestor of main"
+            exit 1
+          }
+          if [ "$old_commit" != "$main_commit" ]; then
+            new_commits=true
+            commit=$main_commit
+          else
+            new_commits=false
+            commit=$old_commit
+          fi
+          existing=$(git ls-remote origin "refs/tags/v$new" "refs/tags/v$new^{}" | awk 'index($2, "^{}") { peeled=$1 } !index($2, "^{}") { tag=$1 } END { print peeled != "" ? peeled : tag }')
+          if [ -n "$existing" ] && [ "$existing" != "$commit" ]; then
+            echo "::error::v$new already points at $existing, not this candidate commit $commit"
             exit 1
           fi
-          commit=$(git rev-parse "$tag^{commit}")
           {
             echo "old=$old"
             echo "new=$new"
             echo "commit=$commit"
+            echo "old_commit=$old_commit"
+            echo "main_commit=$main_commit"
+            echo "new_commits=$new_commits"
             echo "prerelease=$prerelease"
           } >> "$GITHUB_OUTPUT"
-          echo "$old ($commit) -> candidate $new"
+          echo "$old ($old_commit) -> candidate $new; main=$main_commit; new commits=$new_commits"
       - name: Install Trivy
         if: steps.latest.outputs.old != ''
         run: |
@@ -105,12 +120,31 @@ jobs:
           username: ${{ github.actor }}
           password: ${{ secrets.GITHUB_TOKEN }}
       - id: build
-        name: Released files on the current base image
+        name: Build or select the release candidate
         if: steps.latest.outputs.old != ''
         env:
           OLD: ${{ steps.latest.outputs.old }}
           NEW: ${{ steps.latest.outputs.new }}
+          COMMIT: ${{ steps.latest.outputs.commit }}
+          NEW_COMMITS: ${{ steps.latest.outputs.new_commits }}
         run: |
+          if [ "$NEW_COMMITS" = true ]; then
+            # Release the exact multi-arch image CI built and tested for main.
+            src="$IMAGE:sha-$COMMIT"
+            for _ in $(seq 1 120); do
+              if docker buildx imagetools inspect "$src" > /dev/null 2>&1; then break; fi
+              echo "waiting for CI image $src"
+              sleep 60
+            done
+            docker buildx imagetools inspect "$src" > /dev/null 2>&1 || {
+              echo "::error::CI did not publish $src; check the main CI run"
+              exit 1
+            }
+            digest=$(docker buildx imagetools inspect "$src" --format '{{json .Manifest}}' | jq -r .digest)
+            echo "digest=$digest" >> "$GITHUB_OUTPUT"
+            echo "$src -> $digest"
+            exit 0
+          fi
           # The runtime stages only copy files (no RUN), so arm64 needs no
           # emulation. The Dockerfile is main's, so fixes to the runtime image
           # reach patch releases too. Releases before the static build carry
@@ -150,6 +184,8 @@ jobs:
         env:
           OLD: ${{ steps.latest.outputs.old }}
           NEW: ${{ steps.latest.outputs.new }}
+          NEW_COMMITS: ${{ steps.latest.outputs.new_commits }}
+          COMMIT: ${{ steps.latest.outputs.commit }}
           FORCE: ${{ inputs.force || false }}
           TRIVY_USERNAME: ${{ github.actor }}
           TRIVY_PASSWORD: ${{ secrets.GITHUB_TOKEN }}
@@ -169,11 +205,15 @@ jobs:
           fixable "$CANDIDATE" > new.txt
           comm -23 old.txt new.txt > fixed.txt
           echo "fixable in $OLD: $(wc -l < old.txt); in the candidate: $(wc -l < new.txt); fixed: $(wc -l < fixed.txt)"
-          if [ -s fixed.txt ] || [ "$FORCE" = true ]; then release=true; else release=false; fi
+          if [ -s fixed.txt ] || [ "$NEW_COMMITS" = true ] || [ "$FORCE" = true ]; then release=true; else release=false; fi
           echo "release=$release" >> "$GITHUB_OUTPUT"
           {
             echo "notes<<NOTES_EOF"
-            echo "Patch release of [$OLD]($GITHUB_SERVER_URL/$GITHUB_REPOSITORY/releases/tag/v$OLD): the same oauthz binary and UI (\`oauthz version\` still says $OLD) on a refreshed base image. The Minimal image is the one released with $OLD."
+            if [ "$NEW_COMMITS" = true ]; then
+              echo "Release of the tested main build at commit ${COMMIT:0:12} ($GITHUB_SERVER_URL/$GITHUB_REPOSITORY/commit/$COMMIT), which has commits newer than $OLD."
+            else
+              echo "Patch release of [$OLD]($GITHUB_SERVER_URL/$GITHUB_REPOSITORY/releases/tag/v$OLD): the same oauthz binary and UI (\`oauthz version\` still says $OLD) on a refreshed base image."
+            fi
             echo
             if [ -s fixed.txt ]; then
               echo "Fixed by the refresh:"
@@ -182,12 +222,12 @@ jobs:
               echo "|---|---|---|"
               awk '{ printf "| %s | %s | %s |\n", $1, $2, $3 }' fixed.txt
             else
-              echo "Released by hand; the refresh fixed no known vulnerability."
+              if [ "$NEW_COMMITS" = true ]; then echo "The release also includes new commits from main."; else echo "Released by hand; the refresh fixed no known vulnerability."; fi
             fi
             echo "NOTES_EOF"
           } >> "$GITHUB_OUTPUT"
           {
-            echo "### $OLD -> $NEW: release=$release"
+            echo "### $OLD -> $NEW: new_commits=$NEW_COMMITS release=$release"
             echo
             echo '```'
             cat fixed.txt
@@ -212,9 +252,11 @@ jobs:
       COMMIT: ${{ needs.candidate.outputs.commit }}
       DIGEST: ${{ needs.candidate.outputs.digest }}
       PRERELEASE: ${{ needs.candidate.outputs.prerelease }}
+      NEW_COMMITS: ${{ needs.candidate.outputs.new_commits }}
     steps:
       - uses: actions/checkout@v4
         with:
+          ref: ${{ needs.candidate.outputs.commit }}
           fetch-depth: 0
       - uses: docker/setup-buildx-action@v3
       - uses: docker/login-action@v3
@@ -229,10 +271,20 @@ jobs:
           push-to-registry: true
       - name: Create the version tag
         run: |
+          existing=$(git ls-remote origin "refs/tags/v$NEW" "refs/tags/v$NEW^{}" | awk 'index($2, "^{}") { peeled=$1 } !index($2, "^{}") { tag=$1 } END { print peeled != "" ? peeled : tag }')
+          if [ -n "$existing" ]; then
+            [ "$existing" = "$COMMIT" ] || { echo "::error::v$NEW already points at $existing"; exit 1; }
+            echo "v$NEW already points at $COMMIT"
+            exit 0
+          fi
           git config user.name "github-actions[bot]"
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
-          git tag -a "v$NEW" "$COMMIT" -m "oauthz $NEW: $OLD on a refreshed base image"
-          git push origin "refs/tags/v$NEW"
+          git tag -a "v$NEW" "$COMMIT" -m "oauthz $NEW: $OLD nightly release"
+          if ! git push origin "refs/tags/v$NEW"; then
+            existing=$(git ls-remote origin "refs/tags/v$NEW" "refs/tags/v$NEW^{}" | awk 'index($2, "^{}") { peeled=$1 } !index($2, "^{}") { tag=$1 } END { print peeled != "" ? peeled : tag }')
+            [ "$existing" = "$COMMIT" ] || exit 1
+            echo "v$NEW was created concurrently at $COMMIT"
+          fi
       - id: image
         name: Tag the image
         run: |
@@ -241,15 +293,16 @@ jobs:
           docker buildx imagetools create "${tags[@]}" "$IMAGE@$DIGEST"
           echo "digest=$DIGEST" >> "$GITHUB_OUTPUT"
       - id: minimal
-        name: Carry the Minimal image over
+        name: Tag the matching Minimal image
         run: |
-          if ! docker buildx imagetools inspect "$MINIMAL_IMAGE:$OLD" > /dev/null 2>&1; then
-            echo "$OLD has no Minimal image"
+          if [ "$NEW_COMMITS" = true ]; then source="$MINIMAL_IMAGE:sha-$COMMIT"; else source="$MINIMAL_IMAGE:$OLD"; fi
+          if ! docker buildx imagetools inspect "$source" > /dev/null 2>&1; then
+            echo "$source is unavailable; publishing without a Minimal image"
             exit 0
           fi
           tags=(-t "$MINIMAL_IMAGE:$NEW")
           [ "$PRERELEASE" = false ] && tags+=(-t "$MINIMAL_IMAGE:latest")
-          docker buildx imagetools create "${tags[@]}" "$MINIMAL_IMAGE:$OLD"
+          docker buildx imagetools create "${tags[@]}" "$source"
           echo "digest=$(docker buildx imagetools inspect "$MINIMAL_IMAGE:$NEW" --format '{{json .Manifest}}' | jq -r .digest)" >> "$GITHUB_OUTPUT"
 
   publish:
