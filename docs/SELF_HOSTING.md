@@ -19,7 +19,6 @@ rotation, upgrades, monitoring, audit streaming).
 | Artifact | Where |
 |---|---|
 | Container image (linux/amd64, linux/arm64) | `ghcr.io/antsecco/oauthz` |
-| The same, built with [Minimal](BUILDING.md#building-with-minimal) | `ghcr.io/antsecco/oauthz-minimal` |
 | Helm chart (OCI) | `oci://ghcr.io/antsecco/charts/oauthz`, and a `.tgz` on each GitHub release |
 | Binaries (linux-gnu amd64 / arm64, with the UI) | assets of each GitHub release |
 | Vulnerability reports, SBOMs, provenance | files of each GitHub release, and the repository's code scanning alerts |

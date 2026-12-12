@@ -34,7 +34,6 @@ quick start, links), so details belong in `docs/`.
 | `migrations/` | sqlx migrations, applied at start-up; never edit a released one |
 | `charts/oauthz` | Helm chart |
 | `examples/` | env files, compose, Kustomize, reverse proxies, webhook receiver |
-| `minimal.toml`, `packages/oauthz` | the [Minimal](https://minimal.dev) build (`scripts/minimal-build.sh`) |
 | `scripts/` | OpenAPI and SDK generation, response-schema inference, e2e runner, SAML fixtures |
 
 ## Commands
@@ -52,7 +51,6 @@ make sdk             # TypeScript SDK tests (100% coverage) and build
 make terraform       # Terraform provider tests (100% coverage) and build (needs Go)
 make image           # docker build -t oauthz:dev .
 make helm-lint       # helm lint + template the chart with and without values
-make minimal         # image + binary built with Minimal (Linux, needs mip)
 ```
 
 Before every commit run, and make pass:

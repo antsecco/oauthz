@@ -19,31 +19,27 @@ scanned for its commit.
 The `CI` workflow (`.github/workflows/ci.yml`) runs on every push and pull
 request. On `main`, once the tests, the UI build and the browser tests pass, it:
 
-1. builds the image for linux/amd64 and linux/arm64 (with BuildKit's SBOM and
-   SLSA provenance, and a signed GitHub build attestation) and pushes it to
-   `ghcr.io/antsecco/oauthz` as
+1. runs the CI checks on native amd64 and arm64 runners, then builds and
+   smoke-tests each architecture's image on its matching runner (with
+   BuildKit's SBOM and SLSA provenance). It assembles and signs the
+   multi-architecture image index with a GitHub build attestation and pushes
+   it to `ghcr.io/antsecco/oauthz` as
    - `sha-<commit>`: that commit's build,
    - `<core>-dev.<n>`, for example `0.1.0-dev.42` (`n` is the CI run number;
      `core` is the workspace version without its pre-release part),
    - `dev`: moves to the newest build;
 2. moves the git tag `dev` to the commit;
-3. waits for the commit's Minimal image (below);
-4. runs the shared publish workflow (`.github/workflows/publish.yml`), which
+3. runs the shared publish workflow (`.github/workflows/publish.yml`), which
    - pushes the Helm chart as version `<core>-dev.<n>` to
      `oci://ghcr.io/antsecco/charts/oauthz`, with its `appVersion` set to the
      same image tag,
-   - extracts the binaries (with the hosted UI) from both images for each
-     platform,
+   - extracts the binaries (with the hosted UI) from the multi-architecture
+     image for each platform,
    - scans everything and collects SBOMs and provenance (below),
    - updates the rolling **`dev` pre-release** on GitHub.
 
-The `Minimal build` workflow (`.github/workflows/minimal.yml`) builds the same
-commit with [Minimal](BUILDING.md#building-with-minimal) on native amd64 and
-arm64 runners, runs it against Postgres and, on `main`, publishes it as a
-separate image, `ghcr.io/antsecco/oauthz-minimal:sha-<commit>` (and `dev`).
-Its index annotations record what built it (the `mip` version and checksums,
-and the package registry commit `minimal.toml` pins), and it gets a signed
-build attestation too.
+Kani's formal proofs run once on x86_64 because its published installer does
+not support Linux arm64 hosts.
 
 Builds of `main` run one at a time, in order, so a newer dev publish never
 overtakes an older one.
@@ -80,9 +76,8 @@ The `Release` workflow (`.github/workflows/release.yml`) then:
 2. waits for `ghcr.io/antsecco/oauthz:sha-<commit>` (if CI is still running);
 3. on a manual run, creates the tag `v0.1.0-alpha.2` (a tag that already
    points elsewhere stops the run);
-4. adds the tag `0.1.0-alpha.2` to that image and to the commit's Minimal
-   image, and `latest` when the version is not a pre-release: the digests stay
-   the same (a release goes out without the Minimal image if it is missing);
+4. adds the tag `0.1.0-alpha.2` to that image, and `latest` when the version
+   is not a pre-release: the digest stays the same;
 5. runs the publish workflow for the version: the chart
    `oci://ghcr.io/antsecco/charts/oauthz` version `0.1.0-alpha.2`, the
    binaries, the scans, and a GitHub release named after the tag (marked as a
@@ -100,8 +95,8 @@ takes the newest release and checks whether `main` has commits after the commit
 that release points to. It publishes a new release when either `main` has
 advanced or a refreshed runtime base fixes vulnerabilities:
 
-1. when `main` has advanced, selects its CI-built, tested image and matching
-   Minimal image; otherwise it puts the latest release's binary and UI on the
+1. when `main` has advanced, selects its CI-built, tested image; otherwise it
+   puts the latest release's binary and UI on the
    current runtime base. That second path does not compile anything, so
    `oauthz version` still prints the older version;
 2. runs the candidate image against Postgres and scans it against the latest
@@ -126,18 +121,15 @@ named `oauthz-<version>-…`:
 | File | |
 |---|---|
 | `-linux-<arch>.tar.gz` | server binary and UI, from the container image |
-| `-minimal-linux-<arch>.tar.gz` | server binary and UI, from the Minimal image (needs Minimal's glibc: run it from the image) |
 | `-helm-chart.tgz` | the Helm chart (also at `oci://ghcr.io/antsecco/charts/oauthz`) |
 | `-sbom-image-linux-<arch>.cdx.json` | CycloneDX SBOM of the container image (Trivy) |
 | `-image-sbom.spdx.json` | SPDX SBOM of the container image (BuildKit) |
-| `-sbom-minimal-image-linux-<arch>.cdx.json` | CycloneDX SBOM of the Minimal image |
 | `-sbom-source.cdx.json` | the Rust crates and npm packages in the source |
-| `-scan-<target>.txt`, `.json` | vulnerability reports (targets: `image-linux-<arch>`, `minimal-image-linux-<arch>`, `dependencies`) and chart misconfigurations (`chart`) |
+| `-scan-<target>.txt`, `.json` | vulnerability reports (targets: `image-linux-<arch>`, `dependencies`) and chart misconfigurations (`chart`) |
 | `-scan-sarif.tar.gz` | the same reports as SARIF |
 | `-security-summary.md` | the summary in the release notes |
 | `-image-provenance.slsa.json` | SLSA provenance of the container image (BuildKit) |
-| `-image.sigstore.jsonl`, `-minimal-image.sigstore.jsonl` | signed GitHub build attestations of the images |
-| `-minimal-buildinfo.json` | what built the Minimal image: `mip`, registry commit, per-platform digests, `minimal.toml` |
+| `-image.sigstore.jsonl` | signed GitHub build attestation of the image |
 | `-files.sigstore.json` | signed build attestation of the binaries and the chart |
 | `-SHA256SUMS` | checksums of all of the above |
 
@@ -159,11 +151,6 @@ notes carry a table of findings by severity and target, with the number that
 have a fix, and the critical and high findings by name; every report is a
 release file (above). The SARIF reports are also uploaded to the repository's
 code scanning alerts, one category per target.
-
-The Minimal image has no package database Trivy can read, so its OS packages
-(glibc, libgcc, CA certificates, time zones) are not scanned: the summary says
-so instead of showing zeros. oauthz's own dependencies are scanned from the
-lockfiles either way.
 
 The container image is distroless `static` with a static musl binary (TLS is
 rustls): there is no libc, libgcc or OpenSSL in the image to patch, only CA

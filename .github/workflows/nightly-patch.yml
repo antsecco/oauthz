@@ -26,7 +26,6 @@ concurrency:
 
 env:
   IMAGE: ghcr.io/${{ github.repository }}
-  MINIMAL_IMAGE: ghcr.io/${{ github.repository }}-minimal
   TRIVY_VERSION: 0.69.3
   TRIVY_SHA256: 1816b632dfe529869c740c0913e36bd1629cb7688bd5634f4a858c1d57c88b75
 
@@ -245,7 +244,6 @@ jobs:
       attestations: write
     outputs:
       digest: ${{ steps.image.outputs.digest }}
-      minimal_digest: ${{ steps.minimal.outputs.digest }}
     env:
       OLD: ${{ needs.candidate.outputs.old }}
       NEW: ${{ needs.candidate.outputs.new }}
@@ -292,19 +290,6 @@ jobs:
           [ "$PRERELEASE" = false ] && tags+=(-t "$IMAGE:latest")
           docker buildx imagetools create "${tags[@]}" "$IMAGE@$DIGEST"
           echo "digest=$DIGEST" >> "$GITHUB_OUTPUT"
-      - id: minimal
-        name: Tag the matching Minimal image
-        run: |
-          if [ "$NEW_COMMITS" = true ]; then source="$MINIMAL_IMAGE:sha-$COMMIT"; else source="$MINIMAL_IMAGE:$OLD"; fi
-          if ! docker buildx imagetools inspect "$source" > /dev/null 2>&1; then
-            echo "$source is unavailable; publishing without a Minimal image"
-            exit 0
-          fi
-          tags=(-t "$MINIMAL_IMAGE:$NEW")
-          [ "$PRERELEASE" = false ] && tags+=(-t "$MINIMAL_IMAGE:latest")
-          docker buildx imagetools create "${tags[@]}" "$source"
-          echo "digest=$(docker buildx imagetools inspect "$MINIMAL_IMAGE:$NEW" --format '{{json .Manifest}}' | jq -r .digest)" >> "$GITHUB_OUTPUT"
-
   publish:
     needs: [candidate, tag]
     permissions:
@@ -319,7 +304,6 @@ jobs:
       version: ${{ needs.candidate.outputs.new }}
       ref: ${{ needs.candidate.outputs.commit }}
       digest: ${{ needs.tag.outputs.digest }}
-      minimal_digest: ${{ needs.tag.outputs.minimal_digest }}
       release_tag: v${{ needs.candidate.outputs.new }}
       prerelease: ${{ needs.candidate.outputs.prerelease == 'true' }}
       notes: ${{ needs.candidate.outputs.notes }}

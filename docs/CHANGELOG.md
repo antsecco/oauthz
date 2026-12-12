@@ -7,6 +7,11 @@ automatically on start).
 
 ## Unreleased
 
+- Changed: CI tests the Rust workspace and builds and smoke-tests each image
+  architecture on a matching native runner, then publishes one
+  multi-architecture image.
+- Removed: the separate Minimal image build and its CI, release tags, and
+  release assets.
 - Added: setup links. An org admin creates a time-limited link (Setup links
   in the org's console page, or `/api/v1/orgs/{id}/setup-links`) that lets a
   customer's IT admin, without an account, configure the org's SAML or OIDC

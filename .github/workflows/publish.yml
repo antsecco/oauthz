@@ -28,10 +28,6 @@ on:
         description: Index digest (sha256:...) of ghcr.io/<owner>/<repo>
         type: string
         required: true
-      minimal_digest:
-        description: Index digest of the Minimal image ghcr.io/<owner>/<repo>-minimal, if there is one
-        type: string
-        default: ""
       release_tag:
         description: Git tag of the GitHub release to create or update (dev, or v<version>)
         type: string
@@ -49,10 +45,8 @@ permissions:
 
 env:
   IMAGE: ghcr.io/${{ github.repository }}
-  MINIMAL_IMAGE: ghcr.io/${{ github.repository }}-minimal
   VERSION: ${{ inputs.version }}
   DIGEST: ${{ inputs.digest }}
-  MINIMAL_DIGEST: ${{ inputs.minimal_digest }}
   COMMIT: ${{ inputs.ref || github.sha }}
   # Pinned and checksum-verified. The trivy-action / setup-trivy actions are not
   # used: their tags were replaced with malicious code in March 2026
@@ -102,18 +96,10 @@ jobs:
               docker cp "$id:/usr/share/oauthz/ui" "work/$name/ui"
               docker rm "$id" > /dev/null
               cp LICENSE README.md "work/$name/"
-              [ -z "$3" ] || cat > "work/$name/MINIMAL.txt" <<EOF
-          This oauthz binary was built with Minimal (https://minimal.dev) and links
-          Minimal's glibc, which it expects in /usr/lib. Run it from the Minimal
-          image ($MINIMAL_IMAGE:$VERSION) unless your system provides that.
-          EOF
               tar -C work -czf "dist/$name.tar.gz" "$name"
             done
           }
           extract "$IMAGE@$DIGEST" /usr/local/bin/oauthz ""
-          if [ -n "$MINIMAL_DIGEST" ]; then
-            extract "$MINIMAL_IMAGE@$MINIMAL_DIGEST" /usr/bin/oauthz minimal-
-          fi
       - name: Provenance of the images
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
@@ -132,17 +118,6 @@ jobs:
             fi
           }
           download "$IMAGE@$DIGEST" "dist/oauthz-$VERSION-image.sigstore.jsonl"
-          if [ -n "$MINIMAL_DIGEST" ]; then
-            download "$MINIMAL_IMAGE@$MINIMAL_DIGEST" "dist/oauthz-$VERSION-minimal-image.sigstore.jsonl"
-            # What the Minimal image was built with (minimal.yml records it in
-            # the index annotations), and the project's Minimal manifest.
-            docker buildx imagetools inspect "$MINIMAL_IMAGE@$MINIMAL_DIGEST" --raw \
-              | jq --arg digest "$MINIMAL_DIGEST" --arg image "$MINIMAL_IMAGE" --rawfile manifest minimal.toml '{
-                  image: $image, digest: $digest,
-                  platforms: [.manifests[] | select(.platform.os != "unknown") | {platform: "\(.platform.os)/\(.platform.architecture)", digest}],
-                  annotations: .annotations, minimal_toml: $manifest }' \
-              > "dist/oauthz-$VERSION-minimal-buildinfo.json"
-          fi
       - id: attest
         name: Attest the release files
         uses: actions/attest-build-provenance@v2
@@ -202,7 +177,6 @@ jobs:
             done
           }
           image "$IMAGE@$DIGEST" image
-          [ -z "$MINIMAL_DIGEST" ] || image "$MINIMAL_IMAGE@$MINIMAL_DIGEST" minimal-image
           trivy fs --scanners vuln --skip-db-update --format json -o "$p-scan-dependencies.json" .
           trivy fs --skip-db-update --format cyclonedx -o "$p-sbom-source.cdx.json" .
           trivy config --format json -o "$p-scan-chart.json" charts/oauthz
@@ -225,7 +199,7 @@ jobs:
               t=$(basename "$f" .json); t=${t#"oauthz-$VERSION-scan-"}
               [ "$t" = chart ] && continue
               # Trivy reports no results at all when it finds nothing it can
-              # read (no package database, e.g. the Minimal image): say so
+              # read: say so
               # rather than print a row of zeros.
               if [ "$(jq '[.Results[]?] | length' "$f")" = 0 ]; then
                 echo "| \`$t\` | – | – | – | – | – | no packages Trivy can read |"
@@ -262,10 +236,6 @@ jobs:
                 else "| Severity | ID | Check |\n|---|---|---|\n" + ($m | unique_by(.ID) | map("| \(.Severity) | \(.ID) | \(.Title | gsub("[|]"; "/")) |") | join("\n")) end' \
               "$p-scan-chart.json"
             echo
-            if [ -n "$MINIMAL_DIGEST" ]; then
-              echo "The Minimal image has no package database, so Trivy cannot list its OS packages (glibc, libgcc, CA certificates, time zones); oauthz's own Rust and npm dependencies are scanned under \`dependencies\`."
-              echo
-            fi
             echo "Scanned with Trivy $TRIVY_VERSION on $(date -u +%Y-%m-%d). Reports: \`oauthz-$VERSION-scan-*.txt\` (readable), \`.json\` (Trivy), SARIF in \`oauthz-$VERSION-scan-sarif.tar.gz\`."
           } > "$p-security-summary.md"
           cat "$p-security-summary.md" >> "$GITHUB_STEP_SUMMARY"
@@ -311,20 +281,6 @@ jobs:
         with:
           sarif_file: out/${{ env.P }}-scan-image-linux-arm64.sarif
           category: trivy-image-linux-arm64
-      - name: Code scanning (Minimal image linux/amd64)
-        if: inputs.minimal_digest != ''
-        uses: github/codeql-action/upload-sarif@v3
-        continue-on-error: true
-        with:
-          sarif_file: out/${{ env.P }}-scan-minimal-image-linux-amd64.sarif
-          category: trivy-minimal-image-linux-amd64
-      - name: Code scanning (Minimal image linux/arm64)
-        if: inputs.minimal_digest != ''
-        uses: github/codeql-action/upload-sarif@v3
-        continue-on-error: true
-        with:
-          sarif_file: out/${{ env.P }}-scan-minimal-image-linux-arm64.sarif
-          category: trivy-minimal-image-linux-arm64
       - name: Code scanning (dependencies)
         uses: github/codeql-action/upload-sarif@v3
         continue-on-error: true
@@ -374,12 +330,9 @@ jobs:
             [ "$TAG" = dev ] && also=" (also \`:dev\`)"
             [ -n "$IMAGE_TAG" ] && also="$also, same image as \`:$IMAGE_TAG\`"
             echo "| [Container image]($(pkg "$repo")) | \`$IMAGE:$VERSION\`$also | \`$DIGEST\` |"
-            if [ -n "$MINIMAL_DIGEST" ]; then
-              echo "| [Container image, built with Minimal]($(pkg "$repo-minimal")) | \`$MINIMAL_IMAGE:$VERSION\` | \`$MINIMAL_DIGEST\` |"
-            fi
             echo "| [Helm chart]($(pkg "charts%2F$repo")) | \`oci://ghcr.io/$owner/charts/$repo\` version \`$VERSION\` | |"
             echo
-            echo "Both images are for linux/amd64 and linux/arm64."
+            echo "The image supports linux/amd64 and linux/arm64."
             echo
             echo '```bash'
             echo "docker pull $IMAGE@$DIGEST"
@@ -403,17 +356,13 @@ jobs:
             echo "| File | |"
             echo "|---|---|"
             echo "| \`$P-linux-<arch>.tar.gz\` | server binary and UI, from the container image |"
-            has minimal-linux-amd64.tar.gz && echo "| \`$P-minimal-linux-<arch>.tar.gz\` | server binary and UI, from the Minimal image |"
             echo "| \`$P-helm-chart.tgz\` | the Helm chart |"
             echo "| \`$P-sbom-image-linux-<arch>.cdx.json\`, \`$P-image-sbom.spdx.json\` | SBOMs of the container image (CycloneDX by Trivy, SPDX by BuildKit) |"
-            has sbom-minimal-image-linux-amd64.cdx.json && echo "| \`$P-sbom-minimal-image-linux-<arch>.cdx.json\` | SBOMs of the Minimal image |"
             echo "| \`$P-sbom-source.cdx.json\` | SBOM of the source: Rust crates and npm packages |"
             echo "| \`$P-scan-<target>.txt\`, \`.json\`, \`$P-scan-sarif.tar.gz\` | vulnerability and misconfiguration reports |"
             echo "| \`$P-security-summary.md\` | the scan summary above |"
             echo "| \`$P-image-provenance.slsa.json\` | SLSA provenance of the container image (BuildKit) |"
             has image.sigstore.jsonl && echo "| \`$P-image.sigstore.jsonl\` | signed build attestation of the container image |"
-            has minimal-image.sigstore.jsonl && echo "| \`$P-minimal-image.sigstore.jsonl\` | signed build attestation of the Minimal image |"
-            has minimal-buildinfo.json && echo "| \`$P-minimal-buildinfo.json\` | what the Minimal image was built with: mip version, package registry commit, \`minimal.toml\` |"
             echo "| \`$P-files.sigstore.json\` | signed build attestation of the binaries and the chart |"
             echo "| \`$P-SHA256SUMS\` | checksums of all files |"
             echo

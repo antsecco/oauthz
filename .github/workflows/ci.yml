@@ -15,334 +15,35 @@ concurrency:
   cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}
 
 jobs:
-  test:
-    runs-on: ubuntu-latest
-    services:
-      postgres:
-        image: postgres:16
-        env:
-          POSTGRES_PASSWORD: postgres
-        ports: ["5432:5432"]
-        options: >-
-          --health-cmd pg_isready --health-interval 5s --health-timeout 5s --health-retries 10
-      redis:
-        image: redis:7
-        ports: ["6379:6379"]
-        options: >-
-          --health-cmd "redis-cli ping" --health-interval 5s --health-timeout 5s --health-retries 10
-    steps:
-      - uses: actions/checkout@v4
-      - uses: dtolnay/rust-toolchain@stable
-        with:
-          components: clippy, rustfmt, llvm-tools-preview
-      - uses: Swatinem/rust-cache@v2
-      - uses: taiki-e/install-action@v2
-        with:
-          tool: cargo-llvm-cov
-      - run: cargo fmt --all -- --check
-      - name: OpenAPI document is up to date
-        run: python3 scripts/gen-openapi.py --check
-      - run: cargo clippy --workspace --all-targets --locked -- -D warnings
-      # The tests run instrumented: both runs add up to one coverage report.
-      - name: Tests
-        run: cargo llvm-cov --no-report --workspace --locked
-        env:
-          OAUTHZ_TEST_DATABASE_URL: postgres://postgres:postgres@localhost:5432/postgres
-          OAUTHZ_TEST_REDIS_URL: redis://localhost:6379
-      - name: HTTP tests with in-process caches on
-        run: cargo llvm-cov --no-report -p oauthz-server --test http --locked
-        env:
-          OAUTHZ_TEST_DATABASE_URL: postgres://postgres:postgres@localhost:5432/postgres
-          OAUTHZ_TEST_CACHE_TTL_SECS: "10"
-      - name: Coverage (fails below .coverage-min)
-        run: |
-          # Without pipefail, tee would hide the check's exit code.
-          set -o pipefail
-          cargo llvm-cov report --lcov --output-path lcov.info
-          cargo llvm-cov report --json --summary-only --output-path coverage.json
-          cargo llvm-cov report --html --output-dir coverage-html
-          { echo "## Rust coverage (unit and integration tests)"; echo; } >> "$GITHUB_STEP_SUMMARY"
-          python3 scripts/coverage.py coverage.json --min "$(cat .coverage-min)" --badge coverage-badge.json | tee -a "$GITHUB_STEP_SUMMARY"
-      - uses: actions/upload-artifact@v4
-        if: always()
-        with:
-          name: coverage
-          path: |
-            lcov.info
-            coverage.json
-            coverage-badge.json
-            coverage-html/
-          if-no-files-found: ignore
-
-  ui:
-    runs-on: ubuntu-latest
-    defaults:
-      run:
-        working-directory: ui
-    steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-node@v4
-        with:
-          node-version: 22
-          cache: npm
-          cache-dependency-path: ui/package-lock.json
-      - run: npm ci --no-audit --no-fund
-      - name: Lint (oxlint)
-        run: npm run lint
-      - run: npm run build
-      - run: npm audit --omit=dev --audit-level=high
-
-  sdk:
-    runs-on: ubuntu-latest
-    defaults:
-      run:
-        working-directory: sdk/typescript
-    steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-node@v4
-        with:
-          node-version: 22
-          cache: npm
-          cache-dependency-path: sdk/typescript/package-lock.json
-      - name: Generated operations match openapi.json
-        run: python3 scripts/gen-sdk.py --check
-        working-directory: .
-      - run: npm ci --no-audit --no-fund
-      - run: npm run lint
-      - run: npm run typecheck
-      - name: Tests (fail below 100% line, branch and function coverage)
-        run: npm test
-      - run: npm run build
-      - run: npm audit --audit-level=high
-
-  terraform:
-    runs-on: ubuntu-latest
-    defaults:
-      run:
-        working-directory: terraform
-    steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-go@v5
-        with:
-          go-version-file: terraform/go.mod
-          cache-dependency-path: terraform/go.sum
-      - name: gofmt
-        run: test -z "$(gofmt -l .)" || { gofmt -l .; exit 1; }
-      - run: go vet ./...
-      - name: Tests (fail below 100% statement coverage)
-        run: |
-          go test -count=1 -coverprofile=cover.out ./...
-          go tool cover -func=cover.out | tee -a "$GITHUB_STEP_SUMMARY" | awk '/^total:/ { sub("%", "", $3); if ($3 + 0 < 100) { print "coverage below 100%"; exit 1 } }'
-      - run: go build ./...
-      - uses: golang/govulncheck-action@v1
-        with:
-          go-version-file: terraform/go.mod
-          work-dir: terraform
-
-  e2e:
-    runs-on: ubuntu-latest
-    services:
-      postgres:
-        image: postgres:16
-        env:
-          POSTGRES_PASSWORD: postgres
-        ports: ["5432:5432"]
-        options: >-
-          --health-cmd pg_isready --health-interval 5s --health-timeout 5s --health-retries 10
-    steps:
-      - uses: actions/checkout@v4
-      - uses: dtolnay/rust-toolchain@stable
-      - uses: Swatinem/rust-cache@v2
-      - uses: actions/setup-node@v4
-        with:
-          node-version: 22
-          cache: npm
-          cache-dependency-path: ui/package-lock.json
-      - run: npm ci --no-audit --no-fund
-        working-directory: ui
-      - run: npm run build
-        working-directory: ui
-      - run: npx playwright install --with-deps chromium
-        working-directory: ui
-      # The Terraform provider's scenario and example run against the same server.
-      - uses: actions/setup-go@v5
-        with:
-          go-version-file: terraform/go.mod
-          cache-dependency-path: terraform/go.sum
-      - uses: hashicorp/setup-terraform@v3
-        with:
-          terraform_wrapper: false
-      - run: scripts/e2e.sh
-        env:
-          OAUTHZ_TEST_DATABASE_URL: postgres://postgres:postgres@localhost:5432/postgres
-          E2E_TERRAFORM_CLI: "1"
-          CI: "true"
-      - uses: actions/upload-artifact@v4
-        if: failure()
-        with:
-          name: e2e-report
-          path: |
-            ui/e2e-report
-            ui/test-results
-            target/e2e/server.log
-          retention-days: 7
-
-  audit:
-    runs-on: ubuntu-latest
-    steps:
-      - uses: actions/checkout@v4
-      - uses: taiki-e/install-action@v2
-        with:
-          tool: cargo-audit
-      # Fails on vulnerabilities; unmaintained/unsound advisories are reported as warnings.
-      - run: cargo audit
-      - uses: taiki-e/install-action@v2
-        with:
-          tool: cargo-deny
-      # Licences, advisories, banned and unknown sources (deny.toml).
-      - run: cargo deny check
+  arch:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - arch: amd64
+            runner: ubuntu-24.04
+          - arch: arm64
+            runner: ubuntu-24.04-arm
+    uses: ./.github/workflows/ci-arch.yml
+    with:
+      arch: ${{ matrix.arch }}
+      runner: ${{ matrix.runner }}
+    permissions:
+      contents: read
+      packages: write
 
   kani:
-    runs-on: ubuntu-latest
+    # Kani's published installer does not support Linux arm64 hosts.
+    runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@v4
       - uses: model-checking/kani-github-action@v1
         with:
           args: -p oauthz-logic -p oauthz-zid
 
-  helm:
-    runs-on: ubuntu-latest
-    timeout-minutes: 90
-    steps:
-      - uses: actions/checkout@v4
-      - uses: azure/setup-helm@v4
-      - name: Lint and render the chart
-        run: |
-          for v in "" ci/full-values.yaml ci/tls-values.yaml; do
-            args=(); [ -n "$v" ] && args=(-f "charts/oauthz/$v") || args=(--set mtls.enabled=false --set pqc.mode=loose)
-            helm lint --strict charts/oauthz "${args[@]}"
-            helm template oauthz charts/oauthz "${args[@]}" > /dev/null
-          done
-          # Bad combinations are refused, starting with no mTLS Secrets.
-          refused() { if helm template oauthz charts/oauthz "$@" >/dev/null 2>&1; then echo "accepted: $*"; exit 1; fi; }
-          refused
-          refused --set mtls.server.ca.secretName=ca
-          refused --set mtls.server.ca.secretName=ca --set mtls.server.cert.secretName=crt
-          refused --set mtls.server.ca.secretName=ca --set mtls.server.cert.secretName=crt --set mtls.server.key.secretName=key --set tls.httpRedirect=false
-          refused --set mtls.enabled=false --set clients.cert.secretName=crt
-          refused --set mtls.enabled=false --set postgresql.enabled=false
-          refused --set mtls.enabled=false --set tls.enabled=true --set config.publicUrl=http://auth.example.com
-          refused --set mtls.enabled=false
-          refused --set mtls.enabled=false --set pqc.mode=lenient
-      - uses: docker/setup-buildx-action@v3
-      - name: Build the image
-        uses: docker/build-push-action@v6
-        with:
-          context: .
-          load: true
-          tags: oauthz:ci
-          cache-from: type=gha
-      - uses: helm/kind-action@v1
-        with:
-          cluster_name: oauthz
-      - name: Install with mTLS disabled and run the chart test
-        run: |
-          kind load docker-image oauthz:ci --name oauthz
-          helm install oauthz charts/oauthz --wait --timeout 10m --set mtls.enabled=false --set pqc.mode=loose \
-            --set image.repository=oauthz --set image.tag=ci --set image.pullPolicy=Never
-          helm test oauthz --logs
-          pat=$(kubectl exec deploy/oauthz -- oauthz bootstrap-token)
-          test -n "$pat"
-          key=$(kubectl get secret oauthz -o jsonpath='{.data.OAUTHZ_MASTER_KEYS}')
-          pw=$(kubectl get secret oauthz-postgresql -o jsonpath='{.data.password}')
-          # Upgrades keep the generated master key and database password.
-          helm upgrade oauthz charts/oauthz --wait --timeout 10m \
-            --set image.repository=oauthz --set image.tag=ci --set image.pullPolicy=Never --set redis.enabled=true --set mtls.enabled=false \
-            --set pqc.mode=loose --set routes.token=/connect/token \
-            --set 'auditSinks[0].name=stdout' --set 'auditSinks[0].type=stdout'
-          [ "$key" = "$(kubectl get secret oauthz -o jsonpath='{.data.OAUTHZ_MASTER_KEYS}')" ]
-          [ "$pw" = "$(kubectl get secret oauthz-postgresql -o jsonpath='{.data.password}')" ]
-          helm test oauthz --logs
-          # Audit events reach the stdout sink as JSON Lines.
-          kubectl run mkorg --rm -i --restart=Never --image=docker.io/library/busybox:1.37 -- \
-            wget -q -O - --header 'Host: oauthz.default.svc.cluster.local' --header "Authorization: Bearer $pat" \
-            --header 'Content-Type: application/json' --post-data '{"slug":"helm-ci","name":"Helm CI"}' http://oauthz/api/v1/orgs
-          for _ in $(seq 1 30); do
-            kubectl logs deploy/oauthz | grep -F '"event_type":"org.created"' > /dev/null && break
-            sleep 2
-          done
-          kubectl logs deploy/oauthz | grep -m3 -F '"event_type":"org.created"'
-          disco=$(kubectl run disco --rm -i --restart=Never --image=docker.io/library/busybox:1.37 -- \
-            wget -q -O - --header 'Host: oauthz.default.svc.cluster.local' http://oauthz/.well-known/openid-configuration)
-          echo "$disco"
-          grep -F '"token_endpoint":"http://oauthz.default.svc.cluster.local/connect/token"' <<<"$disco"
-      - name: Install with mutual TLS and connect with a client certificate
-        run: |
-          set -euo pipefail
-          ns=mtls host=oauthz.mtls.svc.cluster.local
-          d=$(mktemp -d) && cd "$d"
-          # A CA, a server certificate for the service host and a client certificate.
-          openssl req -x509 -newkey ec -pkeyopt ec_paramgen_curve:P-256 -nodes -days 2 -subj /CN=oauthz-ci-ca \
-            -addext basicConstraints=critical,CA:TRUE -addext keyUsage=critical,keyCertSign -keyout ca.key -out ca.crt
-          leaf() {
-            openssl req -newkey ec -pkeyopt ec_paramgen_curve:P-256 -nodes -subj "/CN=$1" -keyout "$1.key" -out "$1.csr"
-            openssl x509 -req -in "$1.csr" -CA ca.crt -CAkey ca.key -CAcreateserial -days 2 -out "$1.crt" -extfile <(printf '%s\n' "$2")
-          }
-          leaf server "subjectAltName=DNS:$host
-          extendedKeyUsage=serverAuth"
-          leaf client "extendedKeyUsage=clientAuth"
-          kubectl create namespace $ns
-          # Every file in its own Secret, under a key that is not the mounted name.
-          kubectl -n $ns create secret generic mtls-ca --from-file=bundle.pem=ca.crt
-          kubectl -n $ns create secret generic mtls-cert --from-file=server.pem=server.crt
-          kubectl -n $ns create secret generic mtls-key --from-file=server-key.pem=server.key
-          kubectl -n $ns create secret generic outbound-ca --from-file=ca.crt=ca.crt
-          kubectl -n $ns create secret generic outbound-cert --from-file=tls.crt=client.crt
-          kubectl -n $ns create secret generic outbound-key --from-file=tls.key=client.key
-          kubectl -n $ns create secret generic test-client --from-file=ca.crt --from-file=client.crt --from-file=client.key
-          helm install oauthz "$GITHUB_WORKSPACE/charts/oauthz" -n $ns --wait --timeout 10m \
-            --set image.repository=oauthz --set image.tag=ci --set image.pullPolicy=Never \
-            --set postgresql.persistence.enabled=false --set pqc.mode=loose \
-            --set mtls.server.ca.secretName=mtls-ca --set mtls.server.ca.key=bundle.pem \
-            --set mtls.server.cert.secretName=mtls-cert --set mtls.server.cert.key=server.pem \
-            --set mtls.server.key.secretName=mtls-key --set mtls.server.key.key=server-key.pem \
-            --set clients.ca.secretName=outbound-ca \
-            --set clients.cert.secretName=outbound-cert --set clients.key.secretName=outbound-key
-          # The chart test: probes on the plain port, no answer without a client certificate.
-          helm test oauthz -n $ns --logs
-          # With the client certificate, discovery answers over HTTPS, verified against the CA.
-          cat > pod.yaml <<YAML
-          apiVersion: v1
-          kind: Pod
-          metadata: { name: mtls-client, namespace: $ns }
-          spec:
-            restartPolicy: Never
-            containers:
-              - name: curl
-                image: docker.io/curlimages/curl:8.11.1
-                args: [-fsS, --cacert, /c/ca.crt, --cert, /c/client.crt, --key, /c/client.key, "https://$host/.well-known/openid-configuration"]
-                volumeMounts: [{ name: c, mountPath: /c }]
-            volumes: [{ name: c, secret: { secretName: test-client } }]
-          YAML
-          kubectl apply -f pod.yaml
-          kubectl -n $ns wait --for=jsonpath='{.status.phase}'=Succeeded pod/mtls-client --timeout=120s
-          disco=$(kubectl -n $ns logs mtls-client)
-          echo "$disco"
-          grep -F "\"issuer\":\"https://$host\"" <<<"$disco"
-      - name: Diagnostics
-        if: failure()
-        run: |
-          kubectl get all,pvc,secrets -A -o wide || true
-          kubectl describe pods -A || true
-          kubectl logs -l app.kubernetes.io/instance=oauthz --all-containers --tail=200 || true
-          kubectl -n mtls logs -l app.kubernetes.io/instance=oauthz --all-containers --tail=200 || true
-          kubectl -n mtls logs mtls-client || true
-
-  # On main: publishes badges and QUALITY.md (checks, coverage per crate, open
-  # code-scanning alerts) to the `quality` branch, which the README shows.
   quality-report:
     if: always() && github.event_name == 'push' && github.ref == 'refs/heads/main'
-    needs: [test, ui, e2e, audit, kani, helm]
+    needs: [arch, kani]
     runs-on: ubuntu-latest
     concurrency:
       group: quality-report
@@ -356,14 +57,14 @@ jobs:
         # Missing when the tests failed early; the report then says so.
         continue-on-error: true
         with:
-          name: coverage
+          name: coverage-amd64
           path: coverage
       - name: Build the report
         env:
           GH_TOKEN: ${{ github.token }}
-          JOBS: ${{ toJSON(needs) }}
         run: |
-          jq 'map_values(.result)' <<<"$JOBS" > jobs.json
+          jq -n --arg checks '${{ needs.arch.result }}' --arg kani '${{ needs.kani.result }}' \
+            '{test:$checks,ui:$checks,e2e:$checks,audit:$checks,kani:$kani,helm:$checks}' > jobs.json
           gh api "repos/${{ github.repository }}/code-scanning/alerts?state=open&per_page=100" > alerts.json || echo '{}' > alerts.json
           python3 scripts/quality-report.py --coverage coverage/coverage.json --jobs jobs.json --alerts alerts.json \
             --min "$(cat .coverage-min)" --run-url "${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}" \
@@ -384,100 +85,51 @@ jobs:
           git push -q --force origin quality
 
   image:
+    if: github.event_name == 'push' && github.ref == 'refs/heads/main'
     runs-on: ubuntu-latest
-    needs: [test, ui, sdk, terraform, e2e]
-    # The arm64 half is built under emulation: close to two hours on main.
-    timeout-minutes: 180
+    needs: [arch, kani]
     permissions:
       contents: read
       packages: write
-      id-token: write # signed build attestation of the published image
+      id-token: write
       attestations: write
-    env:
-      PUBLISH: ${{ github.event_name == 'push' && github.ref == 'refs/heads/main' }}
     outputs:
       version: ${{ steps.v.outputs.version }}
-      digest: ${{ steps.build.outputs.digest }}
+      digest: ${{ steps.index.outputs.digest }}
     steps:
       - uses: actions/checkout@v4
+      - uses: docker/setup-buildx-action@v3
+      - uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
       - id: v
         name: Dev version
         run: |
-          # <core>-dev.<run>: the workspace version without its pre-release part.
           core=$(grep -m1 '^version = ' Cargo.toml | cut -d'"' -f2 | cut -d- -f1)
           echo "version=$core-dev.${{ github.run_number }}" >> "$GITHUB_OUTPUT"
-      - uses: docker/setup-buildx-action@v3
-      - uses: docker/login-action@v3
-        if: env.PUBLISH == 'true'
-        with:
-          registry: ghcr.io
-          username: ${{ github.actor }}
-          password: ${{ secrets.GITHUB_TOKEN }}
-      - id: meta
-        uses: docker/metadata-action@v5
-        with:
-          images: ghcr.io/${{ github.repository }}
-          # Releases never rebuild: release.yml adds the version tag to sha-<commit>.
-          tags: |
-            type=raw,value=dev
-            type=raw,value=${{ steps.v.outputs.version }}
-            type=sha,format=long
-          labels: |
-            org.opencontainers.image.version=${{ steps.v.outputs.version }}
-      - id: build
-        uses: docker/build-push-action@v6
-        with:
-          context: .
-          # arm64 is built under emulation and takes a long time: only for
-          # published images. Other builds just check amd64.
-          platforms: ${{ env.PUBLISH == 'true' && 'linux/amd64,linux/arm64' || 'linux/amd64' }}
-          push: ${{ env.PUBLISH == 'true' }}
-          tags: ${{ steps.meta.outputs.tags }}
-          labels: ${{ steps.meta.outputs.labels }}
-          cache-from: type=gha
-          cache-to: type=gha,mode=max
-          provenance: mode=max
-          sbom: true
+      - id: index
+        name: Publish multi-architecture image index
+        env:
+          VERSION: ${{ steps.v.outputs.version }}
+        run: |
+          image="ghcr.io/${GITHUB_REPOSITORY,,}"
+          docker buildx imagetools create \
+            --tag "$image:dev" \
+            --tag "$image:$VERSION" \
+            --tag "$image:sha-$GITHUB_SHA" \
+            "$image:sha-$GITHUB_SHA-amd64" \
+            "$image:sha-$GITHUB_SHA-arm64"
+          digest=$(docker buildx imagetools inspect "$image:sha-$GITHUB_SHA" --format '{{json .Manifest}}' | jq -r .digest)
+          echo "digest=$digest" >> "$GITHUB_OUTPUT"
+          echo "$image:sha-$GITHUB_SHA -> $digest"
       - name: Attest the image
-        if: env.PUBLISH == 'true'
         uses: actions/attest-build-provenance@v2
         with:
           subject-name: ghcr.io/${{ github.repository }}
-          subject-digest: ${{ steps.build.outputs.digest }}
+          subject-digest: ${{ steps.index.outputs.digest }}
           push-to-registry: true
-
-  # The Minimal image of this commit, from the Minimal build workflow
-  # (minimal.yml), for the dev release. Published without it if it is late.
-  minimal-image:
-    if: github.event_name == 'push' && github.ref == 'refs/heads/main'
-    runs-on: ubuntu-latest
-    needs: [image]
-    timeout-minutes: 70
-    permissions:
-      contents: read
-      packages: read
-    outputs:
-      digest: ${{ steps.wait.outputs.digest }}
-    steps:
-      - uses: docker/setup-buildx-action@v3
-      - uses: docker/login-action@v3
-        with:
-          registry: ghcr.io
-          username: ${{ github.actor }}
-          password: ${{ secrets.GITHUB_TOKEN }}
-      - id: wait
-        run: |
-          ref="ghcr.io/${GITHUB_REPOSITORY,,}-minimal:sha-$GITHUB_SHA"
-          for _ in $(seq 1 60); do
-            if digest=$(docker buildx imagetools inspect "$ref" --format '{{json .Manifest}}' 2> /dev/null | jq -r .digest) && [ -n "$digest" ]; then
-              echo "digest=$digest" >> "$GITHUB_OUTPUT"
-              echo "$ref -> $digest"
-              exit 0
-            fi
-            echo "waiting for $ref"
-            sleep 60
-          done
-          echo "::warning::$ref was not published; the dev release goes out without the Minimal build"
 
   dev-tag:
     if: github.event_name == 'push' && github.ref == 'refs/heads/main'
@@ -495,7 +147,7 @@ jobs:
 
   dev-publish:
     if: github.event_name == 'push' && github.ref == 'refs/heads/main'
-    needs: [image, dev-tag, minimal-image]
+    needs: [image, dev-tag]
     # One dev publish at a time, in order.
     concurrency:
       group: dev-publish
@@ -512,6 +164,5 @@ jobs:
       version: ${{ needs.image.outputs.version }}
       image_tag: sha-${{ github.sha }}
       digest: ${{ needs.image.outputs.digest }}
-      minimal_digest: ${{ needs.minimal-image.outputs.digest }}
       release_tag: dev
       prerelease: true
