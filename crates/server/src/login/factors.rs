@@ -165,6 +165,7 @@ pub async fn otp_send(State(s): State<AppState>, t: Tenancy, Meta(meta): Meta, h
     let step: OtpSend = tri!(s, reply, id, reply.parse(&body));
     let ctx = tri!(s, reply, id, load(&s, &t, &headers, &id).await);
     let l = &ctx.settings.login;
+    let email_available = if step.channel == Channel::Email { tri!(s, reply, id, crate::providers::email(&s, t.tenant_id).await).is_some() } else { true };
     tri!(
         s,
         reply,
@@ -172,7 +173,7 @@ pub async fn otp_send(State(s): State<AppState>, t: Tenancy, Meta(meta): Meta, h
         method_enabled(
             &ctx,
             match step.channel {
-                Channel::Email => l.email_otp,
+                Channel::Email => l.email_otp && email_available,
                 Channel::Sms => l.sms_otp,
             }
         )
@@ -266,7 +267,8 @@ async fn verify_otp(
     let (s, t, id) = (s.clone(), t.clone(), id.to_owned());
     let ctx = tri!(s, reply, id, load(&s, &t, headers, &id).await);
     if link {
-        tri!(s, reply, id, method_enabled(&ctx, ctx.settings.login.email_otp && ctx.settings.login.magic_link));
+        let email_available = tri!(s, reply, id, crate::providers::email(&s, t.tenant_id).await).is_some();
+        tri!(s, reply, id, method_enabled(&ctx, ctx.settings.login.email_otp && ctx.settings.login.magic_link && email_available));
     }
     let Some(oid) = ctx.flow.state.get("otp").and_then(Value::as_str).and_then(|o| o.parse::<OtpId>().ok()) else {
         return reply.error(&s, &id, ApiError::bad_request("request a code first"));

@@ -308,7 +308,7 @@ OAUTHZ_ROUTES='{"api": "/manage/v1", "login": "/auth"}'   # merged; OAUTHZ_ROUTE
   Run with a read-only root filesystem and all capabilities dropped.
 * `oauthz healthcheck` checks `/readyz` locally (for `HEALTHCHECK` and exec probes).
   Prefer HTTP probes in Kubernetes: `/readyz` checks the database, `/healthz` only the process.
-* `oauthz bootstrap-token` prints the first-start super-admin token from `OAUTHZ_BOOTSTRAP_PAT_FILE` (the image has no shell): `kubectl exec deploy/oauthz -- oauthz bootstrap-token`.
+* On an empty database, set `OAUTHZ_BOOTSTRAP_ADMIN_EMAIL` and `OAUTHZ_BOOTSTRAP_ADMIN_PASSWORD` (or their `_FILE` forms) from a secret manager. The user is created as platform super admin and default-tenant admin. The chart accepts an existing Kubernetes Secret through `bootstrapAdmin.existingSecret` with `email` and `password` keys. A random PAT for that user is written once to `OAUTHZ_BOOTSTRAP_PAT_FILE`; print it with `oauthz bootstrap-token`.
 * On SIGTERM the server stops accepting connections, finishes in-flight requests,
   lets the workers finish their round, then closes the pool. Give it 30 s or more
   (`terminationGracePeriodSeconds`), and a few seconds of `preStop` sleep so the

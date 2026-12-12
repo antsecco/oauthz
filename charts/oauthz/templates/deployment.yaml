@@ -75,6 +75,14 @@ spec:
             {{- toYaml . | nindent 12 }}
             {{- end }}
           env:
+            {{- if .Values.bootstrapAdmin.existingSecret }}
+            - name: OAUTHZ_BOOTSTRAP_ADMIN_EMAIL
+              valueFrom:
+                secretKeyRef: { name: {{ .Values.bootstrapAdmin.existingSecret | quote }}, key: {{ .Values.bootstrapAdmin.emailKey | quote }} }
+            - name: OAUTHZ_BOOTSTRAP_ADMIN_PASSWORD
+              valueFrom:
+                secretKeyRef: { name: {{ .Values.bootstrapAdmin.existingSecret | quote }}, key: {{ .Values.bootstrapAdmin.passwordKey | quote }} }
+            {{- end }}
             {{- if .Values.masterKey.existingSecret }}
             - name: OAUTHZ_MASTER_KEYS
               valueFrom:
@@ -134,8 +142,7 @@ spec:
           securityContext:
             {{- toYaml .Values.securityContext | nindent 12 }}
           volumeMounts:
-            # The first start writes the bootstrap token here; read it with
-            # `kubectl exec deploy/<release> -- oauthz bootstrap-token`.
+            # First start writes the one-time PAT here for `oauthz bootstrap-token`.
             - { name: state, mountPath: /var/lib/oauthz }
             - { name: tmp, mountPath: /tmp }
             {{- if include "oauthz.tlsServerVolume" . }}

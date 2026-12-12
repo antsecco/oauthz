@@ -23,8 +23,7 @@ make run             # cargo run with examples/env/development.env
 
 The server listens on `http://localhost:8080` and serves the UI from
 `./ui/dist` at `/ui`. With the development environment, emails and SMS
-(including one-time codes) are written to the server log, and the bootstrap
-token to `./bootstrap-admin.pat`. For UI work, `make ui-dev` starts Vite with
+(including one-time codes) are written to the server log. For UI work, `make ui-dev` starts Vite with
 hot reload, proxying the API to `:8080`.
 
 ## Build

@@ -7,6 +7,13 @@ automatically on start).
 
 ## Unreleased
 
+- Changed: first start now requires a configured human platform admin. The
+  bootstrap account receives a random PAT written to the existing one-time
+  PAT file; Helm can read the account email and password from a Kubernetes
+  Secret.
+- Changed: TOTP is the default required MFA factor. Email OTP and magic links
+  default to off, and email sign-in, verification and MFA are unavailable
+  without a configured email provider.
 - Fixed: built-in HTTPS accepts a trusted `X-Forwarded-Host` as the public
   authority when a gateway connects using an internal service hostname.
 - Changed: CI tests the Rust workspace and builds and smoke-tests each image

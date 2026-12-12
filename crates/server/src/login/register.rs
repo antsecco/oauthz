@@ -1,6 +1,6 @@
 //! Self-registration on the hosted login page (when the tenant enables it).
-//! The new account must verify its email with a one-time code before the
-//! flow completes.
+//! When email delivery is configured, the new account verifies its address
+//! with a one-time code before the flow completes.
 
 use axum::body::Bytes;
 use axum::extract::{Path, State};
@@ -75,9 +75,10 @@ pub async fn register(State(s): State<AppState>, t: Tenancy, Meta(meta): Meta, h
         tx.record(Event::new(EventType::UserRegistered).resource(user.id).data(json!({"flow_id": ctx.flow.id})));
         tx.commit().await?;
         step_done(&s, &ctx, &user, AuthMethod::Password, None).await?;
-        // Require email verification before the flow can complete.
-        let oid = crate::credentials::send_code(&s, &t, Some(&user), Channel::Email, Purpose::VerifyEmail, &email, Some(ctx.flow.id), None).await?;
-        oauthz_store::oauth::set_flow_state(&s.db, ctx.flow.id, &json!({"verify_email": true, "otp": oid})).await?;
+        if crate::providers::email(&s, t.tenant_id).await?.is_some() {
+            let oid = crate::credentials::send_code(&s, &t, Some(&user), Channel::Email, Purpose::VerifyEmail, &email, Some(ctx.flow.id), None).await?;
+            oauthz_store::oauth::set_flow_state(&s.db, ctx.flow.id, &json!({"verify_email": true, "otp": oid})).await?;
+        }
         Ok::<_, ApiError>(())
     }
     .await;

@@ -1,10 +1,10 @@
 //! First-start initialization.
 
-use std::io::Write;
-
+use anyhow::Context;
 use oauthz_authz::{ObjectRef, Tuple};
-use oauthz_store::principals::{NewPat, create_pat, create_service_account};
 use oauthz_store::tuples::write_tuples;
+use oauthz_store::principals::{NewPat, create_pat};
+use oauthz_store::users::{NewUser, create as create_user};
 use oauthz_store::{Actor, AuditCtx, AuditedTx, Event, EventType, RequestMeta};
 use oauthz_zid::TenantId;
 use serde_json::json;
@@ -47,10 +47,10 @@ pub async fn ensure_default_tenant(db: &PgPool, cfg: &Config) -> anyhow::Result<
     Ok(tenant_id)
 }
 
-/// On first start, creates a `bootstrap-admin` service account in the default
-/// tenant, makes it a super admin and writes a PAT for it to
-/// `OAUTHZ_BOOTSTRAP_PAT_FILE` (mode 0600). Does nothing once any super admin
-/// exists. The token is never logged.
+/// On first start, creates the configured human administrator in the default
+/// tenant and grants platform super-admin and tenant-admin access. A random
+/// PAT for that user is written once to `OAUTHZ_BOOTSTRAP_PAT_FILE`. Does
+/// nothing once any super admin exists.
 pub async fn ensure_super_admin(db: &PgPool, cfg: &Config, default_tenant: TenantId) -> anyhow::Result<()> {
     let exists: Option<(i32,)> = sqlx::query_as(
         "SELECT 1 FROM relation_tuples
@@ -64,11 +64,14 @@ pub async fn ensure_super_admin(db: &PgPool, cfg: &Config, default_tenant: Tenan
     }
     let path = &cfg.bootstrap_pat_file;
     if path.exists() {
-        anyhow::bail!(
-            "no super admin exists but {} is present; remove it (or set OAUTHZ_BOOTSTRAP_PAT_FILE) so a new bootstrap token can be written",
-            path.display()
-        );
+        anyhow::bail!("no super admin exists but {} is present; remove it so a new bootstrap token can be written", path.display());
     }
+    let email = cfg.bootstrap_admin_email.as_deref().context("OAUTHZ_BOOTSTRAP_ADMIN_EMAIL and OAUTHZ_BOOTSTRAP_ADMIN_PASSWORD are required when no super admin exists")?;
+    let password = cfg.bootstrap_admin_password.as_deref().context("OAUTHZ_BOOTSTRAP_ADMIN_EMAIL and OAUTHZ_BOOTSTRAP_ADMIN_PASSWORD are required when no super admin exists")?;
+    oauthz_authn::password::check_policy(password)?;
+    // Hash outside the database transaction: Argon2 is intentionally CPU-heavy.
+    let password = password.to_owned();
+    let phc = tokio::task::spawn_blocking(move || oauthz_authn::password::hash(&password)).await?;
 
     let ctx = AuditCtx { tenant_id: default_tenant, actor: Actor::system(), meta: RequestMeta::default() };
     let mut tx = AuditedTx::begin(db, ctx).await?;
@@ -83,29 +86,27 @@ pub async fn ensure_super_admin(db: &PgPool, cfg: &Config, default_tenant: Tenan
         return Ok(());
     }
 
-    let sa = create_service_account(&mut tx, None, "bootstrap-admin", Some("Created on first start. Rotate its token.")).await?;
-    let grant = Tuple::new(SYSTEM_OBJECT.parse()?, "super_admin", ObjectRef::from_zid(sa.id));
-    let tenant_admin = Tuple::new(ObjectRef::from_zid(default_tenant), "admin", ObjectRef::from_zid(sa.id));
+    let user = create_user(&mut tx, &NewUser { email: Some(email.to_owned()), email_verified: true, ..Default::default() }, Some(&phc)).await?;
+    let grant = Tuple::new(SYSTEM_OBJECT.parse()?, "super_admin", ObjectRef::from_zid(user.id));
+    let tenant_admin = Tuple::new(ObjectRef::from_zid(default_tenant), "admin", ObjectRef::from_zid(user.id));
     write_tuples(tx.conn(), &default_tenant.to_string(), &[grant.clone(), tenant_admin.clone()], &[]).await?;
     tx.record(Event::new(EventType::AuthzTuplesWritten).data(json!({"writes": [grant, tenant_admin]})));
-    let (_, secret) = create_pat(&mut tx, NewPat { owner: sa.id.into_principal(), name: "bootstrap", scopes: vec![], org_id: None, expires_at: None }).await?;
-
-    // Write the token before committing; remove it if the commit fails.
+    let (_, secret) = create_pat(&mut tx, NewPat { owner: user.id.into_principal(), name: "bootstrap", scopes: vec![], org_id: None, expires_at: None }).await?;
     write_secret_file(path, &secret.plaintext)?;
     if let Err(e) = tx.commit().await {
         let _ = std::fs::remove_file(path);
         return Err(e.into());
     }
-    tracing::warn!(file = %path.display(), service_account = %sa.id, "created bootstrap super admin; its token was written to the file");
+    tracing::info!(user_id = %user.id, file = %path.display(), "created configured bootstrap super admin; its random PAT was written to the file");
     Ok(())
 }
 
 trait IntoPrincipal {
     fn into_principal(self) -> oauthz_domain::Principal;
 }
-impl IntoPrincipal for oauthz_zid::ServiceAccountId {
+impl IntoPrincipal for oauthz_zid::UserId {
     fn into_principal(self) -> oauthz_domain::Principal {
-        oauthz_domain::Principal::ServiceAccount(self)
+        oauthz_domain::Principal::User(self)
     }
 }
 
@@ -118,6 +119,7 @@ fn write_secret_file(path: &std::path::Path, contents: &str) -> anyhow::Result<(
         opts.mode(0o600);
     }
     let mut f = opts.open(path)?;
+    use std::io::Write;
     writeln!(f, "{contents}")?;
     f.sync_all()?;
     Ok(())
