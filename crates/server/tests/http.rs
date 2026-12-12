@@ -4983,11 +4983,14 @@ async fn start_tls_with(
 #[tokio::test]
 async fn builtin_tls_serving_and_refusals() {
     use oauthz_server::tls::CertSource;
-    let Ctx { state, _guard, .. } = skip_without_db!();
+    let Ctx { mut state, _guard, .. } = skip_without_db!();
+    Arc::make_mut(&mut state.config).trust_proxy_headers = true;
     // A fixed certificate, served for every host.
     let key = rcgen::KeyPair::generate().unwrap();
     const ACME: &str = "acme.auth.example.com";
-    let cert = rcgen::CertificateParams::new(vec![BASE.to_owned(), ACME.to_owned(), "127.0.0.1".to_owned()]).unwrap().self_signed(&key).unwrap();
+    const INTERNAL: &str = "oauthz.wizmodo.svc.cluster.local";
+    let cert =
+        rcgen::CertificateParams::new(vec![BASE.to_owned(), ACME.to_owned(), INTERNAL.to_owned(), "127.0.0.1".to_owned()]).unwrap().self_signed(&key).unwrap();
     let (cert_file, key_file) = (_guard.dir.join("tls.pem"), _guard.dir.join("tls-key.pem"));
     // A second tenant, so routing by SNI differs from the default tenant.
     sqlx::query("INSERT INTO tenants (id, slug, name, branding) VALUES ($1, 'acme', 'Acme', '{}')")
@@ -5011,8 +5014,7 @@ async fn builtin_tls_serving_and_refusals() {
     assert_eq!(r.status, 421);
     // A trusted gateway may use its internal Host while preserving the
     // public authority in X-Forwarded-Host.
-    let (status, body) =
-        tls_get_with_forwarded_host(addr, ACME, roots.clone(), "oauthz.wizmodo.svc.cluster.local", ACME, "/.well-known/openid-configuration").await.unwrap();
+    let (status, body) = tls_get_with_forwarded_host(addr, INTERNAL, roots.clone(), INTERNAL, ACME, "/.well-known/openid-configuration").await.unwrap();
     assert_eq!(status, 200, "{body}");
     assert!(body.contains(&format!("\"issuer\":\"https://{ACME}\"")), "{body}");
     let r = tls_get(addr, BASE, &[b"http/1.1"], roots.clone(), &format!("{BASE}:443"), "/healthz").await.unwrap();

@@ -616,22 +616,27 @@ impl Tls {
             let app = app.clone();
             let sni = sni.clone();
             async move {
-                if let Some(sni) = &sni {
+                let forwarded_host = if trust_proxy_headers {
+                    req.headers()
+                        .get("x-forwarded-host")
+                        .and_then(|h| h.to_str().ok())
+                        .filter(|h| oauthz_domain::normalize_hostname(h).is_some())
+                        .and_then(|h| axum::http::HeaderValue::from_str(h).ok())
+                } else {
+                    None
+                };
+                if let Some(forwarded_host) = forwarded_host {
+                    // The trusted proxy's public authority is independent of
+                    // the backend SNI used for this TLS connection.
+                    req.headers_mut().insert(axum::http::header::HOST, forwarded_host);
+                } else if let Some(sni) = &sni {
                     let host = req.headers().get(axum::http::header::HOST).and_then(|h| h.to_str().ok()).or_else(|| req.uri().host());
-                    let forwarded_host = if trust_proxy_headers { req.headers().get("x-forwarded-host").cloned() } else { None };
                     match host {
                         Some(h) if host_matches_sni(h, sni) => {}
                         Some(_) => {
-                            let forwarded_host = forwarded_host.filter(|h| h.to_str().ok().is_some_and(|h| host_matches_sni(h, sni)));
-                            if let Some(forwarded_host) = forwarded_host {
-                                // A trusted gateway may use its backend name in Host;
-                                // restore the public authority before tenant routing.
-                                req.headers_mut().insert(axum::http::header::HOST, forwarded_host);
-                            } else {
-                                let mut r = Response::new(Body::from("misdirected request"));
-                                *r.status_mut() = StatusCode::MISDIRECTED_REQUEST;
-                                return Ok::<_, std::convert::Infallible>(r);
-                            }
+                            let mut r = Response::new(Body::from("misdirected request"));
+                            *r.status_mut() = StatusCode::MISDIRECTED_REQUEST;
+                            return Ok::<_, std::convert::Infallible>(r);
                         }
                         // Without a Host the request is for the name the
                         // client asked for in the handshake: route it to

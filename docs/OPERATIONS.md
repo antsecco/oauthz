@@ -31,9 +31,11 @@
 * Custom domains: the customer adds a CNAME to your proxy and the TXT record shown
   in the console, then clicks *Verify*. Use on-demand TLS with
   `GET /tls/ask?domain=<host>`: it answers 200 only for hosts that oauthz serves.
-* Set `OAUTHZ_TRUST_PROXY_HEADERS=true` only when every request comes through the
-  proxy. oauthz then trusts a matching `X-Forwarded-Host` as the request authority
-  for TLS validation and tenant routing. Set `OAUTHZ_TRUSTED_PROXY_HOPS` to the number of
+* Set `OAUTHZ_TRUST_PROXY_HEADERS=true` only when every request comes through a
+  trusted proxy. oauthz then uses a valid `X-Forwarded-Host` as the public request
+  authority for tenant routing, even when the proxy connects with an internal
+  service hostname. Without a valid forwarded host, TLS requests still require
+  `Host` to match the TLS server name. Set `OAUTHZ_TRUSTED_PROXY_HOPS` to the number of
   proxies that append to `X-Forwarded-For` (default 1: a single load balancer).
   oauthz takes the client IP from that many entries from the right, so addresses
   a client prepends are ignored.

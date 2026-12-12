@@ -7,6 +7,8 @@ automatically on start).
 
 ## Unreleased
 
+- Fixed: built-in HTTPS accepts a trusted `X-Forwarded-Host` as the public
+  authority when a gateway connects using an internal service hostname.
 - Changed: CI tests the Rust workspace and builds and smoke-tests each image
   architecture on a matching native runner, then publishes one
   multi-architecture image.
