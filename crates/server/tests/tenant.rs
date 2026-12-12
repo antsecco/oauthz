@@ -250,6 +250,46 @@ async fn bootstrap_on_restart_and_failure() {
     let db = &state.db;
     let tenant = ensure_default_tenant(db, &cfg).await.unwrap();
     ensure_super_admin(db, &cfg, tenant).await.unwrap();
+    let (admin_id, email_verified): (String, bool) =
+        sqlx::query_as("SELECT id, email_verified FROM users WHERE tenant_id = $1 AND email = 'admin@example.com'")
+            .bind(tenant.to_string())
+            .fetch_one(db)
+            .await
+            .unwrap();
+    assert!(email_verified, "the configured bootstrap email is trusted for first sign-in");
+    let grants: (i64,) = sqlx::query_as(
+        "SELECT count(*) FROM relation_tuples WHERE tenant_id = $1 AND object_type = 'system' AND object_id = 'platform'
+         AND relation = 'super_admin' AND subject_type = 'user' AND subject_id = $2",
+    )
+    .bind(tenant.to_string())
+    .bind(&admin_id)
+    .fetch_one(db)
+    .await
+    .unwrap();
+    assert_eq!(grants.0, 1, "the configured human user is a platform super admin");
+    let tenant_admin: (i64,) = sqlx::query_as(
+        "SELECT count(*) FROM relation_tuples WHERE tenant_id = $1 AND object_type = 'tenant' AND object_id = $1
+         AND relation = 'admin' AND subject_type = 'user' AND subject_id = $2",
+    )
+    .bind(tenant.to_string())
+    .bind(&admin_id)
+    .fetch_one(db)
+    .await
+    .unwrap();
+    assert_eq!(tenant_admin.0, 1, "the configured user is also a default-tenant admin");
+    let pat_owner: String = sqlx::query_scalar("SELECT owner_id FROM personal_access_tokens WHERE tenant_id = $1 AND name = 'bootstrap'")
+        .bind(tenant.to_string())
+        .fetch_one(db)
+        .await
+        .unwrap();
+    assert_eq!(pat_owner, admin_id, "the one-time bootstrap PAT belongs to the human admin");
+    let phc: String = sqlx::query_scalar("SELECT data->>'phc' FROM credentials WHERE tenant_id = $1 AND user_id = $2 AND kind = 'password'")
+        .bind(tenant.to_string())
+        .bind(&admin_id)
+        .fetch_one(db)
+        .await
+        .unwrap();
+    assert!(oauthz_authn::password::verify("test-password", Some(&phc)), "the configured password is hashed and usable");
     let tenants: (i64,) = sqlx::query_as("SELECT count(*) FROM tenants").fetch_one(db).await.unwrap();
     assert_eq!(tenants.0, 1, "a restart creates no second default tenant");
     let created: (i64,) = sqlx::query_as("SELECT count(*) FROM audit_events WHERE event_type = 'tenant.created'").fetch_one(db).await.unwrap();

@@ -199,6 +199,8 @@ async fn serve_tls(redirect: bool) {
         .env("OAUTHZ_REGION", "test1")
         .env("DATABASE_URL", db_url.as_str())
         .env("OAUTHZ_MASTER_KEY", oauthz_domain::crypto::Sealer::generate_key())
+        .env("OAUTHZ_BOOTSTRAP_ADMIN_EMAIL", "admin@example.com")
+        .env("OAUTHZ_BOOTSTRAP_ADMIN_PASSWORD", "test-admin-password")
         .env("OAUTHZ_LISTEN", format!("127.0.0.1:{http}"))
         .env("OAUTHZ_TLS_LISTEN", format!("127.0.0.1:{https}"))
         .env("OAUTHZ_TLS_CERT_FILE", dir.join("tls.pem"))

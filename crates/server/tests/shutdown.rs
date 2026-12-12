@@ -62,6 +62,8 @@ impl Server {
             .env("OAUTHZ_REGION", "test1")
             .env("DATABASE_URL", db_url.as_str())
             .env("OAUTHZ_MASTER_KEY", oauthz_domain::crypto::Sealer::generate_key())
+            .env("OAUTHZ_BOOTSTRAP_ADMIN_EMAIL", "admin@example.com")
+            .env("OAUTHZ_BOOTSTRAP_ADMIN_PASSWORD", "test-admin-password")
             .env("OAUTHZ_LISTEN", format!("127.0.0.1:{port}"))
             .env("OAUTHZ_PUBLIC_URL", "http://localhost:8080")
             .env("OAUTHZ_MTLS", "disabled")

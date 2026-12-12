@@ -2,11 +2,11 @@
 
 use anyhow::Context;
 use oauthz_authz::{ObjectRef, Tuple};
-use oauthz_store::tuples::write_tuples;
 use oauthz_store::principals::{NewPat, create_pat};
+use oauthz_store::tuples::write_tuples;
 use oauthz_store::users::{NewUser, create as create_user};
 use oauthz_store::{Actor, AuditCtx, AuditedTx, Event, EventType, RequestMeta};
-use oauthz_zid::TenantId;
+use oauthz_zid::{TenantId, UserId};
 use serde_json::json;
 use sqlx::PgPool;
 
@@ -66,8 +66,14 @@ pub async fn ensure_super_admin(db: &PgPool, cfg: &Config, default_tenant: Tenan
     if path.exists() {
         anyhow::bail!("no super admin exists but {} is present; remove it so a new bootstrap token can be written", path.display());
     }
-    let email = cfg.bootstrap_admin_email.as_deref().context("OAUTHZ_BOOTSTRAP_ADMIN_EMAIL and OAUTHZ_BOOTSTRAP_ADMIN_PASSWORD are required when no super admin exists")?;
-    let password = cfg.bootstrap_admin_password.as_deref().context("OAUTHZ_BOOTSTRAP_ADMIN_EMAIL and OAUTHZ_BOOTSTRAP_ADMIN_PASSWORD are required when no super admin exists")?;
+    let email = cfg
+        .bootstrap_admin_email
+        .as_deref()
+        .context("OAUTHZ_BOOTSTRAP_ADMIN_EMAIL and OAUTHZ_BOOTSTRAP_ADMIN_PASSWORD are required when no super admin exists")?;
+    let password = cfg
+        .bootstrap_admin_password
+        .as_deref()
+        .context("OAUTHZ_BOOTSTRAP_ADMIN_EMAIL and OAUTHZ_BOOTSTRAP_ADMIN_PASSWORD are required when no super admin exists")?;
     oauthz_authn::password::check_policy(password)?;
     // Hash outside the database transaction: Argon2 is intentionally CPU-heavy.
     let password = password.to_owned();
@@ -86,18 +92,32 @@ pub async fn ensure_super_admin(db: &PgPool, cfg: &Config, default_tenant: Tenan
         return Ok(());
     }
 
-    let user = create_user(&mut tx, &NewUser { email: Some(email.to_owned()), email_verified: true, ..Default::default() }, Some(&phc)).await?;
-    let grant = Tuple::new(SYSTEM_OBJECT.parse()?, "super_admin", ObjectRef::from_zid(user.id));
-    let tenant_admin = Tuple::new(ObjectRef::from_zid(default_tenant), "admin", ObjectRef::from_zid(user.id));
+    let existing: Option<(String,)> = sqlx::query_as("SELECT id FROM users WHERE tenant_id = $1 AND email = $2::citext")
+        .bind(default_tenant.to_string())
+        .bind(email)
+        .fetch_optional(tx.conn())
+        .await?;
+    let user_id: UserId = match existing {
+        Some((id,)) => {
+            let user_id: UserId = id.parse()?;
+            oauthz_store::users::set_password(&mut tx, user_id, &phc).await?;
+            oauthz_store::users::set_verified(&mut tx, user_id, true, false).await?;
+            user_id
+        }
+        None => create_user(&mut tx, &NewUser { email: Some(email.to_owned()), email_verified: true, ..Default::default() }, Some(&phc)).await?.id,
+    };
+    let grant = Tuple::new(SYSTEM_OBJECT.parse()?, "super_admin", ObjectRef::from_zid(user_id));
+    let tenant_admin = Tuple::new(ObjectRef::from_zid(default_tenant), "admin", ObjectRef::from_zid(user_id));
     write_tuples(tx.conn(), &default_tenant.to_string(), &[grant.clone(), tenant_admin.clone()], &[]).await?;
     tx.record(Event::new(EventType::AuthzTuplesWritten).data(json!({"writes": [grant, tenant_admin]})));
-    let (_, secret) = create_pat(&mut tx, NewPat { owner: user.id.into_principal(), name: "bootstrap", scopes: vec![], org_id: None, expires_at: None }).await?;
+    let (_, secret) =
+        create_pat(&mut tx, NewPat { owner: user_id.into_principal(), name: "bootstrap", scopes: vec![], org_id: None, expires_at: None }).await?;
     write_secret_file(path, &secret.plaintext)?;
     if let Err(e) = tx.commit().await {
         let _ = std::fs::remove_file(path);
         return Err(e.into());
     }
-    tracing::info!(user_id = %user.id, file = %path.display(), "created configured bootstrap super admin; its random PAT was written to the file");
+    tracing::info!(user_id = %user_id, file = %path.display(), "created configured bootstrap super admin; its random PAT was written to the file");
     Ok(())
 }
 
