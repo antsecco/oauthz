@@ -24,6 +24,12 @@ async function tenantId(request: APIRequestContext): Promise<string> {
 
 const cssVar = (page: Page, name: string) => page.evaluate((n) => getComputedStyle(document.documentElement).getPropertyValue(n).trim(), name);
 
+test.beforeAll(async ({ request }) => {
+  const settings = await admin(request, "GET", "/api/v1/tenant/settings");
+  settings.body.login.mfa = "off";
+  expect((await admin(request, "PUT", "/api/v1/tenant/settings", settings.body)).status).toBe(200);
+});
+
 test("the hosted UI renders the tenant's branding", async ({ page, request }) => {
   const before = (await admin(request, "GET", "/api/v1/tenant")).body.branding ?? {};
   const logo = "data:image/svg+xml;base64," + Buffer.from('<svg xmlns="http://www.w3.org/2000/svg" width="8" height="8"/>').toString("base64");
