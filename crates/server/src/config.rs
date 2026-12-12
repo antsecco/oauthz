@@ -35,8 +35,9 @@ pub struct Config {
     /// `OAUTHZ_BOOTSTRAP_PAT_FILE` (default `./bootstrap-admin.pat`): where the
     /// first super admin's token is written on first start (mode 0600).
     pub bootstrap_pat_file: std::path::PathBuf,
-    /// `OAUTHZ_TRUST_PROXY_HEADERS` (default false): take the client IP from
-    /// `X-Forwarded-For` (only behind a trusted reverse proxy).
+    /// `OAUTHZ_TRUST_PROXY_HEADERS` (default false): trust `X-Forwarded-For`
+    /// for client IP and `X-Forwarded-Host` for the TLS authority and tenant
+    /// routing (only behind a trusted reverse proxy).
     pub trust_proxy_headers: bool,
     /// `OAUTHZ_TRUSTED_PROXY_HOPS` (default 1): how many reverse proxies in
     /// front of oauthz append to `X-Forwarded-For`. The client IP is the

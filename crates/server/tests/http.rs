@@ -4926,6 +4926,28 @@ async fn tls_get(addr: std::net::SocketAddr, sni: &str, alpn: &[&[u8]], roots: A
     Ok(TlsReply { status, body, leaf, alpn: negotiated })
 }
 
+/// One HTTP/1.1 GET with a different upstream Host and forwarded public host.
+async fn tls_get_with_forwarded_host(
+    addr: std::net::SocketAddr,
+    sni: &str,
+    roots: Arc<rustls::RootCertStore>,
+    host: &str,
+    forwarded_host: &str,
+    path: &str,
+) -> Result<(u16, String), String> {
+    use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+    let mut s = tls_connect(addr, sni, &[b"http/1.1"], roots).await?;
+    s.write_all(format!("GET {path} HTTP/1.1\r\nHost: {host}\r\nX-Forwarded-Host: {forwarded_host}\r\nConnection: close\r\n\r\n").as_bytes())
+        .await
+        .map_err(|e| e.to_string())?;
+    let mut buf = Vec::new();
+    let _ = s.read_to_end(&mut buf).await;
+    let text = String::from_utf8_lossy(&buf);
+    let status = text.get(9..12).and_then(|c| c.parse().ok()).ok_or_else(|| format!("no HTTP response: {text:?}"))?;
+    let body = text.split_once("\r\n\r\n").map(|(_, b)| b.to_owned()).unwrap_or_default();
+    Ok((status, body))
+}
+
 fn san_dns(der: &[u8]) -> Vec<String> {
     let (_, cert) = x509_parser::parse_x509_certificate(der).unwrap();
     cert.subject_alternative_name()
@@ -4987,6 +5009,12 @@ async fn builtin_tls_serving_and_refusals() {
     // The Host must name the TLS server name.
     let r = tls_get(addr, BASE, &[b"http/1.1"], roots.clone(), "other.example.org", "/healthz").await.unwrap();
     assert_eq!(r.status, 421);
+    // A trusted gateway may use its internal Host while preserving the
+    // public authority in X-Forwarded-Host.
+    let (status, body) =
+        tls_get_with_forwarded_host(addr, ACME, roots.clone(), "oauthz.wizmodo.svc.cluster.local", ACME, "/.well-known/openid-configuration").await.unwrap();
+    assert_eq!(status, 200, "{body}");
+    assert!(body.contains(&format!("\"issuer\":\"https://{ACME}\"")), "{body}");
     let r = tls_get(addr, BASE, &[b"http/1.1"], roots.clone(), &format!("{BASE}:443"), "/healthz").await.unwrap();
     assert_eq!(r.status, 200);
     // A client connecting by address sends no SNI: the Host alone routes it.
