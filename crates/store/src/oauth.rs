@@ -320,16 +320,20 @@ pub async fn mark_flow_handle_used(pool: &PgPool, fid: FlowId) -> Result<()> {
 
 /// Records a completed authentication step: binds the user (first factor
 /// only: a flow never switches users), appends the event and clears the
-/// ceremony state. Returns false if the flow belongs to another user.
-pub async fn flow_step_done(pool: &PgPool, fid: FlowId, user_id: UserId, event: &AuthEvent) -> Result<bool> {
+/// ceremony state. A password requiring email verification binds the user
+/// and installs the verification gate in the same write.
+pub async fn flow_step_done(pool: &PgPool, fid: FlowId, user_id: UserId, event: &AuthEvent, verify_email: bool) -> Result<bool> {
     let n = sqlx::query(
         "UPDATE login_flows
-            SET user_id = $2, events = events || $3::jsonb, state = '{}', attempts = GREATEST(attempts - 1, 0)
-          WHERE id = $1 AND (user_id IS NULL OR user_id = $2) AND completed_at IS NULL AND expires_at > now()",
+            SET user_id = $2, events = events || $3::jsonb,
+                state = CASE WHEN $4 THEN '{\"verify_email\": true}'::jsonb ELSE '{}'::jsonb END,
+                attempts = GREATEST(attempts - 1, 0)
+          WHERE id = $1 AND (user_id IS NULL OR (user_id = $2 AND NOT $4)) AND completed_at IS NULL AND expires_at > now()",
     )
     .bind(fid.to_string())
     .bind(user_id.to_string())
     .bind(sqlx::types::Json(vec![event]))
+    .bind(verify_email)
     .execute(pool)
     .await?
     .rows_affected();

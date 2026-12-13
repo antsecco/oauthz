@@ -1,7 +1,7 @@
 //! Projects group applications under an org.
 
 use oauthz_authz::{ObjectRef, Tuple};
-use oauthz_zid::{OrgId, ProjectId, TenantId};
+use oauthz_zid::{OrgId, ProjectId, TenantId, UserId};
 use serde::Serialize;
 use serde_json::json;
 use sqlx::PgPool;
@@ -11,6 +11,14 @@ use crate::audit::{AuditedTx, Event, EventType};
 use crate::error::{Result, StoreError, id};
 use crate::tenants::validate_slug;
 use crate::tuples::write_tuples;
+
+const USER_ROLES: [&str; 3] = ["owner", "editor", "viewer"];
+
+#[derive(Serialize, sqlx::FromRow)]
+pub struct UserGrant {
+    pub user_id: String,
+    pub roles: Vec<String>,
+}
 
 #[derive(Debug, Clone, Serialize)]
 pub struct Project {
@@ -41,6 +49,52 @@ impl TryFrom<Row> for Project {
 }
 
 const COLS: &str = "id, tenant_id, org_id, slug, name, created_at";
+
+pub async fn user_grants(pool: &PgPool, tenant_id: TenantId, project_id: ProjectId, page: crate::Keyset<'_>) -> Result<Vec<UserGrant>> {
+    Ok(sqlx::query_as(
+        "SELECT subject_id AS user_id, array_agg(relation ORDER BY relation) AS roles FROM relation_tuples
+         WHERE tenant_id = $1 AND object_type = 'project' AND object_id = $2
+           AND subject_type = 'user' AND subject_relation = '' AND relation = ANY($3)
+           AND ($4::text IS NULL OR subject_id COLLATE \"C\" > $4)
+         GROUP BY subject_id ORDER BY subject_id COLLATE \"C\" LIMIT $5",
+    )
+    .bind(tenant_id.to_string())
+    .bind(project_id.to_string())
+    .bind(USER_ROLES.as_slice())
+    .bind(page.after)
+    .bind(page.limit)
+    .fetch_all(pool)
+    .await?)
+}
+
+/// Replaces the user's direct grant and leaves inherited access intact.
+pub async fn set_user_grant(tx: &mut AuditedTx, project_id: ProjectId, user_id: UserId, role: Option<&str>) -> Result<()> {
+    if role.is_some_and(|role| !USER_ROLES.contains(&role)) {
+        return Err(StoreError::Invalid("project role must be owner, editor or viewer".into()));
+    }
+    let tenant = tx.ctx().tenant_id.to_string();
+    let org: String = sqlx::query_scalar("SELECT org_id FROM projects WHERE id = $1 AND tenant_id = $2 FOR UPDATE")
+        .bind(project_id.to_string())
+        .bind(&tenant)
+        .fetch_optional(tx.conn())
+        .await?
+        .ok_or(StoreError::NotFound)?;
+    if role.is_some() {
+        sqlx::query_scalar::<_, i32>("SELECT 1 FROM users WHERE id = $1 AND tenant_id = $2 FOR KEY SHARE")
+            .bind(user_id.to_string())
+            .bind(&tenant)
+            .fetch_optional(tx.conn())
+            .await?
+            .ok_or(StoreError::NotFound)?;
+    }
+    let object = ObjectRef::from_zid(project_id);
+    let subject = ObjectRef::from_zid(user_id).subject();
+    let writes: Vec<_> = role.into_iter().map(|role| Tuple::new(object.clone(), role, subject.clone())).collect();
+    let deletes: Vec<_> = USER_ROLES.iter().filter(|&&r| Some(r) != role).map(|&r| Tuple::new(object.clone(), r, subject.clone())).collect();
+    write_tuples(tx.conn(), &tenant, &writes, &deletes).await?;
+    tx.record(Event::new(EventType::AuthzTuplesWritten).resource(project_id).org(id::<OrgId>(&org)?).data(json!({"writes": writes, "deletes": deletes})));
+    Ok(())
+}
 
 pub async fn create(tx: &mut AuditedTx, org_id: OrgId, slug: &str, name: &str) -> Result<Project> {
     validate_slug(slug)?;

@@ -3453,6 +3453,45 @@
    ]
   }
  },
+ "get /api/v1/projects/{id}/members": {
+  "status": 200,
+  "schema": {
+   "type": "object",
+   "properties": {
+    "members": {
+     "type": "array",
+     "items": {
+      "type": "object",
+      "properties": {
+       "roles": {
+        "type": "array",
+        "items": {
+         "type": "string"
+        }
+       },
+       "user_id": {
+        "type": "string"
+       }
+      },
+      "required": [
+       "roles",
+       "user_id"
+      ]
+     }
+    },
+    "next": {
+     "type": [
+      "string",
+      "null"
+     ]
+    }
+   },
+   "required": [
+    "members",
+    "next"
+   ]
+  }
+ },
  "get /api/v1/projects/{id}/registration-tokens": {
   "status": 200,
   "schema": {

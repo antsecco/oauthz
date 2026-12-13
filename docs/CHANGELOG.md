@@ -7,6 +7,11 @@ automatically on start).
 
 ## Unreleased
 
+- Added: signed-in users can create organizations they own and manage direct
+  project roles from the console.
+- Fixed: recently registered users can sign in with their email and password
+  before email verification. When email delivery is configured, sign-in
+  prompts for verification.
 - Changed: first start now requires a configured human platform admin. The
   bootstrap account receives a random PAT written to the existing one-time
   PAT file; Helm can read the account email and password from a Kubernetes

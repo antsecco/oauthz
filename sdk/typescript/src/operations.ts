@@ -1520,6 +1520,46 @@ export interface Operations {
       token_endpoint_auth_method: string | null;
     };
   };
+  /** List project members (GET /api/v1/projects/{id}/members) */
+  projectsListProjectMembers: {
+    args: {
+      id: string;
+      query?: {
+        /** Cursor: the `next` value of the previous page. */
+        after?: string;
+        limit?: number;
+      };
+    };
+    required: true;
+    response: {
+      members: Array<{
+        roles: Array<string>;
+        user_id: string;
+      }>;
+      next: string | null;
+    };
+  };
+  /** Set project member (PUT /api/v1/projects/{id}/members/{user}) */
+  projectsSetProjectMember: {
+    args: {
+      id: string;
+      user: string;
+      body: {
+        role: string;
+      };
+    };
+    required: true;
+    response: void;
+  };
+  /** Remove project member (DELETE /api/v1/projects/{id}/members/{user}) */
+  projectsRemoveProjectMember: {
+    args: {
+      id: string;
+      user: string;
+    };
+    required: true;
+    response: void;
+  };
   /** List registration tokens (GET /api/v1/projects/{id}/registration-tokens) */
   registrationTokensList: {
     args: {
@@ -2843,6 +2883,9 @@ export const operations: { readonly [K in keyof Operations]: { method: string; p
   projectsDeleteProject: { method: "DELETE", path: "/api/v1/projects/{id}", status: 204, response: "none" },
   projectsListApps: { method: "GET", path: "/api/v1/projects/{id}/apps", status: 200, response: "json" },
   projectsCreateApp: { method: "POST", path: "/api/v1/projects/{id}/apps", status: 201, response: "json" },
+  projectsListProjectMembers: { method: "GET", path: "/api/v1/projects/{id}/members", status: 200, response: "json" },
+  projectsSetProjectMember: { method: "PUT", path: "/api/v1/projects/{id}/members/{user}", status: 204, response: "none" },
+  projectsRemoveProjectMember: { method: "DELETE", path: "/api/v1/projects/{id}/members/{user}", status: 204, response: "none" },
   registrationTokensList: { method: "GET", path: "/api/v1/projects/{id}/registration-tokens", status: 200, response: "json" },
   registrationTokensCreate: { method: "POST", path: "/api/v1/projects/{id}/registration-tokens", status: 201, response: "json" },
   registrationTokensRevoke: { method: "DELETE", path: "/api/v1/registration-tokens/{id}", status: 204, response: "none" },

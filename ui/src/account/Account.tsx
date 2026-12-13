@@ -2,15 +2,16 @@ import { useEffect, useState } from "react";
 import type { RouteObject } from "react-router";
 import QRCode from "qrcode";
 import { api, enc } from "../lib/api";
-import { canAdmin, displayName, items, useMe } from "../lib/me";
+import { canAdmin, canCreateOrg, displayName, items, useMe } from "../lib/me";
 import { createPasskey, passkeysSupported } from "../lib/webauthn";
 import { Shell } from "../components/Shell";
 import { AuditTable } from "../components/AuditTable";
-import { Alert, Badge, Button, Card, Confirm, ErrorText, Field, Modal, PageHead, SecretOnce, Table, Time, useAction, useLoad } from "../components/ui";
+import { Alert, Badge, Button, Card, Confirm, ErrorText, Field, Id, Modal, PageHead, SecretOnce, Table, Time, useAction, useLoad } from "../components/ui";
 
 export function AccountShell() {
   const { me } = useMe();
   const user = !!me.user;
+  const admin = canAdmin(me);
   return (
     <Shell
       sections={[
@@ -27,7 +28,10 @@ export function AccountShell() {
               ]
             : [{ to: "/account", label: "Overview", end: true }],
         },
-        ...(canAdmin(me) ? [{ title: "Administration", items: [{ to: "/console", label: "Open console →" }] }] : []),
+        ...(admin || canCreateOrg(me) ? [{
+          title: "Administration",
+          items: [admin ? { to: "/console", label: "Open console →" } : { to: "/console/orgs", label: "Organizations" }],
+        }] : []),
       ]}
     />
   );
@@ -94,6 +98,8 @@ function Profile() {
       </Card>
       <Card title="Contact">
         <div className="kv">
+          <div>User ID</div>
+          <div><Id id={u.id} /></div>
           <div>Username</div>
           <div>{u.username ?? <span className="muted">—</span>}</div>
           <div>Email</div>

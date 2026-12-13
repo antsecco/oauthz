@@ -79,3 +79,7 @@ export function canAdmin(me: Me): boolean {
   const p = me.permissions;
   return p.tenant_admin || p.super_admin || p.audit || !!p.impersonate || (me.orgs ?? []).some((o) => o.admin);
 }
+
+export function canCreateOrg(me: Me): boolean {
+  return me.permissions.tenant_admin || (!!me.user && !me.impersonation);
+}
