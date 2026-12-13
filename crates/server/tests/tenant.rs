@@ -299,8 +299,29 @@ async fn bootstrap_on_restart_and_failure() {
     let e = ensure_super_admin(db, &cfg, tenant).await.unwrap_err().to_string();
     assert!(e.contains("is present; remove it"), "{e}");
 
+    // A missing admin credential is reported before any user is created.
+    std::fs::remove_file(&cfg.bootstrap_pat_file).unwrap();
+    let mut missing_email = cfg.clone();
+    missing_email.bootstrap_admin_email = None;
+    let e = ensure_super_admin(db, &missing_email, tenant).await.unwrap_err().to_string();
+    assert!(e.contains("OAUTHZ_BOOTSTRAP_ADMIN_EMAIL and OAUTHZ_BOOTSTRAP_ADMIN_PASSWORD are required"), "{e}");
+    let mut missing_password = cfg.clone();
+    missing_password.bootstrap_admin_password = None;
+    let e = ensure_super_admin(db, &missing_password, tenant).await.unwrap_err().to_string();
+    assert!(e.contains("OAUTHZ_BOOTSTRAP_ADMIN_EMAIL and OAUTHZ_BOOTSTRAP_ADMIN_PASSWORD are required"), "{e}");
+    let mut weak_password = cfg.clone();
+    weak_password.bootstrap_admin_password = Some("tiny".into());
+    let e = ensure_super_admin(db, &weak_password, tenant).await.unwrap_err().to_string();
+    assert!(e.contains("at least"), "{e}");
+
+    // If the configured human already exists, bootstrap updates their password
+    // and verification state before granting the missing super-admin tuple.
+    ensure_super_admin(db, &cfg, tenant).await.unwrap();
+    assert!(cfg.bootstrap_pat_file.exists(), "bootstrap issues a fresh PAT for an existing configured user");
+
     // Another start granted a super admin between the first check and the lock.
     std::fs::remove_file(&cfg.bootstrap_pat_file).unwrap();
+    sqlx::query("DELETE FROM relation_tuples WHERE object_type = 'system'").execute(db).await.unwrap();
     sqlx::query(
         "INSERT INTO relation_tuples (tenant_id, object_type, object_id, relation, subject_type, subject_id, subject_relation)
          VALUES ($1, 'system', 'elsewhere', 'super_admin', 'service_account', 'other', '')",
