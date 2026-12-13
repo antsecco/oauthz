@@ -1034,6 +1034,26 @@ async fn consent_and_self_registration() {
 }
 
 #[tokio::test]
+async fn self_registration_completes_without_email_delivery() {
+    let Some(Ctx { app, super_token, _guard: _g, .. }) = setup_with(|config| config.email_provider = None).await else {
+        return;
+    };
+    let (_, mut settings) = call(&app, Method::GET, BASE, "/api/v1/tenant/settings", Some(&super_token), None).await;
+    settings["login"]["registration"] = json!(true);
+    settings["login"]["mfa"] = json!("off");
+    let (status, body) = call(&app, Method::PUT, BASE, "/api/v1/tenant/settings", Some(&super_token), Some(settings)).await;
+    assert!(status.is_success(), "{body}");
+
+    let (flow, cookie) = local_flow(&app, &[]).await;
+    let r = step(&app, &flow, &cookie, "register", json!({"email": "no-mail@example.test", "password": "a long password"})).await;
+    assert_eq!(r.status, StatusCode::OK, "{}", String::from_utf8_lossy(&r.body));
+    assert_eq!(r.json()["status"], "complete", "{}", r.json());
+    let session = session_cookie(&r);
+    let me = raw(&app, Method::GET, "/api/v1/me", &[("cookie", session), ("x-oauthz-csrf", "1".into())], None).await.json();
+    assert_eq!(me["user"]["email_verified"], false, "{me}");
+}
+
+#[tokio::test]
 async fn hardening_headers_cors_rate_limit_and_metrics() {
     let Some(Ctx { app, super_token, _guard: _g, .. }) = setup_with(|c| {
         c.rate_limit_per_minute = 6;
@@ -5018,6 +5038,13 @@ async fn builtin_tls_serving_and_refusals() {
     assert_eq!(status, 200, "{body}");
     assert!(body.contains(&format!("\"issuer\":\"https://{ACME}\"")), "{body}");
     let r = tls_get(addr, BASE, &[b"http/1.1"], roots.clone(), &format!("{BASE}:443"), "/healthz").await.unwrap();
+    assert_eq!(r.status, 200);
+    // Deployments that do not trust proxy headers keep the TLS Host/SNI check.
+    let mut untrusted_proxy_state = state.clone();
+    Arc::make_mut(&mut untrusted_proxy_state.config).trust_proxy_headers = false;
+    let (untrusted_proxy_addr, _) =
+        start_tls(&untrusted_proxy_state, CertSource::Files { cert: _guard.dir.join("tls.pem"), key: _guard.dir.join("tls-key.pem") }).await;
+    let r = tls_get(untrusted_proxy_addr, BASE, &[b"http/1.1"], roots.clone(), BASE, "/healthz").await.unwrap();
     assert_eq!(r.status, 200);
     // A client connecting by address sends no SNI: the Host alone routes it.
     let r = tls_get(addr, "127.0.0.1", &[b"http/1.1"], roots.clone(), BASE, "/healthz").await.unwrap();

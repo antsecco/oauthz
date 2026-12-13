@@ -135,6 +135,10 @@ async fn who_may_impersonate_whom() {
     let (_, bot_pat) = w.su(Method::POST, &format!("/api/v1/service-accounts/{}/tokens", bot["id"].as_str().unwrap()), Some(json!({"name": "test"}))).await;
     let (s, c) = call(&app, Method::GET, BASE, &format!("/api/v1/users/{alice}/impersonation"), bot_pat["token"].as_str(), None).await;
     assert_eq!((s, c["allowed"].as_bool()), (StatusCode::OK, Some(false)), "{c}");
+    let (s, e) =
+        call(&app, Method::POST, BASE, &format!("/api/v1/users/{alice}/impersonate"), bot_pat["token"].as_str(), Some(json!({"reason": "ticket 1"}))).await;
+    assert_eq!(s, StatusCode::FORBIDDEN, "{e}");
+    assert!(e["detail"].as_str().unwrap().contains("only people can impersonate"), "{e}");
     // Inactive users and super admins are out of reach; unknown users are not found.
     w.set_state(&bob, "disabled").await;
     let c = w.ui(&sup, Method::GET, &format!("/api/v1/users/{bob}/impersonation"), None).await.json();
