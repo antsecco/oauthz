@@ -386,8 +386,9 @@ jobs:
           # Keep caches separate because the two native builders run concurrently.
           cache-from: type=gha,scope=image-${{ inputs.arch }}
           cache-to: type=gha,scope=image-${{ inputs.arch }},mode=max
-          provenance: mode=max
-          sbom: true
+          # The Docker exporter loads a single image and cannot load an attestation index.
+          provenance: ${{ env.PUBLISH == 'true' && 'mode=max' || 'false' }}
+          sbom: ${{ env.PUBLISH == 'true' }}
       - name: Smoke test this architecture's image
         env:
           IMAGE_REF: ghcr.io/${{ github.repository }}:sha-${{ github.sha }}-${{ inputs.arch }}
@@ -398,6 +399,8 @@ jobs:
             --tmpfs /var/lib/oauthz:uid=65532,gid=65532 \
             -e OAUTHZ_REGION=ci1 -e OAUTHZ_PUBLIC_URL=http://localhost:8080 -e OAUTHZ_MTLS=disabled \
             -e DATABASE_URL=postgres://postgres:postgres@localhost:5432/postgres \
+            -e OAUTHZ_BOOTSTRAP_ADMIN_EMAIL=admin@example.com \
+            -e OAUTHZ_BOOTSTRAP_ADMIN_PASSWORD="$(openssl rand -hex 24)" \
             -e OAUTHZ_MASTER_KEY="$(openssl rand -base64 32)" "$IMAGE_REF"
           for _ in $(seq 1 60); do
             curl -fsS http://localhost:8080/readyz > /dev/null 2>&1 && break
