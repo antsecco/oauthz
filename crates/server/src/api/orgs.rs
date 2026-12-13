@@ -9,7 +9,7 @@ use oauthz_zid::OrgId;
 use serde::Deserialize;
 use serde_json::{Value, json};
 
-use crate::auth::Auth;
+use crate::auth::{Auth, Credential};
 use crate::error::ApiError;
 use crate::error::Internal as _;
 use crate::state::AppState;
@@ -56,16 +56,47 @@ fn org_branding_ok(b: &Branding) -> Result<(), ApiError> {
 }
 
 async fn create(State(s): State<AppState>, auth: Auth, Json(req): Json<CreateOrg>) -> Result<(StatusCode, Json<Value>), ApiError> {
-    match req.parent_id {
-        Some(p) => auth.require(&s, &ObjectRef::from_zid(p), "can_manage").await?,
-        None => auth.require_tenant(&s, "can_manage").await?,
-    }
+    let self_service = match req.parent_id {
+        Some(p) => {
+            auth.require(&s, &ObjectRef::from_zid(p), "can_manage").await?;
+            false
+        }
+        None if auth.can_tenant(&s, "can_manage").await? => false,
+        None => {
+            require_self_service_session(&s, &auth).await?;
+            true
+        }
+    };
     org_branding_ok(&req.branding)?;
     let mut tx = auth.begin(&s).await?;
     let org = orgs::create(&mut tx, NewOrg { parent_id: req.parent_id, slug: &req.slug, name: &req.name, branding: req.branding, policy: req.policy }).await?;
+    if self_service {
+        oauthz_store::members::add(&mut tx, org.id, auth.principal(), "owner", "owner").await?;
+    }
     tx.commit().await?;
     s.caches.tenancy.clear();
     Ok((StatusCode::CREATED, Json(render(&s, &auth, &org).await?)))
+}
+
+async fn require_self_service_session(s: &AppState, auth: &Auth) -> Result<(), ApiError> {
+    auth.forbid_impersonation("creating an organization")?;
+    let Credential::Session { events, .. } = &auth.cred else {
+        return Err(ApiError::forbidden("sign in to the console to create a top-level organization"));
+    };
+    let tenant = auth.tenancy.tenant_id;
+    // An org can control its own IdP. Only tenant-wide authentication may bootstrap a separate org.
+    for event in events.iter().filter(|event| event.method == oauthz_domain::AuthMethod::Federated) {
+        let tenant_provider: bool = sqlx::query_scalar("SELECT EXISTS (SELECT 1 FROM identity_providers WHERE tenant_id = $1 AND id = $2 AND org_id IS NULL)")
+            .bind(tenant.to_string())
+            .bind(event.idp_id.map(|id| id.to_string()))
+            .fetch_one(&s.db)
+            .await
+            .internal()?;
+        if !tenant_provider {
+            return Err(ApiError::forbidden("sign in with a tenant-wide method to create a top-level organization"));
+        }
+    }
+    Ok(())
 }
 
 async fn get_one(State(s): State<AppState>, auth: Auth, Path(id): Path<OrgId>) -> Result<Json<Value>, ApiError> {

@@ -75,8 +75,11 @@ test("the console shows only what the signed-in person may administer, and the A
   const pw = "plain user's long password";
   await user(request, "plain-user", pw);
   await signIn(page, "plain-user", pw);
+  await expect(page).toHaveURL(/\/ui\/account$/);
   await page.goto("/ui/console");
-  await expect(page).toHaveURL(/\/ui\/account/);
+  const nav = page.locator("nav.sidebar");
+  await expect(nav.getByRole("link", { name: "Organizations" })).toBeVisible();
+  await expect(nav.getByRole("link", { name: "Login & sessions" })).toHaveCount(0);
   const status = await page.evaluate(async () => (await fetch("/api/v1/users", { headers: { "x-oauthz-csrf": "1" } })).status);
   expect(status).toBe(403);
   await page.context().clearCookies();
@@ -90,7 +93,6 @@ test("the console shows only what the signed-in person may administer, and the A
   expect([200, 201, 204]).toContain(m.status);
   await signIn(page, "org-admin", "org admin's long password");
   await page.goto("/ui/console");
-  const nav = page.locator("nav.sidebar");
   await expect(nav.getByRole("link", { name: "Organizations" })).toBeVisible();
   await expect(nav.getByRole("link", { name: "Projects & apps" })).toBeVisible();
   for (const hidden of ["Users", "Login & sessions", "Identity providers", "Signing keys", "Roles", "Audit log", "Tenants"]) {

@@ -388,7 +388,14 @@ pub async fn assess(s: &AppState, t: &Tenancy, ctx: &FlowCtx, meta: &RequestMeta
             methods: vec![Method::EmailOtp],
             idps: vec![],
             reasons: vec![],
-            message: Some("enter the code we sent to your email address".into()),
+            message: Some(
+                if ctx.flow.state.get("otp").is_some() {
+                    "enter the code we sent to your email address"
+                } else {
+                    "request a code to verify your email address"
+                }
+                .into(),
+            ),
         });
     }
 
@@ -1097,8 +1104,12 @@ pub async fn refuse_if_locked(s: &AppState, t: &Tenancy, ctx: &FlowCtx, meta: &R
 
 /// Records a completed step on the flow.
 pub async fn step_done(s: &AppState, ctx: &FlowCtx, user: &User, method: AuthMethod, idp: Option<oauthz_zid::IdpId>) -> Result<(), ApiError> {
+    finish_step(s, ctx, user, method, idp, false).await
+}
+
+async fn finish_step(s: &AppState, ctx: &FlowCtx, user: &User, method: AuthMethod, idp: Option<oauthz_zid::IdpId>, verify_email: bool) -> Result<(), ApiError> {
     let ev = AuthEvent { method, idp_id: idp, at: now() };
-    if !store::flow_step_done(&s.db, ctx.flow.id, user.id, &ev).await? {
+    if !store::flow_step_done(&s.db, ctx.flow.id, user.id, &ev, verify_email).await? {
         return Err(ApiError::forbidden("this sign-in belongs to another account"));
     }
     Ok(())

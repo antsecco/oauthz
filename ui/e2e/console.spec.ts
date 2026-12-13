@@ -36,6 +36,28 @@ test("an administrator signs in, creates an organization and signs out", async (
   await expect(page).toHaveURL(/\/login/);
 });
 
+test("a regular user creates an organization and its first project", async ({ page, request }) => {
+  const user = await admin(request, "POST", "/api/v1/users", {
+    email: "self-service@example.com",
+    email_verified: true,
+    password: PASSWORD,
+  });
+  expect(user.status).toBe(201);
+  await signIn(page, "self-service@example.com", PASSWORD);
+  await expect(page).toHaveURL(/\/ui\/account$/);
+  await page.getByRole("link", { name: "Organizations", exact: true }).click();
+  await page.getByRole("button", { name: "New organization" }).click();
+  await page.getByLabel("Name", { exact: true }).fill("Self Service");
+  await page.getByRole("button", { name: "Save" }).click();
+  await expect(page.getByRole("heading", { name: "Self Service" })).toBeVisible();
+  await page.getByRole("link", { name: "Projects", exact: true }).click();
+  await page.getByRole("button", { name: "New project" }).click();
+  await page.getByLabel("Name", { exact: true }).fill("First Project");
+  await page.getByRole("button", { name: "Save" }).click();
+  await expect(page.getByRole("heading", { name: "First Project" })).toBeVisible();
+  await expect(page.getByRole("button", { name: "Set project role" })).toBeVisible();
+});
+
 test("a wrong password is refused without saying which part was wrong", async ({ page }) => {
   await page.goto("/ui/");
   await page.getByLabel("Email or username").fill("e2e-admin");

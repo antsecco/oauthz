@@ -42,6 +42,19 @@ Errors are [RFC 9457](https://www.rfc-editor.org/rfc/rfc9457) problem
 documents (`application/problem+json`); OAuth endpoints answer OAuth error
 objects. List endpoints use cursor pagination (`limit`, `after` → `next`).
 
+## Self-service organizations and project access
+
+A signed-in user can create a top-level organization from the hosted console.
+The creation request (`POST /api/v1/orgs` with no parent) grants the creator
+owner membership in the new org. Self-service creation requires a browser
+session authenticated within the tenant's trust boundary.
+
+Project owners, including administrators of the owning org, can list direct
+user grants with `GET /api/v1/projects/{id}/members`. Use
+`PUT /api/v1/projects/{id}/members/{user}` with a `role` of `owner`, `editor`,
+or `viewer` to replace that user's direct grant. `DELETE` removes their
+direct grant. Inherited access remains in effect.
+
 ## Dynamic client registration
 
 Apps can register themselves (RFC 7591) with an **initial access token**,

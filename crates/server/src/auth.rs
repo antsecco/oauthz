@@ -108,6 +108,7 @@ pub enum Credential {
     Pat(PatAuth),
     Session {
         session_id: oauthz_zid::SessionId,
+        events: Vec<oauthz_domain::policy::AuthEvent>,
     },
     /// `sid`: the browser session the token was issued from.
     AccessToken {
@@ -160,7 +161,7 @@ impl Auth {
     /// The browser session behind the request, if cookie-authenticated.
     pub fn session_id(&self) -> Option<oauthz_zid::SessionId> {
         match &self.cred {
-            Credential::Session { session_id } => Some(*session_id),
+            Credential::Session { session_id, .. } => Some(*session_id),
             _ => None,
         }
     }
@@ -247,7 +248,7 @@ impl Auth {
             Ok(oauthz_store::oauth::live_session(&mut conn, self.tenancy.tenant_id, sid).await?.map(|s| s.auth_events).unwrap_or_default())
         };
         let (events, step_up_exempt) = match &self.cred {
-            Credential::Session { session_id } => (session_events(Some(*session_id)).await?, false),
+            Credential::Session { session_id, .. } => (session_events(Some(*session_id)).await?, false),
             Credential::AccessToken { sid, .. } => (session_events(sid.as_deref().and_then(|s| s.parse().ok())).await?, false),
             Credential::Pat(p) => (Vec::new(), p.org_id.is_some()),
         };
@@ -445,7 +446,7 @@ impl FromRequestParts<AppState> for Auth {
                         .ok_or_else(|| ApiError::new(axum::http::StatusCode::UNAUTHORIZED, "impersonation_ended", "the impersonation has ended"))?;
                     impersonation = Some(i);
                 }
-                (Principal::User(session.user_id), None, Credential::Session { session_id: session.id })
+                (Principal::User(session.user_id), None, Credential::Session { session_id: session.id, events: session.auth_events })
             }
         };
         // Users must be active whatever the credential.
@@ -463,7 +464,7 @@ impl FromRequestParts<AppState> for Auth {
         };
         let cred_id: Option<Zid> = match &cred {
             Credential::Pat(p) => Some(p.pat_id.into()),
-            Credential::Session { session_id } => Some((*session_id).into()),
+            Credential::Session { session_id, .. } => Some((*session_id).into()),
             Credential::AccessToken { .. } => None,
         };
         let principal_zid: Zid = match principal {

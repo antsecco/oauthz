@@ -106,7 +106,7 @@ Unless a section header says otherwise, every requirement in it is
 | Id | Requirement | Verification |
 |---|---|---|
 | REQ-ORG-001 | **When** an org is created without a parent, the system shall link it to its tenant (`org#tenant`). When created with a parent, the system shall link it to the parent (`org#parent`) and record the full ancestor chain. | T: `http::management_audit_and_actions` |
-| REQ-ORG-002 | The system shall let only principals with `can_manage` on the parent org, or on the tenant for root orgs, create orgs. | T: `http::management_audit_and_actions` |
+| REQ-ORG-002 | Creating a child org shall require `can_manage` on its parent. For a root org, the system shall allow tenant managers or a user with a tenant-wide browser session outside impersonation. For self-service creation the system shall commit the new org and the creator's owner membership together. | T: `http::management_audit_and_actions`, `onboarding::a_new_user_can_sign_in_and_own_an_organization` |
 | REQ-ORG-003 | The system shall let ownership and administration of an org flow down to all its descendants. | T: `authz engine::nested_org_inheritance` |
 | REQ-ORG-004 | **When** a root org is read, the system shall list its sign-in URLs: its `{org}.{tenant}.{base}` subdomain and its verified custom domains. | T: `http::management_audit_and_actions` |
 | REQ-ORG-005 | **When** a member is added to an org, the system shall write the membership row and the role tuple in the same audited transaction, and record `member.added`. | T: `http::oauth_authorization_code_flow_end_to_end` |
@@ -279,6 +279,7 @@ Unless a section header says otherwise, every requirement in it is
 | REQ-APP-004 | **If** a public client is registered for `client_credentials`, or an `authorization_code` client is registered without a redirect URI, **then** the system shall reject it. | T: `apps::registration_and_update_rules`; R: `store::apps::create` |
 | REQ-APP-005 | The system shall let only principals with `can_edit` on the project create apps. Rotating a secret shall require `admin` on the app. | R: `api::projects` |
 | REQ-APP-006 | App names shall be 1–200 characters and descriptions at most 2000; grant types shall be ones the system implements. An update shall re-check every rule of registration on the resulting app. Only confidential apps have a secret to rotate. | T: `apps::registration_and_update_rules` |
+| REQ-APP-007 | A principal with `can_manage` on a project may list, replace, or revoke direct user grants of `owner`, `editor`, or `viewer` within the tenant. The operation shall preserve inherited access and audit changes. | T: `onboarding::a_new_user_can_sign_in_and_own_an_organization` |
 
 ## 16. Authorization endpoint (OAUTH-AUTHZ)
 
@@ -311,6 +312,7 @@ Unless a section header says otherwise, every requirement in it is
 | REQ-LOGIN-007 | **When** the login completes, the system shall continue the frozen authorization request: membership, policy, code issuance (§16). | T: `http::oauth_authorization_code_flow_end_to_end` |
 | REQ-LOGIN-008 | The system shall serve a built-in HTML login page, and JSON endpoints that a hosted UI can drive with the same guarantees. | T: `http::oauth_authorization_code_flow_end_to_end`, `login_page::fallback_page`, `login_page::hosted_ui_takes_over`, unit `login::page::tests::every_stage_renders_its_forms` |
 | REQ-LOGIN-009 | **If** storage fails while a flow is created, assessed or completed (including recording a failed attempt), **then** the system shall respond 500 (a form submission is instead sent back to the sign-in page with an error), and shall roll back the transaction that failed; steps committed before it stand (a flow whose authorization code could not be stored is spent). Marking a denied flow complete is best effort: the denial is answered even if it fails. **When** a flow completes, the system shall check the frozen request and the session again: an organization that does not parse is refused, a session that comes back without sign-in events, or that ended while the flow ran, must sign in again, and a flow completed by a concurrent request is 410. A flow that re-verifies a session shall accept only that session's user. | T: `flows::flow_failures_and_races` |
+| REQ-LOGIN-010 | A user shall be able to present their unverified email with their password. A successful password step shall require email verification when an email provider is configured. The address shall remain unverified until a verification code succeeds. | T: `onboarding::a_new_user_can_sign_in_and_own_an_organization`, `onboarding::password_sign_in_can_resume_pending_email_verification` |
 
 ## 18. Token endpoint — client authentication (OAUTH-CLIENT)
 

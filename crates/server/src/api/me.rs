@@ -66,7 +66,7 @@ async fn current(s: &AppState, auth: &Auth) -> Result<User, ApiError> {
 pub(crate) async fn require_recent_auth(s: &AppState, auth: &Auth) -> Result<(), ApiError> {
     let stale = || ApiError::new(StatusCode::UNAUTHORIZED, "reauthentication_required", "sign in again to make this change");
     let sid = match &auth.cred {
-        crate::auth::Credential::Session { session_id } => *session_id,
+        crate::auth::Credential::Session { session_id, .. } => *session_id,
         crate::auth::Credential::AccessToken { auth_time, .. } => {
             let now = time::OffsetDateTime::now_utc().unix_timestamp();
             return if auth_time.is_some_and(|t| now - t <= RECENT_AUTH_SECS) { Ok(()) } else { Err(stale()) };
@@ -87,7 +87,7 @@ pub(crate) async fn require_recent_auth(s: &AppState, auth: &Auth) -> Result<(),
 fn credential_json(auth: &Auth) -> Value {
     match &auth.cred {
         crate::auth::Credential::Pat(p) => json!({"type": "pat", "id": p.pat_id, "scopes": p.scopes, "org_id": p.org_id}),
-        crate::auth::Credential::Session { session_id } => json!({"type": "session", "id": session_id}),
+        crate::auth::Credential::Session { session_id, .. } => json!({"type": "session", "id": session_id}),
         crate::auth::Credential::AccessToken { jti, client_id, .. } => {
             json!({"type": "access_token", "jti": jti, "client_id": client_id, "org_id": auth.org_scope})
         }

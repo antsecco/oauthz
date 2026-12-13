@@ -2,13 +2,13 @@
 
 use axum::extract::{Path, Query, State};
 use axum::http::StatusCode;
-use axum::routing::{get, post};
+use axum::routing::{get, post, put};
 use axum::{Json, Router};
 use oauthz_authz::ObjectRef;
 use oauthz_domain::AppType;
 use oauthz_store::apps::{self, AppPatch, NewApp};
 use oauthz_store::projects;
-use oauthz_zid::{AppId, OrgId, ProjectId};
+use oauthz_zid::{AppId, OrgId, ProjectId, UserId};
 use serde::Deserialize;
 use serde_json::{Value, json};
 
@@ -21,9 +21,52 @@ pub fn router() -> Router<AppState> {
         .route("/projects", get(list_projects).post(create_project))
         .route("/projects/{id}", get(get_project).patch(update_project).delete(delete_project))
         .route("/projects/{id}/apps", get(list_apps).post(create_app))
+        .route("/projects/{id}/members", get(list_project_members))
+        .route("/projects/{id}/members/{user}", put(set_project_member).delete(remove_project_member))
         .route("/apps", get(list_all_apps))
         .route("/apps/{id}", get(get_app).patch(update_app).delete(delete_app))
         .route("/apps/{id}/secret", post(rotate_secret))
+}
+
+async fn list_project_members(
+    State(s): State<AppState>,
+    auth: Auth,
+    Path(id): Path<ProjectId>,
+    Query(page): Query<super::Page>,
+) -> Result<Json<Value>, ApiError> {
+    auth.require(&s, &ObjectRef::from_zid(id), "can_manage").await?;
+    let rows = projects::user_grants(&s.db, auth.tenancy.tenant_id, id, page.keyset()).await?;
+    let (members, next) = page.plain(rows, |row| row.user_id.clone());
+    Ok(Json(json!({"members": members, "next": next})))
+}
+
+#[derive(Deserialize)]
+struct SetProjectMember {
+    role: String,
+}
+
+async fn set_project_member(
+    State(s): State<AppState>,
+    auth: Auth,
+    Path((id, user)): Path<(ProjectId, UserId)>,
+    Json(req): Json<SetProjectMember>,
+) -> Result<StatusCode, ApiError> {
+    change_project_member(&s, &auth, id, user, Some(&req.role)).await?;
+    Ok(StatusCode::NO_CONTENT)
+}
+
+async fn remove_project_member(State(s): State<AppState>, auth: Auth, Path((id, user)): Path<(ProjectId, UserId)>) -> Result<StatusCode, ApiError> {
+    change_project_member(&s, &auth, id, user, None).await?;
+    Ok(StatusCode::NO_CONTENT)
+}
+
+async fn change_project_member(s: &AppState, auth: &Auth, id: ProjectId, user: UserId, role: Option<&str>) -> Result<(), ApiError> {
+    auth.require(s, &ObjectRef::from_zid(id), "can_manage").await?;
+    auth.forbid_impersonation("changing project access")?;
+    let mut tx = auth.begin(s).await?;
+    projects::set_user_grant(&mut tx, id, user, role).await?;
+    tx.commit().await?;
+    Ok(())
 }
 
 #[derive(Deserialize)]

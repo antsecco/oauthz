@@ -1,7 +1,7 @@
 import { useMemo, useState } from "react";
 import { Link, NavLink, Route, Routes, useNavigate, useParams } from "react-router";
 import { api, enc, qs } from "../lib/api";
-import { items, useMe } from "../lib/me";
+import { canCreateOrg, items, useMe } from "../lib/me";
 import { AuditTable } from "../components/AuditTable";
 import { Badge, Button, Card, Confirm, ErrorText, Field, Id, Loading, PageHead, Table, Time, useAction, useLoad } from "../components/ui";
 import { BrandingEditor, FormModal, PolicyEditor, PrincipalPicker, slugify } from "./forms";
@@ -61,12 +61,13 @@ export function OrgSelect({ value, onChange, allowNone, noneLabel = "None (tenan
 }
 
 function CreateOrg({ parentId, onCreated }: { parentId?: string; onCreated: (o: Org) => void }) {
-  const { me } = useMe();
+  const { me, reload } = useMe();
   const [f, setF] = useState({ name: "", slug: "", parent_id: parentId ?? "", touched: false });
-  if (!parentId && !me.permissions.tenant_admin && !(me.orgs ?? []).some((o) => o.admin)) return null;
+  if (!parentId && !canCreateOrg(me) && !(me.orgs ?? []).some((o) => o.admin)) return null;
   return (
     <FormModal label={parentId ? "New sub-organization" : "New organization"} title={parentId ? "New sub-organization" : "New organization"} submit={async () => {
       const o = await api.post<Org>("/api/v1/orgs", { name: f.name, slug: f.slug, parent_id: f.parent_id || undefined });
+      reload();
       onCreated(o);
     }}>
       {() => (
@@ -75,7 +76,7 @@ function CreateOrg({ parentId, onCreated }: { parentId?: string; onCreated: (o: 
           <Field label="Slug" hint="Used in the organization's URL. Lowercase letters, digits and dashes."><input value={f.slug} required pattern="[a-z0-9]([a-z0-9\-]*[a-z0-9])?" onChange={(e) => setF({ ...f, slug: e.target.value, touched: true })} /></Field>
           {!parentId ? (
             <Field label="Parent organization">
-              <OrgSelect value={f.parent_id} onChange={(v) => setF({ ...f, parent_id: v })} allowNone noneLabel={me.permissions.tenant_admin ? "None (top level)" : "Select…"} />
+              <OrgSelect value={f.parent_id} onChange={(v) => setF({ ...f, parent_id: v })} allowNone={canCreateOrg(me)} noneLabel="None (top level)" />
             </Field>
           ) : null}
         </>

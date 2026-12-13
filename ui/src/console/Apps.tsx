@@ -86,6 +86,7 @@ export function ProjectDetail() {
           { h: "Grants", c: (x) => <div className="chips">{x.grant_types.map((g: string) => <Badge key={g}>{grantLabel(g)}</Badge>)}</div> },
         ]} />
       </Card>
+      <ProjectMembers projectId={id} />
       <RegistrationTokens projectId={id} />
       <Card title="Settings">
         <form className="row" onSubmit={async (e) => { e.preventDefault(); if (await a.run(() => api.patch(`/api/v1/projects/${enc(id)}`, { name }))) { setName(null); p.reload(); } }}>
@@ -97,6 +98,49 @@ export function ProjectDetail() {
         <ErrorText error={a.error} />
       </Card>
     </>
+  );
+}
+
+function ProjectMembers({ projectId }: { projectId: string }) {
+  const path = `/api/v1/projects/${enc(projectId)}/members`;
+  const members = useLoad(() => api.list<{ user_id: string; roles: string[] }>(path, "members"), [path]);
+  const [userId, setUserId] = useState("");
+  const [role, setRole] = useState("viewer");
+  if (members.error instanceof ApiError && members.error.status === 403) return null;
+  return (
+    <Card title="Project access" actions={
+      <FormModal label="Set project role" title="Set project role" submit={async () => {
+        await api.put(`${path}/${enc(userId.trim())}`, { role });
+        setUserId("");
+        setRole("viewer");
+        members.reload();
+      }}>
+        {() => (
+          <>
+            <Field label="User ID" hint="Paste the user's ID from their account or the organization members list.">
+              <input required value={userId} onChange={(e) => setUserId(e.target.value)} />
+            </Field>
+            <Field label="Role">
+              <select value={role} onChange={(e) => setRole(e.target.value)}>
+                <option value="viewer">Viewer</option>
+                <option value="editor">Editor</option>
+                <option value="owner">Owner</option>
+              </select>
+            </Field>
+          </>
+        )}
+      </FormModal>
+    }>
+      <ErrorText error={members.error} />
+      <Table rows={members.data} rowKey={(m) => m.user_id} empty="No direct project roles." cols={[
+        { h: "User", c: (m) => <Id id={m.user_id} /> },
+        { h: "Roles", c: (m) => m.roles.join(", ") },
+        { h: "", cls: "right", c: (m) => <Confirm label="Remove" question="Remove this user's direct project roles?" onConfirm={async () => {
+          await api.del(`${path}/${enc(m.user_id)}`);
+          members.reload();
+        }} /> },
+      ]} />
+    </Card>
   );
 }
 
