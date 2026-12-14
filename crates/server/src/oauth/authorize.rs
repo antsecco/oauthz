@@ -321,10 +321,10 @@ pub async fn finish(s: &AppState, t: &Tenancy, req: &AuthRequest, session: &Sess
         if !member {
             return Err(Finish::Denied(OAuthError::new(OAuthErrorCode::AccessDenied, "not a member of this organization")));
         }
-        if let Some(project) = req.project_id {
-            if !super::token::project_allowed(s, t, org_id, project, user.id).await {
-                return Err(Finish::Denied(OAuthError::new(OAuthErrorCode::AccessDenied, "project is no longer accessible")));
-            }
+        if let Some(project) = req.project_id
+            && !super::token::project_allowed(s, t, org_id, project, user.id).await
+        {
+            return Err(Finish::Denied(OAuthError::new(OAuthErrorCode::AccessDenied, "project is no longer accessible")));
         }
         let policy = effective_policy(s, t, org_id).await?;
         let unmet = policy.evaluate(&SessionContext {
