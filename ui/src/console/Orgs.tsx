@@ -5,7 +5,7 @@ import { canCreateOrg, items, useMe } from "../lib/me";
 import { AuditTable } from "../components/AuditTable";
 import { Badge, Button, Card, Confirm, ErrorText, Field, Id, Loading, PageHead, Table, Time, useAction, useLoad } from "../components/ui";
 import { BrandingEditor, FormModal, PolicyEditor, PrincipalPicker, slugify } from "./forms";
-import { ProjectsPanel } from "./Apps";
+import { DirectApps, ProjectsPanel } from "./Apps";
 import { IdpPanel, SaPanel, ScimPanel, TeamsPanel } from "./Access";
 import { SetupLinksPanel } from "./SetupLinks";
 import { DomainsPanel } from "./Tenant";
@@ -117,7 +117,7 @@ export function OrgDetail() {
   const o = org.data;
   const base = `/console/orgs/${enc(id)}`;
   const tabs: [string, string][] = [
-    ["", "Overview"], ["members", "Members"], ["roles", "Roles"], ["teams", "Teams"], ["projects", "Projects"], ["service-accounts", "Service accounts"],
+    ["", "Overview"], ["members", "Members"], ["roles", "Roles"], ["teams", "Teams"], ["projects", "Projects"], ["apps", "Applications"], ["service-accounts", "Service accounts"],
     ["policy", "Access policy"], ["branding", "Branding"], ["domains", "Domains"], ["sso", "SSO"], ["scim", "SCIM"], ["setup-links", "Setup links"], ["audit", "Audit"],
   ];
   return (
@@ -137,6 +137,7 @@ export function OrgDetail() {
         <Route path="roles" element={<RolesPanel orgId={o.id} />} />
         <Route path="teams" element={<TeamsPanel orgId={o.id} />} />
         <Route path="projects" element={<ProjectsPanel orgId={o.id} />} />
+        <Route path="apps" element={<DirectApps orgId={o.id} />} />
         <Route path="service-accounts" element={<SaPanel orgId={o.id} />} />
         <Route path="policy" element={<OrgPolicy org={o} reload={org.reload} />} />
         <Route path="branding" element={<Card title="Branding"><BrandingEditor value={o.branding} onSave={async (branding) => { await api.patch(`/api/v1/orgs/${enc(o.id)}`, { branding }); org.reload(); }} /></Card>} />

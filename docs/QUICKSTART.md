@@ -34,10 +34,16 @@ existing account.
 ## 3. Sign in
 
 Open <http://localhost:8080/ui/> and sign in as `you@example.com`. In the
-admin console, create an organization, a project in it and an app in the
-project: the app's client ID and secret, with the discovery URL
-`http://localhost:8080/.well-known/openid-configuration`, are what your
-application's OIDC library needs.
+admin console, go to **Tenant applications → New application** to register
+a client that serves the tenant. To register a client for one organization,
+use that organization's **Applications** tab. Projects can still group
+their own clients.
+
+For a React app, choose **Single-page app** and enter its exact callback
+URL. Copy the app's **Client ID** from **Credentials**. Use the tenant's
+issuer as the OIDC authority. In this example the discovery document is
+`http://localhost:8080/.well-known/openid-configuration`. Single-page apps
+use PKCE and have no client secret.
 
 ## Next
 

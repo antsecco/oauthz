@@ -92,6 +92,7 @@ pub async fn exchange(s: &AppState, t: &Tenancy, ctx: AuditCtx, app: &AppRecord,
             if !for_me(&ac) {
                 return Err(OAuthError::invalid_grant("the actor token was not issued to or for this client"));
             }
+            super::authorize::check_org_owner(s, t, &app.app, ac.get("org_id").and_then(Value::as_str).and_then(|org| org.parse().ok())).await?;
             if ac.get("act").is_some() {
                 return Err(OAuthError::invalid_grant("the actor token must not itself be delegated or impersonated"));
             }

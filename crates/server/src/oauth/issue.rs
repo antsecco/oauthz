@@ -151,6 +151,13 @@ pub fn user_claims(user: &User, scopes: &[String]) -> Map<String, Value> {
 }
 
 pub async fn issue(s: &AppState, t: &Tenancy, tx: &mut AuditedTx, g: Grant<'_>) -> Result<Issued, OAuthError> {
+    if g.app.org_id.is_some() {
+        let org = g.org_id.as_deref().and_then(|id| id.parse().ok());
+        super::authorize::check_org_owner(s, t, g.app, org).await?;
+        if t.org_id.is_some() && t.org_id != org {
+            super::authorize::check_org_owner(s, t, g.app, t.org_id).await?;
+        }
+    }
     let key = signing_key(s, t.tenant_id, DEFAULT_ALG).await.map_err(|e| server_error(e.detail))?;
     let iat = now();
     let ttl = oauthz_store::tenants::settings(&s.db, t.tenant_id).await.map_err(|e| server_error(e.to_string()))?;

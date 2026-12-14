@@ -485,7 +485,7 @@ async fn client_credentials(s: &AppState, t: &Tenancy, ctx: AuditCtx, app: &AppR
             user: None,
             scopes,
             session_id: None,
-            org_id: None,
+            org_id: app.app.org_id.map(|org| t.org_id.unwrap_or(org).to_string()),
             auth_time: None,
             amr: Vec::new(),
             nonce: None,

@@ -222,7 +222,8 @@ pub enum AppType {
 pub struct App {
     pub id: AppId,
     pub tenant_id: TenantId,
-    pub project_id: ProjectId,
+    pub project_id: Option<ProjectId>,
+    pub org_id: Option<OrgId>,
     pub name: String,
     pub app_type: AppType,
     /// The OAuth `client_id`: the app's zid string.

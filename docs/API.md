@@ -55,6 +55,25 @@ user grants with `GET /api/v1/projects/{id}/members`. Use
 or `viewer` to replace that user's direct grant. `DELETE` removes their
 direct grant. Inherited access remains in effect.
 
+## OAuth client ownership
+
+Register a tenant-owned client with `POST /api/v1/apps` as a tenant admin,
+or an organization-owned client with `POST /api/v1/orgs/{id}/apps` as an
+admin of that organization. Both accept the same fields as
+`POST /api/v1/projects/{id}/apps`, including the client's explicit redirect
+URIs. Every registration generates its own `client_id`.
+
+`GET /api/v1/apps` lists visible clients. Use `scope=tenant` for directly
+tenant-owned clients or `org_id={id}` for directly organization-owned
+clients. In the response, `project_id` and `org_id` identify the direct
+owner. Both are null for a tenant-owned client.
+
+Use a tenant issuer for a tenant-wide sign-in. For an organization-owned
+client, oauthz defaults to the owning organization when the authorization
+request has no organization context. Calls through an org host or with an
+explicit `org_id` must stay within the owner's subtree. Sign-in follows
+the resulting organization's membership and sign-in policy.
+
 ## Dynamic client registration
 
 Apps can register themselves (RFC 7591) with an **initial access token**,

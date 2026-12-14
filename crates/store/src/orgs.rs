@@ -177,6 +177,7 @@ pub async fn delete(tx: &mut AuditedTx, org_id: OrgId) -> Result<u64> {
     let owned: Vec<(String,)> = sqlx::query_as(
         "SELECT id FROM teams WHERE org_id = ANY($1)
          UNION ALL SELECT id FROM projects WHERE org_id = ANY($1)
+         UNION ALL SELECT id FROM apps WHERE org_id = ANY($1)
          UNION ALL SELECT a.id FROM apps a JOIN projects p ON p.id = a.project_id WHERE p.org_id = ANY($1)
          UNION ALL SELECT id FROM service_accounts WHERE org_id = ANY($1)",
     )

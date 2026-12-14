@@ -67,7 +67,9 @@ type project
 
 type app
   relation project: [project]
-  relation admin: [user, sa, team#member] or editor from project
+  relation org: [org]
+  relation tenant: [tenant]
+  relation admin: [user, sa, team#member] or editor from project or admin from org or admin from tenant
   relation viewer: [user, sa, team#member] or admin or viewer from project
 "#;
 
