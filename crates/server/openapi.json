@@ -907,13 +907,27 @@
                               "string",
                               "null"
                             ]
+                          },
+                          "backchannel_token_delivery_mode": {
+                            "type": [
+                              "string",
+                              "null"
+                            ]
+                          },
+                          "backchannel_client_notification_endpoint": {
+                            "type": [
+                              "string",
+                              "null"
+                            ]
                           }
                         },
                         "required": [
                           "allowed_orgs",
                           "allowed_scopes",
                           "app_type",
+                          "backchannel_client_notification_endpoint",
                           "backchannel_logout_uri",
+                          "backchannel_token_delivery_mode",
                           "client_id",
                           "confidential",
                           "description",
@@ -1222,13 +1236,27 @@
                         "string",
                         "null"
                       ]
+                    },
+                    "backchannel_token_delivery_mode": {
+                      "type": [
+                        "string",
+                        "null"
+                      ]
+                    },
+                    "backchannel_client_notification_endpoint": {
+                      "type": [
+                        "string",
+                        "null"
+                      ]
                     }
                   },
                   "required": [
                     "allowed_orgs",
                     "allowed_scopes",
                     "app_type",
+                    "backchannel_client_notification_endpoint",
                     "backchannel_logout_uri",
+                    "backchannel_token_delivery_mode",
                     "client_id",
                     "confidential",
                     "description",
@@ -1419,13 +1447,27 @@
                         "string",
                         "null"
                       ]
+                    },
+                    "backchannel_token_delivery_mode": {
+                      "type": [
+                        "string",
+                        "null"
+                      ]
+                    },
+                    "backchannel_client_notification_endpoint": {
+                      "type": [
+                        "string",
+                        "null"
+                      ]
                     }
                   },
                   "required": [
                     "allowed_orgs",
                     "allowed_scopes",
                     "app_type",
+                    "backchannel_client_notification_endpoint",
                     "backchannel_logout_uri",
+                    "backchannel_token_delivery_mode",
                     "client_id",
                     "confidential",
                     "description",
@@ -1754,13 +1796,27 @@
                         "string",
                         "null"
                       ]
+                    },
+                    "backchannel_token_delivery_mode": {
+                      "type": [
+                        "string",
+                        "null"
+                      ]
+                    },
+                    "backchannel_client_notification_endpoint": {
+                      "type": [
+                        "string",
+                        "null"
+                      ]
                     }
                   },
                   "required": [
                     "allowed_orgs",
                     "allowed_scopes",
                     "app_type",
+                    "backchannel_client_notification_endpoint",
                     "backchannel_logout_uri",
+                    "backchannel_token_delivery_mode",
                     "client_id",
                     "confidential",
                     "description",
@@ -6432,13 +6488,27 @@
                         "string",
                         "null"
                       ]
+                    },
+                    "backchannel_token_delivery_mode": {
+                      "type": [
+                        "string",
+                        "null"
+                      ]
+                    },
+                    "backchannel_client_notification_endpoint": {
+                      "type": [
+                        "string",
+                        "null"
+                      ]
                     }
                   },
                   "required": [
                     "allowed_orgs",
                     "allowed_scopes",
                     "app_type",
+                    "backchannel_client_notification_endpoint",
                     "backchannel_logout_uri",
+                    "backchannel_token_delivery_mode",
                     "client_id",
                     "confidential",
                     "description",
@@ -7423,13 +7493,27 @@
                               "string",
                               "null"
                             ]
+                          },
+                          "backchannel_token_delivery_mode": {
+                            "type": [
+                              "string",
+                              "null"
+                            ]
+                          },
+                          "backchannel_client_notification_endpoint": {
+                            "type": [
+                              "string",
+                              "null"
+                            ]
                           }
                         },
                         "required": [
                           "allowed_orgs",
                           "allowed_scopes",
                           "app_type",
+                          "backchannel_client_notification_endpoint",
                           "backchannel_logout_uri",
+                          "backchannel_token_delivery_mode",
                           "client_id",
                           "confidential",
                           "description",
@@ -7748,13 +7832,27 @@
                         "string",
                         "null"
                       ]
+                    },
+                    "backchannel_token_delivery_mode": {
+                      "type": [
+                        "string",
+                        "null"
+                      ]
+                    },
+                    "backchannel_client_notification_endpoint": {
+                      "type": [
+                        "string",
+                        "null"
+                      ]
                     }
                   },
                   "required": [
                     "allowed_orgs",
                     "allowed_scopes",
                     "app_type",
+                    "backchannel_client_notification_endpoint",
                     "backchannel_logout_uri",
+                    "backchannel_token_delivery_mode",
                     "client_id",
                     "confidential",
                     "description",
@@ -11506,12 +11604,24 @@
                           "type"
                         ]
                       }
+                    },
+                    "ciba": {
+                      "type": "object",
+                      "properties": {
+                        "notify": {
+                          "type": "string"
+                        }
+                      },
+                      "required": [
+                        "notify"
+                      ]
                     }
                   },
                   "required": [
                     "access_token_ttl_secs",
                     "audit_retention_days",
                     "authorization_details_types",
+                    "ciba",
                     "cors_origins",
                     "id_token_ttl_secs",
                     "login",
@@ -11761,12 +11871,24 @@
                           "type"
                         ]
                       }
+                    },
+                    "ciba": {
+                      "type": "object",
+                      "properties": {
+                        "notify": {
+                          "type": "string"
+                        }
+                      },
+                      "required": [
+                        "notify"
+                      ]
                     }
                   },
                   "required": [
                     "access_token_ttl_secs",
                     "audit_retention_days",
                     "authorization_details_types",
+                    "ciba",
                     "cors_origins",
                     "id_token_ttl_secs",
                     "login",

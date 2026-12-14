@@ -177,7 +177,9 @@ export interface Operations {
         allowed_orgs: Array<string> | null;
         allowed_scopes: Array<string> | null;
         app_type: string;
+        backchannel_client_notification_endpoint: string | null;
         backchannel_logout_uri: string | null;
+        backchannel_token_delivery_mode: string | null;
         client_id: string | null;
         confidential: boolean;
         description: string | null;
@@ -233,7 +235,9 @@ export interface Operations {
       allowed_orgs: Array<string> | null;
       allowed_scopes: Array<string> | null;
       app_type: string;
+      backchannel_client_notification_endpoint: string | null;
       backchannel_logout_uri: string | null;
+      backchannel_token_delivery_mode: string | null;
       client_id: string | null;
       client_secret?: string | null;
       confidential: boolean;
@@ -266,7 +270,9 @@ export interface Operations {
       allowed_orgs: Array<string> | null;
       allowed_scopes: Array<string> | null;
       app_type: string;
+      backchannel_client_notification_endpoint: string | null;
       backchannel_logout_uri: string | null;
+      backchannel_token_delivery_mode: string | null;
       client_id: string | null;
       confidential: boolean;
       description: string | null;
@@ -319,7 +325,9 @@ export interface Operations {
       allowed_orgs: Array<string> | null;
       allowed_scopes: Array<string> | null;
       app_type: string;
+      backchannel_client_notification_endpoint: string | null;
       backchannel_logout_uri: string | null;
+      backchannel_token_delivery_mode: string | null;
       client_id: string | null;
       confidential: boolean;
       description: string | null;
@@ -1359,7 +1367,9 @@ export interface Operations {
       allowed_orgs: Array<string> | null;
       allowed_scopes: Array<string> | null;
       app_type: string;
+      backchannel_client_notification_endpoint: string | null;
       backchannel_logout_uri: string | null;
+      backchannel_token_delivery_mode: string | null;
       client_id: string | null;
       client_secret?: string | null;
       confidential: boolean;
@@ -1581,7 +1591,9 @@ export interface Operations {
         allowed_orgs: Array<string> | null;
         allowed_scopes: Array<string> | null;
         app_type: string;
+        backchannel_client_notification_endpoint: string | null;
         backchannel_logout_uri: string | null;
+        backchannel_token_delivery_mode: string | null;
         client_id: string | null;
         confidential: boolean;
         description: string | null;
@@ -1638,7 +1650,9 @@ export interface Operations {
       allowed_orgs: Array<string> | null;
       allowed_scopes: Array<string> | null;
       app_type: string;
+      backchannel_client_notification_endpoint: string | null;
       backchannel_logout_uri: string | null;
+      backchannel_token_delivery_mode: string | null;
       client_id: string | null;
       client_secret?: string | null;
       confidential: boolean;
@@ -2505,6 +2519,9 @@ export interface Operations {
         locations: Array<string>;
         type: string;
       }>;
+      ciba: {
+        notify: string;
+      };
       cors_origins: Array<string>;
       id_token_ttl_secs: number;
       login: {
@@ -2566,6 +2583,9 @@ export interface Operations {
         locations: Array<string>;
         type: string;
       }>;
+      ciba: {
+        notify: string;
+      };
       cors_origins: Array<string>;
       id_token_ttl_secs: number;
       login: {
