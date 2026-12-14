@@ -14,6 +14,7 @@ use axum::http::{Method, Request, StatusCode};
 use base64::Engine as _;
 use http_body_util::BodyExt;
 use serde_json::{Value, json};
+use std::net::{IpAddr, Ipv4Addr};
 use tower::ServiceExt;
 
 const VERIFIER: &str = "dBjftJeZ4CVP-mB92K27uhbUJU1p1r_wW1gFWFOEjXk";
@@ -21,27 +22,33 @@ const CHALLENGE: &str = "E9Melhoa2OwvFrEMTJguCHaoeK1t8URWbuGJSstw-cM";
 const TOKEN_EXCHANGE: &str = "urn:ietf:params:oauth:grant-type:token-exchange";
 const ACCESS_TOKEN: &str = "urn:ietf:params:oauth:token-type:access_token";
 /// The proxy's address, inside `OAUTHZ_CLIENT_CERT_PROXIES`.
-const PROXY: [u8; 4] = [10, 1, 2, 3];
-const STRANGER: [u8; 4] = [203, 0, 113, 50];
+const PROXY: IpAddr = IpAddr::V4(Ipv4Addr::new(10, 1, 2, 3));
+const STRANGER: IpAddr = IpAddr::V4(Ipv4Addr::new(203, 0, 113, 50));
+/// A proxy listed in its IPv4-mapped IPv6 form.
+const MAPPED_PROXY: &str = "::ffff:192.0.2.9";
 
 /// Client certificates: `client` and `other` from the trusted CA, `rogue`
-/// with `client`'s name from another CA, `own` self-signed.
+/// with `client`'s name from another CA, `own` self-signed, `chained` with
+/// `client`'s name from `intermediate`, which the trusted CA issued.
 struct Certs {
     ca_pem: String,
     client: Vec<u8>,
+    chained: Vec<u8>,
+    intermediate: Vec<u8>,
     other: Vec<u8>,
     rogue: Vec<u8>,
     own: Vec<u8>,
 }
 
 fn certs() -> Certs {
-    let ca = |cn: &str| {
+    let ca_params = |cn: &str| {
         let mut p = rcgen::CertificateParams::new(Vec::<String>::new()).unwrap();
         p.is_ca = rcgen::IsCa::Ca(rcgen::BasicConstraints::Unconstrained);
         p.distinguished_name.push(rcgen::DnType::CommonName, cn);
         p.key_usages = vec![rcgen::KeyUsagePurpose::KeyCertSign, rcgen::KeyUsagePurpose::DigitalSignature];
-        rcgen::CertifiedIssuer::self_signed(p, rcgen::KeyPair::generate().unwrap()).unwrap()
+        p
     };
+    let ca = |cn: &str| rcgen::CertifiedIssuer::self_signed(ca_params(cn), rcgen::KeyPair::generate().unwrap()).unwrap();
     let params = |dns: &str| {
         let mut p = rcgen::CertificateParams::new(vec![dns.to_owned()]).unwrap();
         p.distinguished_name = rcgen::DistinguishedName::new();
@@ -54,9 +61,12 @@ fn certs() -> Certs {
     let leaf = |issuer: &rcgen::CertifiedIssuer<'_, rcgen::KeyPair>, dns: &str| {
         params(dns).signed_by(&rcgen::KeyPair::generate().unwrap(), issuer).unwrap().der().to_vec()
     };
+    let intermediate = rcgen::CertifiedIssuer::signed_by(ca_params("oauthz test intermediate"), rcgen::KeyPair::generate().unwrap(), &trusted).unwrap();
     Certs {
         ca_pem: trusted.pem(),
         client: leaf(&trusted, "client.example"),
+        chained: leaf(&intermediate, "client.example"),
+        intermediate: intermediate.der().to_vec(),
         other: leaf(&trusted, "other.example"),
         rogue: leaf(&untrusted, "client.example"),
         own: params("own.example").self_signed(&rcgen::KeyPair::generate().unwrap()).unwrap().der().to_vec(),
@@ -73,7 +83,7 @@ fn x5c_jwks(der: &[u8]) -> Value {
 }
 
 /// A request arriving from `peer` (the harness's requests have no peer).
-async fn from(app: &axum::Router, peer: Option<[u8; 4]>, method: Method, path: &str, headers: &[(&str, String)], body: Option<String>) -> Raw {
+async fn from(app: &axum::Router, peer: Option<IpAddr>, method: Method, path: &str, headers: &[(&str, String)], body: Option<String>) -> Raw {
     let method_name = method.clone();
     let mut req = Request::builder().method(method).uri(path).header("host", BASE).header("x-forwarded-for", "203.0.113.7");
     for (k, v) in headers {
@@ -177,7 +187,7 @@ async fn setup_mtls(dir_ca: bool) -> Option<(Ctx, Certs)> {
         c.client_certs = oauthz_server::config::ClientCertSettings {
             ca_file: dir_ca.then_some(ca_file.clone()),
             header: Some(axum::http::HeaderName::from_static("client-cert")),
-            proxies: vec!["10.0.0.0/8".parse().unwrap()],
+            proxies: vec!["10.0.0.0/8".parse().unwrap(), format!("{MAPPED_PROXY}/128").parse().unwrap()],
         };
     })
     .await;
@@ -242,6 +252,23 @@ async fn tls_client_auth_needs_a_trusted_chain_and_the_registered_subject() {
     refused(from(&w.app, None, Method::POST, "/oauth/token", &h, Some(enc(&cc))).await, "from an unknown peer");
     refused(w.post("/oauth/token", None, &[("client-cert", ":bm90IGEgY2VydA==:".into())], &cc).await, "not a certificate");
     refused(w.post("/oauth/token", None, &[("client-cert", "%ff".into())], &cc).await, "unreadable");
+    // A peer matches a proxy listed in either address form.
+    let ip = |s: &str| Some(s.parse::<IpAddr>().unwrap());
+    assert_eq!(from(&w.app, ip(MAPPED_PROXY), Method::POST, "/oauth/token", &h, Some(enc(&cc))).await.status, StatusCode::OK, "IPv4-mapped listing");
+    assert_eq!(from(&w.app, ip("::ffff:10.1.2.3"), Method::POST, "/oauth/token", &h, Some(enc(&cc))).await.status, StatusCode::OK, "IPv4-mapped peer");
+    refused(from(&w.app, ip("::ffff:203.0.113.50"), Method::POST, "/oauth/token", &h, Some(enc(&cc))).await, "a mapped stranger");
+    // A leaf from an intermediate CA needs the intermediate, which RFC 9440
+    // proxies send in Client-Cert-Chain (or a PEM header carries along).
+    refused(w.post("/oauth/token", Some(&c.chained), &[], &cc).await, "without its intermediate");
+    let chain = ("client-cert-chain", format!(":{}:", base64::engine::general_purpose::STANDARD.encode(&c.intermediate)));
+    assert_eq!(w.post("/oauth/token", Some(&c.chained), std::slice::from_ref(&chain), &cc).await.status, StatusCode::OK, "with Client-Cert-Chain");
+    let pem = |d: &[u8]| format!("-----BEGIN CERTIFICATE-----\n{}\n-----END CERTIFICATE-----\n", base64::engine::general_purpose::STANDARD.encode(d));
+    let pem_chain = ("client-cert", format!("{}{}", pem(&c.chained), pem(&c.intermediate)).replace('\n', " "));
+    assert_eq!(w.post("/oauth/token", None, &[pem_chain], &cc).await.status, StatusCode::OK, "as a PEM chain");
+    refused(w.post("/oauth/token", Some(&c.chained), &[("client-cert-chain", ":!!:".into())], &cc).await, "an unreadable chain");
+    // The chain is ignored, like the certificate, from anyone else.
+    let hc = vec![("content-type", FORM.to_owned()), forwarded(&c.chained), chain.clone()];
+    refused(from(&w.app, Some(STRANGER), Method::POST, "/oauth/token", &hc, Some(enc(&cc))).await, "a chain from a stranger");
 
     // The other endpoints that authenticate clients take it too.
     let r = w.post("/oauth/introspect", Some(&c.client), &[], &[("client_id", &id), ("token", "nothing")]).await;
@@ -413,6 +440,23 @@ async fn certificate_bound_tokens() {
     assert!(r.json()["error_description"].as_str().unwrap().contains("different TLS client certificate"), "{}", r.json());
     let r = w.post("/oauth/token", Some(&c.own), &[], &refresh).await;
     assert_eq!(r.status, StatusCode::OK, "{}", r.json());
+
+    // Once the app stops binding tokens, a refresh token bound before still
+    // needs its certificate; the one it is exchanged for is not bound.
+    let rt = r.json()["refresh_token"].as_str().unwrap().to_owned();
+    let (s, a) = w.api(Method::PATCH, &format!("/api/v1/apps/{spa}"), Some(json!({"tls_client_certificate_bound_access_tokens": false}))).await;
+    assert_eq!(s, StatusCode::OK, "{a}");
+    let refresh = [("grant_type", "refresh_token"), ("client_id", spa.as_str()), ("refresh_token", rt.as_str())];
+    for (cert, which) in [(None, "no certificate"), (Some(&c.client), "another certificate")] {
+        let r = w.post("/oauth/token", cert, &[], &refresh).await;
+        assert_eq!(oauth_error(&r), (StatusCode::BAD_REQUEST, "invalid_grant".into()), "{which}: {}", r.json());
+    }
+    let r = w.post("/oauth/token", Some(&c.own), &[], &refresh).await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.json());
+    assert!(jwt_claims(r.json()["access_token"].as_str().unwrap()).get("cnf").is_none(), "no longer bound");
+    let rt = r.json()["refresh_token"].as_str().unwrap().to_owned();
+    let r = w.post("/oauth/token", None, &[], &[("grant_type", "refresh_token"), ("client_id", spa.as_str()), ("refresh_token", rt.as_str())]).await;
+    assert_eq!(r.status, StatusCode::OK, "the new refresh token is not bound: {}", r.json());
 }
 
 /// REQ-MTLS-008: registration checks: the method's settings, one subject,
@@ -450,6 +494,23 @@ async fn mtls_settings_are_checked() {
         assert_eq!(s, StatusCode::BAD_REQUEST, "{why}: {e}");
         assert!(e["detail"].as_str().unwrap().contains(why), "{why}: {e}");
     }
+    // A certificate verifies no signature: what needs one needs a signing key.
+    let (s, e) = w.create_app(svc(json!({"token_endpoint_auth_method": "private_key_jwt", "jwks": x5c_jwks(&c.own)}))).await;
+    assert_eq!(s, StatusCode::BAD_REQUEST, "{e}");
+    assert!(e["detail"].as_str().unwrap().contains("private_key_jwt requires jwks with a signing key"), "{e}");
+    let own = w.app_id(svc(json!({"token_endpoint_auth_method": "self_signed_tls_client_auth", "jwks": x5c_jwks(&c.own)}))).await;
+    let (s, e) = w.api(Method::PATCH, &format!("/api/v1/apps/{own}"), Some(json!({"require_signed_request_object": true}))).await;
+    assert_eq!(s, StatusCode::BAD_REQUEST, "{e}");
+    assert!(e["detail"].as_str().unwrap().contains("require_signed_request_object requires jwks with a signing key"), "{e}");
+    // A set may hold both: a certificate and a signing key.
+    let mut signing = oauthz_oidc::pq::PqSigningKey::generate(oauthz_oidc::pq::PqAlg::MlDsa65).unwrap().public_jwk().clone();
+    signing["kid"] = json!("k1");
+    let mut mixed = x5c_jwks(&c.own);
+    mixed["keys"].as_array_mut().unwrap().push(signing);
+    let (s, a) = w.api(Method::PATCH, &format!("/api/v1/apps/{own}"), Some(json!({"jwks": mixed, "require_signed_request_object": true}))).await;
+    assert_eq!(s, StatusCode::OK, "{a}");
+    let (s, a) = w.create_app(svc(json!({"token_endpoint_auth_method": "private_key_jwt", "jwks": mixed}))).await;
+    assert_eq!(s, StatusCode::CREATED, "{a}");
     // A key with a certificate carries no private parameters.
     let mut leaky = x5c_jwks(&c.own);
     leaky["keys"][0]["d"] = json!("secret");

@@ -130,7 +130,7 @@ TLS-terminating proxy you trust:
 | Variable | |
 |---|---|
 | `OAUTHZ_CLIENT_CERT_CA_FILE` | PEM bundle of the CAs `tls_client_auth` certificates must chain to. Default: `OAUTHZ_TLS_CA_FILE`. Without either, only `self_signed_tls_client_auth` is offered. |
-| `OAUTHZ_CLIENT_CERT_HEADER` | The header the proxy forwards the client certificate in: RFC 9440 `Client-Cert` (`:base64 DER:`), URL-encoded PEM (nginx `$ssl_client_escaped_cert`, AWS ALB `X-Amzn-Mtls-Clientcert`), PEM or base64 DER. |
+| `OAUTHZ_CLIENT_CERT_HEADER` | The header the proxy forwards the client certificate in: RFC 9440 `Client-Cert` (`:base64 DER:`), URL-encoded PEM (nginx `$ssl_client_escaped_cert`, AWS ALB `X-Amzn-Mtls-Clientcert`), PEM or base64 DER. A PEM value may carry the intermediates; with RFC 9440 they come in `<header>-Chain` (`Client-Cert-Chain`), which is also removed from every request and believed only from the proxies. A proxy is matched by its address in either IPv4 or IPv4-mapped IPv6 form. |
 | `OAUTHZ_CLIENT_CERT_PROXIES` | Comma-separated IPs or CIDR ranges of the proxies allowed to set that header. Set both or neither. |
 
 * The header is believed only on a connection from one of

@@ -61,10 +61,6 @@ impl<S: Send + Sync> FromRequestParts<S> for Presented {
 /// have become spaces) or bare base64 DER. A PEM value may hold the chain.
 pub fn parse_header(value: &str) -> Option<Vec<CertificateDer<'static>>> {
     let value = value.trim();
-    let b64 = |s: &str| {
-        let s: String = s.chars().filter(|c| !c.is_ascii_whitespace()).collect();
-        base64::engine::general_purpose::STANDARD.decode(s).ok().filter(|d| !d.is_empty()).map(CertificateDer::from)
-    };
     if let Some(inner) = value.strip_prefix(':').and_then(|v| v.strip_suffix(':')) {
         return Some(vec![b64(inner)?]);
     }
@@ -91,19 +87,50 @@ pub fn parse_header(value: &str) -> Option<Vec<CertificateDer<'static>>> {
     Some(chain)
 }
 
+/// Standard base64 with or without padding: RFC 8941 §4.2.7 has recipients
+/// of byte sequences synthesize missing padding.
+fn b64(s: &str) -> Option<CertificateDer<'static>> {
+    use base64::engine::{DecodePaddingMode, GeneralPurpose, GeneralPurposeConfig};
+    const LENIENT: GeneralPurpose =
+        GeneralPurpose::new(&base64::alphabet::STANDARD, GeneralPurposeConfig::new().with_decode_padding_mode(DecodePaddingMode::Indifferent));
+    let s: String = s.chars().filter(|c| !c.is_ascii_whitespace()).collect();
+    LENIENT.decode(s).ok().filter(|d| !d.is_empty()).map(CertificateDer::from)
+}
+
+/// Parses an RFC 9440 `Client-Cert-Chain`: a list of byte sequences.
+pub fn parse_chain_header(value: &str) -> Option<Vec<CertificateDer<'static>>> {
+    value.split(',').map(str::trim).filter(|v| !v.is_empty()).map(|v| v.strip_prefix(':').and_then(|v| v.strip_suffix(':')).and_then(b64)).collect()
+}
+
+/// The RFC 9440 chain header that goes with the configured one
+/// (`Client-Cert` → `Client-Cert-Chain`).
+fn chain_header(name: &axum::http::HeaderName) -> Option<axum::http::HeaderName> {
+    axum::http::HeaderName::try_from(format!("{name}-chain")).ok()
+}
+
 /// Middleware: takes the client certificate from the configured header,
 /// but only on a connection from a trusted proxy and only when the
-/// connection did not present one itself. The header is always removed,
+/// connection did not present one itself. The headers are always removed,
 /// so nothing downstream can mistake an untrusted one for the real thing.
+/// Intermediates come with a PEM chain in the header or, per RFC 9440, in
+/// `<header>-Chain`.
 pub async fn from_proxy(State(s): State<AppState>, mut req: Request, next: Next) -> Response {
     let settings = &s.config.client_certs;
+    let chain = settings.header.as_ref().and_then(chain_header).and_then(|n| req.headers_mut().remove(n));
     if let Some(name) = &settings.header
         && let Some(value) = req.headers_mut().remove(name)
         && req.extensions().get::<ClientCert>().is_none()
         && let Some(ConnectInfo(peer)) = req.extensions().get::<ConnectInfo<SocketAddr>>()
-        && settings.proxies.iter().any(|net| net.contains(&peer.ip().to_canonical()))
+        // An IPv4-mapped peer matches a proxy listed either way.
+        && settings.proxies.iter().any(|net| net.contains(&peer.ip()) || net.contains(&peer.ip().to_canonical()))
     {
-        match value.to_str().ok().and_then(parse_header).and_then(ClientCert::new) {
+        let certs = value.to_str().ok().and_then(parse_header).and_then(|mut certs| {
+            if let Some(chain) = &chain {
+                certs.extend(chain.to_str().ok().and_then(parse_chain_header)?);
+            }
+            Some(certs)
+        });
+        match certs.and_then(ClientCert::new) {
             Some(cert) => {
                 req.extensions_mut().insert(cert);
             }
@@ -134,9 +161,26 @@ mod tests {
         let escaped: String = percent_encoding::utf8_percent_encode(&pem, percent_encoding::NON_ALPHANUMERIC).to_string();
         assert_eq!(parse_header(&escaped), one);
         assert_eq!(parse_header(&format!("{pem}{pem}")).map(|c| c.len()), Some(2));
+        // RFC 8941 recipients synthesize missing padding.
+        assert_eq!(parse_header(&format!(":{}:", b64.trim_end_matches('='))), one);
+        assert_eq!(parse_header(":AQIDBA:"), Some(vec![CertificateDer::from(vec![1u8, 2, 3, 4])]), "AQIDBA== without its padding");
         for bad in ["", "::", ":!!:", "!!", "%ff%fe", "-----BEGIN CERTIFICATE-----abc", "-----BEGIN CERTIFICATE-----!!-----END CERTIFICATE-----"] {
             assert_eq!(parse_header(bad), None, "{bad:?}");
         }
+    }
+
+    #[test]
+    fn rfc_9440_chains_are_lists_of_byte_sequences() {
+        let (a, b) = (der(), der());
+        let enc = |d: &[u8]| base64::engine::general_purpose::STANDARD.encode(d);
+        let both = Some(vec![CertificateDer::from(a.clone()), CertificateDer::from(b.clone())]);
+        assert_eq!(parse_chain_header(&format!(":{}:, :{}:", enc(&a), enc(&b))), both);
+        assert_eq!(parse_chain_header(&format!(":{}:,:{}:,", enc(&a), enc(&b))), both);
+        assert_eq!(parse_chain_header(""), Some(Vec::new()));
+        for bad in [":!!:", "abc", ":abc", ":YQ==:, junk"] {
+            assert_eq!(parse_chain_header(bad), None, "{bad:?}");
+        }
+        assert_eq!(chain_header(&axum::http::HeaderName::from_static("client-cert")).unwrap(), "client-cert-chain");
     }
 
     #[test]

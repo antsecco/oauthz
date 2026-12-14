@@ -411,8 +411,10 @@ function AppForm({ app, onSaved }: { app: any; onSaved: () => void }) {
           require_signed_request_object: f.require_signed_request_object,
           resource_uri: f.resource_uri || null,
           authorization_details_types: f.detail_types.split(/[\s,]+/).filter(Boolean),
-          // Exactly one subject with tls_client_auth, none otherwise.
-          ...Object.fromEntries(TLS_SUBJECTS.map(([k]) => [k, f.auth_method === "tls_client_auth" && k === f.tls_subject ? f.tls_value.trim() || null : null])),
+          // Exactly one subject with tls_client_auth, none otherwise. A DN
+          // keeps trailing spaces, which RFC 4514 escapes (`CN=a\ `).
+          ...Object.fromEntries(TLS_SUBJECTS.map(([k]) => [k, f.auth_method === "tls_client_auth" && k === f.tls_subject && f.tls_value.trim()
+            ? (k === "tls_client_auth_subject_dn" ? f.tls_value.trimStart() : f.tls_value.trim()) : null])),
           tls_client_certificate_bound_access_tokens: f.cert_bound,
         }));
         if (ok) { setSaved(true); onSaved(); }

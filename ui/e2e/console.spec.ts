@@ -398,6 +398,13 @@ test("an app is set up for mutual-TLS client authentication with certificate-bou
   await page.reload();
   await expect(page.getByLabel("Certificate subject field")).toHaveValue("tls_client_auth_san_dns");
   await expect(page.getByLabel("Certificate subject", { exact: true })).toHaveValue("billing.example");
+  // A subject DN keeps an escaped trailing space (RFC 4514).
+  await page.getByLabel("Certificate subject field").selectOption("tls_client_auth_subject_dn");
+  await page.getByLabel("Certificate subject", { exact: true }).fill("  CN=billing\\ ");
+  await page.getByRole("button", { name: "Save" }).click();
+  await expect(page.getByText("Saved.")).toBeVisible();
+  app = await admin(request, "GET", `/api/v1/apps/${encodeURIComponent(id)}`);
+  expect(app.body).toMatchObject({ tls_client_auth_subject_dn: "CN=billing\\ ", tls_client_auth_san_dns: null });
   // Another method drops the subject.
   await page.getByLabel("Client authentication").selectOption("client_secret_basic");
   await expect(page.getByLabel("Certificate subject field")).toBeHidden();

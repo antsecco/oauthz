@@ -252,7 +252,7 @@ async fn token_inner(s: &AppState, t: &Tenancy, meta: RequestMeta, headers: &Hea
     let bind = super::issue::Binding { jkt: dpop.as_deref(), x5t };
     match kind {
         GrantKind::Code => code_grant(s, t, ctx, &app, f, bind).await,
-        GrantKind::Refresh => refresh_grant(s, t, ctx, &app, f, bind).await,
+        GrantKind::Refresh => refresh_grant(s, t, ctx, &app, f, bind, cert.map(ClientCert::thumbprint)).await,
         GrantKind::ClientCredentials => client_credentials(s, t, ctx, &app, f, bind).await,
         GrantKind::Device => super::device::device_grant(s, t, ctx, &app, f.device_code.as_deref(), bind).await,
         GrantKind::Exchange => {
@@ -410,7 +410,18 @@ async fn code_grant(s: &AppState, t: &Tenancy, ctx: AuditCtx, app: &AppRecord, f
     }
 }
 
-async fn refresh_grant(s: &AppState, t: &Tenancy, ctx: AuditCtx, app: &AppRecord, f: &TokenForm, bind: super::issue::Binding<'_>) -> Result<Value, OAuthError> {
+/// `presented` is the thumbprint of the request's certificate, which a
+/// certificate-bound refresh token needs even once the app stops binding new
+/// tokens.
+async fn refresh_grant(
+    s: &AppState,
+    t: &Tenancy,
+    ctx: AuditCtx,
+    app: &AppRecord,
+    f: &TokenForm,
+    bind: super::issue::Binding<'_>,
+    presented: Option<&str>,
+) -> Result<Value, OAuthError> {
     let rt = f.refresh_token.as_deref().ok_or_else(|| OAuthError::invalid_request("refresh_token is required"))?;
     if parse_secret_kind(rt) != Some(SecretKind::Rt) {
         return Err(OAuthError::invalid_grant("malformed refresh token"));
@@ -430,7 +441,7 @@ async fn refresh_grant(s: &AppState, t: &Tenancy, ctx: AuditCtx, app: &AppRecord
     // Likewise a certificate-bound one (RFC 8705 §4).
     if let Some(bound) = row.as_ref().and_then(|r| r.x5t_s256.as_deref())
         && row.as_ref().is_some_and(|r| r.app_id == app.app.id.to_string())
-        && bind.x5t != Some(bound)
+        && presented != Some(bound)
     {
         return Err(OAuthError::invalid_grant("the refresh token is bound to a different TLS client certificate"));
     }

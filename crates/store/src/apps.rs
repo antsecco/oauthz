@@ -174,6 +174,12 @@ fn check_grant_types(confidential: bool, grant_types: &[String]) -> Result<()> {
 /// one; `self_signed_tls_client_auth` needs a key with a certificate
 /// (`x5c`) in the set. A key with a certificate is only that: it is never
 /// used to check a signature.
+/// Whether the set holds a key that verifies signatures: certificate keys
+/// (`x5c`) only identify a TLS client.
+fn has_signing_key(jwks: &serde_json::Value) -> bool {
+    jwks.get("keys").and_then(serde_json::Value::as_array).is_some_and(|keys| keys.iter().any(|k| k.get("x5c").is_none()))
+}
+
 pub fn check_auth(confidential: bool, method: Option<&str>, jwks: Option<&serde_json::Value>, subject: Option<(SubjectKind, &str)>) -> Result<()> {
     match (method, subject) {
         (Some("tls_client_auth"), None) => return Err(StoreError::Invalid("tls_client_auth requires one of the tls_client_auth_* subject fields".into())),
@@ -214,6 +220,9 @@ pub fn check_auth(confidential: bool, method: Option<&str>, jwks: Option<&serde_
                 return Err(StoreError::Invalid("every key needs a kid".into()));
             }
             oauthz_oidc::pq::check_public_jwk(k).map_err(|e| StoreError::Invalid(format!("jwks: {e}")))?;
+        }
+        if method == Some("private_key_jwt") && !has_signing_key(set) {
+            return Err(StoreError::Invalid("private_key_jwt requires jwks with a signing key (one without x5c)".into()));
         }
     }
     Ok(())
@@ -531,8 +540,8 @@ pub async fn update(tx: &mut AuditedTx, app_id: AppId, p: AppPatch) -> Result<Ap
     }
     let subject = app_subject(&app)?;
     check_auth(confidential, app.token_endpoint_auth_method.as_deref(), app.jwks.as_ref(), subject.as_ref().map(|(k, v)| (*k, v.as_str())))?;
-    if app.require_signed_request_object && app.jwks.is_none() {
-        return Err(StoreError::Invalid("require_signed_request_object requires jwks".into()));
+    if app.require_signed_request_object && !app.jwks.as_ref().is_some_and(has_signing_key) {
+        return Err(StoreError::Invalid("require_signed_request_object requires jwks with a signing key (one without x5c)".into()));
     }
     if app.grant_types.iter().any(|g| g == "authorization_code") && app.redirect_uris.is_empty() {
         return Err(StoreError::Invalid("authorization_code requires at least one redirect URI".into()));
