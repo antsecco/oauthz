@@ -1482,6 +1482,14 @@
   "schema": {
    "type": "object",
    "properties": {
+    "workspace": {
+     "type": "object",
+     "properties": {
+      "org_id": { "type": ["string", "null"] },
+      "project_id": { "type": ["string", "null"] }
+     },
+     "required": ["org_id", "project_id"]
+    },
     "impersonation": {
      "type": [
       "object",

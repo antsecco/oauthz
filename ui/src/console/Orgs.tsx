@@ -60,7 +60,7 @@ export function OrgSelect({ value, onChange, allowNone, noneLabel = "None (tenan
   );
 }
 
-function CreateOrg({ parentId, onCreated }: { parentId?: string; onCreated: (o: Org) => void }) {
+export function CreateOrg({ parentId, topLevel, onCreated }: { parentId?: string; topLevel?: boolean; onCreated: (o: Org) => void }) {
   const { me, reload } = useMe();
   const [f, setF] = useState({ name: "", slug: "", parent_id: parentId ?? "", touched: false });
   if (!parentId && !canCreateOrg(me) && !(me.orgs ?? []).some((o) => o.admin)) return null;
@@ -74,7 +74,7 @@ function CreateOrg({ parentId, onCreated }: { parentId?: string; onCreated: (o: 
         <>
           <Field label="Name"><input value={f.name} autoFocus required onChange={(e) => setF({ ...f, name: e.target.value, slug: f.touched ? f.slug : slugify(e.target.value) })} /></Field>
           <Field label="Slug" hint="Used in the organization's URL. Lowercase letters, digits and dashes."><input value={f.slug} required pattern="[a-z0-9]([a-z0-9\-]*[a-z0-9])?" onChange={(e) => setF({ ...f, slug: e.target.value, touched: true })} /></Field>
-          {!parentId ? (
+          {!parentId && !topLevel ? (
             <Field label="Parent organization">
               <OrgSelect value={f.parent_id} onChange={(v) => setF({ ...f, parent_id: v })} allowNone={canCreateOrg(me)} noneLabel="None (top level)" />
             </Field>

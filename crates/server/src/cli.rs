@@ -65,6 +65,7 @@ pub const COMMANDS: &[(&str, &str, &str)] = &[
     ("keys", "rotate", "keys_rotate"),
     ("me", "get", "me_me"),
     ("me", "update", "me_update"),
+    ("me", "workspace", "me_set_workspace"),
     ("me", "audit", "me_my_audit"),
     ("me", "consents", "me_consents"),
     ("me", "revoke-consent", "me_revoke_consent"),

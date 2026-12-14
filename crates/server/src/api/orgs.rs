@@ -108,6 +108,8 @@ async fn get_one(State(s): State<AppState>, auth: Auth, Path(id): Path<OrgId>) -
 #[derive(Deserialize)]
 struct ListQuery {
     parent_id: Option<OrgId>,
+    #[serde(default)]
+    member_only: bool,
     #[serde(flatten)]
     page: super::Page,
 }
@@ -118,7 +120,7 @@ async fn list(State(s): State<AppState>, auth: Auth, Query(q): Query<ListQuery>)
         let rows = orgs::list(&s.db, auth.tenancy.tenant_id, q.parent_id, p.keyset()).await?;
         let n = rows.len();
         for o in rows {
-            let visible = auth.can(&s, &ObjectRef::from_zid(o.id), "can_view").await?;
+            let visible = if q.member_only { auth.can_enter_org(&s, o.id).await? } else { auth.can(&s, &ObjectRef::from_zid(o.id), "can_view").await? };
             if !p.push(o.id.to_string(), o, visible) {
                 break;
             }

@@ -815,6 +815,10 @@ export interface Operations {
         tenant_id: string | null;
         username: string | null;
       };
+      workspace?: {
+        org_id: string | null;
+        project_id: string | null;
+      };
     };
   };
   /** Update me (PATCH /api/v1/me) */
@@ -1173,6 +1177,19 @@ export interface Operations {
     required: true;
     response: void;
   };
+  /** Select or clear the working organization and optional project of this browser session (PUT /api/v1/me/workspace) */
+  meSetWorkspace: {
+    args: {
+      body: {
+        /** OrgId (a zid) */
+        org_id?: string | null;
+        /** ProjectId (a zid) */
+        project_id?: string | null;
+      };
+    };
+    required: true;
+    response: void;
+  };
   /** This document (GET /api/v1/openapi.json) */
   openapi: {
     args: {};
@@ -1186,6 +1203,7 @@ export interface Operations {
         /** Cursor: the `next` value of the previous page. */
         after?: string;
         limit?: number;
+        member_only?: boolean;
         /** OrgId (a zid) */
         parent_id?: string;
       };
@@ -2980,6 +2998,7 @@ export const operations: { readonly [K in keyof Operations]: { method: string; p
   meTotpConfirm: { method: "POST", path: "/api/v1/me/totp/{id}/confirm", status: 200, response: "json" },
   meVerifySend: { method: "POST", path: "/api/v1/me/verify/{channel}", status: 200, response: "json" },
   meVerifyConfirm: { method: "POST", path: "/api/v1/me/verify/{channel}/confirm", status: 204, response: "none" },
+  meSetWorkspace: { method: "PUT", path: "/api/v1/me/workspace", status: 204, response: "none" },
   openapi: { method: "GET", path: "/api/v1/openapi.json", status: 200, response: "json" },
   orgsList: { method: "GET", path: "/api/v1/orgs", status: 200, response: "json" },
   orgsCreate: { method: "POST", path: "/api/v1/orgs", status: 201, response: "json" },

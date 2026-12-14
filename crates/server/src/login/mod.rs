@@ -792,7 +792,15 @@ async fn complete(s: &AppState, t: &Tenancy, ctx: FlowCtx, meta: &RequestMeta, r
                 )
                 .await?;
                 (
-                    Session { id: sid, tenant_id: t.tenant_id, user_id: user.id, auth_events: ctx.flow.events.clone(), expires_at, impersonation_id: None },
+                    Session {
+                        id: sid,
+                        tenant_id: t.tenant_id,
+                        user_id: user.id,
+                        auth_events: ctx.flow.events.clone(),
+                        expires_at,
+                        impersonation_id: None,
+                        workspace: Default::default(),
+                    },
                     Some(token),
                 )
             }

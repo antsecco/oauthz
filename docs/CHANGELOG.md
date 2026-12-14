@@ -7,6 +7,10 @@ automatically on start).
 
 ## Unreleased
 
+- Added: a Workspace page to select a working organization and optional project.
+  OAuth sign-ins through the session carry the selected IDs in token claims
+  and validation responses.
+
 - Added: register OAuth clients directly under a tenant or organization,
   with their own client IDs and redirect URIs. Organization-owned clients
   default to their owner's organization context.

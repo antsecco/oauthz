@@ -169,14 +169,23 @@ pub async fn authorize(State(s): State<AppState>, t: Tenancy, Meta(meta): Meta, 
         return fail(OAuthError::invalid_request("prompt=none cannot be combined with other values"));
     }
 
-    // 3. Org context: the host's org wins over the parameter.
+    let session = if prompts.contains(&"login") { None } else { current_session(&s, &t, &headers).await };
+    // Finish validates the selected workspace before issuing a code. Keep its
+    // scope even if access changed, so a stale selection cannot widen a grant.
+    let workspace = session.as_ref().map_or_else(Default::default, |session| session.workspace);
+
+    // 3. An explicit context wins over the active browser workspace.
+    // Fall back to the client's owning org when it cannot use the workspace.
     let org_id = match (t.org_id, p.org_id.as_deref()) {
         (Some(o), _) => Some(o),
         (None, Some(raw)) => match raw.parse::<OrgId>() {
             Ok(o) if oauthz_store::orgs::get(&s.db, t.tenant_id, o).await.is_ok() => Some(o),
             _ => return fail(OAuthError::invalid_request("unknown org_id")),
         },
-        (None, None) => app.app.org_id,
+        (None, None) => match workspace.org_id {
+            Some(org) if check_allowed_org(&s, &t, &app, Some(org)).await.is_ok() => Some(org),
+            _ => app.app.org_id,
+        },
     };
     if let Err(e) = check_allowed_org(&s, &t, &app, org_id).await {
         return fail(e);
@@ -190,6 +199,7 @@ pub async fn authorize(State(s): State<AppState>, t: Tenancy, Meta(meta): Meta, 
         nonce: p.nonce.clone(),
         code_challenge: challenge,
         org_id: org_id.map(|o| o.to_string()),
+        project_id: workspace.project_id.filter(|_| org_id == workspace.org_id).map(|p| p.to_string()),
         max_age,
         login_hint: p.login_hint.clone(),
         force_consent: prompts.contains(&"consent"),
@@ -200,7 +210,7 @@ pub async fn authorize(State(s): State<AppState>, t: Tenancy, Meta(meta): Meta, 
 
     // 4. Existing session (SSO), unless re-authentication is forced.
     if !prompts.contains(&"login") {
-        if let Some(session) = current_session(&s, &t, &headers).await {
+        if let Some(session) = session {
             match finish(&s, &t, &req, &session, &meta).await {
                 Ok(url) => return Redirect::to(&url).into_response(),
                 Err(Finish::Denied(e)) => return fail(e),
@@ -311,6 +321,12 @@ pub async fn finish(s: &AppState, t: &Tenancy, req: &AuthRequest, session: &Sess
         if !member {
             return Err(Finish::Denied(OAuthError::new(OAuthErrorCode::AccessDenied, "not a member of this organization")));
         }
+        if let Some(project) = &req.project_id {
+            let project = project.parse().map_err(|_| Finish::Denied(OAuthError::invalid_request("bad project")))?;
+            if !super::token::project_allowed(s, t, org_id, project, user.id).await {
+                return Err(Finish::Denied(OAuthError::new(OAuthErrorCode::AccessDenied, "project is no longer accessible")));
+            }
+        }
         let policy = effective_policy(s, t, org_id).await?;
         let unmet = policy.evaluate(&SessionContext {
             events: &session.auth_events,
@@ -341,6 +357,7 @@ pub async fn finish(s: &AppState, t: &Tenancy, req: &AuthRequest, session: &Sess
         user_id: user.id.to_string(),
         session_id: session.id.to_string(),
         org_id: req.org_id.clone(),
+        project_id: req.project_id.clone(),
         redirect_uri: req.redirect_uri.clone(),
         scopes: req.scopes.clone(),
         nonce: req.nonce.clone(),

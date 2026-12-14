@@ -28,6 +28,7 @@ export function Shell({ sections, footer }: { sections: { title?: string; items:
           <Logo b={b} size={26} />
           <span>{b.display_name || me.tenant?.name || "oauthz"}</span>
         </div>
+        {me.user && !me.impersonation ? <NavLink to="/account/workspace">Workspace</NavLink> : null}
         {sections.map((s, i) => (
           <div key={i}>
             {s.title ? <div className="section">{s.title}</div> : null}

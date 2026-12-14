@@ -24,28 +24,41 @@ const GRANTS: [string, string][] = [
 const CONFIDENTIAL_ONLY = ["client_credentials", EXCHANGE_GRANT];
 const grantLabel = (g: string) => GRANTS.find(([v]) => v === g)?.[1] ?? g;
 
+export interface ProjectOption {
+  id: string;
+  org_id: string;
+  name: string;
+  slug: string;
+}
+
+export function CreateProject({ orgId, onCreated }: { orgId?: string; onCreated: (project: ProjectOption) => void }) {
+  const [f, setF] = useState({ name: "", slug: "", org_id: orgId ?? "", touched: false });
+  return (
+    <FormModal label="New project" title="New project" submit={async () => {
+      const r = await api.post<ProjectOption>("/api/v1/projects", { org_id: f.org_id, name: f.name, slug: f.slug });
+      onCreated(r);
+    }}>
+      {() => (
+        <>
+          <Field label="Name"><input autoFocus required value={f.name} onChange={(e) => setF({ ...f, name: e.target.value, slug: f.touched ? f.slug : slugify(e.target.value) })} /></Field>
+          <Field label="Slug"><input required value={f.slug} onChange={(e) => setF({ ...f, slug: e.target.value, touched: true })} /></Field>
+          {!orgId ? <Field label="Organization"><OrgSelect value={f.org_id} onChange={(v) => setF({ ...f, org_id: v })} /></Field> : null}
+        </>
+      )}
+    </FormModal>
+  );
+}
+
 export function ProjectsPanel({ orgId }: { orgId?: string }) {
   const nav = useNavigate();
   const orgs = useOrgs();
   const p = useLoad(() => api.list<any>("/api/v1/projects" + qs({ org_id: orgId }), "projects"), [orgId]);
-  const [f, setF] = useState({ name: "", slug: "", org_id: orgId ?? "", touched: false });
   const orgName = (id: string) => orgs.data?.find((o) => o.id === id)?.name ?? id;
   return (
     <>
       <ErrorText error={p.error} />
       <Card flush title="Projects" actions={
-        <FormModal label="New project" title="New project" submit={async () => {
-          const r = await api.post("/api/v1/projects", { org_id: f.org_id, name: f.name, slug: f.slug });
-          nav(`/console/projects/${enc(r.id)}`);
-        }}>
-          {() => (
-            <>
-              <Field label="Name"><input autoFocus required value={f.name} onChange={(e) => setF({ ...f, name: e.target.value, slug: f.touched ? f.slug : slugify(e.target.value) })} /></Field>
-              <Field label="Slug"><input required value={f.slug} onChange={(e) => setF({ ...f, slug: e.target.value, touched: true })} /></Field>
-              {!orgId ? <Field label="Organization"><OrgSelect value={f.org_id} onChange={(v) => setF({ ...f, org_id: v })} /></Field> : null}
-            </>
-          )}
-        </FormModal>
+        <CreateProject key={orgId} orgId={orgId} onCreated={(project) => nav(`/console/projects/${enc(project.id)}`)} />
       }>
         <Table rows={p.data} rowKey={(x) => x.id} empty="No projects yet. A project groups the applications of one product." cols={[
           { h: "Name", c: (x) => <Link to={`/console/projects/${enc(x.id)}`}>{x.name}</Link> },

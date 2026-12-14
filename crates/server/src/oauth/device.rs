@@ -177,6 +177,7 @@ pub async fn device_grant(
                     scopes: row.scopes.clone(),
                     session_id: Some(sid.clone()),
                     org_id: row.org_id.clone(),
+                    project_id: None,
                     auth_time: row.auth_time,
                     amr: row.amr.clone(),
                     nonce: None,

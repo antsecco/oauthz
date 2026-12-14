@@ -42,6 +42,7 @@ export interface Me {
   orgs?: MeOrg[];
   mfa?: { totp: boolean; passkey: boolean; recovery_codes: boolean; password: boolean };
   session_id?: string | null;
+  workspace?: { org_id: string | null; project_id: string | null };
 }
 
 export interface Impersonation {
