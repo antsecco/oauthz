@@ -66,8 +66,8 @@ test("the console registers tenant and organization clients without projects", a
   const register = async (name: string) => {
     await page.getByRole("button", { name: "New application" }).click();
     await page.getByLabel("Name", { exact: true }).fill(name);
-    await page.getByRole("radio", { name: /Single-page app/ }).check();
-    await page.getByLabel("Redirect URIs", { exact: true }).fill("https://app.example/callback");
+    await page.getByRole("radio", { name: "Single-page app", exact: true }).check();
+    await page.getByLabel(/^Redirect URIs/).fill("https://app.example/callback");
     await page.getByRole("button", { name: "Save" }).click();
     await expect(page.getByRole("heading", { name })).toBeVisible();
     await expect(page.locator("code").filter({ hasText: /zid:.*:app:/ })).toHaveCount(1);

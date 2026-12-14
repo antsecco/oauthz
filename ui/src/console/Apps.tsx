@@ -249,18 +249,17 @@ function CreateApp({ endpoint, onCreated }: { endpoint: string; onCreated: (app:
       {() => (
         <>
           <Field label="Name"><input autoFocus required value={f.name} onChange={(e) => setF({ ...f, name: e.target.value })} /></Field>
-          <Field label="Type">
-            <div className="stack" style={{ gap: 6 }}>
+          <fieldset className="stack" style={{ border: 0, margin: 0, padding: 0, gap: 6 }}>
+            <legend>Type</legend>
               {APP_TYPES.map(([v, l, d]) => (
                 // The label's text is in the nested <strong> and <span>.
                 // oxlint-disable-next-line jsx-a11y/label-has-associated-control
                 <label key={v} className="check" style={{ alignItems: "flex-start" }}>
-                  <input type="radio" name="app_type" checked={f.app_type === v} onChange={() => setF({ ...f, app_type: v })} />
+                  <input type="radio" name="app_type" aria-label={l} checked={f.app_type === v} onChange={() => setF({ ...f, app_type: v })} />
                   <span><strong>{l}</strong> <span className="muted small">{d}</span></span>
                 </label>
               ))}
-            </div>
-          </Field>
+          </fieldset>
           {f.app_type !== "service" ? (
             <>
               <Field label="Redirect URIs" hint="One per line. Exact match; https required outside development."><textarea rows={3} required value={f.redirect_uris} onChange={(e) => setF({ ...f, redirect_uris: e.target.value })} placeholder="https://app.example.com/callback" /></Field>
