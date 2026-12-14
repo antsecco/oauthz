@@ -54,6 +54,8 @@ const MAX_NOTIFICATION_TOKEN: usize = 1024;
 struct Ping {
     auth_req_id: String,
     token: String,
+    /// Where the client asked to be called back when it made the request.
+    endpoint: String,
 }
 
 fn ping_context(id: &str) -> String {
@@ -168,9 +170,11 @@ async fn start(s: &AppState, t: &Tenancy, meta: RequestMeta, headers: &HeaderMap
     let ping = app.app.backchannel_token_delivery_mode.as_deref() == Some("ping");
     let notification_token = match (ping, f.client_notification_token.as_deref()) {
         (false, _) => None,
-        (true, Some(tok)) if !tok.is_empty() && tok.len() <= MAX_NOTIFICATION_TOKEN && tok.bytes().all(|b| b.is_ascii_graphic()) => Some(tok),
+        (true, Some(tok)) if tok.len() <= MAX_NOTIFICATION_TOKEN && is_b64token(tok) => Some(tok),
         (true, _) => {
-            return Err(OAuthError::invalid_request(format!("ping clients must send a client_notification_token of 1-{MAX_NOTIFICATION_TOKEN} characters")));
+            return Err(OAuthError::invalid_request(format!(
+                "ping clients must send a client_notification_token: a bearer token (RFC 6750) of 1-{MAX_NOTIFICATION_TOKEN} characters"
+            )));
         }
     };
     let org_id = request_org(s, t, &app, f).await?;
@@ -190,7 +194,11 @@ async fn start(s: &AppState, t: &Tenancy, meta: RequestMeta, headers: &HeaderMap
     let id = random_token();
     let auth_req_id = random_token();
     let ping_sealed = notification_token.map(|tok| {
-        let p = Ping { auth_req_id: auth_req_id.clone(), token: tok.to_owned() };
+        let p = Ping {
+            auth_req_id: auth_req_id.clone(),
+            token: tok.to_owned(),
+            endpoint: app.app.backchannel_client_notification_endpoint.clone().unwrap_or_default(),
+        };
         s.sealer.seal(&ping_context(&id), &serde_json::to_vec(&p).unwrap_or_default())
     });
     let expires_at = now() + time::Duration::seconds(ttl);
@@ -262,6 +270,13 @@ async fn start(s: &AppState, t: &Tenancy, meta: RequestMeta, headers: &HeaderMap
         v["interval"] = json!(POLL_INTERVAL_SECS);
     }
     Ok(v)
+}
+
+/// RFC 6750 §2.1 `b64token`: the token is sent back as a bearer credential
+/// (CIBA §7.1), so it must be one a receiver will accept.
+fn is_b64token(tok: &str) -> bool {
+    let body = tok.trim_end_matches('=');
+    !body.is_empty() && body.bytes().all(|b| b.is_ascii_alphanumeric() || b"-._~+/".contains(&b))
 }
 
 /// Sends the approval link by email or SMS (Actions deliver the event).
@@ -464,7 +479,7 @@ pub async fn decide(State(s): State<AppState>, t: Tenancy, Meta(meta): Meta, hea
     .await?;
     // Answered by a concurrent request since `pending` read it.
     decided.then_some(()).ok_or_else(not_found)?;
-    tx.record(Event::new(EventType::CibaDecided).resource(user.id).data(json!({
+    tx.record(Event::new(EventType::CibaDecided).resource(user.id).org_opt(row.org_id.as_deref().and_then(|o| o.parse().ok())).data(json!({
         "request_id": row.id, "client_id": app.app.id, "approved": d.approve, "scopes": row.scopes, "org_id": row.org_id,
     })));
     tx.commit().await?;
@@ -476,21 +491,47 @@ pub async fn decide(State(s): State<AppState>, t: Tenancy, Meta(meta): Meta, hea
 /// it can redeem it (fire and forget, bounded time; the client may still
 /// poll).
 fn ping(s: &AppState, row: &CibaRequest, app: &AppRecord) {
-    let (Some(sealed), Some(uri)) = (&row.ping_sealed, app.app.backchannel_client_notification_endpoint.clone()) else { return };
+    let (Some(sealed), Some(current)) = (&row.ping_sealed, app.app.backchannel_client_notification_endpoint.as_deref()) else { return };
     let opened = s.sealer.open(&ping_context(&row.id), sealed).ok().and_then(|b| serde_json::from_slice::<Ping>(&b).ok());
     let Some(p) = opened else {
         tracing::warn!(request = %row.id, "backchannel authentication ping secret could not be opened");
         return;
     };
+    // The token goes only where the client asked for it: an endpoint changed
+    // while the request was pending may belong to someone else.
+    if p.endpoint != current {
+        tracing::warn!(request = %row.id, "client notification endpoint changed since the request; not pinged");
+        return;
+    }
+    let uri = p.endpoint.clone();
     let s2 = s.clone();
     tokio::spawn(async move {
         if crate::outbound::check_url(&s2.config, &uri).await.is_err() {
-            tracing::warn!(%uri, "client notification endpoint refused by outbound policy");
+            tracing::warn!(uri = %super::redacted_uri(&uri), "client notification endpoint refused by outbound policy");
             return;
         }
         let r = s2.http.post(&uri).timeout(std::time::Duration::from_secs(5)).bearer_auth(&p.token).json(&json!({"auth_req_id": p.auth_req_id})).send().await;
         if let Err(e) = r.and_then(|r| r.error_for_status()) {
-            tracing::warn!(%uri, error = %e, "client notification delivery failed");
+            tracing::warn!(uri = %super::redacted_uri(&uri), error = %e.without_url(), "client notification delivery failed");
         }
     });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{expiry, is_b64token};
+
+    #[test]
+    fn requests_wait_as_asked_up_to_ten_minutes() {
+        assert_eq!(expiry(None).ok(), Some(300));
+        assert_eq!(expiry(Some(" 30 ")).ok(), Some(30));
+        assert_eq!(expiry(Some("9999")).ok(), Some(600));
+        assert!(expiry(Some("0")).is_err() && expiry(Some("soon")).is_err());
+    }
+
+    #[test]
+    fn notification_tokens_are_bearer_tokens() {
+        assert!(is_b64token("Tok-1.2_3~4+5/6==") && is_b64token("a"));
+        assert!(!is_b64token("") && !is_b64token("==") && !is_b64token("has:colon") && !is_b64token("pad=ding") && !is_b64token("a b"));
+    }
 }

@@ -171,7 +171,10 @@ async fn poll_mode_end_to_end() {
     // The client names the user; the user is emailed a link.
     let (s, r) = w.start(&kiosk, &[("scope", "openid offline_access"), ("login_hint", "alice"), ("binding_message", " Order 42 ")]).await;
     assert_eq!(s, StatusCode::OK, "{r}");
-    assert_eq!((r["expires_in"].as_i64(), r["interval"].as_i64()), (Some(300), Some(5)));
+    // The time left when the reply is built: the full five minutes, less any
+    // second spent getting here (exact values: the unit test of `expiry`).
+    assert!(matches!(r["expires_in"].as_i64(), Some(298..=300)), "{r}");
+    assert_eq!(r["interval"].as_i64(), Some(5));
     let auth_req_id = r["auth_req_id"].as_str().unwrap().to_owned();
     {
         let outbox = w.state.outbox.lock().unwrap();
@@ -222,6 +225,15 @@ async fn poll_mode_end_to_end() {
     assert_eq!(events[0].2["request_id"], request.as_str());
     assert!(events[0].2.get("approval_url").is_none(), "the link goes only to webhooks that ask the user: {}", events[0].2);
     assert_eq!((events[1].2["approved"].as_bool(), events[3].2["approved"].as_bool()), (Some(true), Some(false)));
+    // A request for an org is filed under it, so the org's audit log shows
+    // it; tenant-level ones under none.
+    let (s, _) = w.api(Method::POST, &format!("/api/v1/orgs/{}/members", w.org), Some(json!({"principal_id": alice, "role": "member"}))).await;
+    assert_eq!(s, StatusCode::NO_CONTENT);
+    assert_eq!(w.start(&kiosk, &[("login_hint", "alice@example.com"), ("org_id", &w.org)]).await.0, StatusCode::OK);
+    assert_eq!(w.decide(&a, &w.request_id("alice@example.com"), false).await.status, StatusCode::NO_CONTENT);
+    let orgs: Vec<(Option<String>,)> =
+        sqlx::query_as("SELECT org_id FROM audit_events WHERE event_type LIKE 'user.ciba_%' ORDER BY seq").fetch_all(&w.state.db).await.unwrap();
+    assert_eq!(orgs, [vec![(None,); 4], vec![(Some(w.org.clone()),); 2]].concat());
 
     assert_eq!(w.start(&kiosk, &[("login_hint", "alice@example.com"), ("requested_expiry", "60")]).await.0, StatusCode::OK, "a verified email");
 
@@ -262,9 +274,9 @@ async fn poll_mode_end_to_end() {
     assert_eq!(err(&w.poll(&kiosk, r["auth_req_id"].as_str().unwrap()).await), "access_denied");
 
     // How long a request waits: as asked, up to ten minutes.
-    let expires = |r: (StatusCode, Value)| r.1["expires_in"].as_i64();
-    assert_eq!(expires(w.start(&kiosk, &[("login_hint", "carol"), ("requested_expiry", "30")]).await), Some(30));
-    assert_eq!(expires(w.start(&kiosk, &[("login_hint", "carol"), ("requested_expiry", "9999")]).await), Some(600));
+    let expires = |r: (StatusCode, Value)| r.1["expires_in"].as_i64().unwrap_or_default();
+    assert!((28..=30).contains(&expires(w.start(&kiosk, &[("login_hint", "carol"), ("requested_expiry", "30")]).await)));
+    assert!((598..=600).contains(&expires(w.start(&kiosk, &[("login_hint", "carol"), ("requested_expiry", "9999")]).await)));
     for bad in ["0", "soon"] {
         assert_eq!(err(&w.start(&kiosk, &[("login_hint", "carol"), ("requested_expiry", bad)]).await), "invalid_request", "{bad}");
     }
@@ -589,12 +601,12 @@ async fn ping_mode_and_client_settings() {
     // Ping clients send a token to be called back with, and are not told to poll.
     let (hook, seen) = receiver(json!({})).await;
     w.sql("UPDATE apps SET backchannel_client_notification_endpoint = $1 WHERE id = $2", &[&hook, &bank.0]).await;
-    for tok in [None, Some("has space"), Some("")] {
+    for tok in [None, Some("has space"), Some(""), Some("has:colon"), Some("pad=ding"), Some("==")] {
         let mut extra = vec![("login_hint", "alice")];
         extra.extend(tok.map(|t| ("client_notification_token", t)));
         assert_eq!(err(&w.start(&bank, &extra).await), "invalid_request", "{tok:?}");
     }
-    let (s, r) = w.start(&bank, &[("login_hint", "alice"), ("client_notification_token", "tok-123")]).await;
+    let (s, r) = w.start(&bank, &[("login_hint", "alice"), ("client_notification_token", "Tok-1.2_3~4+5/6==")]).await;
     assert_eq!(s, StatusCode::OK, "{r}");
     assert!(r.get("interval").is_none(), "{r}");
     let auth_req_id = r["auth_req_id"].as_str().unwrap().to_owned();
@@ -602,7 +614,7 @@ async fn ping_mode_and_client_settings() {
     assert_eq!(w.decide(&a, &w.request_id("alice@example.com"), true).await.status, StatusCode::NO_CONTENT);
     let got = calls(&seen, 1).await;
     assert_eq!(got.len(), 1);
-    assert_eq!(got[0].0["authorization"], "Bearer tok-123");
+    assert_eq!(got[0].0["authorization"], "Bearer Tok-1.2_3~4+5/6==");
     assert_eq!(got[0].1, json!({"auth_req_id": auth_req_id}));
     assert_eq!(w.poll(&bank, &auth_req_id).await.0, StatusCode::OK);
     // A denial is pinged too.
@@ -634,6 +646,15 @@ async fn ping_mode_and_client_settings() {
     tokio::time::sleep(std::time::Duration::from_millis(200)).await;
     assert_eq!(seen.lock().unwrap().len(), 2, "nothing pinged");
 
+    // The token goes only to the endpoint the client had when it asked: one
+    // changed while the request was pending gets nothing.
+    let (moved, seen_moved) = receiver(json!({})).await;
+    w.start(&bank, &[("login_hint", "alice"), ("client_notification_token", "tok-moved")]).await;
+    w.sql("UPDATE apps SET backchannel_client_notification_endpoint = $1 WHERE id = $2", &[&moved, &bank.0]).await;
+    assert_eq!(w.decide(&a, &w.request_id("alice@example.com"), true).await.status, StatusCode::NO_CONTENT);
+    tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+    assert_eq!((seen.lock().unwrap().len(), seen_moved.lock().unwrap().len()), (2, 0), "nothing pinged anywhere");
+
     // Endpoints refused by the outbound policy, unreachable, or removed
     // since: the answer stands, and nothing is sent.
     for endpoint in [Some("ftp://rp.example/ping"), Some("http://127.0.0.1:1/ping"), None] {
@@ -664,7 +685,10 @@ async fn ping_mode_and_client_settings() {
     let opened =
         oauthz_domain::crypto::Sealer::from_base64(&new_key).unwrap().open(&format!("ciba_ping:{handle}"), &sealed).expect("opens under the new key alone");
     let ping: Value = serde_json::from_slice(&opened).unwrap();
-    assert!(ping["auth_req_id"] == rotated.as_str() && ping["token"] == "tok-789", "the re-sealed payload is the request's");
+    assert!(
+        ping["auth_req_id"] == rotated.as_str() && ping["token"] == "tok-789" && ping["endpoint"] == hook.as_str(),
+        "the re-sealed payload is the request's"
+    );
     // A second run finds them already under the primary key.
     let again = oauthz_server::rekey(&config).await.unwrap();
     assert!(!again.resealed.contains_key("ciba_requests"), "{again:?}");

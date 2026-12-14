@@ -95,7 +95,7 @@ pub async fn create(tx: &mut AuditedTx, r: &NewRequest<'_>, max_pending: i64, da
     .bind(r.expires_at)
     .execute(tx.conn())
     .await?;
-    tx.record(Event::new(EventType::CibaRequested).resource(r.user_id).data(data));
+    tx.record(Event::new(EventType::CibaRequested).resource(r.user_id).org_opt(r.org_id.and_then(|o| o.parse().ok())).data(data));
     Ok(true)
 }
 
@@ -105,7 +105,7 @@ pub async fn create(tx: &mut AuditedTx, r: &NewRequest<'_>, max_pending: i64, da
 /// failed stays unusable even if withdrawing it fails too. Not audited:
 /// `user.ciba_requested` is the record.
 pub async fn announce(pool: &PgPool, tenant_id: TenantId, id: &str) -> Result<bool> {
-    let r = sqlx::query("UPDATE ciba_requests SET announced = true WHERE tenant_id = $1 AND id = $2 AND status = 'pending' AND expires_at > now()")
+    let r = sqlx::query("UPDATE ciba_requests SET announced = true WHERE tenant_id = $1 AND id = $2 AND status = 'pending' AND expires_at > clock_timestamp()")
         .bind(tenant_id.to_string())
         .bind(id)
         .execute(pool)
@@ -134,10 +134,12 @@ pub async fn pending(pool: &PgPool, tenant_id: TenantId, id: &str) -> Result<Opt
 }
 
 /// The user's decision; `false` if the request is no longer pending.
+/// Expiry is read from the clock, not `now()` (the transaction's start), so
+/// an answer that waited on the row's lock past expiry is refused.
 pub async fn decide(conn: &mut PgConnection, tenant_id: TenantId, id: &str, d: &Decision<'_>) -> Result<bool> {
     let r = sqlx::query(
         "UPDATE ciba_requests SET status = $3, session_id = $4, auth_time = $5, amr = $6
-          WHERE tenant_id = $1 AND id = $2 AND user_id = $7 AND status = 'pending' AND announced AND expires_at > now()",
+          WHERE tenant_id = $1 AND id = $2 AND user_id = $7 AND status = 'pending' AND announced AND expires_at > clock_timestamp()",
     )
     .bind(tenant_id.to_string())
     .bind(id)
