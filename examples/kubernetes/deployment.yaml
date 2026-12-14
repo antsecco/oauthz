@@ -73,9 +73,7 @@ spec:
             - { name: state, mountPath: /var/lib/oauthz }
             - { name: tmp, mountPath: /tmp }
       volumes:
-        # The bootstrap token is written here on the very first start only.
-        # Read it with: kubectl -n oauthz exec deploy/oauthz -- oauthz bootstrap-token
-        # (or set OAUTHZ_BOOTSTRAP_PAT_FILE to a mounted path you control).
+        # The bootstrap PAT for the configured human admin is written here.
         - name: state
           emptyDir: {}
         - name: tmp

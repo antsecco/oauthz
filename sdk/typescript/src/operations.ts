@@ -159,13 +159,16 @@ export interface Operations {
       };
     };
   };
-  /** Every app the caller can view, across projects (console overview) (GET /api/v1/apps) */
+  /** List visible clients, optionally filtered to direct tenant or organization ownership (GET /api/v1/apps) */
   projectsListAllApps: {
     args: {
       query?: {
         /** Cursor: the `next` value of the previous page. */
         after?: string;
         limit?: number;
+        /** OrgId (a zid) */
+        org_id?: string;
+        scope?: "tenant";
       };
     };
     required: false;
@@ -183,8 +186,9 @@ export interface Operations {
         id: string;
         jwks: unknown;
         name: string;
+        org_id: string | null;
         post_logout_redirect_uris: Array<string> | null;
-        project_id: string;
+        project_id: string | null;
         redirect_uris: Array<string> | null;
         require_consent: boolean | null;
         require_dpop: boolean | null;
@@ -195,6 +199,61 @@ export interface Operations {
         token_endpoint_auth_method: string | null;
       }>;
       next: string | null;
+    };
+  };
+  /** Register an OAuth client directly in this tenant (POST /api/v1/apps) */
+  projectsCreateTenantApp: {
+    args: {
+      body: {
+        allowed_orgs?: Array<string>;
+        allowed_scopes?: Array<string>;
+        /** AppType */
+        app_type: unknown;
+        authorization_details_types?: Array<string>;
+        backchannel_client_notification_endpoint?: string | null;
+        backchannel_logout_uri?: string | null;
+        backchannel_token_delivery_mode?: string | null;
+        description?: string | null;
+        frontchannel_logout_uri?: string | null;
+        grant_types?: Array<string> | null;
+        jwks?: unknown;
+        name: string;
+        post_logout_redirect_uris?: Array<string>;
+        redirect_uris?: Array<string>;
+        require_consent?: boolean;
+        require_dpop?: boolean;
+        require_par?: boolean;
+        require_signed_request_object?: boolean;
+        resource_uri?: string | null;
+        token_endpoint_auth_method?: string | null;
+      };
+    };
+    required: true;
+    response: {
+      allowed_orgs: Array<string> | null;
+      allowed_scopes: Array<string> | null;
+      app_type: string;
+      backchannel_logout_uri: string | null;
+      client_id: string | null;
+      client_secret?: string | null;
+      confidential: boolean;
+      description: string | null;
+      frontchannel_logout_uri: string | null;
+      grant_types: Array<string> | null;
+      id: string;
+      jwks: unknown;
+      name: string;
+      org_id: null;
+      post_logout_redirect_uris: Array<string> | null;
+      project_id: null;
+      redirect_uris: Array<string> | null;
+      require_consent: boolean | null;
+      require_dpop: boolean | null;
+      require_par: boolean | null;
+      require_signed_request_object: boolean | null;
+      resource_uri: string | null;
+      tenant_id: string | null;
+      token_endpoint_auth_method: string | null;
     };
   };
   /** Get app (GET /api/v1/apps/{id}) */
@@ -216,8 +275,9 @@ export interface Operations {
       id: string;
       jwks: unknown;
       name: string;
+      org_id: string | null;
       post_logout_redirect_uris: Array<string> | null;
-      project_id: string;
+      project_id: string | null;
       redirect_uris: Array<string> | null;
       require_consent: boolean | null;
       require_dpop: boolean | null;
@@ -268,8 +328,9 @@ export interface Operations {
       id: string;
       jwks: unknown;
       name: string;
+      org_id: string | null;
       post_logout_redirect_uris: Array<string> | null;
-      project_id: string;
+      project_id: string | null;
       redirect_uris: Array<string> | null;
       require_consent: boolean | null;
       require_dpop: boolean | null;
@@ -758,6 +819,10 @@ export interface Operations {
         tenant_id: string | null;
         username: string | null;
       };
+      workspace?: {
+        org_id: string | null;
+        project_id: string | null;
+      };
     };
   };
   /** Update me (PATCH /api/v1/me) */
@@ -1116,6 +1181,19 @@ export interface Operations {
     required: true;
     response: void;
   };
+  /** Select or clear the working organization and optional project of this browser session (PUT /api/v1/me/workspace) */
+  meSetWorkspace: {
+    args: {
+      body: {
+        /** OrgId (a zid) */
+        org_id?: string | null;
+        /** ProjectId (a zid) */
+        project_id?: string | null;
+      };
+    };
+    required: true;
+    response: void;
+  };
   /** This document (GET /api/v1/openapi.json) */
   openapi: {
     args: {};
@@ -1129,6 +1207,7 @@ export interface Operations {
         /** Cursor: the `next` value of the previous page. */
         after?: string;
         limit?: number;
+        member_only?: boolean;
         /** OrgId (a zid) */
         parent_id?: string;
       };
@@ -1246,6 +1325,62 @@ export interface Operations {
     };
     required: true;
     response: void;
+  };
+  /** Register an OAuth client directly in this organization (POST /api/v1/orgs/{id}/apps) */
+  projectsCreateOrgApp: {
+    args: {
+      id: string;
+      body: {
+        allowed_orgs?: Array<string>;
+        allowed_scopes?: Array<string>;
+        /** AppType */
+        app_type: unknown;
+        authorization_details_types?: Array<string>;
+        backchannel_client_notification_endpoint?: string | null;
+        backchannel_logout_uri?: string | null;
+        backchannel_token_delivery_mode?: string | null;
+        description?: string | null;
+        frontchannel_logout_uri?: string | null;
+        grant_types?: Array<string> | null;
+        jwks?: unknown;
+        name: string;
+        post_logout_redirect_uris?: Array<string>;
+        redirect_uris?: Array<string>;
+        require_consent?: boolean;
+        require_dpop?: boolean;
+        require_par?: boolean;
+        require_signed_request_object?: boolean;
+        resource_uri?: string | null;
+        token_endpoint_auth_method?: string | null;
+      };
+    };
+    required: true;
+    response: {
+      allowed_orgs: Array<string> | null;
+      allowed_scopes: Array<string> | null;
+      app_type: string;
+      backchannel_logout_uri: string | null;
+      client_id: string | null;
+      client_secret?: string | null;
+      confidential: boolean;
+      description: string | null;
+      frontchannel_logout_uri: string | null;
+      grant_types: Array<string> | null;
+      id: string;
+      jwks: unknown;
+      name: string;
+      org_id: string;
+      post_logout_redirect_uris: Array<string> | null;
+      project_id: null;
+      redirect_uris: Array<string> | null;
+      require_consent: boolean | null;
+      require_dpop: boolean | null;
+      require_par: boolean | null;
+      require_signed_request_object: boolean | null;
+      resource_uri: string | null;
+      tenant_id: string | null;
+      token_endpoint_auth_method: string | null;
+    };
   };
   /** List members (GET /api/v1/orgs/{id}/members) */
   membersList: {
@@ -1455,6 +1590,7 @@ export interface Operations {
         id: string;
         jwks: unknown;
         name: string;
+        org_id: null;
         post_logout_redirect_uris: Array<string> | null;
         project_id: string;
         redirect_uris: Array<string> | null;
@@ -1512,6 +1648,7 @@ export interface Operations {
       id: string;
       jwks: unknown;
       name: string;
+      org_id: null;
       post_logout_redirect_uris: Array<string> | null;
       project_id: string;
       redirect_uris: Array<string> | null;
@@ -1523,6 +1660,46 @@ export interface Operations {
       tenant_id: string | null;
       token_endpoint_auth_method: string | null;
     };
+  };
+  /** List project members (GET /api/v1/projects/{id}/members) */
+  projectsListProjectMembers: {
+    args: {
+      id: string;
+      query?: {
+        /** Cursor: the `next` value of the previous page. */
+        after?: string;
+        limit?: number;
+      };
+    };
+    required: true;
+    response: {
+      members: Array<{
+        roles: Array<string>;
+        user_id: string;
+      }>;
+      next: string | null;
+    };
+  };
+  /** Set project member (PUT /api/v1/projects/{id}/members/{user}) */
+  projectsSetProjectMember: {
+    args: {
+      id: string;
+      user: string;
+      body: {
+        role: string;
+      };
+    };
+    required: true;
+    response: void;
+  };
+  /** Remove project member (DELETE /api/v1/projects/{id}/members/{user}) */
+  projectsRemoveProjectMember: {
+    args: {
+      id: string;
+      user: string;
+    };
+    required: true;
+    response: void;
   };
   /** List registration tokens (GET /api/v1/projects/{id}/registration-tokens) */
   registrationTokensList: {
@@ -2778,6 +2955,7 @@ export const operations: { readonly [K in keyof Operations]: { method: string; p
   actionsDeliveries: { method: "GET", path: "/api/v1/actions/targets/{id}/deliveries", status: 200, response: "json" },
   analyticsSignIns: { method: "GET", path: "/api/v1/analytics/sign-ins", status: 200, response: "json" },
   projectsListAllApps: { method: "GET", path: "/api/v1/apps", status: 200, response: "json" },
+  projectsCreateTenantApp: { method: "POST", path: "/api/v1/apps", status: 201, response: "json" },
   projectsGetApp: { method: "GET", path: "/api/v1/apps/{id}", status: 200, response: "json" },
   projectsUpdateApp: { method: "PATCH", path: "/api/v1/apps/{id}", status: 200, response: "json" },
   projectsDeleteApp: { method: "DELETE", path: "/api/v1/apps/{id}", status: 204, response: "none" },
@@ -2830,12 +3008,14 @@ export const operations: { readonly [K in keyof Operations]: { method: string; p
   meTotpConfirm: { method: "POST", path: "/api/v1/me/totp/{id}/confirm", status: 200, response: "json" },
   meVerifySend: { method: "POST", path: "/api/v1/me/verify/{channel}", status: 200, response: "json" },
   meVerifyConfirm: { method: "POST", path: "/api/v1/me/verify/{channel}/confirm", status: 204, response: "none" },
+  meSetWorkspace: { method: "PUT", path: "/api/v1/me/workspace", status: 204, response: "none" },
   openapi: { method: "GET", path: "/api/v1/openapi.json", status: 200, response: "json" },
   orgsList: { method: "GET", path: "/api/v1/orgs", status: 200, response: "json" },
   orgsCreate: { method: "POST", path: "/api/v1/orgs", status: 201, response: "json" },
   orgsGetOne: { method: "GET", path: "/api/v1/orgs/{id}", status: 200, response: "json" },
   orgsUpdate: { method: "PATCH", path: "/api/v1/orgs/{id}", status: 200, response: "json" },
   orgsRemove: { method: "DELETE", path: "/api/v1/orgs/{id}", status: 204, response: "none" },
+  projectsCreateOrgApp: { method: "POST", path: "/api/v1/orgs/{id}/apps", status: 201, response: "json" },
   membersList: { method: "GET", path: "/api/v1/orgs/{id}/members", status: 200, response: "json" },
   membersAdd: { method: "POST", path: "/api/v1/orgs/{id}/members", status: 204, response: "none" },
   membersSetRoles: { method: "PUT", path: "/api/v1/orgs/{id}/members/{principal}", status: 204, response: "none" },
@@ -2849,6 +3029,9 @@ export const operations: { readonly [K in keyof Operations]: { method: string; p
   projectsDeleteProject: { method: "DELETE", path: "/api/v1/projects/{id}", status: 204, response: "none" },
   projectsListApps: { method: "GET", path: "/api/v1/projects/{id}/apps", status: 200, response: "json" },
   projectsCreateApp: { method: "POST", path: "/api/v1/projects/{id}/apps", status: 201, response: "json" },
+  projectsListProjectMembers: { method: "GET", path: "/api/v1/projects/{id}/members", status: 200, response: "json" },
+  projectsSetProjectMember: { method: "PUT", path: "/api/v1/projects/{id}/members/{user}", status: 204, response: "none" },
+  projectsRemoveProjectMember: { method: "DELETE", path: "/api/v1/projects/{id}/members/{user}", status: 204, response: "none" },
   registrationTokensList: { method: "GET", path: "/api/v1/projects/{id}/registration-tokens", status: 200, response: "json" },
   registrationTokensCreate: { method: "POST", path: "/api/v1/projects/{id}/registration-tokens", status: 201, response: "json" },
   registrationTokensRevoke: { method: "DELETE", path: "/api/v1/registration-tokens/{id}", status: 204, response: "none" },

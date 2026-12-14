@@ -8,6 +8,8 @@ Docker with Compose, `openssl`, `curl` and `jq`.
 ```bash
 git clone https://github.com/antsecco/oauthz && cd oauthz/examples/docker-compose
 export OAUTHZ_MASTER_KEY=$(openssl rand -base64 32)
+export OAUTHZ_BOOTSTRAP_ADMIN_EMAIL=you@example.com
+read -rsp 'Password for you@example.com: ' OAUTHZ_BOOTSTRAP_ADMIN_PASSWORD; echo
 docker compose -f compose.quickstart.yaml up -d --wait
 ```
 
@@ -15,35 +17,33 @@ This runs oauthz and Postgres on `http://localhost:8080` (this machine only)
 and returns once oauthz is ready. Emails and one-time
 codes go to the log (`docker compose -f compose.quickstart.yaml logs oauthz`).
 
-## 2. Get the admin token
+## 2. Configure the first admin
 
 ```bash
 PAT=$(docker compose -f compose.quickstart.yaml exec -T oauthz oauthz bootstrap-token)
 ```
 
-It is a super-admin token for the management API, written once on the first
-start. Keep it safe.
+This random PAT belongs to the bootstrapped human super-admin user and is
+written once to the configured PAT file. Keep it safe.
 
-## 3. Create your admin user
+For Kubernetes, store these values in a Secret and set the chart's
+`bootstrapAdmin.existingSecret`. The user is created only when no platform
+super admin exists. Restarting with changed Secret values does not change the
+existing account.
 
-```bash
-BASE=http://localhost:8080
-read -rsp 'Password for you@example.com: ' PASSWORD; echo
-USER_ID=$(jq -n --arg p "$PASSWORD" '{email:"you@example.com",email_verified:true,password:$p}' |
-  curl -s -H "authorization: Bearer $PAT" -H 'content-type: application/json' $BASE/api/v1/users -d @- | jq -r .id)
-unset PASSWORD
-TENANT=$(curl -s -H "authorization: Bearer $PAT" $BASE/api/v1/me | jq -r .tenant_id)
-curl -s -H "authorization: Bearer $PAT" -H 'content-type: application/json' $BASE/api/v1/authz/tuples \
-  -d "{\"writes\":[\"tenant:$TENANT#admin@user:$USER_ID\"]}"
-```
-
-## 4. Sign in
+## 3. Sign in
 
 Open <http://localhost:8080/ui/> and sign in as `you@example.com`. In the
-admin console, create an organization, a project in it and an app in the
-project: the app's client ID and secret, with the discovery URL
-`http://localhost:8080/.well-known/openid-configuration`, are what your
-application's OIDC library needs.
+admin console, go to **Tenant applications → New application** to register
+a client that serves the tenant. To register a client for one organization,
+use that organization's **Applications** tab. Projects can still group
+their own clients.
+
+For a React app, choose **Single-page app** and enter its exact callback
+URL. Copy the app's **Client ID** from **Credentials**. Use the tenant's
+issuer as the OIDC authority. In this example the discovery document is
+`http://localhost:8080/.well-known/openid-configuration`. Single-page apps
+use PKCE and have no client secret.
 
 ## Next
 

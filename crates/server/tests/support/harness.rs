@@ -76,7 +76,18 @@ pub async fn setup_with(tweak: impl FnOnce(&mut oauthz_server::Config)) -> Optio
     let dns = Arc::new(StaticResolver::default());
     let state = oauthz_server::init(config, Some(dns.clone())).await.unwrap();
     let super_token = std::fs::read_to_string(pat_file).unwrap().trim().to_owned();
-    Some(Ctx { app: oauthz_server::app(state.clone()), state, dns, super_token, _guard: TestDb { admin_url, name, dir } })
+    let app = oauthz_server::app(state.clone());
+    // Most integration tests exercise routine sign-in paths. Set their tenant
+    // fixture explicitly; dedicated MFA tests turn these settings back on.
+    sqlx::query(
+        "UPDATE tenants SET settings = settings || jsonb_build_object('login',
+         coalesce(settings->'login', '{}'::jsonb) || '{\"mfa\":\"enrolled\",\"email_otp\":true,\"magic_link\":true}'::jsonb)
+         WHERE is_default",
+    )
+    .execute(&state.db)
+    .await
+    .unwrap();
+    Some(Ctx { app, state, dns, super_token, _guard: TestDb { admin_url, name, dir } })
 }
 
 pub async fn call(app: &axum::Router, method: Method, host: &str, path: &str, token: Option<&str>, body: Option<Value>) -> (StatusCode, Value) {
@@ -257,6 +268,7 @@ pub async fn browser_sign_in(app: &axum::Router, host: &str, user: &str, passwor
     )
     .await;
     assert!(res.status.is_success() || res.status.is_redirection(), "{}", String::from_utf8_lossy(&res.body));
+    assert!(res.cookies().iter().any(|c| c.starts_with("__Host-oauthz_session=")), "sign-in did not issue a session: {}", String::from_utf8_lossy(&res.body));
     session_cookie(&res)
 }
 

@@ -28,6 +28,7 @@ pub const PROTECTED_CLAIMS: &[&str] = &[
     "scope",
     "tenant_id",
     "org_id",
+    "project_id",
     "sid",
     "auth_time",
     "amr",
@@ -70,6 +71,7 @@ pub struct Grant<'a> {
     pub scopes: Vec<String>,
     pub session_id: Option<String>,
     pub org_id: Option<String>,
+    pub project_id: Option<String>,
     pub auth_time: Option<OffsetDateTime>,
     pub amr: Vec<String>,
     pub nonce: Option<String>,
@@ -151,6 +153,13 @@ pub fn user_claims(user: &User, scopes: &[String]) -> Map<String, Value> {
 }
 
 pub async fn issue(s: &AppState, t: &Tenancy, tx: &mut AuditedTx, g: Grant<'_>) -> Result<Issued, OAuthError> {
+    if g.app.org_id.is_some() {
+        let org = g.org_id.as_deref().and_then(|id| id.parse().ok());
+        super::authorize::check_org_owner(s, t, g.app, org).await?;
+        if t.org_id.is_some() && t.org_id != org {
+            super::authorize::check_org_owner(s, t, g.app, t.org_id).await?;
+        }
+    }
     let key = signing_key(s, t.tenant_id, DEFAULT_ALG).await.map_err(|e| server_error(e.detail))?;
     let iat = now();
     let ttl = oauthz_store::tenants::settings(&s.db, t.tenant_id).await.map_err(|e| server_error(e.to_string()))?;
@@ -169,7 +178,7 @@ pub async fn issue(s: &AppState, t: &Tenancy, tx: &mut AuditedTx, g: Grant<'_>) 
         (None, None) => None,
     };
     let context = json!({
-        "client_id": client_id, "grant_type": g.grant_type, "tenant_id": t.tenant_id, "org_id": g.org_id,
+        "client_id": client_id, "grant_type": g.grant_type, "tenant_id": t.tenant_id, "org_id": g.org_id, "project_id": g.project_id,
         "user": g.user, "act": act, "authorization_details": g.authorization_details,
     });
 
@@ -186,6 +195,9 @@ pub async fn issue(s: &AppState, t: &Tenancy, tx: &mut AuditedTx, g: Grant<'_>) 
     at.insert("tenant_id".into(), json!(t.tenant_id));
     if let Some(o) = &g.org_id {
         at.insert("org_id".into(), json!(o));
+    }
+    if let Some(project) = &g.project_id {
+        at.insert("project_id".into(), json!(project));
     }
     if let Some(sid) = &g.session_id {
         at.insert("sid".into(), json!(sid));
@@ -237,6 +249,9 @@ pub async fn issue(s: &AppState, t: &Tenancy, tx: &mut AuditedTx, g: Grant<'_>) 
         if let Some(o) = &g.org_id {
             it.insert("org_id".into(), json!(o));
         }
+        if let Some(project) = &g.project_id {
+            it.insert("project_id".into(), json!(project));
+        }
         if let Some(a) = &act {
             it.insert("act".into(), a.clone());
         }
@@ -260,6 +275,7 @@ pub async fn issue(s: &AppState, t: &Tenancy, tx: &mut AuditedTx, g: Grant<'_>) 
                 subject_id: user.id.to_string(),
                 session_id: g.session_id.clone(),
                 org_id: g.org_id.clone(),
+                project_id: g.project_id.clone(),
                 scopes: g.scopes.clone(),
                 auth_time: g.auth_time,
                 amr: g.amr.clone(),

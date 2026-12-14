@@ -31,10 +31,14 @@
 * Custom domains: the customer adds a CNAME to your proxy and the TXT record shown
   in the console, then clicks *Verify*. Use on-demand TLS with
   `GET /tls/ask?domain=<host>`: it answers 200 only for hosts that oauthz serves.
-* Set `OAUTHZ_TRUST_PROXY_HEADERS=true` only when every request comes through the
-  proxy. Set `OAUTHZ_TRUSTED_PROXY_HOPS` to the number of proxies that append to
-  `X-Forwarded-For` (default 1: a single load balancer). oauthz takes the client IP
-  from that many entries from the right, so addresses a client prepends are ignored.
+* Set `OAUTHZ_TRUST_PROXY_HEADERS=true` only when every request comes through a
+  trusted proxy. oauthz then uses a valid `X-Forwarded-Host` as the public request
+  authority for tenant routing, even when the proxy connects with an internal
+  service hostname. Without a valid forwarded host, TLS requests still require
+  `Host` to match the TLS server name. Set `OAUTHZ_TRUSTED_PROXY_HOPS` to the number of
+  proxies that append to `X-Forwarded-For` (default 1: a single load balancer).
+  oauthz takes the client IP from that many entries from the right, so addresses
+  a client prepends are ignored.
 
 ### Built-in HTTPS (no proxy)
 
@@ -306,7 +310,7 @@ OAUTHZ_ROUTES='{"api": "/manage/v1", "login": "/auth"}'   # merged; OAUTHZ_ROUTE
   Run with a read-only root filesystem and all capabilities dropped.
 * `oauthz healthcheck` checks `/readyz` locally (for `HEALTHCHECK` and exec probes).
   Prefer HTTP probes in Kubernetes: `/readyz` checks the database, `/healthz` only the process.
-* `oauthz bootstrap-token` prints the first-start super-admin token from `OAUTHZ_BOOTSTRAP_PAT_FILE` (the image has no shell): `kubectl exec deploy/oauthz -- oauthz bootstrap-token`.
+* On an empty database, set `OAUTHZ_BOOTSTRAP_ADMIN_EMAIL` and `OAUTHZ_BOOTSTRAP_ADMIN_PASSWORD` (or their `_FILE` forms) from a secret manager. The user is created as platform super admin and default-tenant admin. The chart accepts an existing Kubernetes Secret through `bootstrapAdmin.existingSecret` with `email` and `password` keys. A random PAT for that user is written once to `OAUTHZ_BOOTSTRAP_PAT_FILE`; print it with `oauthz bootstrap-token`.
 * On SIGTERM the server stops accepting connections, finishes in-flight requests,
   lets the workers finish their round, then closes the pool. Give it 30 s or more
   (`terminationGracePeriodSeconds`), and a few seconds of `preStop` sleep so the

@@ -53,6 +53,13 @@ config:
   emailProvider: ""
   smsProvider: ""
 
+# Existing Kubernetes Secret used only when the database has no platform
+# super admin. It must contain the configured email and password keys.
+bootstrapAdmin:
+  existingSecret: ""
+  emailKey: email
+  passwordKey: password
+
 # Post-quantum TLS (OAUTHZ_PQC_ENABLED, OAUTHZ_PQC_MODE). Every connection,
 # inbound and outbound, the database's included, is TLS 1.3 only.
 # strict: key exchange only through ML-KEM (X25519MLKEM768 and others) and

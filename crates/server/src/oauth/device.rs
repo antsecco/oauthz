@@ -105,8 +105,9 @@ async fn start(s: &AppState, t: &Tenancy, headers: &HeaderMap, f: &TokenForm) ->
     Err(OAuthError::server_error("could not allocate a user code"))
 }
 
-/// The org a backchannel request is for: the host's org, or `org_id`; the
-/// client must be allowed there.
+/// The org a device or backchannel request is for: the host's org, the
+/// `org_id` parameter, or else the org that owns the client; the client must
+/// be allowed there.
 pub(super) async fn request_org(s: &AppState, t: &Tenancy, app: &AppRecord, f: &TokenForm) -> Result<Option<OrgId>, OAuthError> {
     let org_id = match (t.org_id, f.org_id.as_deref()) {
         (Some(o), _) => Some(o),
@@ -114,7 +115,7 @@ pub(super) async fn request_org(s: &AppState, t: &Tenancy, app: &AppRecord, f: &
             Ok(o) if oauthz_store::orgs::get(&s.db, t.tenant_id, o).await.is_ok() => Some(o),
             _ => return Err(OAuthError::invalid_request("unknown org_id")),
         },
-        (None, None) => None,
+        (None, None) => app.app.org_id,
     };
     check_allowed_org(s, t, app, org_id).await?;
     Ok(org_id)
@@ -184,6 +185,7 @@ pub async fn device_grant(
                     scopes: row.scopes.clone(),
                     session_id: Some(sid.clone()),
                     org_id: row.org_id.clone(),
+                    project_id: None,
                     auth_time: row.auth_time,
                     amr: row.amr.clone(),
                     nonce: None,

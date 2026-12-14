@@ -7,7 +7,7 @@
 //! short-lived UI state and are written directly.
 
 use oauthz_domain::AuthEvent;
-use oauthz_zid::{FlowId, ImpersonationId, SessionId, TenantId, UserId};
+use oauthz_zid::{FlowId, ImpersonationId, OrgId, ProjectId, SessionId, TenantId, UserId};
 use serde_json::Value;
 use sqlx::{PgConnection, PgPool};
 use time::OffsetDateTime;
@@ -18,6 +18,12 @@ use crate::error::{Result, StoreError, id};
 // Sessions
 // ---------------------------------------------------------------------------
 
+#[derive(Debug, Clone, Copy, Default, serde::Serialize, serde::Deserialize)]
+pub struct Workspace {
+    pub org_id: Option<OrgId>,
+    pub project_id: Option<ProjectId>,
+}
+
 #[derive(Debug, Clone)]
 pub struct Session {
     pub id: SessionId,
@@ -27,9 +33,10 @@ pub struct Session {
     pub expires_at: OffsetDateTime,
     /// Set when someone else is acting as `user_id` in this session.
     pub impersonation_id: Option<ImpersonationId>,
+    pub workspace: Workspace,
 }
 
-type SessionRow = (String, String, String, sqlx::types::Json<Vec<AuthEvent>>, OffsetDateTime, Option<String>);
+type SessionRow = (String, String, String, sqlx::types::Json<Vec<AuthEvent>>, OffsetDateTime, Option<String>, Option<String>, Option<String>);
 
 fn session(r: SessionRow) -> Result<Session> {
     Ok(Session {
@@ -39,10 +46,11 @@ fn session(r: SessionRow) -> Result<Session> {
         auth_events: r.3.0,
         expires_at: r.4,
         impersonation_id: r.5.as_deref().map(id).transpose()?,
+        workspace: Workspace { org_id: r.6.as_deref().map(id).transpose()?, project_id: r.7.as_deref().map(id).transpose()? },
     })
 }
 
-const SESSION_COLS: &str = "id, tenant_id, user_id, auth_events, expires_at, impersonation_id";
+const SESSION_COLS: &str = "id, tenant_id, user_id, auth_events, expires_at, impersonation_id, org_id, project_id";
 const SESSION_LIVE: &str =
     "revoked_at IS NULL AND expires_at > now() AND (idle_timeout_secs IS NULL OR last_seen_at > now() - make_interval(secs => idle_timeout_secs))";
 
@@ -124,6 +132,22 @@ pub async fn add_session_events(conn: &mut PgConnection, sid: SessionId, events:
     .fetch_optional(conn)
     .await?;
     r.map(session).transpose()
+}
+
+/// Set both workspace IDs together on a live session.
+pub async fn set_workspace(tx: &mut crate::AuditedTx, sid: SessionId, workspace: Workspace) -> Result<()> {
+    let tenant = tx.ctx().tenant_id;
+    let _: (String,) = sqlx::query_as(sqlx::AssertSqlSafe(format!(
+        "UPDATE sessions SET org_id = $3, project_id = $4 WHERE id = $1 AND tenant_id = $2 AND {SESSION_LIVE} RETURNING id"
+    )))
+    .bind(sid.to_string())
+    .bind(tenant.to_string())
+    .bind(workspace.org_id.map(|id| id.to_string()))
+    .bind(workspace.project_id.map(|id| id.to_string()))
+    .fetch_one(tx.conn())
+    .await?;
+    tx.record(crate::Event::new(crate::EventType::SessionWorkspaceChanged).resource(sid).org_opt(workspace.org_id).data(serde_json::json!(workspace)));
+    Ok(())
 }
 
 /// A session as shown to its owner.
@@ -320,16 +344,20 @@ pub async fn mark_flow_handle_used(pool: &PgPool, fid: FlowId) -> Result<()> {
 
 /// Records a completed authentication step: binds the user (first factor
 /// only: a flow never switches users), appends the event and clears the
-/// ceremony state. Returns false if the flow belongs to another user.
-pub async fn flow_step_done(pool: &PgPool, fid: FlowId, user_id: UserId, event: &AuthEvent) -> Result<bool> {
+/// ceremony state. A password requiring email verification binds the user
+/// and installs the verification gate in the same write.
+pub async fn flow_step_done(pool: &PgPool, fid: FlowId, user_id: UserId, event: &AuthEvent, verify_email: bool) -> Result<bool> {
     let n = sqlx::query(
         "UPDATE login_flows
-            SET user_id = $2, events = events || $3::jsonb, state = '{}', attempts = GREATEST(attempts - 1, 0)
-          WHERE id = $1 AND (user_id IS NULL OR user_id = $2) AND completed_at IS NULL AND expires_at > now()",
+            SET user_id = $2, events = events || $3::jsonb,
+                state = CASE WHEN $4 THEN '{\"verify_email\": true}'::jsonb ELSE '{}'::jsonb END,
+                attempts = GREATEST(attempts - 1, 0)
+          WHERE id = $1 AND (user_id IS NULL OR (user_id = $2 AND NOT $4)) AND completed_at IS NULL AND expires_at > now()",
     )
     .bind(fid.to_string())
     .bind(user_id.to_string())
     .bind(sqlx::types::Json(vec![event]))
+    .bind(verify_email)
     .execute(pool)
     .await?
     .rows_affected();
@@ -369,6 +397,7 @@ pub struct Code {
     pub user_id: String,
     pub session_id: String,
     pub org_id: Option<String>,
+    pub project_id: Option<String>,
     pub redirect_uri: String,
     pub scopes: Vec<String>,
     pub nonce: Option<String>,
@@ -388,8 +417,8 @@ pub struct Code {
 pub async fn insert_code(conn: &mut PgConnection, tenant_id: TenantId, hash: &[u8; 32], c: &Code) -> Result<()> {
     sqlx::query(
         "INSERT INTO authorization_codes (code_hash, tenant_id, app_id, user_id, session_id, org_id, redirect_uri,
-                scopes, nonce, code_challenge, auth_time, amr, expires_at, dpop_jkt, authorization_details)
-         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15)",
+                scopes, nonce, code_challenge, auth_time, amr, expires_at, dpop_jkt, authorization_details, project_id)
+         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16)",
     )
     .bind(hash.as_slice())
     .bind(tenant_id.to_string())
@@ -406,6 +435,7 @@ pub async fn insert_code(conn: &mut PgConnection, tenant_id: TenantId, hash: &[u
     .bind(c.expires_at)
     .bind(&c.dpop_jkt)
     .bind(&c.authorization_details)
+    .bind(&c.project_id)
     .execute(conn)
     .await?;
     Ok(())
@@ -415,7 +445,7 @@ pub async fn insert_code(conn: &mut PgConnection, tenant_id: TenantId, hash: &[u
 pub async fn lock_code(conn: &mut PgConnection, tenant_id: TenantId, hash: &[u8; 32]) -> Result<Option<Code>> {
     Ok(sqlx::query_as(
         "SELECT app_id, user_id, session_id, org_id, redirect_uri, scopes, nonce, code_challenge, dpop_jkt, auth_time, amr,
-                expires_at, consumed_at, family_id, access_jti, authorization_details
+                expires_at, consumed_at, family_id, access_jti, authorization_details, project_id
            FROM authorization_codes WHERE code_hash = $1 AND tenant_id = $2 FOR UPDATE",
     )
     .bind(hash.as_slice())
@@ -446,6 +476,7 @@ pub struct Refresh {
     pub subject_id: String,
     pub session_id: Option<String>,
     pub org_id: Option<String>,
+    pub project_id: Option<String>,
     pub scopes: Vec<String>,
     pub auth_time: Option<OffsetDateTime>,
     pub amr: Vec<String>,
@@ -461,8 +492,8 @@ pub struct Refresh {
 pub async fn insert_refresh(conn: &mut PgConnection, tenant_id: TenantId, hash: &[u8; 32], r: &Refresh) -> Result<()> {
     sqlx::query(
         "INSERT INTO refresh_tokens (token_hash, tenant_id, family_id, app_id, subject_type, subject_id, session_id,
-                org_id, scopes, auth_time, amr, expires_at, dpop_jkt, authorization_details)
-         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14)",
+                org_id, scopes, auth_time, amr, expires_at, dpop_jkt, authorization_details, project_id)
+         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15)",
     )
     .bind(hash.as_slice())
     .bind(tenant_id.to_string())
@@ -478,6 +509,7 @@ pub async fn insert_refresh(conn: &mut PgConnection, tenant_id: TenantId, hash: 
     .bind(r.expires_at)
     .bind(&r.dpop_jkt)
     .bind(&r.authorization_details)
+    .bind(&r.project_id)
     .execute(conn)
     .await?;
     Ok(())
@@ -486,7 +518,7 @@ pub async fn insert_refresh(conn: &mut PgConnection, tenant_id: TenantId, hash: 
 pub async fn lock_refresh(conn: &mut PgConnection, tenant_id: TenantId, hash: &[u8; 32]) -> Result<Option<Refresh>> {
     Ok(sqlx::query_as(
         "SELECT family_id, app_id, subject_type, subject_id, session_id, org_id, scopes, auth_time, amr, used_at,
-                revoked_at, expires_at, dpop_jkt, authorization_details
+                revoked_at, expires_at, dpop_jkt, authorization_details, project_id
            FROM refresh_tokens WHERE token_hash = $1 AND tenant_id = $2 FOR UPDATE",
     )
     .bind(hash.as_slice())

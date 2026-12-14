@@ -36,6 +36,101 @@ test("an administrator signs in, creates an organization and signs out", async (
   await expect(page).toHaveURL(/\/login/);
 });
 
+test("a regular user creates an organization and its first project", async ({ page, request }) => {
+  const user = await admin(request, "POST", "/api/v1/users", {
+    email: "self-service@example.com",
+    email_verified: true,
+    password: PASSWORD,
+  });
+  expect(user.status).toBe(201);
+  await signIn(page, "self-service@example.com", PASSWORD);
+  await expect(page).toHaveURL(/\/ui\/account$/);
+  await page.getByRole("link", { name: "Organizations", exact: true }).click();
+  await page.getByRole("button", { name: "New organization" }).click();
+  await page.getByLabel("Name", { exact: true }).fill("Self Service");
+  await page.getByRole("button", { name: "Save" }).click();
+  await expect(page.getByRole("heading", { name: "Self Service" })).toBeVisible();
+  await page.getByRole("link", { name: "Projects", exact: true }).click();
+  await page.getByRole("button", { name: "New project" }).click();
+  await page.getByLabel("Name", { exact: true }).fill("First Project");
+  await page.getByRole("button", { name: "Save" }).click();
+  await expect(page.getByRole("heading", { name: "First Project" })).toBeVisible();
+  await expect(page.getByRole("button", { name: "Set project role" })).toBeVisible();
+});
+
+test("a signed-in user chooses their organization and optional project in Workspace", async ({ page, request }) => {
+  const user = await admin(request, "POST", "/api/v1/users", {
+    email: "workspace@example.com",
+    email_verified: true,
+    password: PASSWORD,
+  });
+  expect(user.status).toBe(201);
+  await signIn(page, "workspace@example.com", PASSWORD);
+  await page.getByRole("link", { name: "Workspace", exact: true }).click();
+  await expect(page.getByText("You have no organizations available.")).toBeVisible();
+
+  const org = page.getByRole("combobox", { name: "Organization", exact: true });
+  const project = page.getByRole("combobox", { name: "Project (optional)", exact: true });
+  const create = async (button: string, name: string) => {
+    await page.getByRole("button", { name: button, exact: true }).click();
+    await page.getByLabel("Name", { exact: true }).fill(name);
+    await page.getByRole("button", { name: "Save", exact: true }).click();
+  };
+  const save = async () => {
+    await page.getByRole("button", { name: "Save workspace" }).click();
+    await expect(page.getByRole("status")).toHaveText("Workspace saved.");
+  };
+
+  await create("New organization", "Workspace Studio");
+  await expect(org.locator("option:checked")).toHaveText("Workspace Studio");
+  await save();
+  await page.reload();
+  await expect(org.locator("option:checked")).toHaveText("Workspace Studio");
+  await expect(project.locator("option:checked")).toHaveText("No project");
+  await create("New project", "Workspace Product");
+  await expect(project.locator("option:checked")).toHaveText("Workspace Product");
+  await save();
+  await page.reload();
+  await expect(project.locator("option:checked")).toHaveText("Workspace Product");
+
+  await create("New organization", "Workspace Lab");
+  await expect(org.locator("option:checked")).toHaveText("Workspace Lab");
+  await expect(project.locator("option")).toHaveText(["No project"]);
+  await org.selectOption({ label: "Workspace Studio" });
+  await expect(project.locator("option")).toHaveText(["No project", "Workspace Product"]);
+  await expect(project.locator("option:checked")).toHaveText("No project");
+  await org.selectOption({ label: "No organization" });
+  await save();
+  await page.reload();
+  await expect(org.locator("option:checked")).toHaveText("No organization");
+  await expect(project).toHaveCount(0);
+});
+
+test("the console registers tenant and organization clients without projects", async ({ page, request }) => {
+  const org = await admin(request, "POST", "/api/v1/orgs", { slug: "scoped-apps", name: "Scoped apps" });
+  expect(org.status).toBe(201);
+  await signIn(page, "e2e-admin", PASSWORD);
+  await page.getByRole("link", { name: "Tenant applications", exact: true }).click();
+  const register = async (name: string) => {
+    await page.getByRole("button", { name: "New application" }).click();
+    await page.getByLabel("Name", { exact: true }).fill(name);
+    await page.getByRole("radio", { name: "Single-page app", exact: true }).check();
+    await page.getByLabel(/^Redirect URIs/).fill("https://app.example/callback");
+    await page.getByRole("button", { name: "Save" }).click();
+    await expect(page.getByRole("heading", { name })).toBeVisible();
+    await expect(page.locator("code").filter({ hasText: /zid:.*:app:/ })).toHaveCount(1);
+  };
+  await register("Tenant browser");
+  const tenant = await admin(request, "GET", "/api/v1/apps?scope=tenant");
+  expect(tenant.body.apps).toEqual([expect.objectContaining({ name: "Tenant browser", project_id: null, org_id: null })]);
+
+  await page.goto(`/ui/console/orgs/${encodeURIComponent(org.body.id)}`);
+  await page.getByRole("link", { name: "Applications", exact: true }).click();
+  await register("Organization browser");
+  const clients = await admin(request, "GET", `/api/v1/apps?org_id=${encodeURIComponent(org.body.id)}`);
+  expect(clients.body.apps).toEqual([expect.objectContaining({ name: "Organization browser", project_id: null, org_id: org.body.id })]);
+});
+
 test("a wrong password is refused without saying which part was wrong", async ({ page }) => {
   await page.goto("/ui/");
   await page.getByLabel("Email or username").fill("e2e-admin");

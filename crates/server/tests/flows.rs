@@ -14,6 +14,29 @@ use serde_json::{Value, json};
 
 const CHALLENGE: &str = "E9Melhoa2OwvFrEMTJguCHaoeK1t8URWbuGJSstw-cM";
 
+#[tokio::test]
+async fn continue_returns_a_flow_description_error() {
+    let Ctx { app, state, _guard: _g, .. } = skip_without_db!();
+    let (flow, cookie) = local_flow(&app, &[]).await;
+    let tenant: String = sqlx::query_scalar("SELECT id FROM tenants WHERE is_default").fetch_one(&state.db).await.unwrap();
+    sqlx::query("UPDATE tenants SET settings = settings || jsonb_build_object('login', coalesce(settings->'login', '{}'::jsonb) || '{\"captcha\":true}'::jsonb) WHERE id = $1")
+        .bind(&tenant)
+        .execute(&state.db)
+        .await
+        .unwrap();
+    sqlx::query("INSERT INTO tenant_providers (tenant_id, kind, config_sealed) VALUES ($1, 'captcha', $2)")
+        .bind(tenant)
+        .bind(vec![0_u8; 32])
+        .execute(&state.db)
+        .await
+        .unwrap();
+
+    // Assessment can still select the identify stage, but describing its
+    // configured CAPTCHA provider fails to decrypt and returns a problem.
+    let r = step(&app, &flow, &cookie, "continue", json!({})).await;
+    assert_eq!(r.status, StatusCode::INTERNAL_SERVER_ERROR, "{}", String::from_utf8_lossy(&r.body));
+}
+
 struct World {
     app: axum::Router,
     db: sqlx::PgPool,

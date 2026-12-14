@@ -250,6 +250,46 @@ async fn bootstrap_on_restart_and_failure() {
     let db = &state.db;
     let tenant = ensure_default_tenant(db, &cfg).await.unwrap();
     ensure_super_admin(db, &cfg, tenant).await.unwrap();
+    let (admin_id, email_verified): (String, bool) =
+        sqlx::query_as("SELECT id, email_verified FROM users WHERE tenant_id = $1 AND email = 'admin@example.com'")
+            .bind(tenant.to_string())
+            .fetch_one(db)
+            .await
+            .unwrap();
+    assert!(email_verified, "the configured bootstrap email is trusted for first sign-in");
+    let grants: (i64,) = sqlx::query_as(
+        "SELECT count(*) FROM relation_tuples WHERE tenant_id = $1 AND object_type = 'system' AND object_id = 'platform'
+         AND relation = 'super_admin' AND subject_type = 'user' AND subject_id = $2",
+    )
+    .bind(tenant.to_string())
+    .bind(&admin_id)
+    .fetch_one(db)
+    .await
+    .unwrap();
+    assert_eq!(grants.0, 1, "the configured human user is a platform super admin");
+    let tenant_admin: (i64,) = sqlx::query_as(
+        "SELECT count(*) FROM relation_tuples WHERE tenant_id = $1 AND object_type = 'tenant' AND object_id = $1
+         AND relation = 'admin' AND subject_type = 'user' AND subject_id = $2",
+    )
+    .bind(tenant.to_string())
+    .bind(&admin_id)
+    .fetch_one(db)
+    .await
+    .unwrap();
+    assert_eq!(tenant_admin.0, 1, "the configured user is also a default-tenant admin");
+    let pat_owner: String = sqlx::query_scalar("SELECT owner_id FROM personal_access_tokens WHERE tenant_id = $1 AND name = 'bootstrap'")
+        .bind(tenant.to_string())
+        .fetch_one(db)
+        .await
+        .unwrap();
+    assert_eq!(pat_owner, admin_id, "the one-time bootstrap PAT belongs to the human admin");
+    let phc: String = sqlx::query_scalar("SELECT data->>'phc' FROM credentials WHERE tenant_id = $1 AND user_id = $2 AND kind = 'password'")
+        .bind(tenant.to_string())
+        .bind(&admin_id)
+        .fetch_one(db)
+        .await
+        .unwrap();
+    assert!(oauthz_authn::password::verify("test-password", Some(&phc)), "the configured password is hashed and usable");
     let tenants: (i64,) = sqlx::query_as("SELECT count(*) FROM tenants").fetch_one(db).await.unwrap();
     assert_eq!(tenants.0, 1, "a restart creates no second default tenant");
     let created: (i64,) = sqlx::query_as("SELECT count(*) FROM audit_events WHERE event_type = 'tenant.created'").fetch_one(db).await.unwrap();
@@ -259,8 +299,29 @@ async fn bootstrap_on_restart_and_failure() {
     let e = ensure_super_admin(db, &cfg, tenant).await.unwrap_err().to_string();
     assert!(e.contains("is present; remove it"), "{e}");
 
+    // A missing admin credential is reported before any user is created.
+    std::fs::remove_file(&cfg.bootstrap_pat_file).unwrap();
+    let mut missing_email = cfg.clone();
+    missing_email.bootstrap_admin_email = None;
+    let e = ensure_super_admin(db, &missing_email, tenant).await.unwrap_err().to_string();
+    assert!(e.contains("OAUTHZ_BOOTSTRAP_ADMIN_EMAIL and OAUTHZ_BOOTSTRAP_ADMIN_PASSWORD are required"), "{e}");
+    let mut missing_password = cfg.clone();
+    missing_password.bootstrap_admin_password = None;
+    let e = ensure_super_admin(db, &missing_password, tenant).await.unwrap_err().to_string();
+    assert!(e.contains("OAUTHZ_BOOTSTRAP_ADMIN_EMAIL and OAUTHZ_BOOTSTRAP_ADMIN_PASSWORD are required"), "{e}");
+    let mut weak_password = cfg.clone();
+    weak_password.bootstrap_admin_password = Some("tiny".into());
+    let e = ensure_super_admin(db, &weak_password, tenant).await.unwrap_err().to_string();
+    assert!(e.contains("at least"), "{e}");
+
+    // If the configured human already exists, bootstrap updates their password
+    // and verification state before granting the missing super-admin tuple.
+    ensure_super_admin(db, &cfg, tenant).await.unwrap();
+    assert!(cfg.bootstrap_pat_file.exists(), "bootstrap issues a fresh PAT for an existing configured user");
+
     // Another start granted a super admin between the first check and the lock.
     std::fs::remove_file(&cfg.bootstrap_pat_file).unwrap();
+    sqlx::query("DELETE FROM relation_tuples WHERE object_type = 'system'").execute(db).await.unwrap();
     sqlx::query(
         "INSERT INTO relation_tuples (tenant_id, object_type, object_id, relation, subject_type, subject_id, subject_relation)
          VALUES ($1, 'system', 'elsewhere', 'super_admin', 'service_account', 'other', '')",

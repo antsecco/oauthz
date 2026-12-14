@@ -8,8 +8,8 @@ data:
   OAUTHZ_PUBLIC_URL: {{ include "oauthz.publicUrl" . | quote }}
   OAUTHZ_REGION: {{ .Values.config.region | quote }}
   OAUTHZ_DEFAULT_TENANT_SLUG: {{ .Values.config.defaultTenantSlug | quote }}
-  OAUTHZ_LISTEN: "0.0.0.0:8080"
   OAUTHZ_BOOTSTRAP_PAT_FILE: /var/lib/oauthz/bootstrap-admin.pat
+  OAUTHZ_LISTEN: "0.0.0.0:8080"
   OAUTHZ_TRUST_PROXY_HEADERS: {{ .Values.config.trustProxyHeaders | quote }}
   OAUTHZ_TRUSTED_PROXY_HOPS: {{ .Values.config.trustedProxyHops | quote }}
   OAUTHZ_LOG_FORMAT: {{ .Values.config.logFormat | quote }}

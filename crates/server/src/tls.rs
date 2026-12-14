@@ -611,20 +611,33 @@ impl Tls {
             .await
             .map_err(|_| TlsError::Refused("handshake timed out".into()))?
             .map_err(cert_err)?;
+        let trust_proxy_headers = self.state.config.trust_proxy_headers;
         let svc = tower::service_fn(move |mut req: Request<hyper::body::Incoming>| {
             let app = app.clone();
             let sni = sni.clone();
             async move {
-                if let Some(sni) = &sni {
+                let forwarded_host = if trust_proxy_headers {
+                    req.headers()
+                        .get("x-forwarded-host")
+                        .and_then(|h| h.to_str().ok())
+                        .filter(|h| oauthz_domain::normalize_hostname(h).is_some())
+                        .and_then(|h| axum::http::HeaderValue::from_str(h).ok())
+                } else {
+                    None
+                };
+                if let Some(forwarded_host) = forwarded_host {
+                    // The trusted proxy's public authority is independent of
+                    // the backend SNI used for this TLS connection.
+                    req.headers_mut().insert(axum::http::header::HOST, forwarded_host);
+                } else if let Some(sni) = &sni {
                     let host = req.headers().get(axum::http::header::HOST).and_then(|h| h.to_str().ok()).or_else(|| req.uri().host());
-                    let host = host.map(|h| h.rsplit_once(':').filter(|(_, p)| p.chars().all(|c| c.is_ascii_digit())).map_or(h, |(h, _)| h));
                     match host {
-                        Some(h) if !h.eq_ignore_ascii_case(sni) => {
+                        Some(h) if host_matches_sni(h, sni) => {}
+                        Some(_) => {
                             let mut r = Response::new(Body::from("misdirected request"));
                             *r.status_mut() = StatusCode::MISDIRECTED_REQUEST;
                             return Ok::<_, std::convert::Infallible>(r);
                         }
-                        Some(_) => {}
                         // Without a Host the request is for the name the
                         // client asked for in the handshake: route it to
                         // that tenant, not to the default one.
@@ -644,6 +657,12 @@ impl Tls {
         let conn = builder.serve_connection_with_upgrades(hyper_util::rt::TokioIo::new(stream), hyper_util::service::TowerToHyperService::new(svc));
         watcher.watch(conn.into_owned()).await.map_err(|e| TlsError::Refused(e.to_string()))
     }
+}
+
+fn host_matches_sni(host: &str, sni: &str) -> bool {
+    let host = host.trim();
+    let host = host.rsplit_once(':').filter(|(_, p)| !p.is_empty() && p.chars().all(|c| c.is_ascii_digit())).map_or(host, |(h, _)| h);
+    host.eq_ignore_ascii_case(sni)
 }
 
 /// Renews certificates `first` after start, then twice a day, until

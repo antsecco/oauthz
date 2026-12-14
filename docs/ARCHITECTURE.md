@@ -77,8 +77,9 @@ Deployment
 - **Tenants are created only by super admins.** Super admins are principals
   of the default tenant holding `system:platform#super_admin`. They use the
   system API (`/api/v1/system/tenants`) and gain no implicit access inside
-  other tenants. On first start, a `bootstrap-admin` service account is made
-  super admin and its token is written to `OAUTHZ_BOOTSTRAP_PAT_FILE`
+  other tenants. On first start, the configured bootstrap human user is made
+  super admin and tenant admin; its password is provided through
+  `OAUTHZ_BOOTSTRAP_ADMIN_EMAIL` and `OAUTHZ_BOOTSTRAP_ADMIN_PASSWORD`
   (mode 0600, never logged). Creating a tenant can also provision a
   `tenant-admin` service account and return its token once.
 - **Tenant** is the hard isolation boundary. It has its own user pool, keys,

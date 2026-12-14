@@ -63,7 +63,9 @@ pub async fn userinfo(State(s): State<AppState>, t: Tenancy, method: axum::http:
     let mut out = user_claims(&user, &scopes);
     out.insert("sub".into(), json!(user.id));
     out.insert("tenant_id".into(), json!(t.tenant_id));
-    out.extend(claims.get("org_id").map(|o| ("org_id".to_owned(), o.clone())));
+    for name in ["org_id", "project_id"] {
+        out.extend(claims.get(name).map(|value| (name.to_owned(), value.clone())));
+    }
     if let Some(a) = claims.get("act") {
         out.insert("act".into(), a.clone());
     }

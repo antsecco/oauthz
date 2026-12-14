@@ -32,11 +32,15 @@ pub struct Config {
     /// `oauthz rekey`, then removing the old one.
     /// Generate one with `openssl rand -base64 32`.
     pub master_key: String,
-    /// `OAUTHZ_BOOTSTRAP_PAT_FILE` (default `./bootstrap-admin.pat`): where the
-    /// first super admin's token is written on first start (mode 0600).
+    /// First-start platform administrator credentials, preferably mounted
+    /// from a Kubernetes Secret. Both must be configured together.
+    pub bootstrap_admin_email: Option<String>,
+    pub bootstrap_admin_password: Option<String>,
+    /// `OAUTHZ_BOOTSTRAP_PAT_FILE`: one-time bootstrap PAT output path.
     pub bootstrap_pat_file: std::path::PathBuf,
-    /// `OAUTHZ_TRUST_PROXY_HEADERS` (default false): take the client IP from
-    /// `X-Forwarded-For` (only behind a trusted reverse proxy).
+    /// `OAUTHZ_TRUST_PROXY_HEADERS` (default false): trust `X-Forwarded-For`
+    /// for client IP and `X-Forwarded-Host` for the TLS authority and tenant
+    /// routing (only behind a trusted reverse proxy).
     pub trust_proxy_headers: bool,
     /// `OAUTHZ_TRUSTED_PROXY_HOPS` (default 1): how many reverse proxies in
     /// front of oauthz append to `X-Forwarded-For`. The client IP is the
@@ -231,6 +235,8 @@ impl Config {
             master_key: secret("OAUTHZ_MASTER_KEYS")?
                 .or(secret("OAUTHZ_MASTER_KEY")?)
                 .context("OAUTHZ_MASTER_KEY (or OAUTHZ_MASTER_KEYS) is required (generate with: openssl rand -base64 32)")?,
+            bootstrap_admin_email: secret("OAUTHZ_BOOTSTRAP_ADMIN_EMAIL")?,
+            bootstrap_admin_password: secret("OAUTHZ_BOOTSTRAP_ADMIN_PASSWORD")?,
             bootstrap_pat_file: var("OAUTHZ_BOOTSTRAP_PAT_FILE").unwrap_or_else(|| "./bootstrap-admin.pat".into()).into(),
             trust_proxy_headers: var("OAUTHZ_TRUST_PROXY_HEADERS").is_some_and(|v| v == "true" || v == "1"),
             trusted_proxy_hops: num(var("OAUTHZ_TRUSTED_PROXY_HOPS"), 1, "OAUTHZ_TRUSTED_PROXY_HOPS")?,
@@ -283,6 +289,8 @@ impl Config {
             public_url: public_url.parse().expect("valid public url"),
             default_tenant_slug: "default".into(),
             master_key: master_key.into(),
+            bootstrap_admin_email: Some("admin@example.com".into()),
+            bootstrap_admin_password: Some("test-password".into()),
             bootstrap_pat_file: std::env::temp_dir().join(format!("oauthz-test-{}.pat", uuid::Uuid::new_v4())),
             trust_proxy_headers: false,
             trusted_proxy_hops: 1,
@@ -339,6 +347,8 @@ pub const SETTINGS: &[&str] = &[
     "OAUTHZ_LISTEN",
     "OAUTHZ_PUBLIC_URL",
     "OAUTHZ_DEFAULT_TENANT_SLUG",
+    "OAUTHZ_BOOTSTRAP_ADMIN_EMAIL",
+    "OAUTHZ_BOOTSTRAP_ADMIN_PASSWORD",
     "OAUTHZ_BOOTSTRAP_PAT_FILE",
     "OAUTHZ_UI_DIR",
     "OAUTHZ_REQUEST_TIMEOUT_SECS",
@@ -388,6 +398,8 @@ pub const FILE_SETTINGS: &[&str] = &[
     "OAUTHZ_SMS_PROVIDER",
     "OAUTHZ_METRICS_TOKEN",
     "OAUTHZ_AUDIT_SINKS",
+    "OAUTHZ_BOOTSTRAP_ADMIN_EMAIL",
+    "OAUTHZ_BOOTSTRAP_ADMIN_PASSWORD",
 ];
 
 /// Is `name` a setting a configuration file may hold?

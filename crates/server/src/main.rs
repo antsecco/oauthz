@@ -24,8 +24,6 @@ async fn main() -> anyhow::Result<()> {
             return Ok(());
         }
         Some("bootstrap-token") => {
-            // Prints the first-start super-admin token written on this
-            // instance (containers without a shell cannot `cat` it).
             let path = std::env::var("OAUTHZ_BOOTSTRAP_PAT_FILE").ok().filter(|v| !v.is_empty()).unwrap_or_else(|| "./bootstrap-admin.pat".into());
             let token = std::fs::read_to_string(&path)
                 .map_err(|e| anyhow::anyhow!("no bootstrap token at {path} ({e}): it is written once, by the instance that first started on this database"))?;

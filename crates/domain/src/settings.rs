@@ -11,10 +11,10 @@ pub enum MfaMode {
     /// Never ask for a second factor (orgs may still require one).
     Off,
     /// Users who enrolled a second factor must use it.
-    #[default]
     Enrolled,
     /// Everyone must complete MFA; users without a factor enroll TOTP
     /// during sign-in.
+    #[default]
     Required,
 }
 
@@ -108,12 +108,12 @@ impl Default for LoginSettings {
         Self {
             password: true,
             passkey: true,
-            email_otp: true,
-            magic_link: true,
+            email_otp: false,
+            magic_link: false,
             sms_otp: false,
             totp: true,
             recovery_codes: true,
-            mfa: MfaMode::Enrolled,
+            mfa: MfaMode::Required,
             registration: false,
             captcha: false,
         }

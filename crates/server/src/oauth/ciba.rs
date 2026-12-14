@@ -338,7 +338,7 @@ pub async fn ciba_grant(s: &AppState, t: &Tenancy, ctx: AuditCtx, app: &AppRecor
             }
             // As for authorization codes (REQ-CMB-09-1): removed from the
             // org since approving, no org-bound tokens.
-            if !super::token::still_member(s, t, row.org_id.as_deref(), user.id).await {
+            if !super::token::grant_workspace_allowed(s, t, row.org_id.as_deref(), None, user.id).await {
                 return Err(OAuthError::invalid_grant("no longer a member of the organization"));
             }
             store::consume(tx.conn(), t.tenant_id, &row.id).await.map_err(server_error)?;
@@ -354,6 +354,7 @@ pub async fn ciba_grant(s: &AppState, t: &Tenancy, ctx: AuditCtx, app: &AppRecor
                     scopes: row.scopes.clone(),
                     session_id: Some(sid.clone()),
                     org_id: row.org_id.clone(),
+                    project_id: None,
                     auth_time: row.auth_time,
                     amr: row.amr.clone(),
                     nonce: None,

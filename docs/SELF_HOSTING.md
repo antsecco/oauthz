@@ -19,7 +19,6 @@ rotation, upgrades, monitoring, audit streaming).
 | Artifact | Where |
 |---|---|
 | Container image (linux/amd64, linux/arm64) | `ghcr.io/antsecco/oauthz` |
-| The same, built with [Minimal](BUILDING.md#building-with-minimal) | `ghcr.io/antsecco/oauthz-minimal` |
 | Helm chart (OCI) | `oci://ghcr.io/antsecco/charts/oauthz`, and a `.tgz` on each GitHub release |
 | Binaries (linux-gnu amd64 / arm64, with the UI) | assets of each GitHub release |
 | Vulnerability reports, SBOMs, provenance | files of each GitHub release, and the repository's code scanning alerts |
@@ -111,23 +110,22 @@ filesystem, and only writes the first-start token to `/var/lib/oauthz`.
 
 ## First start: your first admin
 
-On its first start against an empty database, oauthz creates the default
-tenant and a super-admin service account, and writes that account's token to
-`OAUTHZ_BOOTSTRAP_PAT_FILE` (`/var/lib/oauthz/bootstrap-admin.pat` in the
-image). Print it with `oauthz bootstrap-token` and keep it safe: it is written
-once. Use it to create your own admin user:
+On its first start against a database without a platform super admin, oauthz
+requires `OAUTHZ_BOOTSTRAP_ADMIN_EMAIL` and `OAUTHZ_BOOTSTRAP_ADMIN_PASSWORD`.
+It creates that human user as platform super admin and default-tenant admin,
+then writes a random PAT for the user to `OAUTHZ_BOOTSTRAP_PAT_FILE`
+(`/var/lib/oauthz/bootstrap-admin.pat` in the Helm chart). Print the PAT with
+`oauthz bootstrap-token` and keep it safe: it is written once.
 
 ```bash
 BASE=https://auth.example.com          # your OAUTHZ_PUBLIC_URL
 PAT=<the bootstrap token>
-USER_ID=$(curl -s -H "authorization: Bearer $PAT" -H 'content-type: application/json' $BASE/api/v1/users \
-  -d '{"email":"you@example.com","email_verified":true,"password":"<a long password>"}' | jq -r .id)
-TENANT=$(curl -s -H "authorization: Bearer $PAT" $BASE/api/v1/me | jq -r .tenant_id)
-curl -s -H "authorization: Bearer $PAT" -H 'content-type: application/json' $BASE/api/v1/authz/tuples \
-  -d "{\"writes\":[\"tenant:$TENANT#admin@user:$USER_ID\"]}"
+OAUTHZ_BOOTSTRAP_ADMIN_EMAIL=you@example.com
+OAUTHZ_BOOTSTRAP_ADMIN_PASSWORD='<a long password>'
 ```
 
-Then sign in at `$BASE/ui/` and continue in the admin console.
+Set those values before the first start, then sign in at `$BASE/ui/`. In
+Kubernetes, use `bootstrapAdmin.existingSecret` in Helm.
 
 ## Before going live
 

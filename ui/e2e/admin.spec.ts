@@ -24,6 +24,12 @@ async function tenantId(request: APIRequestContext): Promise<string> {
 
 const cssVar = (page: Page, name: string) => page.evaluate((n) => getComputedStyle(document.documentElement).getPropertyValue(n).trim(), name);
 
+test.beforeAll(async ({ request }) => {
+  const settings = await admin(request, "GET", "/api/v1/tenant/settings");
+  settings.body.login.mfa = "off";
+  expect((await admin(request, "PUT", "/api/v1/tenant/settings", settings.body)).status).toBe(200);
+});
+
 test("the hosted UI renders the tenant's branding", async ({ page, request }) => {
   const before = (await admin(request, "GET", "/api/v1/tenant")).body.branding ?? {};
   const logo = "data:image/svg+xml;base64," + Buffer.from('<svg xmlns="http://www.w3.org/2000/svg" width="8" height="8"/>').toString("base64");
@@ -69,8 +75,11 @@ test("the console shows only what the signed-in person may administer, and the A
   const pw = "plain user's long password";
   await user(request, "plain-user", pw);
   await signIn(page, "plain-user", pw);
+  await expect(page).toHaveURL(/\/ui\/account$/);
   await page.goto("/ui/console");
-  await expect(page).toHaveURL(/\/ui\/account/);
+  const nav = page.locator("nav.sidebar");
+  await expect(nav.getByRole("link", { name: "Organizations" })).toBeVisible();
+  await expect(nav.getByRole("link", { name: "Login & sessions" })).toHaveCount(0);
   const status = await page.evaluate(async () => (await fetch("/api/v1/users", { headers: { "x-oauthz-csrf": "1" } })).status);
   expect(status).toBe(403);
   await page.context().clearCookies();
@@ -84,7 +93,6 @@ test("the console shows only what the signed-in person may administer, and the A
   expect([200, 201, 204]).toContain(m.status);
   await signIn(page, "org-admin", "org admin's long password");
   await page.goto("/ui/console");
-  const nav = page.locator("nav.sidebar");
   await expect(nav.getByRole("link", { name: "Organizations" })).toBeVisible();
   await expect(nav.getByRole("link", { name: "Projects & apps" })).toBeVisible();
   for (const hidden of ["Users", "Login & sessions", "Identity providers", "Signing keys", "Roles", "Audit log", "Tenants"]) {

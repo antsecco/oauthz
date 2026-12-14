@@ -96,7 +96,6 @@ COPY --from=app --chown=65532:65532 /var/lib/oauthz /var/lib/oauthz
 COPY --from=app /usr/share/oauthz/ui /usr/share/oauthz/ui
 ENV OAUTHZ_LISTEN=0.0.0.0:8080 \
     OAUTHZ_UI_DIR=/usr/share/oauthz/ui \
-    OAUTHZ_BOOTSTRAP_PAT_FILE=/var/lib/oauthz/bootstrap-admin.pat \
     OAUTHZ_LOG_FORMAT=json \
     RUST_LOG=info,sqlx=warn,tower_http=info
 USER 65532:65532

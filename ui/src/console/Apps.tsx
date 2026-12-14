@@ -1,7 +1,7 @@
 import { useState } from "react";
 import { Link, useNavigate, useParams } from "react-router";
 import { ApiError, api, enc, qs } from "../lib/api";
-import { items } from "../lib/me";
+import { items, useMe } from "../lib/me";
 import { Badge, Button, Card, Check, Confirm, Copy, ErrorText, Field, Id, Loading, Modal, PageHead, SecretOnce, Table, Time, lines, useAction, useLoad } from "../components/ui";
 import { FormModal, slugify } from "./forms";
 import { OrgSelect, useOrgs } from "./Orgs";
@@ -26,28 +26,41 @@ const GRANTS: [string, string][] = [
 const CONFIDENTIAL_ONLY = ["client_credentials", EXCHANGE_GRANT, CIBA_GRANT];
 const grantLabel = (g: string) => GRANTS.find(([v]) => v === g)?.[1] ?? g;
 
+export interface ProjectOption {
+  id: string;
+  org_id: string;
+  name: string;
+  slug: string;
+}
+
+export function CreateProject({ orgId, onCreated }: { orgId?: string; onCreated: (project: ProjectOption) => void }) {
+  const [f, setF] = useState({ name: "", slug: "", org_id: orgId ?? "", touched: false });
+  return (
+    <FormModal label="New project" title="New project" submit={async () => {
+      const r = await api.post<ProjectOption>("/api/v1/projects", { org_id: f.org_id, name: f.name, slug: f.slug });
+      onCreated(r);
+    }}>
+      {() => (
+        <>
+          <Field label="Name"><input autoFocus required value={f.name} onChange={(e) => setF({ ...f, name: e.target.value, slug: f.touched ? f.slug : slugify(e.target.value) })} /></Field>
+          <Field label="Slug"><input required value={f.slug} onChange={(e) => setF({ ...f, slug: e.target.value, touched: true })} /></Field>
+          {!orgId ? <Field label="Organization"><OrgSelect value={f.org_id} onChange={(v) => setF({ ...f, org_id: v })} /></Field> : null}
+        </>
+      )}
+    </FormModal>
+  );
+}
+
 export function ProjectsPanel({ orgId }: { orgId?: string }) {
   const nav = useNavigate();
   const orgs = useOrgs();
   const p = useLoad(() => api.list<any>("/api/v1/projects" + qs({ org_id: orgId }), "projects"), [orgId]);
-  const [f, setF] = useState({ name: "", slug: "", org_id: orgId ?? "", touched: false });
   const orgName = (id: string) => orgs.data?.find((o) => o.id === id)?.name ?? id;
   return (
     <>
       <ErrorText error={p.error} />
       <Card flush title="Projects" actions={
-        <FormModal label="New project" title="New project" submit={async () => {
-          const r = await api.post("/api/v1/projects", { org_id: f.org_id, name: f.name, slug: f.slug });
-          nav(`/console/projects/${enc(r.id)}`);
-        }}>
-          {() => (
-            <>
-              <Field label="Name"><input autoFocus required value={f.name} onChange={(e) => setF({ ...f, name: e.target.value, slug: f.touched ? f.slug : slugify(e.target.value) })} /></Field>
-              <Field label="Slug"><input required value={f.slug} onChange={(e) => setF({ ...f, slug: e.target.value, touched: true })} /></Field>
-              {!orgId ? <Field label="Organization"><OrgSelect value={f.org_id} onChange={(v) => setF({ ...f, org_id: v })} /></Field> : null}
-            </>
-          )}
-        </FormModal>
+        <CreateProject key={orgId} orgId={orgId} onCreated={(project) => nav(`/console/projects/${enc(project.id)}`)} />
       }>
         <Table rows={p.data} rowKey={(x) => x.id} empty="No projects yet. A project groups the applications of one product." cols={[
           { h: "Name", c: (x) => <Link to={`/console/projects/${enc(x.id)}`}>{x.name}</Link> },
@@ -62,8 +75,35 @@ export function ProjectsPanel({ orgId }: { orgId?: string }) {
 export function ProjectList() {
   return (
     <>
-      <PageHead title="Projects & apps" sub="Applications (OAuth clients) live in projects, which belong to an organization." />
+      <PageHead title="Projects & apps" sub="Manage projects and the OAuth clients registered in them." />
       <ProjectsPanel />
+    </>
+  );
+}
+
+export function DirectApps({ orgId }: { orgId?: string }) {
+  const nav = useNavigate();
+  const { me } = useMe();
+  const query = orgId ? { org_id: orgId } : { scope: "tenant" };
+  const apps = useLoad(() => api.list<any>("/api/v1/apps" + qs(query), "apps"), [orgId]);
+  const permission = useLoad(() => orgId
+    ? api.post<{ allowed: boolean }>("/api/v1/authz/check", { object: `org:${orgId}`, relation: "can_manage" })
+    : Promise.resolve({ allowed: me.permissions.tenant_admin }), [orgId, me.permissions.tenant_admin]);
+  const endpoint = orgId ? `/api/v1/orgs/${enc(orgId)}/apps` : "/api/v1/apps";
+  const create = permission.data?.allowed && !me.impersonation
+    ? <CreateApp endpoint={endpoint} onCreated={(app) => nav(`/console/apps/${enc(app.id)}`, { state: { secret: app.client_secret } })} />
+    : null;
+  return (
+    <>
+      {!orgId ? <PageHead title="Tenant applications" actions={create} /> : null}
+      <ErrorText error={apps.error} />
+      <Card flush title={orgId ? "Organization applications" : undefined} actions={orgId ? create : undefined}>
+        <Table rows={apps.data} rowKey={(app) => app.id} empty="No applications yet." cols={[
+          { h: "Name", c: (app) => <Link to={`/console/apps/${enc(app.id)}`}>{app.name}</Link> },
+          { h: "Type", c: (app) => <Badge>{app.app_type}</Badge> },
+          { h: "Client ID", c: (app) => <Id id={app.client_id} /> },
+        ]} />
+      </Card>
     </>
   );
 }
@@ -79,7 +119,7 @@ export function ProjectDetail() {
   if (!p.data) return <Loading />;
   return (
     <>
-      <PageHead crumbs={<><Link to="/console/projects">Projects</Link> / <Link to={`/console/orgs/${enc(p.data.org_id)}/projects`}>organization</Link></>} title={p.data.name} sub={<code>{p.data.slug}</code>} actions={<CreateApp projectId={id} onCreated={(app) => nav(`/console/apps/${enc(app.id)}`, { state: { secret: app.client_secret } })} />} />
+      <PageHead crumbs={<><Link to="/console/projects">Projects</Link> / <Link to={`/console/orgs/${enc(p.data.org_id)}/projects`}>organization</Link></>} title={p.data.name} sub={<code>{p.data.slug}</code>} actions={<CreateApp endpoint={`/api/v1/projects/${enc(id)}/apps`} onCreated={(app) => nav(`/console/apps/${enc(app.id)}`, { state: { secret: app.client_secret } })} />} />
       <Card flush title="Applications">
         <Table rows={apps.data} rowKey={(x) => x.id} empty="No applications yet." cols={[
           { h: "Name", c: (x) => <Link to={`/console/apps/${enc(x.id)}`}>{x.name}</Link> },
@@ -88,6 +128,7 @@ export function ProjectDetail() {
           { h: "Grants", c: (x) => <div className="chips">{x.grant_types.map((g: string) => <Badge key={g}>{grantLabel(g)}</Badge>)}</div> },
         ]} />
       </Card>
+      <ProjectMembers projectId={id} />
       <RegistrationTokens projectId={id} />
       <Card title="Settings">
         <form className="row" onSubmit={async (e) => { e.preventDefault(); if (await a.run(() => api.patch(`/api/v1/projects/${enc(id)}`, { name }))) { setName(null); p.reload(); } }}>
@@ -99,6 +140,49 @@ export function ProjectDetail() {
         <ErrorText error={a.error} />
       </Card>
     </>
+  );
+}
+
+function ProjectMembers({ projectId }: { projectId: string }) {
+  const path = `/api/v1/projects/${enc(projectId)}/members`;
+  const members = useLoad(() => api.list<{ user_id: string; roles: string[] }>(path, "members"), [path]);
+  const [userId, setUserId] = useState("");
+  const [role, setRole] = useState("viewer");
+  if (members.error instanceof ApiError && members.error.status === 403) return null;
+  return (
+    <Card title="Project access" actions={
+      <FormModal label="Set project role" title="Set project role" submit={async () => {
+        await api.put(`${path}/${enc(userId.trim())}`, { role });
+        setUserId("");
+        setRole("viewer");
+        members.reload();
+      }}>
+        {() => (
+          <>
+            <Field label="User ID" hint="Paste the user's ID from their account or the organization members list.">
+              <input required value={userId} onChange={(e) => setUserId(e.target.value)} />
+            </Field>
+            <Field label="Role">
+              <select value={role} onChange={(e) => setRole(e.target.value)}>
+                <option value="viewer">Viewer</option>
+                <option value="editor">Editor</option>
+                <option value="owner">Owner</option>
+              </select>
+            </Field>
+          </>
+        )}
+      </FormModal>
+    }>
+      <ErrorText error={members.error} />
+      <Table rows={members.data} rowKey={(m) => m.user_id} empty="No direct project roles." cols={[
+        { h: "User", c: (m) => <Id id={m.user_id} /> },
+        { h: "Roles", c: (m) => m.roles.join(", ") },
+        { h: "", cls: "right", c: (m) => <Confirm label="Remove" question="Remove this user's direct project roles?" onConfirm={async () => {
+          await api.del(`${path}/${enc(m.user_id)}`);
+          members.reload();
+        }} /> },
+      ]} />
+    </Card>
   );
 }
 
@@ -164,11 +248,11 @@ function RegistrationTokens({ projectId }: { projectId: string }) {
   );
 }
 
-function CreateApp({ projectId, onCreated }: { projectId: string; onCreated: (app: any) => void }) {
+function CreateApp({ endpoint, onCreated }: { endpoint: string; onCreated: (app: any) => void }) {
   const [f, setF] = useState({ name: "", app_type: "web", redirect_uris: "", post_logout: "", require_consent: false });
   return (
     <FormModal label="New application" title="New application" submit={async () => {
-      const app = await api.post(`/api/v1/projects/${enc(projectId)}/apps`, {
+      const app = await api.post(endpoint, {
         name: f.name,
         app_type: f.app_type,
         redirect_uris: lines(f.redirect_uris),
@@ -180,18 +264,17 @@ function CreateApp({ projectId, onCreated }: { projectId: string; onCreated: (ap
       {() => (
         <>
           <Field label="Name"><input autoFocus required value={f.name} onChange={(e) => setF({ ...f, name: e.target.value })} /></Field>
-          <Field label="Type">
-            <div className="stack" style={{ gap: 6 }}>
+          <fieldset className="stack" style={{ border: 0, margin: 0, padding: 0, gap: 6 }}>
+            <legend>Type</legend>
               {APP_TYPES.map(([v, l, d]) => (
                 // The label's text is in the nested <strong> and <span>.
                 // oxlint-disable-next-line jsx-a11y/label-has-associated-control
                 <label key={v} className="check" style={{ alignItems: "flex-start" }}>
-                  <input type="radio" name="app_type" checked={f.app_type === v} onChange={() => setF({ ...f, app_type: v })} />
+                  <input type="radio" name="app_type" aria-label={l} checked={f.app_type === v} onChange={() => setF({ ...f, app_type: v })} />
                   <span><strong>{l}</strong> <span className="muted small">{d}</span></span>
                 </label>
               ))}
-            </div>
-          </Field>
+          </fieldset>
           {f.app_type !== "service" ? (
             <>
               <Field label="Redirect URIs" hint="One per line. Exact match; https required outside development."><textarea rows={3} required value={f.redirect_uris} onChange={(e) => setF({ ...f, redirect_uris: e.target.value })} placeholder="https://app.example.com/callback" /></Field>
@@ -214,9 +297,11 @@ export function AppDetail() {
   if (!app.data) return <Loading />;
   const x = app.data;
   const issuer = window.location.origin;
+  const parent = x.project_id ? `/console/projects/${enc(x.project_id)}` : x.org_id ? `/console/orgs/${enc(x.org_id)}/apps` : "/console/apps";
+  const parentLabel = x.project_id ? "Project" : x.org_id ? "Organization applications" : "Tenant applications";
   return (
     <>
-      <PageHead crumbs={<><Link to="/console/projects">Projects</Link> / <Link to={`/console/projects/${enc(x.project_id)}`}>project</Link></>} title={x.name} sub={<Badge>{x.app_type}</Badge>} />
+      <PageHead crumbs={<>{x.project_id ? <><Link to="/console/projects">Projects</Link> / </> : null}<Link to={parent}>{parentLabel}</Link></>} title={x.name} sub={<Badge>{x.app_type}</Badge>} />
       {secret ? (
         <Modal title="Client secret" onClose={() => setSecret(null)}>
           <div className="stack">
@@ -250,7 +335,7 @@ export function AppDetail() {
       <Card title="Danger zone">
         <div className="row between">
           <span className="muted">Deleting the application revokes all of its tokens.</span>
-          <Confirm label="Delete application" confirmText={x.name} question="Delete this application? Every user signed in through it is signed out." onConfirm={async () => { await api.del(`/api/v1/apps/${enc(id)}`); nav(`/console/projects/${enc(x.project_id)}`); }} />
+          <Confirm label="Delete application" confirmText={x.name} question="Delete this application? Every user signed in through it is signed out." onConfirm={async () => { await api.del(`/api/v1/apps/${enc(id)}`); nav(parent); }} />
         </div>
       </Card>
     </>

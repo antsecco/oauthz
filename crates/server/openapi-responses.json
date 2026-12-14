@@ -460,6 +460,12 @@
        "name": {
         "type": "string"
        },
+       "org_id": {
+        "type": [
+         "string",
+         "null"
+        ]
+       },
        "post_logout_redirect_uris": {
         "type": [
          "array",
@@ -470,7 +476,10 @@
         }
        },
        "project_id": {
-        "type": "string"
+        "type": [
+         "string",
+         "null"
+        ]
        },
        "redirect_uris": {
         "type": [
@@ -537,6 +546,7 @@
        "id",
        "jwks",
        "name",
+       "org_id",
        "post_logout_redirect_uris",
        "project_id",
        "redirect_uris",
@@ -632,6 +642,12 @@
     "name": {
      "type": "string"
     },
+    "org_id": {
+     "type": [
+      "string",
+      "null"
+     ]
+    },
     "post_logout_redirect_uris": {
      "type": [
       "array",
@@ -642,7 +658,10 @@
      }
     },
     "project_id": {
-     "type": "string"
+     "type": [
+      "string",
+      "null"
+     ]
     },
     "redirect_uris": {
      "type": [
@@ -709,6 +728,7 @@
     "id",
     "jwks",
     "name",
+    "org_id",
     "post_logout_redirect_uris",
     "project_id",
     "redirect_uris",
@@ -1462,6 +1482,14 @@
   "schema": {
    "type": "object",
    "properties": {
+    "workspace": {
+     "type": "object",
+     "properties": {
+      "org_id": { "type": ["string", "null"] },
+      "project_id": { "type": ["string", "null"] }
+     },
+     "required": ["org_id", "project_id"]
+    },
     "impersonation": {
      "type": [
       "object",
@@ -3350,6 +3378,9 @@
        "name": {
         "type": "string"
        },
+       "org_id": {
+        "type": "null"
+       },
        "post_logout_redirect_uris": {
         "type": [
          "array",
@@ -3427,6 +3458,7 @@
        "id",
        "jwks",
        "name",
+       "org_id",
        "post_logout_redirect_uris",
        "project_id",
        "redirect_uris",
@@ -3449,6 +3481,45 @@
    },
    "required": [
     "apps",
+    "next"
+   ]
+  }
+ },
+ "get /api/v1/projects/{id}/members": {
+  "status": 200,
+  "schema": {
+   "type": "object",
+   "properties": {
+    "members": {
+     "type": "array",
+     "items": {
+      "type": "object",
+      "properties": {
+       "roles": {
+        "type": "array",
+        "items": {
+         "type": "string"
+        }
+       },
+       "user_id": {
+        "type": "string"
+       }
+      },
+      "required": [
+       "roles",
+       "user_id"
+      ]
+     }
+    },
+    "next": {
+     "type": [
+      "string",
+      "null"
+     ]
+    }
+   },
+   "required": [
+    "members",
     "next"
    ]
   }
@@ -5017,6 +5088,12 @@
     "name": {
      "type": "string"
     },
+    "org_id": {
+     "type": [
+      "string",
+      "null"
+     ]
+    },
     "post_logout_redirect_uris": {
      "type": [
       "array",
@@ -5027,7 +5104,10 @@
      }
     },
     "project_id": {
-     "type": "string"
+     "type": [
+      "string",
+      "null"
+     ]
     },
     "redirect_uris": {
      "type": [
@@ -5094,6 +5174,7 @@
     "id",
     "jwks",
     "name",
+    "org_id",
     "post_logout_redirect_uris",
     "project_id",
     "redirect_uris",
@@ -5836,6 +5917,175 @@
    ]
   }
  },
+ "post /api/v1/apps": {
+  "status": 201,
+  "schema": {
+   "type": "object",
+   "properties": {
+    "allowed_orgs": {
+     "type": [
+      "array",
+      "null"
+     ],
+     "items": {
+      "type": "string"
+     }
+    },
+    "allowed_scopes": {
+     "type": [
+      "array",
+      "null"
+     ],
+     "items": {
+      "type": "string"
+     }
+    },
+    "app_type": {
+     "type": "string"
+    },
+    "backchannel_logout_uri": {
+     "type": [
+      "string",
+      "null"
+     ]
+    },
+    "client_id": {
+     "type": [
+      "string",
+      "null"
+     ]
+    },
+    "client_secret": {
+     "type": [
+      "string",
+      "null"
+     ]
+    },
+    "confidential": {
+     "type": "boolean"
+    },
+    "description": {
+     "type": [
+      "string",
+      "null"
+     ]
+    },
+    "frontchannel_logout_uri": {
+     "type": [
+      "string",
+      "null"
+     ]
+    },
+    "grant_types": {
+     "type": [
+      "array",
+      "null"
+     ],
+     "items": {
+      "type": "string"
+     }
+    },
+    "id": {
+     "type": "string"
+    },
+    "jwks": {},
+    "name": {
+     "type": "string"
+    },
+    "org_id": {
+     "type": "null"
+    },
+    "post_logout_redirect_uris": {
+     "type": [
+      "array",
+      "null"
+     ],
+     "items": {
+      "type": "string"
+     }
+    },
+    "project_id": {
+     "type": "null"
+    },
+    "redirect_uris": {
+     "type": [
+      "array",
+      "null"
+     ],
+     "items": {
+      "type": "string"
+     }
+    },
+    "require_consent": {
+     "type": [
+      "boolean",
+      "null"
+     ]
+    },
+    "require_dpop": {
+     "type": [
+      "boolean",
+      "null"
+     ]
+    },
+    "require_par": {
+     "type": [
+      "boolean",
+      "null"
+     ]
+    },
+    "require_signed_request_object": {
+     "type": [
+      "boolean",
+      "null"
+     ]
+    },
+    "resource_uri": {
+     "type": [
+      "string",
+      "null"
+     ]
+    },
+    "tenant_id": {
+     "type": [
+      "string",
+      "null"
+     ]
+    },
+    "token_endpoint_auth_method": {
+     "type": [
+      "string",
+      "null"
+     ]
+    }
+   },
+   "required": [
+    "allowed_orgs",
+    "allowed_scopes",
+    "app_type",
+    "backchannel_logout_uri",
+    "client_id",
+    "confidential",
+    "description",
+    "frontchannel_logout_uri",
+    "grant_types",
+    "id",
+    "jwks",
+    "name",
+    "org_id",
+    "post_logout_redirect_uris",
+    "project_id",
+    "redirect_uris",
+    "require_consent",
+    "require_dpop",
+    "require_par",
+    "require_signed_request_object",
+    "resource_uri",
+    "tenant_id",
+    "token_endpoint_auth_method"
+   ]
+  }
+ },
  "post /api/v1/apps/{id}/secret": {
   "status": 200,
   "schema": {
@@ -6460,6 +6710,175 @@
    ]
   }
  },
+ "post /api/v1/orgs/{id}/apps": {
+  "status": 201,
+  "schema": {
+   "type": "object",
+   "properties": {
+    "allowed_orgs": {
+     "type": [
+      "array",
+      "null"
+     ],
+     "items": {
+      "type": "string"
+     }
+    },
+    "allowed_scopes": {
+     "type": [
+      "array",
+      "null"
+     ],
+     "items": {
+      "type": "string"
+     }
+    },
+    "app_type": {
+     "type": "string"
+    },
+    "backchannel_logout_uri": {
+     "type": [
+      "string",
+      "null"
+     ]
+    },
+    "client_id": {
+     "type": [
+      "string",
+      "null"
+     ]
+    },
+    "client_secret": {
+     "type": [
+      "string",
+      "null"
+     ]
+    },
+    "confidential": {
+     "type": "boolean"
+    },
+    "description": {
+     "type": [
+      "string",
+      "null"
+     ]
+    },
+    "frontchannel_logout_uri": {
+     "type": [
+      "string",
+      "null"
+     ]
+    },
+    "grant_types": {
+     "type": [
+      "array",
+      "null"
+     ],
+     "items": {
+      "type": "string"
+     }
+    },
+    "id": {
+     "type": "string"
+    },
+    "jwks": {},
+    "name": {
+     "type": "string"
+    },
+    "org_id": {
+     "type": "string"
+    },
+    "post_logout_redirect_uris": {
+     "type": [
+      "array",
+      "null"
+     ],
+     "items": {
+      "type": "string"
+     }
+    },
+    "project_id": {
+     "type": "null"
+    },
+    "redirect_uris": {
+     "type": [
+      "array",
+      "null"
+     ],
+     "items": {
+      "type": "string"
+     }
+    },
+    "require_consent": {
+     "type": [
+      "boolean",
+      "null"
+     ]
+    },
+    "require_dpop": {
+     "type": [
+      "boolean",
+      "null"
+     ]
+    },
+    "require_par": {
+     "type": [
+      "boolean",
+      "null"
+     ]
+    },
+    "require_signed_request_object": {
+     "type": [
+      "boolean",
+      "null"
+     ]
+    },
+    "resource_uri": {
+     "type": [
+      "string",
+      "null"
+     ]
+    },
+    "tenant_id": {
+     "type": [
+      "string",
+      "null"
+     ]
+    },
+    "token_endpoint_auth_method": {
+     "type": [
+      "string",
+      "null"
+     ]
+    }
+   },
+   "required": [
+    "allowed_orgs",
+    "allowed_scopes",
+    "app_type",
+    "backchannel_logout_uri",
+    "client_id",
+    "confidential",
+    "description",
+    "frontchannel_logout_uri",
+    "grant_types",
+    "id",
+    "jwks",
+    "name",
+    "org_id",
+    "post_logout_redirect_uris",
+    "project_id",
+    "redirect_uris",
+    "require_consent",
+    "require_dpop",
+    "require_par",
+    "require_signed_request_object",
+    "resource_uri",
+    "tenant_id",
+    "token_endpoint_auth_method"
+   ]
+  }
+ },
  "post /api/v1/orgs/{id}/setup-links": {
   "status": 201,
   "schema": {
@@ -6654,6 +7073,9 @@
     "name": {
      "type": "string"
     },
+    "org_id": {
+     "type": "null"
+    },
     "post_logout_redirect_uris": {
      "type": [
       "array",
@@ -6731,6 +7153,7 @@
     "id",
     "jwks",
     "name",
+    "org_id",
     "post_logout_redirect_uris",
     "project_id",
     "redirect_uris",
