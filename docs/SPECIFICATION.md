@@ -280,6 +280,7 @@ Unless a section header says otherwise, every requirement in it is
 | REQ-APP-005 | The system shall let only principals with `can_edit` on the project create apps. Rotating a secret shall require `admin` on the app. | R: `api::projects` |
 | REQ-APP-006 | App names shall be 1–200 characters and descriptions at most 2000; grant types shall be ones the system implements. An update shall re-check every rule of registration on the resulting app. Only confidential apps have a secret to rotate. | T: `apps::registration_and_update_rules` |
 | REQ-APP-007 | A principal with `can_manage` on a project may list, replace, or revoke direct user grants of `owner`, `editor`, or `viewer` within the tenant. The operation shall preserve inherited access and audit changes. | T: `onboarding::a_new_user_can_sign_in_and_own_an_organization` |
+| REQ-APP-008 | The system shall let tenant and organization managers register OAuth clients directly in their scope. Each client shall have its own ID and registered redirects. An organization-owned client shall default to its owner and shall issue grants only within the owner's org subtree. | T: `apps::tenant_and_organization_clients_work_without_projects` |
 
 ## 16. Authorization endpoint (OAUTH-AUTHZ)
 

@@ -80,7 +80,7 @@ async fn start(s: &AppState, t: &Tenancy, headers: &HeaderMap, f: &TokenForm) ->
             Ok(o) if oauthz_store::orgs::get(&s.db, t.tenant_id, o).await.is_ok() => Some(o),
             _ => return Err(OAuthError::invalid_request("unknown org_id")),
         },
-        (None, None) => None,
+        (None, None) => app.app.org_id,
     };
     check_allowed_org(s, t, &app, org_id).await?;
     let device_code = random_token();

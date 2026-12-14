@@ -176,7 +176,7 @@ pub async fn authorize(State(s): State<AppState>, t: Tenancy, Meta(meta): Meta, 
             Ok(o) if oauthz_store::orgs::get(&s.db, t.tenant_id, o).await.is_ok() => Some(o),
             _ => return fail(OAuthError::invalid_request("unknown org_id")),
         },
-        (None, None) => None,
+        (None, None) => app.app.org_id,
     };
     if let Err(e) = check_allowed_org(&s, &t, &app, org_id).await {
         return fail(e);
@@ -233,6 +233,7 @@ async fn load_client(s: &AppState, t: &Tenancy, client_id: Option<&str>) -> Opti
 /// Apps restricted to orgs may only be used in the context of one of them
 /// (or a descendant).
 pub async fn check_allowed_org(s: &AppState, t: &Tenancy, app: &AppRecord, org: Option<OrgId>) -> Result<(), OAuthError> {
+    check_org_owner(s, t, &app.app, org).await?;
     if app.app.allowed_orgs.is_empty() {
         return Ok(());
     }
@@ -249,6 +250,17 @@ pub async fn check_allowed_org(s: &AppState, t: &Tenancy, app: &AppRecord, org: 
     } else {
         Err(OAuthError::new(OAuthErrorCode::AccessDenied, "this client is not available in this organization"))
     }
+}
+
+/// Direct organization ownership confines grants to that organization's subtree.
+pub(super) async fn check_org_owner(s: &AppState, t: &Tenancy, app: &oauthz_domain::App, org: Option<OrgId>) -> Result<(), OAuthError> {
+    let Some(owner) = app.org_id else { return Ok(()) };
+    if let Some(org) = org
+        && crate::confine::in_subtree(s, t.tenant_id, org, owner).await.unwrap_or(false)
+    {
+        return Ok(());
+    }
+    Err(OAuthError::new(OAuthErrorCode::AccessDenied, "this client is not available outside its organization"))
 }
 
 pub async fn current_session(s: &AppState, t: &Tenancy, headers: &HeaderMap) -> Option<Session> {

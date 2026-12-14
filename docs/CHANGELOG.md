@@ -7,6 +7,10 @@ automatically on start).
 
 ## Unreleased
 
+- Added: register OAuth clients directly under a tenant or organization,
+  with their own client IDs and redirect URIs. Organization-owned clients
+  default to their owner's organization context.
+
 - Added: signed-in users can create organizations they own and manage direct
   project roles from the console.
 - Fixed: recently registered users can sign in with their email and password

@@ -58,6 +58,31 @@ test("a regular user creates an organization and its first project", async ({ pa
   await expect(page.getByRole("button", { name: "Set project role" })).toBeVisible();
 });
 
+test("the console registers tenant and organization clients without projects", async ({ page, request }) => {
+  const org = await admin(request, "POST", "/api/v1/orgs", { slug: "scoped-apps", name: "Scoped apps" });
+  expect(org.status).toBe(201);
+  await signIn(page, "e2e-admin", PASSWORD);
+  await page.getByRole("link", { name: "Tenant applications", exact: true }).click();
+  const register = async (name: string) => {
+    await page.getByRole("button", { name: "New application" }).click();
+    await page.getByLabel("Name", { exact: true }).fill(name);
+    await page.getByRole("radio", { name: /Single-page app/ }).check();
+    await page.getByLabel("Redirect URIs", { exact: true }).fill("https://app.example/callback");
+    await page.getByRole("button", { name: "Save" }).click();
+    await expect(page.getByRole("heading", { name })).toBeVisible();
+    await expect(page.locator("code").filter({ hasText: /zid:.*:app:/ })).toHaveCount(1);
+  };
+  await register("Tenant browser");
+  const tenant = await admin(request, "GET", "/api/v1/apps?scope=tenant");
+  expect(tenant.body.apps).toEqual([expect.objectContaining({ name: "Tenant browser", project_id: null, org_id: null })]);
+
+  await page.goto(`/ui/console/orgs/${encodeURIComponent(org.body.id)}`);
+  await page.getByRole("link", { name: "Applications", exact: true }).click();
+  await register("Organization browser");
+  const clients = await admin(request, "GET", `/api/v1/apps?org_id=${encodeURIComponent(org.body.id)}`);
+  expect(clients.body.apps).toEqual([expect.objectContaining({ name: "Organization browser", project_id: null, org_id: org.body.id })]);
+});
+
 test("a wrong password is refused without saying which part was wrong", async ({ page }) => {
   await page.goto("/ui/");
   await page.getByLabel("Email or username").fill("e2e-admin");
