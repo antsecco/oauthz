@@ -35,6 +35,8 @@ automatically on start).
 - Removed: the separate Minimal image build and its CI, release tags, and
   release assets.
 
+- Fixed: the chart's test pod stays after a passing `helm test`, so
+  `helm test --logs` can always read it (the next run replaces it).
 - Added: mutual-TLS client authentication and certificate-bound tokens
   (RFC 8705). Apps can authenticate with `tls_client_auth` (a certificate
   from a trusted CA with the registered subject) or
