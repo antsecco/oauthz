@@ -323,6 +323,10 @@ mod tests {
         let sms = SmsProvider::Http { endpoint: format!("http://{addr}/sms"), signing_key: "k".into() };
         let e = sms.send(&http, &SmsMessage { to: "+14155550123".into(), text: "x".into() }).await.unwrap_err();
         assert!(matches!(&e, SendError::Provider(m) if m.contains("307")), "{e:?}");
+        // Nor has one that cannot be reached.
+        let down = SmsProvider::Http { endpoint: "http://127.0.0.1:9/sms".into(), signing_key: "k".into() };
+        let e = down.send(&http, &SmsMessage { to: "+14155550123".into(), text: "x".into() }).await.unwrap_err();
+        assert!(matches!(e, SendError::Provider(_)), "{e:?}");
     }
 
     type Mails = Arc<Mutex<Vec<String>>>;

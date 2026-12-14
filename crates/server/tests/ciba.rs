@@ -461,6 +461,10 @@ async fn what_is_refused() {
     let odd = r["auth_req_id"].as_str().unwrap().to_owned();
     w.sql("UPDATE ciba_requests SET status = 'approved' WHERE id = $1", &[&w.request_id("alice@example.com")]).await;
     assert_eq!(err(&w.poll(&kiosk, &odd).await), "invalid_grant");
+    // ... or with a session id that does not parse.
+    w.sql("ALTER TABLE ciba_requests DROP CONSTRAINT ciba_requests_session_id_fkey", &[]).await;
+    w.sql("UPDATE ciba_requests SET session_id = 'not-a-session' WHERE id = $1", &[&w.request_id("alice@example.com")]).await;
+    assert_eq!(err(&w.poll(&kiosk, &odd).await), "server_error");
 
     // A request whose app does not read back; an answer a concurrent
     // request already gave; a session without a sign-in event.
@@ -469,6 +473,8 @@ async fn what_is_refused() {
     let handle = w.request_id("alice@example.com");
     w.sql("ALTER TABLE ciba_requests DROP CONSTRAINT ciba_requests_app_id_fkey", &[]).await;
     w.sql("UPDATE ciba_requests SET app_id = 'not-an-app' WHERE id = $1", &[&handle]).await;
+    assert_eq!(w.lookup(&a4, &handle).await.status, StatusCode::NOT_FOUND);
+    w.sql("UPDATE ciba_requests SET app_id = $1 WHERE id = $2", &[&oauthz_zid::AppId::generate().to_string(), &handle]).await;
     assert_eq!(w.lookup(&a4, &handle).await.status, StatusCode::NOT_FOUND);
     w.sql("UPDATE ciba_requests SET app_id = $1 WHERE id = $2", &[&kiosk.0, &handle]).await;
     w.sql("CREATE FUNCTION skip_row() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN RETURN NULL; END $$", &[]).await;
