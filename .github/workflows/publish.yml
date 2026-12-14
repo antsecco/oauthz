@@ -11,6 +11,10 @@ name: Publish
 
 on:
   workflow_call:
+    secrets:
+      npm_token:
+        description: npm publish token for @oauthz/react
+        required: false
     inputs:
       version:
         description: Chart version and appVersion (an image tag), e.g. 0.1.0-alpha.1 or 0.1.0-dev.42
@@ -74,6 +78,23 @@ jobs:
           registry: ghcr.io
           username: ${{ github.actor }}
           password: ${{ secrets.GITHUB_TOKEN }}
+      - uses: actions/setup-node@v4
+        if: hashFiles('sdk/react/package-lock.json') != ''
+        with:
+          node-version: 24
+          cache: npm
+          cache-dependency-path: sdk/react/package-lock.json
+      - name: Pack the React SDK
+        if: hashFiles('sdk/react/package-lock.json') != ''
+        working-directory: sdk/react
+        run: |
+          npm ci --no-audit --no-fund
+          npm test
+          npm version "$VERSION" --no-git-tag-version
+          cp ../../LICENSE .
+          mkdir -p ../../dist
+          package=$(npm pack --json | jq -er '.[0].filename')
+          mv "$package" "../../dist/oauthz-$VERSION-react-sdk.tgz"
       - name: Package and push the chart
         run: |
           mkdir -p dist work
@@ -124,7 +145,7 @@ jobs:
         with:
           subject-path: |
             dist/*.tar.gz
-            dist/*-helm-chart.tgz
+            dist/*.tgz
       - name: Attestation bundle
         env:
           BUNDLE: ${{ steps.attest.outputs.bundle-path }}
@@ -357,13 +378,14 @@ jobs:
             echo "|---|---|"
             echo "| \`$P-linux-<arch>.tar.gz\` | server binary and UI, from the container image |"
             echo "| \`$P-helm-chart.tgz\` | the Helm chart |"
+            has react-sdk.tgz && echo "| \`$P-react-sdk.tgz\` | installable \`@oauthz/react\` npm package |"
             echo "| \`$P-sbom-image-linux-<arch>.cdx.json\`, \`$P-image-sbom.spdx.json\` | SBOMs of the container image (CycloneDX by Trivy, SPDX by BuildKit) |"
             echo "| \`$P-sbom-source.cdx.json\` | SBOM of the source: Rust crates and npm packages |"
             echo "| \`$P-scan-<target>.txt\`, \`.json\`, \`$P-scan-sarif.tar.gz\` | vulnerability and misconfiguration reports |"
             echo "| \`$P-security-summary.md\` | the scan summary above |"
             echo "| \`$P-image-provenance.slsa.json\` | SLSA provenance of the container image (BuildKit) |"
             has image.sigstore.jsonl && echo "| \`$P-image.sigstore.jsonl\` | signed build attestation of the container image |"
-            echo "| \`$P-files.sigstore.json\` | signed build attestation of the binaries and the chart |"
+            echo "| \`$P-files.sigstore.json\` | signed build attestation of the binaries and packages |"
             echo "| \`$P-SHA256SUMS\` | checksums of all files |"
             echo
             echo "## Verify"
@@ -394,3 +416,41 @@ jobs:
             gh release create "$TAG" --verify-tag "${flags[@]}"
           fi
           gh release upload "$TAG" --clobber out/oauthz-*
+
+  publish-react:
+    if: inputs.release_tag != 'dev'
+    needs: [release]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      id-token: write
+    steps:
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+          registry-url: https://registry.npmjs.org
+      - name: Publish the React SDK to npm
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          NODE_AUTH_TOKEN: ${{ secrets.npm_token }}
+          TAG: ${{ inputs.release_tag }}
+          PRERELEASE: ${{ inputs.prerelease }}
+        run: |
+          if [ -z "$NODE_AUTH_TOKEN" ]; then
+            echo "::warning::Configure npm publishing access for @oauthz/react. The SDK tarball is attached to the GitHub release."
+            exit 0
+          fi
+          if [ "$(npm view "@oauthz/react@$VERSION" version 2>/dev/null)" = "$VERSION" ]; then
+            echo "@oauthz/react@$VERSION is already on npm"
+            exit 0
+          fi
+          package="oauthz-$VERSION-react-sdk.tgz"
+          assets=$(gh release view "$TAG" --repo "$GITHUB_REPOSITORY" --json assets --jq '.assets[].name')
+          if ! grep -Fxq "$package" <<< "$assets"; then
+            echo "This release does not include the React SDK"
+            exit 0
+          fi
+          gh release download "$TAG" --repo "$GITHUB_REPOSITORY" --pattern "$package"
+          dist_tag=latest
+          [ "$PRERELEASE" = true ] && dist_tag=next
+          npm publish "./$package" --access public --tag "$dist_tag" --provenance

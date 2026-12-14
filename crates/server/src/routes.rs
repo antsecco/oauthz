@@ -196,6 +196,7 @@ pub async fn effective_branding(s: &AppState, t: &Tenancy) -> Result<Branding, A
     };
     let layers = std::iter::once(&tenant_branding.0).chain(chain.iter().map(|r| &r.branding.0));
     let mut b = Branding::resolve(layers);
+    b.logo_link_url.get_or_insert_with(|| "/".into());
     // Only the tenant chooses a custom login page (orgs cannot set one; any
     // stored before that rule is ignored).
     b.custom_login_url = tenant_branding.0.custom_login_url.clone();

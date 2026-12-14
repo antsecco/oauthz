@@ -129,6 +129,7 @@ td.actions { text-align: right; white-space: nowrap; }
 .sidebar .section { font-size: 11px; text-transform: uppercase; letter-spacing: .06em; color: var(--muted); padding: 12px 10px 4px; }
 .sidebar a { display: block; padding: 7px 10px; border-radius: 8px; color: var(--text); }
 .sidebar a:hover { text-decoration: none; background: color-mix(in srgb, var(--accent) 7%, transparent); }
+.sidebar .logo a { padding: 0; flex: none; }
 .sidebar a.active { background: color-mix(in srgb, var(--accent) 12%, transparent); color: var(--accent); font-weight: 600; }
 .main { padding: 24px 32px 48px; max-width: 1180px; width: 100%; }
 .page-head { display: flex; align-items: flex-start; justify-content: space-between; gap: 12px; margin-bottom: 18px; }

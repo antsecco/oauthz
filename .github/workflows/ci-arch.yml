@@ -102,7 +102,9 @@ jobs:
         with:
           node-version: 22
           cache: npm
-          cache-dependency-path: sdk/typescript/package-lock.json
+          cache-dependency-path: |
+            sdk/typescript/package-lock.json
+            sdk/react/package-lock.json
       - name: Generated operations match openapi.json
         run: python3 scripts/gen-sdk.py --check
         working-directory: .
@@ -113,6 +115,16 @@ jobs:
         run: npm test
       - run: npm run build
       - run: npm audit --audit-level=high
+
+      - name: Install React SDK dependencies
+        run: npm ci --no-audit --no-fund
+        working-directory: sdk/react
+      - name: Check React SDK
+        run: npm run lint && npm test && npm pack --dry-run
+        working-directory: sdk/react
+      - name: Audit React SDK
+        run: npm audit --audit-level=high
+        working-directory: sdk/react
 
   terraform:
     runs-on: ${{ inputs.runner }}

@@ -300,6 +300,8 @@ jobs:
       id-token: write
       attestations: write
     uses: ./.github/workflows/publish.yml
+    secrets:
+      npm_token: ${{ secrets.NPM_TOKEN }}
     with:
       version: ${{ needs.candidate.outputs.new }}
       ref: ${{ needs.candidate.outputs.commit }}

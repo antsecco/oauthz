@@ -32,14 +32,14 @@ async fn host_routing_discovery_and_branding() {
     let emea = OrgId::generate().to_string();
     sqlx::query("INSERT INTO tenants (id, slug, name, branding) VALUES ($1, 'acme', 'Acme', $2)")
         .bind(&tenant)
-        .bind(json!({"display_name": "Acme", "theme": {"primary_color": "#111", "font_family": "Inter"}}))
+        .bind(json!({"display_name": "Acme", "logo_link_url": "/acme", "theme": {"primary_color": "#111", "font_family": "Inter"}}))
         .execute(&db)
         .await
         .unwrap();
     sqlx::query("INSERT INTO orgs (id, tenant_id, slug, name, branding) VALUES ($1, $2, 'corp', 'Acme Corp', $3)")
         .bind(&root)
         .bind(&tenant)
-        .bind(json!({"logo_url": "https://cdn/acme.svg"}))
+        .bind(json!({"logo_url": "https://cdn/acme.svg", "logo_link_url": "https://acme.example/home"}))
         .execute(&db)
         .await
         .unwrap();
@@ -94,6 +94,7 @@ async fn host_routing_discovery_and_branding() {
     assert_eq!(s, StatusCode::OK);
     assert_eq!(b["display_name"], "Acme");
     assert_eq!(b["logo_url"], "https://cdn/acme.svg");
+    assert_eq!(b["logo_link_url"], "https://acme.example/home");
     assert_eq!(b["theme"]["primary_color"], "#e00");
     assert_eq!(b["theme"]["font_family"], "Inter");
 
@@ -106,6 +107,9 @@ async fn host_routing_discovery_and_branding() {
     let (s, b) = get(&app, "acme.auth.example.com", "/api/v1/branding").await;
     assert_eq!(s, StatusCode::OK);
     assert_eq!(b["custom_css"], Value::Null, "{b}");
+    assert_eq!(b["logo_link_url"], "/acme");
+    let (_, default) = get(&app, BASE, "/api/v1/branding").await;
+    assert_eq!(default["logo_link_url"], "/");
     assert_eq!(b["display_name"], "Acme");
 }
 
