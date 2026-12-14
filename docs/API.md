@@ -59,7 +59,11 @@ curl -X POST https://auth.example.com/oauth/register \
 
 The app lands in the token's project and follows the console's rules:
 `authorization_code` needs redirect URIs, `private_key_jwt` needs `jwks` of
-ML-DSA keys (`jwks_uri` and software statements are refused), and the
+ML-DSA keys (`jwks_uri` and software statements are refused),
+`tls_client_auth` needs one `tls_client_auth_*` subject and
+`self_signed_tls_client_auth` a key with `x5c` in `jwks` (RFC 8705, with
+`tls_client_certificate_bound_access_tokens`; see
+[OAuth client certificates](OPERATIONS.md#oauth-client-certificates-rfc-8705)), and the
 `oauthz:api` scope cannot be registered. The client type follows from the
 metadata: `token_endpoint_auth_method: none` makes a public client (`native`
 with `application_type: native`, a device client with only the device grant,

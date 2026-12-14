@@ -282,3 +282,32 @@ test("an org admin sends a setup link, and the customer's IT admin configures SS
   await expect(p.getByRole("alert")).toContainText("invalid, expired or revoked");
   await it.close();
 });
+
+test("an app is set up for mutual-TLS client authentication with certificate-bound tokens", async ({ page, request }) => {
+  const org = await admin(request, "POST", "/api/v1/orgs", { slug: `mtls${Date.now()}`, name: "mTLS" });
+  const project = await admin(request, "POST", "/api/v1/projects", { org_id: org.body.id, slug: "svc", name: "Services" });
+  const created = await admin(request, "POST", `/api/v1/projects/${encodeURIComponent(project.body.id)}/apps`, { name: "Billing", app_type: "service" });
+  expect(created.status).toBe(201);
+  const id = created.body.client_id;
+  await signIn(page, "e2e-admin", PASSWORD);
+  await page.goto(`/ui/console/apps/${encodeURIComponent(id)}`);
+  await page.getByLabel("Client authentication").selectOption("tls_client_auth");
+  await page.getByLabel("Certificate subject field").selectOption("tls_client_auth_san_dns");
+  await page.getByLabel("Certificate subject", { exact: true }).fill("billing.example");
+  await page.getByLabel("Bind tokens to the client's TLS certificate").check();
+  await page.getByRole("button", { name: "Save" }).click();
+  await expect(page.getByText("Saved.")).toBeVisible();
+  let app = await admin(request, "GET", `/api/v1/apps/${encodeURIComponent(id)}`);
+  expect(app.body).toMatchObject({ token_endpoint_auth_method: "tls_client_auth", tls_client_auth_san_dns: "billing.example", tls_client_auth_subject_dn: null, tls_client_certificate_bound_access_tokens: true });
+
+  await page.reload();
+  await expect(page.getByLabel("Certificate subject field")).toHaveValue("tls_client_auth_san_dns");
+  await expect(page.getByLabel("Certificate subject", { exact: true })).toHaveValue("billing.example");
+  // Another method drops the subject.
+  await page.getByLabel("Client authentication").selectOption("client_secret_basic");
+  await expect(page.getByLabel("Certificate subject field")).toBeHidden();
+  await page.getByRole("button", { name: "Save" }).click();
+  await expect(page.getByText("Saved.")).toBeVisible();
+  app = await admin(request, "GET", `/api/v1/apps/${encodeURIComponent(id)}`);
+  expect(app.body).toMatchObject({ token_endpoint_auth_method: "client_secret_basic", tls_client_auth_san_dns: null });
+});

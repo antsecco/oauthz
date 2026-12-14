@@ -95,6 +95,9 @@ func scenario(t *testing.T, endpoint, token string) {
 		"backchannel_logout_uri":        "https://office.example/logout/back",
 		"frontchannel_logout_uri":       "https://office.example/logout/front",
 		"resource_uri":                  "https://api.office.example",
+		"token_endpoint_auth_method":    "tls_client_auth",
+		"tls_client_auth_san_dns":       "office.example",
+		"tls_client_certificate_bound_access_tokens": true,
 	}
 	h.apply("web", "oauthz_app", full)
 	secret := h.get("web", "client_secret")
@@ -104,6 +107,8 @@ func scenario(t *testing.T, endpoint, token string) {
 	eq(t, "confidential", h.get("web", "confidential"), true)
 	eq(t, "require_par", h.get("web", "require_par"), true)
 	eq(t, "require_dpop", h.get("web", "require_dpop"), false)
+	eq(t, "tls_client_auth_san_dns", h.get("web", "tls_client_auth_san_dns"), "office.example")
+	eq(t, "tls_client_certificate_bound_access_tokens", h.get("web", "tls_client_certificate_bound_access_tokens"), true)
 
 	// Update in place: change some, empty the lists, clear the strings, turn flags off.
 	changed := map[string]any{

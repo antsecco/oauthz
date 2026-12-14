@@ -271,6 +271,16 @@ Implemented in `crates/authz`. Zanzibar-style:
   with a fresh proof (`ath`, matching key) on every request. Proof and
   assertion `jti`s are recorded in `used_jtis` until they could no longer be
   accepted.
+- Mutual TLS (RFC 8705): `tls_client_auth` (a chain to
+  `OAUTHZ_CLIENT_CERT_CA_FILE` and the registered subject) and
+  `self_signed_tls_client_auth` (a certificate registered in `jwks` as
+  `x5c`). The certificate comes from the HTTPS listener (whose `optional`
+  mode accepts any certificate in the handshake and leaves the decision to
+  the application) or from a header that only listed proxy addresses may
+  set (`client_cert.rs`). Apps with
+  `tls_client_certificate_bound_access_tokens` get `cnf.x5t#S256` in their
+  access tokens (and public clients' refresh tokens), checked by UserInfo
+  and the management API next to DPoP's `cnf.jkt`.
 - Request objects (JAR, RFC 9101): `request` at `/oauth/authorize` or
   `/oauth/par` is verified against the app's registered ML-DSA keys
   (`oauthz_oidc::proof::verify_request_object`) and its parameters replace

@@ -417,6 +417,12 @@
        "app_type": {
         "type": "string"
        },
+       "authorization_details_types": {
+        "type": "array",
+        "items": {
+         "type": "string"
+        }
+       },
        "backchannel_logout_uri": {
         "type": [
          "string",
@@ -517,6 +523,39 @@
          "null"
         ]
        },
+       "tls_client_auth_san_dns": {
+        "type": [
+         "string",
+         "null"
+        ]
+       },
+       "tls_client_auth_san_email": {
+        "type": [
+         "string",
+         "null"
+        ]
+       },
+       "tls_client_auth_san_ip": {
+        "type": [
+         "string",
+         "null"
+        ]
+       },
+       "tls_client_auth_san_uri": {
+        "type": [
+         "string",
+         "null"
+        ]
+       },
+       "tls_client_auth_subject_dn": {
+        "type": [
+         "string",
+         "null"
+        ]
+       },
+       "tls_client_certificate_bound_access_tokens": {
+        "type": "boolean"
+       },
        "token_endpoint_auth_method": {
         "type": [
          "string",
@@ -528,6 +567,7 @@
        "allowed_orgs",
        "allowed_scopes",
        "app_type",
+       "authorization_details_types",
        "backchannel_logout_uri",
        "client_id",
        "confidential",
@@ -546,6 +586,12 @@
        "require_signed_request_object",
        "resource_uri",
        "tenant_id",
+       "tls_client_auth_san_dns",
+       "tls_client_auth_san_email",
+       "tls_client_auth_san_ip",
+       "tls_client_auth_san_uri",
+       "tls_client_auth_subject_dn",
+       "tls_client_certificate_bound_access_tokens",
        "token_endpoint_auth_method"
       ]
      }
@@ -588,6 +634,12 @@
     },
     "app_type": {
      "type": "string"
+    },
+    "authorization_details_types": {
+     "type": "array",
+     "items": {
+      "type": "string"
+     }
     },
     "backchannel_logout_uri": {
      "type": [
@@ -689,6 +741,39 @@
       "null"
      ]
     },
+    "tls_client_auth_san_dns": {
+     "type": [
+      "string",
+      "null"
+     ]
+    },
+    "tls_client_auth_san_email": {
+     "type": [
+      "string",
+      "null"
+     ]
+    },
+    "tls_client_auth_san_ip": {
+     "type": [
+      "string",
+      "null"
+     ]
+    },
+    "tls_client_auth_san_uri": {
+     "type": [
+      "string",
+      "null"
+     ]
+    },
+    "tls_client_auth_subject_dn": {
+     "type": [
+      "string",
+      "null"
+     ]
+    },
+    "tls_client_certificate_bound_access_tokens": {
+     "type": "boolean"
+    },
     "token_endpoint_auth_method": {
      "type": [
       "string",
@@ -700,6 +785,7 @@
     "allowed_orgs",
     "allowed_scopes",
     "app_type",
+    "authorization_details_types",
     "backchannel_logout_uri",
     "client_id",
     "confidential",
@@ -718,6 +804,12 @@
     "require_signed_request_object",
     "resource_uri",
     "tenant_id",
+    "tls_client_auth_san_dns",
+    "tls_client_auth_san_email",
+    "tls_client_auth_san_ip",
+    "tls_client_auth_san_uri",
+    "tls_client_auth_subject_dn",
+    "tls_client_certificate_bound_access_tokens",
     "token_endpoint_auth_method"
    ]
   }
@@ -3307,6 +3399,12 @@
        "app_type": {
         "type": "string"
        },
+       "authorization_details_types": {
+        "type": "array",
+        "items": {
+         "type": "string"
+        }
+       },
        "backchannel_logout_uri": {
         "type": [
          "string",
@@ -3407,6 +3505,39 @@
          "null"
         ]
        },
+       "tls_client_auth_san_dns": {
+        "type": [
+         "string",
+         "null"
+        ]
+       },
+       "tls_client_auth_san_email": {
+        "type": [
+         "string",
+         "null"
+        ]
+       },
+       "tls_client_auth_san_ip": {
+        "type": [
+         "string",
+         "null"
+        ]
+       },
+       "tls_client_auth_san_uri": {
+        "type": [
+         "string",
+         "null"
+        ]
+       },
+       "tls_client_auth_subject_dn": {
+        "type": [
+         "string",
+         "null"
+        ]
+       },
+       "tls_client_certificate_bound_access_tokens": {
+        "type": "boolean"
+       },
        "token_endpoint_auth_method": {
         "type": [
          "string",
@@ -3418,6 +3549,7 @@
        "allowed_orgs",
        "allowed_scopes",
        "app_type",
+       "authorization_details_types",
        "backchannel_logout_uri",
        "client_id",
        "confidential",
@@ -3436,6 +3568,12 @@
        "require_signed_request_object",
        "resource_uri",
        "tenant_id",
+       "tls_client_auth_san_dns",
+       "tls_client_auth_san_email",
+       "tls_client_auth_san_ip",
+       "tls_client_auth_san_uri",
+       "tls_client_auth_subject_dn",
+       "tls_client_certificate_bound_access_tokens",
        "token_endpoint_auth_method"
       ]
      }
@@ -4974,6 +5112,12 @@
     "app_type": {
      "type": "string"
     },
+    "authorization_details_types": {
+     "type": "array",
+     "items": {
+      "type": "string"
+     }
+    },
     "backchannel_logout_uri": {
      "type": [
       "string",
@@ -5074,6 +5218,39 @@
       "null"
      ]
     },
+    "tls_client_auth_san_dns": {
+     "type": [
+      "string",
+      "null"
+     ]
+    },
+    "tls_client_auth_san_email": {
+     "type": [
+      "string",
+      "null"
+     ]
+    },
+    "tls_client_auth_san_ip": {
+     "type": [
+      "string",
+      "null"
+     ]
+    },
+    "tls_client_auth_san_uri": {
+     "type": [
+      "string",
+      "null"
+     ]
+    },
+    "tls_client_auth_subject_dn": {
+     "type": [
+      "string",
+      "null"
+     ]
+    },
+    "tls_client_certificate_bound_access_tokens": {
+     "type": "boolean"
+    },
     "token_endpoint_auth_method": {
      "type": [
       "string",
@@ -5085,6 +5262,7 @@
     "allowed_orgs",
     "allowed_scopes",
     "app_type",
+    "authorization_details_types",
     "backchannel_logout_uri",
     "client_id",
     "confidential",
@@ -5103,6 +5281,12 @@
     "require_signed_request_object",
     "resource_uri",
     "tenant_id",
+    "tls_client_auth_san_dns",
+    "tls_client_auth_san_email",
+    "tls_client_auth_san_ip",
+    "tls_client_auth_san_uri",
+    "tls_client_auth_subject_dn",
+    "tls_client_certificate_bound_access_tokens",
     "token_endpoint_auth_method"
    ]
   }
@@ -6605,6 +6789,12 @@
     "app_type": {
      "type": "string"
     },
+    "authorization_details_types": {
+     "type": "array",
+     "items": {
+      "type": "string"
+     }
+    },
     "backchannel_logout_uri": {
      "type": [
       "string",
@@ -6711,6 +6901,39 @@
       "null"
      ]
     },
+    "tls_client_auth_san_dns": {
+     "type": [
+      "string",
+      "null"
+     ]
+    },
+    "tls_client_auth_san_email": {
+     "type": [
+      "string",
+      "null"
+     ]
+    },
+    "tls_client_auth_san_ip": {
+     "type": [
+      "string",
+      "null"
+     ]
+    },
+    "tls_client_auth_san_uri": {
+     "type": [
+      "string",
+      "null"
+     ]
+    },
+    "tls_client_auth_subject_dn": {
+     "type": [
+      "string",
+      "null"
+     ]
+    },
+    "tls_client_certificate_bound_access_tokens": {
+     "type": "boolean"
+    },
     "token_endpoint_auth_method": {
      "type": [
       "string",
@@ -6722,6 +6945,7 @@
     "allowed_orgs",
     "allowed_scopes",
     "app_type",
+    "authorization_details_types",
     "backchannel_logout_uri",
     "client_id",
     "confidential",
@@ -6740,6 +6964,12 @@
     "require_signed_request_object",
     "resource_uri",
     "tenant_id",
+    "tls_client_auth_san_dns",
+    "tls_client_auth_san_email",
+    "tls_client_auth_san_ip",
+    "tls_client_auth_san_uri",
+    "tls_client_auth_subject_dn",
+    "tls_client_certificate_bound_access_tokens",
     "token_endpoint_auth_method"
    ]
   }

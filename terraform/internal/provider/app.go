@@ -42,6 +42,12 @@ type appModel struct {
 	ResourceURI                types.String `tfsdk:"resource_uri"`
 	TokenEndpointAuthMethod    types.String `tfsdk:"token_endpoint_auth_method"`
 	JWKS                       types.String `tfsdk:"jwks"`
+	TLSSubjectDN               types.String `tfsdk:"tls_client_auth_subject_dn"`
+	TLSSanDNS                  types.String `tfsdk:"tls_client_auth_san_dns"`
+	TLSSanURI                  types.String `tfsdk:"tls_client_auth_san_uri"`
+	TLSSanIP                   types.String `tfsdk:"tls_client_auth_san_ip"`
+	TLSSanEmail                types.String `tfsdk:"tls_client_auth_san_email"`
+	CertBoundTokens            types.Bool   `tfsdk:"tls_client_certificate_bound_access_tokens"`
 	ClientID                   types.String `tfsdk:"client_id"`
 	ClientSecret               types.String `tfsdk:"client_secret"`
 	Confidential               types.Bool   `tfsdk:"confidential"`
@@ -68,6 +74,12 @@ type appJSON struct {
 	ResourceURI                *string         `json:"resource_uri"`
 	TokenEndpointAuthMethod    *string         `json:"token_endpoint_auth_method"`
 	JWKS                       json.RawMessage `json:"jwks"`
+	TLSSubjectDN               *string         `json:"tls_client_auth_subject_dn"`
+	TLSSanDNS                  *string         `json:"tls_client_auth_san_dns"`
+	TLSSanURI                  *string         `json:"tls_client_auth_san_uri"`
+	TLSSanIP                   *string         `json:"tls_client_auth_san_ip"`
+	TLSSanEmail                *string         `json:"tls_client_auth_san_email"`
+	CertBoundTokens            *bool           `json:"tls_client_certificate_bound_access_tokens"`
 	ClientID                   string          `json:"client_id"`
 	ClientSecret               *string         `json:"client_secret"`
 	Confidential               bool            `json:"confidential"`
@@ -111,18 +123,24 @@ func (r *appResource) Schema(_ context.Context, _ resource.SchemaRequest, resp *
 				Computed:      true,
 				PlanModifiers: []planmodifier.List{listplanmodifier.UseStateForUnknown()},
 			},
-			"allowed_orgs":                  strs("Organization ids whose members may sign in; empty allows every organization."),
-			"authorization_details_types":   strs("authorization_details types (RFC 9396) the app may request; the tenant must declare them."),
-			"require_consent":               flag("Ask users to consent on every sign-in."),
-			"require_dpop":                  flag("Accept only DPoP-bound tokens (RFC 9449)."),
-			"require_par":                   flag("Accept only pushed authorization requests (RFC 9126)."),
-			"require_signed_request_object": flag("Accept only signed request objects (RFC 9101)."),
-			"backchannel_logout_uri":        opt("Back-channel logout URI."),
-			"frontchannel_logout_uri":       opt("Front-channel logout URI."),
-			"resource_uri":                  opt("Resource indicator (RFC 8707) tokens for this app are issued to."),
-			"token_endpoint_auth_method":    opt("Client authentication at the token endpoint, e.g. private_key_jwt."),
-			"jwks":                          opt("The app's public keys as a JWK Set (JSON), e.g. jsonencode({ keys = [...] })."),
-			"client_id":                     schema.StringAttribute{Description: "The OAuth client_id.", Computed: true, PlanModifiers: keep},
+			"allowed_orgs":                               strs("Organization ids whose members may sign in; empty allows every organization."),
+			"authorization_details_types":                strs("authorization_details types (RFC 9396) the app may request; the tenant must declare them."),
+			"require_consent":                            flag("Ask users to consent on every sign-in."),
+			"require_dpop":                               flag("Accept only DPoP-bound tokens (RFC 9449)."),
+			"require_par":                                flag("Accept only pushed authorization requests (RFC 9126)."),
+			"require_signed_request_object":              flag("Accept only signed request objects (RFC 9101)."),
+			"backchannel_logout_uri":                     opt("Back-channel logout URI."),
+			"frontchannel_logout_uri":                    opt("Front-channel logout URI."),
+			"resource_uri":                               opt("Resource indicator (RFC 8707) tokens for this app are issued to."),
+			"token_endpoint_auth_method":                 opt("Client authentication at the token endpoint, e.g. private_key_jwt."),
+			"jwks":                                       opt("The app's public keys as a JWK Set (JSON), e.g. jsonencode({ keys = [...] }); for self_signed_tls_client_auth, keys with the certificate in x5c."),
+			"tls_client_auth_subject_dn":                 opt("tls_client_auth (RFC 8705): the certificate's subject DN (RFC 4514). Set one tls_client_auth_* subject."),
+			"tls_client_auth_san_dns":                    opt("tls_client_auth: a DNS name in the certificate's subject alternative names."),
+			"tls_client_auth_san_uri":                    opt("tls_client_auth: a URI in the certificate's subject alternative names."),
+			"tls_client_auth_san_ip":                     opt("tls_client_auth: an IP address in the certificate's subject alternative names."),
+			"tls_client_auth_san_email":                  opt("tls_client_auth: an email address in the certificate's subject alternative names."),
+			"tls_client_certificate_bound_access_tokens": flag("Bind the app's tokens to its TLS client certificate (RFC 8705)."),
+			"client_id":                                  schema.StringAttribute{Description: "The OAuth client_id.", Computed: true, PlanModifiers: keep},
 			"client_secret": schema.StringAttribute{
 				Description:   "The client secret of a confidential app, known only to the run that created it (null after import).",
 				Computed:      true,
@@ -142,21 +160,27 @@ func (r *appResource) Schema(_ context.Context, _ resource.SchemaRequest, resp *
 // as empty (lists, flags) or null (strings), so removing one clears it.
 func (m *appModel) body(create bool) (map[string]any, error) {
 	b := map[string]any{
-		"name":                          m.Name.ValueString(),
-		"redirect_uris":                 orEmpty(values(m.RedirectURIs)),
-		"post_logout_redirect_uris":     orEmpty(values(m.PostLogoutRedirectURIs)),
-		"allowed_scopes":                orEmpty(values(m.AllowedScopes)),
-		"allowed_orgs":                  orEmpty(values(m.AllowedOrgs)),
-		"authorization_details_types":   orEmpty(values(m.AuthorizationDetailsTypes)),
-		"require_consent":               m.RequireConsent.ValueBool(),
-		"require_dpop":                  m.RequireDPoP.ValueBool(),
-		"require_par":                   m.RequirePAR.ValueBool(),
-		"require_signed_request_object": m.RequireSignedRequestObject.ValueBool(),
-		"description":                   nullable(m.Description),
-		"backchannel_logout_uri":        nullable(m.BackchannelLogoutURI),
-		"frontchannel_logout_uri":       nullable(m.FrontchannelLogoutURI),
-		"resource_uri":                  nullable(m.ResourceURI),
-		"token_endpoint_auth_method":    nullable(m.TokenEndpointAuthMethod),
+		"name":                                       m.Name.ValueString(),
+		"redirect_uris":                              orEmpty(values(m.RedirectURIs)),
+		"post_logout_redirect_uris":                  orEmpty(values(m.PostLogoutRedirectURIs)),
+		"allowed_scopes":                             orEmpty(values(m.AllowedScopes)),
+		"allowed_orgs":                               orEmpty(values(m.AllowedOrgs)),
+		"authorization_details_types":                orEmpty(values(m.AuthorizationDetailsTypes)),
+		"require_consent":                            m.RequireConsent.ValueBool(),
+		"require_dpop":                               m.RequireDPoP.ValueBool(),
+		"require_par":                                m.RequirePAR.ValueBool(),
+		"require_signed_request_object":              m.RequireSignedRequestObject.ValueBool(),
+		"description":                                nullable(m.Description),
+		"backchannel_logout_uri":                     nullable(m.BackchannelLogoutURI),
+		"frontchannel_logout_uri":                    nullable(m.FrontchannelLogoutURI),
+		"resource_uri":                               nullable(m.ResourceURI),
+		"token_endpoint_auth_method":                 nullable(m.TokenEndpointAuthMethod),
+		"tls_client_auth_subject_dn":                 nullable(m.TLSSubjectDN),
+		"tls_client_auth_san_dns":                    nullable(m.TLSSanDNS),
+		"tls_client_auth_san_uri":                    nullable(m.TLSSanURI),
+		"tls_client_auth_san_ip":                     nullable(m.TLSSanIP),
+		"tls_client_auth_san_email":                  nullable(m.TLSSanEmail),
+		"tls_client_certificate_bound_access_tokens": m.CertBoundTokens.ValueBool(),
 	}
 	if create {
 		b["app_type"] = m.AppType.ValueString()
@@ -223,6 +247,12 @@ func (m *appModel) set(a appJSON) {
 	m.ResourceURI = str(m.ResourceURI, a.ResourceURI)
 	m.TokenEndpointAuthMethod = str(m.TokenEndpointAuthMethod, a.TokenEndpointAuthMethod)
 	m.JWKS = jwks(m.JWKS, a.JWKS)
+	m.TLSSubjectDN = str(m.TLSSubjectDN, a.TLSSubjectDN)
+	m.TLSSanDNS = str(m.TLSSanDNS, a.TLSSanDNS)
+	m.TLSSanURI = str(m.TLSSanURI, a.TLSSanURI)
+	m.TLSSanIP = str(m.TLSSanIP, a.TLSSanIP)
+	m.TLSSanEmail = str(m.TLSSanEmail, a.TLSSanEmail)
+	m.CertBoundTokens = boolean(m.CertBoundTokens, a.CertBoundTokens)
 	m.ClientID = types.StringValue(a.ClientID)
 	m.Confidential = types.BoolValue(a.Confidential)
 	if a.ClientSecret != nil {
