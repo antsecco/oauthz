@@ -2582,6 +2582,7 @@ dependencies = [
  "opentelemetry",
  "opentelemetry-otlp",
  "opentelemetry_sdk",
+ "percent-encoding",
  "rand 0.9.5",
  "rcgen",
  "redis",

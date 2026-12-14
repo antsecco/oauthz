@@ -67,8 +67,11 @@ OAUTHZ_RUN_WORKERS: true
 # --- Built-in HTTPS and mutual TLS ------------------------------------------
 
 # Mutual TLS: `required` (clients must present a certificate signed by
-# OAUTHZ_TLS_CA_FILE; the server refuses to start without the files below)
-# or `disabled` (behind a proxy that terminates TLS, or for a trial).
+# OAUTHZ_TLS_CA_FILE; the server refuses to start without the files below),
+# `optional` (certificates are asked for but not required, and any is
+# accepted: OAuth clients use them for RFC 8705 authentication and
+# certificate-bound tokens) or `disabled` (behind a proxy that terminates
+# TLS, or for a trial).
 OAUTHZ_MTLS: required
 
 # Address of the HTTPS listener, e.g. 0.0.0.0:8443. null: no built-in HTTPS.
@@ -105,6 +108,19 @@ OAUTHZ_PQC_MODE: strict
 OAUTHZ_CLIENT_TLS_CA_FILE: null
 OAUTHZ_CLIENT_TLS_CERT_FILE: null
 OAUTHZ_CLIENT_TLS_KEY_FILE: null
+
+# RFC 8705 (OAuth clients' certificates). The CAs (PEM) that
+# `tls_client_auth` certificates must chain to; null: OAUTHZ_TLS_CA_FILE, and
+# without either only `self_signed_tls_client_auth` is offered.
+OAUTHZ_CLIENT_CERT_CA_FILE: null
+
+# Behind a proxy that terminates TLS: the header it forwards the client's
+# certificate in (RFC 9440 Client-Cert, URL-encoded PEM as from nginx's
+# $ssl_client_escaped_cert, PEM or base64 DER), and the proxies' addresses
+# (IPs or CIDR ranges, comma-separated) whose header is believed. Set both or
+# neither; the header is ignored on any other connection.
+OAUTHZ_CLIENT_CERT_HEADER: null
+OAUTHZ_CLIENT_CERT_PROXIES: null
 
 # --- Proxies and networking --------------------------------------------------
 

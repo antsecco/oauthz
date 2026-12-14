@@ -7,6 +7,7 @@ pub mod auth;
 pub mod bootstrap;
 pub mod cache;
 pub mod cli;
+pub mod client_cert;
 pub mod client_tls;
 pub mod config;
 pub mod confine;
@@ -91,6 +92,10 @@ pub async fn init(config: Config, dns: Option<Arc<dyn dns::TxtResolver>>) -> any
         http = http.dns_resolver(Arc::new(outbound::PublicResolver));
     }
     let http = http.build()?;
+    let client_cert_verifier = match &config.client_certs.ca_file {
+        Some(path) => Some(tls::client_verifier(&config.tls_policy, path)?),
+        None => None,
+    };
     let config_cache_ttl = config.cache_ttl_secs;
     let state = AppState {
         config: Arc::new(config),
@@ -98,6 +103,7 @@ pub async fn init(config: Config, dns: Option<Arc<dyn dns::TxtResolver>>) -> any
         sealer,
         http,
         client_tls,
+        client_cert_verifier,
         db_relay: db_relay.map(Arc::new),
         schema: Arc::new(oauthz_authz::platform_schema()),
         dns,
@@ -138,7 +144,8 @@ pub fn app(state: AppState) -> axum::Router {
             std::time::Duration::from_secs(c.request_timeout_secs),
         ))
         .layer(from_fn_with_state(state.clone(), hardening::security_headers))
-        .layer(from_fn_with_state(state.clone(), hardening::track));
+        .layer(from_fn_with_state(state.clone(), hardening::track))
+        .layer(from_fn_with_state(state.clone(), client_cert::from_proxy));
     // Remapped public paths become internal ones before routing (a layer
     // on a router runs after its routing, so wrap the whole router).
     let inner = tower::Layer::layer(&from_fn_with_state(state, paths::rewrite), inner);

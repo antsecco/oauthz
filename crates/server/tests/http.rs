@@ -4941,17 +4941,17 @@ fn san_dns(der: &[u8]) -> Vec<String> {
 }
 
 async fn start_tls(state: &oauthz_server::AppState, source: oauthz_server::tls::CertSource) -> (std::net::SocketAddr, Arc<oauthz_server::tls::Tls>) {
-    start_tls_with(state, source, None).await
+    start_tls_with(state, source, Default::default()).await
 }
 
 async fn start_tls_with(
     state: &oauthz_server::AppState,
     source: oauthz_server::tls::CertSource,
-    client_ca: Option<std::path::PathBuf>,
+    client_certs: oauthz_server::tls::ClientCerts,
 ) -> (std::net::SocketAddr, Arc<oauthz_server::tls::Tls>) {
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
-    let tls = oauthz_server::tls::Tls::new(state.clone(), oauthz_server::tls::TlsSettings { listen: addr, source, client_ca }).unwrap();
+    let tls = oauthz_server::tls::Tls::new(state.clone(), oauthz_server::tls::TlsSettings { listen: addr, source, client_certs }).unwrap();
     let (stop, stopped) = tokio::sync::watch::channel(false);
     std::mem::forget(stop);
     tokio::spawn(tls.clone().serve(listener, oauthz_server::app(state.clone()), stopped));
@@ -5104,7 +5104,8 @@ async fn mtls_requires_a_client_certificate_from_the_ca() {
     let (server_crt, server_key) = leaf(&trusted, vec![BASE.to_owned()], rcgen::ExtendedKeyUsagePurpose::ServerAuth, "server");
     let (client_crt, client_key) = leaf(&trusted, vec!["client.example".to_owned()], rcgen::ExtendedKeyUsagePurpose::ClientAuth, "client");
     let (rogue_crt, rogue_key) = leaf(&rogue, vec!["client.example".to_owned()], rcgen::ExtendedKeyUsagePurpose::ClientAuth, "rogue");
-    let (addr, _) = start_tls_with(&state, CertSource::Files { cert: server_crt, key: server_key }, Some(ca_file.clone())).await;
+    let (addr, _) =
+        start_tls_with(&state, CertSource::Files { cert: server_crt, key: server_key }, oauthz_server::tls::ClientCerts::Required(ca_file.clone())).await;
 
     let client = |cert: Option<(&std::path::PathBuf, &std::path::PathBuf)>| {
         let files =
@@ -5226,7 +5227,7 @@ async fn builtin_tls_acme_issuance_with_pebble() {
         contact: Some("ops@example.com".into()),
         ca_file: Some(dir.join("pebble.pem")),
     };
-    let tls = oauthz_server::tls::Tls::new(state.clone(), oauthz_server::tls::TlsSettings { listen: addr, source, client_ca: None }).unwrap();
+    let tls = oauthz_server::tls::Tls::new(state.clone(), oauthz_server::tls::TlsSettings { listen: addr, source, client_certs: Default::default() }).unwrap();
     let (stop, stopped) = tokio::sync::watch::channel(false);
     tokio::spawn(tls.clone().serve(listener, oauthz_server::app(state.clone()), stopped));
 

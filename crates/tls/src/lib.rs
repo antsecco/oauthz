@@ -162,6 +162,15 @@ impl Policy {
         rustls::server::WebPkiClientVerifier::builder_with_provider(Arc::new(roots), Arc::new(self.provider())).build()
     }
 
+    /// A verifier that asks for a client certificate without requiring one,
+    /// and accepts any certificate whose holder proves possession of its key
+    /// in the handshake: whom it identifies is for the application to decide
+    /// (RFC 8705 client authentication checks it against the client's
+    /// registration, or a CA, per request).
+    pub fn optional_client_verifier(&self) -> Arc<dyn rustls::server::danger::ClientCertVerifier> {
+        Arc::new(AnyClientCert { algorithms: self.provider().signature_verification_algorithms })
+    }
+
     /// A verifier of server certificates chaining to `roots`.
     pub fn server_verifier(&self, roots: RootCertStore) -> Result<Arc<rustls::client::WebPkiServerVerifier>, rustls::server::VerifierBuilderError> {
         rustls::client::WebPkiServerVerifier::builder_with_provider(Arc::new(roots), Arc::new(self.provider())).build()
@@ -172,6 +181,53 @@ impl Policy {
         let groups: Vec<String> = self.kx_groups().iter().map(|g| format!("{:?}", g.name())).collect();
         let suites: Vec<String> = self.cipher_suites().iter().map(|s| format!("{:?}", s.suite())).collect();
         format!("{self}: TLS 1.3; key exchange {}; ciphers {}", groups.join(", "), suites.join(", "))
+    }
+}
+
+/// See [`Policy::optional_client_verifier`].
+#[derive(Debug)]
+struct AnyClientCert {
+    algorithms: rustls::crypto::WebPkiSupportedAlgorithms,
+}
+
+impl rustls::server::danger::ClientCertVerifier for AnyClientCert {
+    fn client_auth_mandatory(&self) -> bool {
+        false
+    }
+
+    fn root_hint_subjects(&self) -> &[rustls::DistinguishedName] {
+        &[]
+    }
+
+    fn verify_client_cert(
+        &self,
+        _end_entity: &rustls::pki_types::CertificateDer<'_>,
+        _intermediates: &[rustls::pki_types::CertificateDer<'_>],
+        _now: rustls::pki_types::UnixTime,
+    ) -> Result<rustls::server::danger::ClientCertVerified, rustls::Error> {
+        Ok(rustls::server::danger::ClientCertVerified::assertion())
+    }
+
+    fn verify_tls12_signature(
+        &self,
+        message: &[u8],
+        cert: &rustls::pki_types::CertificateDer<'_>,
+        dss: &rustls::DigitallySignedStruct,
+    ) -> Result<rustls::client::danger::HandshakeSignatureValid, rustls::Error> {
+        rustls::crypto::verify_tls12_signature(message, cert, dss, &self.algorithms)
+    }
+
+    fn verify_tls13_signature(
+        &self,
+        message: &[u8],
+        cert: &rustls::pki_types::CertificateDer<'_>,
+        dss: &rustls::DigitallySignedStruct,
+    ) -> Result<rustls::client::danger::HandshakeSignatureValid, rustls::Error> {
+        rustls::crypto::verify_tls13_signature(message, cert, dss, &self.algorithms)
+    }
+
+    fn supported_verify_schemes(&self) -> Vec<rustls::SignatureScheme> {
+        self.algorithms.supported_schemes()
     }
 }
 

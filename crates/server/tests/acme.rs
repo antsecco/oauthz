@@ -391,7 +391,7 @@ async fn https_status(addr: SocketAddr, sni: &str, root: &str) -> Result<u16, St
 async fn start_tls(state: &oauthz_server::AppState, source: CertSource) -> (SocketAddr, Arc<Tls>) {
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
-    let tls = Tls::new(state.clone(), TlsSettings { listen: addr, source, client_ca: None }).unwrap();
+    let tls = Tls::new(state.clone(), TlsSettings { listen: addr, source, client_certs: Default::default() }).unwrap();
     let (stop, stopped) = tokio::sync::watch::channel(false);
     std::mem::forget(stop);
     tokio::spawn(tls.clone().serve(listener, oauthz_server::app(state.clone()), stopped));
@@ -568,7 +568,7 @@ async fn acme_issuance_reuse_and_renewal() {
     // off the earlier failure is given at once.
     reset(&state).await;
     ca.lock().unwrap().mode = Mode::OrderRejected;
-    let fresh = Tls::new(state.clone(), TlsSettings { listen: addr, source: source.clone(), client_ca: None }).unwrap();
+    let fresh = Tls::new(state.clone(), TlsSettings { listen: addr, source: source.clone(), client_certs: Default::default() }).unwrap();
     let e = fresh.certificate(Some(BASE)).await.err().unwrap().to_string();
     assert!(e.contains("policy forbids this name"), "{e}");
     let e = fresh.certificate(Some(BASE)).await.err().unwrap().to_string();
@@ -581,7 +581,9 @@ async fn acme_issuance_reuse_and_renewal() {
     let (cert_file, key_file) = (_guard.dir.join("fixed.pem"), _guard.dir.join("fixed-key.pem"));
     std::fs::write(&cert_file, cert.pem()).unwrap();
     std::fs::write(&key_file, key.serialize_pem()).unwrap();
-    let fixed = Tls::new(state.clone(), TlsSettings { listen: addr, source: CertSource::Files { cert: cert_file, key: key_file }, client_ca: None }).unwrap();
+    let fixed =
+        Tls::new(state.clone(), TlsSettings { listen: addr, source: CertSource::Files { cert: cert_file, key: key_file }, client_certs: Default::default() })
+            .unwrap();
     assert!(!fixed.issue(BASE).await.unwrap());
     // Unreadable or invalid files stop the listener at start, naming the file.
     let dir = &_guard.dir;
@@ -603,7 +605,13 @@ async fn acme_issuance_reuse_and_renewal() {
         (files(&good_cert, &good_key), Some(bad_b64), "bad-b64.pem"),
         (files(&good_cert, &good_key), Some(bad_der), "bad-der.pem"),
     ] {
-        let e = Tls::new(state.clone(), TlsSettings { listen: addr, source, client_ca }).map(|_| ()).unwrap_err().to_string();
+        let e = Tls::new(
+            state.clone(),
+            TlsSettings { listen: addr, source, client_certs: client_ca.map_or(Default::default(), oauthz_server::tls::ClientCerts::Required) },
+        )
+        .map(|_| ())
+        .unwrap_err()
+        .to_string();
         assert!(e.contains(file), "{file}: {e}");
     }
     assert_eq!(fixed.renew_due().await.unwrap(), (0, 0));

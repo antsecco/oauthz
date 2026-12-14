@@ -22,6 +22,7 @@ async fn https_refuses_a_second_tls_policy() {
     let mut loose = state.clone();
     loose.config = Arc::new(config);
     let source = CertSource::Files { cert: "/nonexistent/cert.pem".into(), key: "/nonexistent/key.pem".into() };
-    let e = Tls::new(loose, TlsSettings { listen: "127.0.0.1:0".parse().unwrap(), source, client_ca: None }).map(|_| ()).unwrap_err().to_string();
+    let e =
+        Tls::new(loose, TlsSettings { listen: "127.0.0.1:0".parse().unwrap(), source, client_certs: Default::default() }).map(|_| ()).unwrap_err().to_string();
     assert!(e.contains("already uses a different TLS crypto provider"), "{e}");
 }

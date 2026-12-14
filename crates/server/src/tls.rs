@@ -17,10 +17,14 @@
 //! - Alternatively a fixed certificate (`OAUTHZ_TLS_CERT_FILE`/`_KEY_FILE`)
 //!   is served for every host.
 //!
-//! With `client_ca` set (the default, see `OAUTHZ_MTLS`) every connection
-//! must present a client certificate issued by that CA. The TLS-ALPN-01
-//! challenge handshake is exempt: the CA's validator has no client
-//! certificate, and that connection is closed after the handshake.
+//! Client certificates ([`ClientCerts`], `OAUTHZ_MTLS`): `Required` (the
+//! default) makes every connection present one issued by the configured
+//! CA; `Optional` asks for one and accepts any whose key the client holds,
+//! for OAuth clients that authenticate with it (RFC 8705, see
+//! `client_cert`). Either way the certificate the client presented goes
+//! with each of its requests. The TLS-ALPN-01 challenge handshake is
+//! exempt: the CA's validator has no client certificate, and that
+//! connection is closed after the handshake.
 //!
 //! Requests whose `Host` names a different host than the TLS server name
 //! are refused with 421 (no fronting one host's connection to another).
@@ -71,10 +75,23 @@ pub struct TlsSettings {
     /// Address of the HTTPS listener.
     pub listen: SocketAddr,
     pub source: CertSource,
-    /// PEM bundle of the CAs client certificates must chain to. When set,
-    /// every connection must present a valid client certificate (mutual
-    /// TLS); the ACME challenge handshake is the only exception.
-    pub client_ca: Option<PathBuf>,
+    /// Which client certificates connections present.
+    pub client_certs: ClientCerts,
+}
+
+/// Which client certificates the HTTPS listener asks for.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub enum ClientCerts {
+    /// None (`OAUTHZ_MTLS=disabled`).
+    #[default]
+    None,
+    /// Every connection must present one that chains to a CA in this PEM
+    /// bundle (`OAUTHZ_MTLS=required`); the ACME challenge handshake is the
+    /// only exception.
+    Required(PathBuf),
+    /// Asked for, not required; any certificate whose key the client holds
+    /// is accepted, and its use is decided per request (`OAUTHZ_MTLS=optional`).
+    Optional,
 }
 
 #[derive(Debug, Clone)]
@@ -196,7 +213,7 @@ impl rustls::server::ResolvesServerCert for Fixed {
 
 /// A verifier that requires a client certificate chaining to a CA in the
 /// PEM bundle at `path`.
-fn client_verifier(policy: &oauthz_tls::Policy, path: &std::path::Path) -> Result<Arc<dyn ClientCertVerifier>, TlsError> {
+pub fn client_verifier(policy: &oauthz_tls::Policy, path: &std::path::Path) -> Result<Arc<dyn ClientCertVerifier>, TlsError> {
     let pem = std::fs::read(path).map_err(|e| TlsError::Cert(format!("{}: {e}", path.display())))?;
     let mut roots = rustls::RootCertStore::empty();
     for c in CertificateDer::pem_slice_iter(&pem) {
@@ -225,9 +242,10 @@ impl Tls {
             }
             CertSource::Acme { .. } => None,
         };
-        let client_verifier = match &settings.client_ca {
-            Some(path) => Some(client_verifier(&policy, path)?),
-            None => None,
+        let client_verifier = match &settings.client_certs {
+            ClientCerts::Required(path) => Some(client_verifier(&policy, path)?),
+            ClientCerts::Optional => Some(policy.optional_client_verifier()),
+            ClientCerts::None => None,
         };
         Ok(Arc::new(Self {
             state,
@@ -611,9 +629,12 @@ impl Tls {
             .await
             .map_err(|_| TlsError::Refused("handshake timed out".into()))?
             .map_err(cert_err)?;
+        let presented =
+            stream.get_ref().1.peer_certificates().and_then(|c| crate::client_cert::ClientCert::new(c.iter().map(|c| c.clone().into_owned()).collect()));
         let svc = tower::service_fn(move |mut req: Request<hyper::body::Incoming>| {
             let app = app.clone();
             let sni = sni.clone();
+            let presented = presented.clone();
             async move {
                 if let Some(sni) = &sni {
                     let host = req.headers().get(axum::http::header::HOST).and_then(|h| h.to_str().ok()).or_else(|| req.uri().host());
@@ -637,6 +658,9 @@ impl Tls {
                     }
                 }
                 req.extensions_mut().insert(ConnectInfo(peer));
+                if let Some(c) = presented {
+                    req.extensions_mut().insert(c);
+                }
                 tower::ServiceExt::oneshot(app, req.map(Body::new)).await
             }
         });
