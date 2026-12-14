@@ -225,6 +225,9 @@ jobs:
           refused --set mtls.enabled=false --set tls.enabled=true --set config.publicUrl=http://auth.example.com
           refused --set mtls.enabled=false
           refused --set mtls.enabled=false --set pqc.mode=lenient
+          refused -f charts/oauthz/ci/full-values.yaml --set mtls.mode=sometimes
+          refused -f charts/oauthz/ci/full-values.yaml --set clientCertificates.proxies=null
+          refused --set mtls.enabled=false --set pqc.mode=loose --set clientCertificates.proxies={10.0.0.0/8}
       - uses: docker/setup-buildx-action@v3
       - name: Build the image
         uses: docker/build-push-action@v6

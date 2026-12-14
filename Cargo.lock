@@ -2540,11 +2540,13 @@ dependencies = [
  "base64 0.22.1",
  "oauthz-logic",
  "rand 0.9.5",
+ "rcgen",
  "serde",
  "serde_json",
  "sha2 0.10.9",
  "thiserror 2.0.21",
  "url",
+ "x509-parser",
 ]
 
 [[package]]
@@ -2580,6 +2582,7 @@ dependencies = [
  "opentelemetry",
  "opentelemetry-otlp",
  "opentelemetry_sdk",
+ "percent-encoding",
  "rand 0.9.5",
  "rcgen",
  "redis",

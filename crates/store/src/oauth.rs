@@ -485,6 +485,9 @@ pub struct Refresh {
     pub expires_at: OffsetDateTime,
     /// RFC 9449: the DPoP key a public client's refresh token is bound to.
     pub dpop_jkt: Option<String>,
+    /// RFC 8705 §4: the certificate a public client's refresh token is
+    /// bound to (`x5t#S256`).
+    pub x5t_s256: Option<String>,
     /// RFC 9396: the authorization details of the grant.
     pub authorization_details: sqlx::types::Json<Vec<serde_json::Value>>,
 }
@@ -492,8 +495,8 @@ pub struct Refresh {
 pub async fn insert_refresh(conn: &mut PgConnection, tenant_id: TenantId, hash: &[u8; 32], r: &Refresh) -> Result<()> {
     sqlx::query(
         "INSERT INTO refresh_tokens (token_hash, tenant_id, family_id, app_id, subject_type, subject_id, session_id,
-                org_id, scopes, auth_time, amr, expires_at, dpop_jkt, authorization_details, project_id)
-         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15)",
+                org_id, scopes, auth_time, amr, expires_at, dpop_jkt, authorization_details, project_id, x5t_s256)
+         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16)",
     )
     .bind(hash.as_slice())
     .bind(tenant_id.to_string())
@@ -510,6 +513,7 @@ pub async fn insert_refresh(conn: &mut PgConnection, tenant_id: TenantId, hash: 
     .bind(&r.dpop_jkt)
     .bind(&r.authorization_details)
     .bind(&r.project_id)
+    .bind(&r.x5t_s256)
     .execute(conn)
     .await?;
     Ok(())
@@ -518,7 +522,7 @@ pub async fn insert_refresh(conn: &mut PgConnection, tenant_id: TenantId, hash: 
 pub async fn lock_refresh(conn: &mut PgConnection, tenant_id: TenantId, hash: &[u8; 32]) -> Result<Option<Refresh>> {
     Ok(sqlx::query_as(
         "SELECT family_id, app_id, subject_type, subject_id, session_id, org_id, scopes, auth_time, amr, used_at,
-                revoked_at, expires_at, dpop_jkt, authorization_details, project_id
+                revoked_at, expires_at, dpop_jkt, x5t_s256, authorization_details, project_id
            FROM refresh_tokens WHERE token_hash = $1 AND tenant_id = $2 FOR UPDATE",
     )
     .bind(hash.as_slice())

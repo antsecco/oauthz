@@ -30,7 +30,13 @@ fn bearer_error(code: &str, desc: &str) -> Response {
     r
 }
 
-pub async fn userinfo(State(s): State<AppState>, t: Tenancy, method: axum::http::Method, headers: HeaderMap) -> Response {
+pub async fn userinfo(
+    State(s): State<AppState>,
+    t: Tenancy,
+    crate::client_cert::Presented(cert): crate::client_cert::Presented,
+    method: axum::http::Method,
+    headers: HeaderMap,
+) -> Response {
     let Some((scheme, token)) = crate::dpop::access_token(&headers) else {
         return bearer_error("invalid_request", "missing bearer token");
     };
@@ -38,8 +44,14 @@ pub async fn userinfo(State(s): State<AppState>, t: Tenancy, method: axum::http:
         Ok(c) if access_token_live(&s, &t, &c).await => c,
         _ => return bearer_error("invalid_token", "invalid, expired or revoked access token"),
     };
-    if let Err(e) =
-        crate::dpop::check_presentation(&s, &t, &headers, &crate::dpop::Presented { scheme, token, method: &method, path: "/oauth/userinfo" }, &claims).await
+    if let Err(e) = crate::dpop::check_presentation(
+        &s,
+        &t,
+        &headers,
+        &crate::dpop::Presented { scheme, token, method: &method, path: "/oauth/userinfo", cert: cert.as_ref() },
+        &claims,
+    )
+    .await
     {
         if e == crate::dpop::USE_NONCE {
             let mut r = (StatusCode::UNAUTHORIZED, Json(json!({"error": e, "error_description": "a DPoP nonce is required"}))).into_response();

@@ -34,6 +34,20 @@ automatically on start).
   multi-architecture image.
 - Removed: the separate Minimal image build and its CI, release tags, and
   release assets.
+
+- Fixed: the chart's test pod stays after a passing `helm test`, so
+  `helm test --logs` can always read it (the next run replaces it).
+- Added: mutual-TLS client authentication and certificate-bound tokens
+  (RFC 8705). Apps can authenticate with `tls_client_auth` (a certificate
+  from a trusted CA with the registered subject) or
+  `self_signed_tls_client_auth` (a certificate registered in `jwks`), and
+  have their tokens bound to the certificate
+  (`tls_client_certificate_bound_access_tokens`, `cnf.x5t#S256`), in the
+  console, the API, dynamic client registration and Terraform. Certificates
+  come from the HTTPS listener, where the new `OAUTHZ_MTLS=optional` asks for
+  them without requiring them, or from a TLS-terminating proxy:
+  `OAUTHZ_CLIENT_CERT_HEADER` and `OAUTHZ_CLIENT_CERT_PROXIES`.
+  `OAUTHZ_CLIENT_CERT_CA_FILE` sets the CAs for `tls_client_auth`.
 - Added: setup links. An org admin creates a time-limited link (Setup links
   in the org's console page, or `/api/v1/orgs/{id}/setup-links`) that lets a
   customer's IT admin, without an account, configure the org's SAML or OIDC

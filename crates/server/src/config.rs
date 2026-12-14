@@ -95,8 +95,12 @@ pub struct Config {
     /// `OAUTHZ_METRICS_TOKEN` (optional): require `Authorization: Bearer <token>` on `/metrics`.
     pub metrics_token: Option<String>,
     /// Built-in HTTPS (`OAUTHZ_TLS_LISTEN`), with ACME or fixed certificates,
-    /// and (unless `OAUTHZ_MTLS=disabled`) required client certificates.
+    /// and client certificates required (`OAUTHZ_MTLS=required`, the
+    /// default), asked for (`optional`) or not (`disabled`).
     pub tls: Option<crate::tls::TlsSettings>,
+    /// RFC 8705: client certificates forwarded by a trusted proxy, and the
+    /// CAs `tls_client_auth` certificates must chain to.
+    pub client_certs: ClientCertSettings,
     /// Extra trusted CAs and the client certificate for outbound TLS
     /// (`OAUTHZ_CLIENT_TLS_*`).
     pub client_tls: ClientTlsFiles,
@@ -138,20 +142,74 @@ impl ClientTlsFiles {
     }
 }
 
+/// Where OAuth clients' certificates (RFC 8705) come from besides the
+/// HTTPS listener, and whom `tls_client_auth` trusts.
+#[derive(Debug, Clone, Default)]
+pub struct ClientCertSettings {
+    /// `OAUTHZ_CLIENT_CERT_CA_FILE` (default `OAUTHZ_TLS_CA_FILE`): the CAs
+    /// (PEM) that `tls_client_auth` certificates must chain to. Without one,
+    /// only `self_signed_tls_client_auth` is offered.
+    pub ca_file: Option<PathBuf>,
+    /// `OAUTHZ_CLIENT_CERT_HEADER`: the header in which a TLS-terminating
+    /// proxy forwards the client's certificate (RFC 9440 `Client-Cert`,
+    /// URL-encoded PEM, PEM or base64 DER).
+    pub header: Option<axum::http::HeaderName>,
+    /// `OAUTHZ_CLIENT_CERT_PROXIES`: the addresses (IPs or CIDR ranges) of
+    /// the proxies whose header is believed; it is ignored on any other
+    /// connection.
+    pub proxies: Vec<ipnet::IpNet>,
+}
+
+impl Config {
+    /// Whether OAuth clients' certificates can reach the server at all: from
+    /// the built-in listener (unless it is configured without them) or from
+    /// a trusted proxy. Discovery advertises RFC 8705 only then.
+    pub fn client_certs_available(&self) -> bool {
+        self.client_certs.header.is_some() || self.tls.as_ref().is_some_and(|t| t.client_certs != crate::tls::ClientCerts::None)
+    }
+}
+
+impl ClientCertSettings {
+    fn from_env(var: &impl Fn(&str) -> Option<String>) -> anyhow::Result<Self> {
+        let header = var("OAUTHZ_CLIENT_CERT_HEADER")
+            .map(|h| axum::http::HeaderName::from_bytes(h.trim().to_ascii_lowercase().as_bytes()))
+            .transpose()
+            .context("OAUTHZ_CLIENT_CERT_HEADER must be a header name")?;
+        let proxies = var("OAUTHZ_CLIENT_CERT_PROXIES")
+            .unwrap_or_default()
+            .split(',')
+            .map(str::trim)
+            .filter(|p| !p.is_empty())
+            .map(|p| p.parse::<ipnet::IpNet>().or_else(|_| p.parse::<std::net::IpAddr>().map(ipnet::IpNet::from)))
+            .collect::<Result<Vec<_>, _>>()
+            .context("OAUTHZ_CLIENT_CERT_PROXIES must be IP addresses or CIDR ranges, separated by commas")?;
+        match (&header, proxies.is_empty()) {
+            (Some(_), true) => bail!("OAUTHZ_CLIENT_CERT_HEADER needs OAUTHZ_CLIENT_CERT_PROXIES: the addresses of the proxies allowed to set it"),
+            (None, false) => bail!("OAUTHZ_CLIENT_CERT_PROXIES is set without OAUTHZ_CLIENT_CERT_HEADER"),
+            _ => {}
+        }
+        Ok(Self { ca_file: var("OAUTHZ_CLIENT_CERT_CA_FILE").or_else(|| var("OAUTHZ_TLS_CA_FILE")).map(Into::into), header, proxies })
+    }
+}
+
 /// Built-in TLS from the environment. Mutual TLS is the default: the server
 /// refuses to start without a TLS listener, a certificate and the CA that
 /// client certificates must chain to, unless `OAUTHZ_MTLS=disabled`.
 fn tls_settings(var: &impl Fn(&str) -> Option<String>, public_url: &Url, http_redirect: bool) -> anyhow::Result<Option<crate::tls::TlsSettings>> {
     const HOW: &str = "set OAUTHZ_TLS_LISTEN, OAUTHZ_TLS_CERT_FILE, OAUTHZ_TLS_KEY_FILE and OAUTHZ_TLS_CA_FILE, or set OAUTHZ_MTLS=disabled";
-    let mtls = match var("OAUTHZ_MTLS").as_deref() {
-        None | Some("required") => true,
-        Some("disabled") => false,
-        Some(v) => bail!("OAUTHZ_MTLS must be required or disabled, not {v:?}"),
+    let (mtls, optional) = match var("OAUTHZ_MTLS").as_deref() {
+        None | Some("required") => (true, false),
+        Some("optional") => (false, true),
+        Some("disabled") => (false, false),
+        Some(v) => bail!("OAUTHZ_MTLS must be required, optional or disabled, not {v:?}"),
     };
     let client_ca: Option<PathBuf> = var("OAUTHZ_TLS_CA_FILE").map(Into::into);
     let Some(listen) = var("OAUTHZ_TLS_LISTEN") else {
         if mtls {
             bail!("mutual TLS is required: {HOW}");
+        }
+        if optional {
+            bail!("OAUTHZ_MTLS=optional asks for client certificates on the built-in HTTPS listener: set OAUTHZ_TLS_LISTEN");
         }
         return Ok(None);
     };
@@ -177,7 +235,12 @@ fn tls_settings(var: &impl Fn(&str) -> Option<String>, public_url: &Url, http_re
             bail!("OAUTHZ_HTTP_REDIRECT=false would serve the application over plain HTTP; it needs OAUTHZ_MTLS=disabled");
         }
     }
-    Ok(Some(crate::tls::TlsSettings { listen: listen.parse().context("OAUTHZ_TLS_LISTEN")?, source, client_ca: client_ca.filter(|_| mtls) }))
+    let client_certs = match (client_ca.filter(|_| mtls), optional) {
+        (Some(ca), _) => crate::tls::ClientCerts::Required(ca),
+        (None, true) => crate::tls::ClientCerts::Optional,
+        (None, false) => crate::tls::ClientCerts::None,
+    };
+    Ok(Some(crate::tls::TlsSettings { listen: listen.parse().context("OAUTHZ_TLS_LISTEN")?, source, client_certs }))
 }
 
 pub const DEFAULT_BREACH_RANGE_URL: &str = "https://api.pwnedpasswords.com/range/";
@@ -225,6 +288,7 @@ impl Config {
         let http_redirect = var("OAUTHZ_HTTP_REDIRECT").is_none_or(|v| v == "true" || v == "1");
         let tls = tls_settings(&var, &public_url, http_redirect)?;
         let client_tls = ClientTlsFiles::from_env(&var)?;
+        let client_certs = ClientCertSettings::from_env(&var)?;
         Ok(Self {
             region: var("OAUTHZ_REGION").context("OAUTHZ_REGION is required (e.g. eu1)")?,
             database_url: secret("DATABASE_URL")?.context("DATABASE_URL is required")?,
@@ -269,6 +333,7 @@ impl Config {
             tls,
             http_redirect,
             client_tls,
+            client_certs,
             routes: crate::paths::Routes::from_env(var)?,
             audit_sinks: match secret("OAUTHZ_AUDIT_SINKS")? {
                 Some(j) => crate::audit_stream::parse(&j)?,
@@ -314,6 +379,7 @@ impl Config {
             tls: None,
             http_redirect: true,
             client_tls: ClientTlsFiles::default(),
+            client_certs: ClientCertSettings::default(),
             routes: crate::paths::Routes::default(),
             audit_sinks: Vec::new(),
             tls_policy: oauthz_tls::Policy::default(),
@@ -368,6 +434,9 @@ pub const SETTINGS: &[&str] = &[
     "OAUTHZ_CLIENT_TLS_CA_FILE",
     "OAUTHZ_CLIENT_TLS_CERT_FILE",
     "OAUTHZ_CLIENT_TLS_KEY_FILE",
+    "OAUTHZ_CLIENT_CERT_CA_FILE",
+    "OAUTHZ_CLIENT_CERT_HEADER",
+    "OAUTHZ_CLIENT_CERT_PROXIES",
     "OAUTHZ_TRUST_PROXY_HEADERS",
     "OAUTHZ_TRUSTED_PROXY_HOPS",
     "OAUTHZ_ALLOW_PRIVATE_OUTBOUND",
@@ -472,9 +541,9 @@ mod tls_tests {
         assert!(settings(&[("OAUTHZ_MTLS", "off")], "http://localhost:8080", true).is_err());
 
         let t = settings(FULL, "https://auth.example.com", true).unwrap().unwrap();
-        assert_eq!(t.client_ca.as_deref(), Some(std::path::Path::new("/tls/ca.crt")));
+        assert_eq!(t.client_certs, crate::tls::ClientCerts::Required("/tls/ca.crt".into()));
         let t = settings(&[FULL, &[("OAUTHZ_MTLS", "required")]].concat(), "https://auth.example.com", true).unwrap().unwrap();
-        assert!(t.client_ca.is_some());
+        assert!(matches!(t.client_certs, crate::tls::ClientCerts::Required(_)));
     }
 
     #[test]
@@ -492,7 +561,43 @@ mod tls_tests {
     fn mtls_can_be_disabled_explicitly() {
         assert!(settings(&[("OAUTHZ_MTLS", "disabled")], "http://localhost:8080", true).unwrap().is_none());
         let t = settings(&[FULL, &[("OAUTHZ_MTLS", "disabled")]].concat(), "https://auth.example.com", false).unwrap().unwrap();
-        assert!(t.client_ca.is_none(), "no client certificates are asked for when disabled");
+        assert_eq!(t.client_certs, crate::tls::ClientCerts::None, "no client certificates are asked for when disabled");
+    }
+
+    #[test]
+    fn mtls_can_ask_for_certificates_without_requiring_them() {
+        let e = settings(&[("OAUTHZ_MTLS", "optional")], "http://localhost:8080", true).unwrap_err().to_string();
+        assert!(e.contains("OAUTHZ_TLS_LISTEN"), "{e}");
+        // The CA does not matter: any certificate is accepted in the handshake.
+        let t = settings(&[FULL, &[("OAUTHZ_MTLS", "optional")]].concat(), "https://auth.example.com", true).unwrap().unwrap();
+        assert_eq!(t.client_certs, crate::tls::ClientCerts::Optional);
+        let e = settings(&[("OAUTHZ_MTLS", "off")], "http://localhost:8080", true).unwrap_err().to_string();
+        assert!(e.contains("required, optional or disabled"), "{e}");
+    }
+
+    #[test]
+    fn forwarded_client_certificates_need_trusted_proxies() {
+        let load = |vars: &[(&str, &str)]| {
+            let map: std::collections::HashMap<String, String> = vars.iter().map(|(k, v)| ((*k).to_owned(), (*v).to_owned())).collect();
+            ClientCertSettings::from_env(&|k: &str| map.get(k).cloned()).map_err(|e| format!("{e:#}"))
+        };
+        let none = load(&[]).unwrap();
+        assert!(none.header.is_none() && none.proxies.is_empty() && none.ca_file.is_none());
+        assert!(load(&[("OAUTHZ_CLIENT_CERT_HEADER", "Client-Cert")]).unwrap_err().contains("OAUTHZ_CLIENT_CERT_PROXIES"));
+        assert!(load(&[("OAUTHZ_CLIENT_CERT_PROXIES", "10.0.0.1")]).unwrap_err().contains("without OAUTHZ_CLIENT_CERT_HEADER"));
+        assert!(load(&[("OAUTHZ_CLIENT_CERT_HEADER", "bad header"), ("OAUTHZ_CLIENT_CERT_PROXIES", "10.0.0.1")]).unwrap_err().contains("header name"));
+        assert!(load(&[("OAUTHZ_CLIENT_CERT_HEADER", "x"), ("OAUTHZ_CLIENT_CERT_PROXIES", "10.0.0.1, proxy")]).unwrap_err().contains("CIDR"));
+        let c = load(&[
+            ("OAUTHZ_CLIENT_CERT_HEADER", " Client-Cert "),
+            ("OAUTHZ_CLIENT_CERT_PROXIES", "10.0.0.1, ,192.168.0.0/16,::1"),
+            ("OAUTHZ_TLS_CA_FILE", "/tls/ca.crt"),
+        ])
+        .unwrap();
+        assert_eq!(c.header.unwrap().as_str(), "client-cert");
+        assert_eq!(c.proxies.iter().map(ToString::to_string).collect::<Vec<_>>(), ["10.0.0.1/32", "192.168.0.0/16", "::1/128"]);
+        assert_eq!(c.ca_file.as_deref(), Some(std::path::Path::new("/tls/ca.crt")), "the TLS CA by default");
+        let c = load(&[("OAUTHZ_CLIENT_CERT_CA_FILE", "/pki/clients.crt"), ("OAUTHZ_TLS_CA_FILE", "/tls/ca.crt")]).unwrap();
+        assert_eq!(c.ca_file.as_deref(), Some(std::path::Path::new("/pki/clients.crt")));
     }
 
     #[test]

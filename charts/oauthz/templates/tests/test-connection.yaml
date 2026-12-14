@@ -7,7 +7,8 @@ metadata:
     app.kubernetes.io/component: test
   annotations:
     helm.sh/hook: test
-    helm.sh/hook-delete-policy: before-hook-creation,hook-succeeded
+    # Kept after success so `helm test --logs` can read it; the next run replaces it.
+    helm.sh/hook-delete-policy: before-hook-creation
 spec:
   restartPolicy: Never
   automountServiceAccountToken: false
@@ -21,16 +22,22 @@ spec:
     {{- if .Values.mtls.enabled }}
     - name: mtls
       image: docker.io/curlimages/curl:8.11.1
-      # Probes answer on the plain port; the HTTPS port refuses a client
-      # without a certificate, and the plain port redirects to it.
+      # Probes answer on the plain port, which redirects to HTTPS. In required
+      # mode the HTTPS port refuses a client without a certificate; in
+      # optional mode it serves one (its certificate only matters to RFC 8705).
+      {{- $https := printf "curl -sk -o /dev/null --connect-to '%s:%v:%s:%v' https://%s:%v/.well-known/openid-configuration" $host .Values.service.httpsPort $svc .Values.service.httpsPort $host .Values.service.httpsPort }}
       command:
         - sh
         - -c
         - >-
           curl -fsS http://{{ $svc }}:{{ .Values.service.port }}/readyz &&
           test "$(curl -s -o /dev/null -w '%{http_code}' -H 'Host: {{ $host }}' http://{{ $svc }}:{{ .Values.service.port }}/.well-known/openid-configuration)" = 308 &&
-          if curl -sk -o /dev/null --connect-to '{{ $host }}:{{ .Values.service.httpsPort }}:{{ $svc }}:{{ .Values.service.httpsPort }}' https://{{ $host }}:{{ .Values.service.httpsPort }}/.well-known/openid-configuration;
+          {{- if eq (.Values.mtls.mode | default "required") "optional" }}
+          {{ $https | replace "curl -sk" "curl -fsk" }}
+          {{- else }}
+          if {{ $https }};
           then echo 'served without a client certificate'; exit 1; fi
+          {{- end }}
     {{- else }}
     - name: discovery
       image: docker.io/library/busybox:1.37

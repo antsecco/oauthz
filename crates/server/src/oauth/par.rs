@@ -23,6 +23,7 @@ use serde_json::{Value, json};
 use super::authorize::AuthorizeParams;
 use super::token::{OAuthReply, TokenForm, authenticate_client};
 use super::{hash, now, random_token};
+use crate::client_cert::{ClientCert, Presented};
 use crate::state::AppState;
 use crate::tenancy::Tenancy;
 
@@ -32,14 +33,14 @@ pub const PAR_TTL_SECS: i64 = 60;
 const AUTH_PARAMS: &[&str] = &["client_secret", "client_assertion", "client_assertion_type"];
 
 /// `POST /oauth/par`
-pub async fn push(State(s): State<AppState>, t: Tenancy, headers: HeaderMap, body: Bytes) -> Response {
-    match push_inner(&s, &t, &headers, &body).await {
+pub async fn push(State(s): State<AppState>, t: Tenancy, Presented(cert): Presented, headers: HeaderMap, body: Bytes) -> Response {
+    match push_inner(&s, &t, &headers, &body, cert.as_ref()).await {
         Ok(v) => (StatusCode::CREATED, [(header::CACHE_CONTROL, "no-store")], Json(v)).into_response(),
         Err(e) => OAuthReply(e).into_response(),
     }
 }
 
-async fn push_inner(s: &AppState, t: &Tenancy, headers: &HeaderMap, body: &[u8]) -> Result<Value, OAuthError> {
+async fn push_inner(s: &AppState, t: &Tenancy, headers: &HeaderMap, body: &[u8], cert: Option<&ClientCert>) -> Result<Value, OAuthError> {
     let mut params: HashMap<String, String> = HashMap::new();
     for (k, v) in url::form_urlencoded::parse(body).into_owned() {
         if params.insert(k.clone(), v).is_some() {
@@ -54,7 +55,7 @@ async fn push_inner(s: &AppState, t: &Tenancy, headers: &HeaderMap, body: &[u8])
         client_assertion: params.get("client_assertion").cloned(),
         ..TokenForm::default()
     };
-    let app = authenticate_client(s, t, headers, &form).await?;
+    let app = authenticate_client(s, t, headers, &form, cert).await?;
     if params.contains_key("request_uri") {
         return Err(OAuthError::invalid_request("request_uri cannot be pushed"));
     }

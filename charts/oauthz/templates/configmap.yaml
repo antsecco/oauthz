@@ -29,10 +29,22 @@ data:
   OAUTHZ_ROUTE_{{ upper $name }}: {{ $path | quote }}
   {{- end }}
   {{- if .Values.mtls.enabled }}
-  OAUTHZ_MTLS: required
+  {{- if not (has (.Values.mtls.mode | default "required") (list "required" "optional")) }}
+  {{- fail "mtls.mode must be required or optional" }}
+  {{- end }}
+  OAUTHZ_MTLS: {{ .Values.mtls.mode | default "required" | quote }}
   OAUTHZ_TLS_CA_FILE: /etc/oauthz/tls/server/ca.crt
   {{- else }}
   OAUTHZ_MTLS: disabled
+  {{- end }}
+  {{- with .Values.clientCertificates }}
+  {{- if ne (empty .header) (empty .proxies) }}
+  {{- fail "clientCertificates.header and clientCertificates.proxies go together" }}
+  {{- end }}
+  {{- if .header }}
+  OAUTHZ_CLIENT_CERT_HEADER: {{ .header | quote }}
+  OAUTHZ_CLIENT_CERT_PROXIES: {{ join "," .proxies | quote }}
+  {{- end }}
   {{- end }}
   {{- with .Values.clients }}
   {{- if .ca.secretName }}

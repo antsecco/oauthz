@@ -29,6 +29,7 @@ use super::issue::{Grant, issue};
 use super::token::{OAuthReply, TokenForm, authenticate_client};
 use super::{hash, now, random_token};
 use crate::auth::Meta;
+use crate::client_cert::{ClientCert, Presented};
 use crate::error::ApiError;
 use crate::state::AppState;
 use crate::tenancy::Tenancy;
@@ -53,15 +54,15 @@ fn display(code: &str) -> String {
 }
 
 /// `POST /oauth/device_authorization`
-pub async fn device_authorization(State(s): State<AppState>, t: Tenancy, headers: HeaderMap, Form(f): Form<TokenForm>) -> Response {
-    match start(&s, &t, &headers, &f).await {
+pub async fn device_authorization(State(s): State<AppState>, t: Tenancy, Presented(cert): Presented, headers: HeaderMap, Form(f): Form<TokenForm>) -> Response {
+    match start(&s, &t, &headers, &f, cert.as_ref()).await {
         Ok(v) => (StatusCode::OK, [(axum::http::header::CACHE_CONTROL, "no-store")], Json(v)).into_response(),
         Err(e) => OAuthReply(e).into_response(),
     }
 }
 
-async fn start(s: &AppState, t: &Tenancy, headers: &HeaderMap, f: &TokenForm) -> Result<Value, OAuthError> {
-    let app = authenticate_client(s, t, headers, f).await?;
+async fn start(s: &AppState, t: &Tenancy, headers: &HeaderMap, f: &TokenForm, cert: Option<&ClientCert>) -> Result<Value, OAuthError> {
+    let app = authenticate_client(s, t, headers, f, cert).await?;
     if !app.app.grant_types.iter().any(|g| g == apps::DEVICE_CODE) {
         return Err(OAuthError::new(OAuthErrorCode::UnauthorizedClient, "client may not use the device authorization grant"));
     }
@@ -125,7 +126,7 @@ pub async fn device_grant(
     ctx: AuditCtx,
     app: &AppRecord,
     device_code: Option<&str>,
-    dpop: Option<&str>,
+    bind: super::issue::Binding<'_>,
 ) -> Result<Value, OAuthError> {
     let code = device_code.ok_or_else(|| OAuthError::invalid_request("device_code is required"))?;
     let mut tx = AuditedTx::begin(&s.db, ctx).await.map_err(server_error)?;
@@ -182,7 +183,8 @@ pub async fn device_grant(
                     amr: row.amr.clone(),
                     nonce: None,
                     refresh_family: family,
-                    dpop_jkt: dpop.map(str::to_owned),
+                    dpop_jkt: bind.jkt.map(str::to_owned),
+                    x5t_s256: bind.x5t.map(str::to_owned),
                     audience: None,
                     act: None,
                     not_after: None,

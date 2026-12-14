@@ -11,6 +11,7 @@ use axum::response::{IntoResponse, Response};
 use oauthz_domain::token::verify_secret;
 use oauthz_domain::{App, AppType};
 
+use oauthz_oidc::mtls::SubjectKind;
 use oauthz_oidc::{OAuthError, OAuthErrorCode};
 use oauthz_store::apps::{self, AppPatch, NewApp, is_confidential};
 use oauthz_store::registration;
@@ -48,6 +49,15 @@ struct Metadata {
     /// RFC 9396 §10.
     #[serde(default)]
     authorization_details_types: Vec<String>,
+    /// RFC 8705 §2.1.2: the certificate subject for `tls_client_auth`.
+    tls_client_auth_subject_dn: Option<String>,
+    tls_client_auth_san_dns: Option<String>,
+    tls_client_auth_san_uri: Option<String>,
+    tls_client_auth_san_ip: Option<String>,
+    tls_client_auth_san_email: Option<String>,
+    /// RFC 8705 §3.4.
+    #[serde(default)]
+    tls_client_certificate_bound_access_tokens: bool,
     /// RFC 7592 §2.2: an update repeats the client's id and may repeat its secret.
     client_id: Option<String>,
     client_secret: Option<String>,
@@ -69,6 +79,8 @@ struct Plan {
     backchannel_logout_uri: Option<String>,
     frontchannel_logout_uri: Option<String>,
     authorization_details_types: Vec<String>,
+    tls_client_auth: Option<(SubjectKind, String)>,
+    bound: bool,
 }
 
 fn metadata_error(d: impl Into<String>) -> OAuthError {
@@ -148,6 +160,14 @@ fn plan(s: &AppState, settings: &oauthz_domain::TenantSettings, m: Metadata) -> 
     if let Some(t) = m.authorization_details_types.iter().find(|t| settings.detail_type(t).is_none()) {
         return Err(metadata_error(format!("authorization_details_types: {t:?} is not a type this server supports")));
     }
+    let tls_client_auth = apps::tls_subject([
+        m.tls_client_auth_subject_dn,
+        m.tls_client_auth_san_dns,
+        m.tls_client_auth_san_uri,
+        m.tls_client_auth_san_ip,
+        m.tls_client_auth_san_email,
+    ])
+    .map_err(store_error)?;
     Ok(Plan {
         name: m.client_name.unwrap_or_else(|| "Registered client".into()),
         app_type,
@@ -160,6 +180,8 @@ fn plan(s: &AppState, settings: &oauthz_domain::TenantSettings, m: Metadata) -> 
         backchannel_logout_uri: m.backchannel_logout_uri,
         frontchannel_logout_uri: m.frontchannel_logout_uri,
         authorization_details_types: m.authorization_details_types,
+        tls_client_auth,
+        bound: m.tls_client_certificate_bound_access_tokens,
     })
 }
 
@@ -200,18 +222,29 @@ fn render(s: &AppState, t: &Tenancy, app: &App) -> Value {
         ("backchannel_logout_uri", app.backchannel_logout_uri.clone().map(Value::from)),
         ("frontchannel_logout_uri", app.frontchannel_logout_uri.clone().map(Value::from)),
         ("authorization_details_types", (!app.authorization_details_types.is_empty()).then(|| json!(app.authorization_details_types))),
+        ("tls_client_certificate_bound_access_tokens", app.tls_client_certificate_bound_access_tokens.then_some(Value::Bool(true))),
     ] {
         if let Some(val) = val {
             v[k] = val;
         }
     }
+    if let Ok(Some((kind, value))) = apps::app_subject(app) {
+        v[kind.field()] = json!(value);
+    }
     v
 }
 
-/// The logout URIs and detail types are set after creation, as the console
-/// does.
+/// The logout URIs, detail types and RFC 8705 settings are set after
+/// creation, as the console does; an update replaces them.
 fn logout_patch(p: &Plan) -> AppPatch {
+    let subject = |kind: SubjectKind| Some(p.tls_client_auth.as_ref().filter(|(k, _)| *k == kind).map(|(_, v)| v.clone()));
     AppPatch {
+        tls_client_auth_subject_dn: subject(SubjectKind::SubjectDn),
+        tls_client_auth_san_dns: subject(SubjectKind::SanDns),
+        tls_client_auth_san_uri: subject(SubjectKind::SanUri),
+        tls_client_auth_san_ip: subject(SubjectKind::SanIp),
+        tls_client_auth_san_email: subject(SubjectKind::SanEmail),
+        tls_client_certificate_bound_access_tokens: Some(p.bound),
         backchannel_logout_uri: Some(p.backchannel_logout_uri.clone()),
         frontchannel_logout_uri: Some(p.frontchannel_logout_uri.clone()),
         authorization_details_types: Some(p.authorization_details_types.clone()),
@@ -254,6 +287,7 @@ async fn create(s: &AppState, t: &Tenancy, meta: oauthz_store::RequestMeta, head
             allowed_orgs: vec![],
             jwks: p.jwks.clone(),
             token_endpoint_auth_method: Some(p.auth_method.clone()),
+            tls_client_auth: p.tls_client_auth.clone(),
         },
     )
     .await

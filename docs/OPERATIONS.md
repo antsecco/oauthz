@@ -91,7 +91,7 @@ OAUTHZ_TLS_KEY_FILE=/etc/oauthz/tls/server/tls.key   # or neither, for ACME
 
 | Variable | |
 |---|---|
-| `OAUTHZ_MTLS` | `required` (default) or `disabled`. Anything else is an error. |
+| `OAUTHZ_MTLS` | `required` (default), `optional` or `disabled`. Anything else is an error. |
 | `OAUTHZ_TLS_CA_FILE` | PEM bundle of the CAs client certificates must chain to. Required with mTLS. |
 | `OAUTHZ_TLS_CERT_FILE`, `OAUTHZ_TLS_KEY_FILE` | The server certificate chain and key (or ACME without them). |
 
@@ -110,9 +110,50 @@ OAUTHZ_TLS_KEY_FILE=/etc/oauthz/tls/server/tls.key   # or neither, for ACME
   pass TLS through (TCP load balancer, ingress-nginx `ssl-passthrough`), or
   run without it: `OAUTHZ_MTLS=disabled`. Local development sets that in
   `examples/env/development.env` and the compose files.
+* `OAUTHZ_MTLS=optional` asks every TLS client for a certificate but requires
+  none and accepts any that proves possession of its key: nothing is checked
+  in the handshake, so browsers sign in without certificates, and OAuth
+  clients present theirs for [RFC 8705](#oauth-client-certificates-rfc-8705).
+  It needs `OAUTHZ_TLS_LISTEN`; `OAUTHZ_HTTP_REDIRECT=false` is allowed.
 * The Helm chart takes each file from its own Secret and key (`mtls.server.ca`,
   `.cert`, `.key`) and mounts them at `/etc/oauthz/tls/server/{ca.crt,tls.crt,tls.key}`
   ([chart README](../charts/oauthz/README.md#mutual-tls)).
+
+### OAuth client certificates (RFC 8705)
+
+OAuth clients can authenticate with a TLS client certificate instead of a
+secret, and have their tokens bound to it (`cnf.x5t#S256`), so a stolen token
+is useless without the certificate's key. The certificate reaches oauthz
+from its own HTTPS listener (`OAUTHZ_MTLS=required` or `optional`) or from a
+TLS-terminating proxy you trust:
+
+| Variable | |
+|---|---|
+| `OAUTHZ_CLIENT_CERT_CA_FILE` | PEM bundle of the CAs `tls_client_auth` certificates must chain to. Default: `OAUTHZ_TLS_CA_FILE`. Without either, only `self_signed_tls_client_auth` is offered. |
+| `OAUTHZ_CLIENT_CERT_HEADER` | The header the proxy forwards the client certificate in: RFC 9440 `Client-Cert` (`:base64 DER:`), URL-encoded PEM (nginx `$ssl_client_escaped_cert`, AWS ALB `X-Amzn-Mtls-Clientcert`), PEM or base64 DER. A PEM value may carry the intermediates; with RFC 9440 they come in `<header>-Chain` (`Client-Cert-Chain`), which is also removed from every request and believed only from the proxies. A proxy is matched by its address in either IPv4 or IPv4-mapped IPv6 form. |
+| `OAUTHZ_CLIENT_CERT_PROXIES` | Comma-separated IPs or CIDR ranges of the proxies allowed to set that header. Set both or neither. |
+
+* The header is believed only on a connection from one of
+  `OAUTHZ_CLIENT_CERT_PROXIES` (the TCP peer, not `X-Forwarded-For`), and
+  only when the connection itself presented no certificate; it is removed
+  from every request before routing. The proxy must request the client
+  certificate, check that the client holds its key (any TLS proxy does),
+  and overwrite the header so clients cannot set it.
+* An app's `token_endpoint_auth_method` decides how its certificate is
+  checked: `tls_client_auth` needs a chain to `OAUTHZ_CLIENT_CERT_CA_FILE`
+  and the registered subject (exactly one of `tls_client_auth_subject_dn`,
+  `_san_dns`, `_san_uri`, `_san_ip`, `_san_email`);
+  `self_signed_tls_client_auth` needs the certificate to be one in the
+  app's `jwks` (`x5c`). Both are for confidential clients, which then send
+  `client_id` and no secret.
+* `tls_client_certificate_bound_access_tokens` binds the app's tokens to
+  whatever certificate it presents (public clients included, whose refresh
+  tokens are bound too): the token endpoint refuses its requests without
+  one, and UserInfo and the management API refuse its tokens from a request
+  without the same certificate. Bound tokens cannot be exchanged.
+* Discovery lists the two methods and
+  `tls_client_certificate_bound_access_tokens: true` only when a certificate
+  can arrive (`tls_client_auth` only with CAs).
 
 ### Outbound TLS
 

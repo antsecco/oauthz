@@ -180,6 +180,7 @@ async fn corrupt_rows_are_reported() {
         allowed_orgs: vec![],
         jwks,
         token_endpoint_auth_method: None,
+        tls_client_auth: None,
     };
     invalid(oauthz_store::apps::create(&mut tx, new_app(Some(json!({"not": "a set"})))).await, "jwks must be a JWK set");
     let (app_row, _) = oauthz_store::apps::create(&mut tx, new_app(None)).await.unwrap();

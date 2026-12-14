@@ -60,6 +60,10 @@ ACME with `tls.enabled`. The certificate must name the public host (and
   ingress at the HTTPS port. A `LoadBalancer` service works as is.
 * The chart refuses to render without the CA and a server certificate source,
   and `mtls.enabled=false` sets `OAUTHZ_MTLS=disabled`.
+* `mtls.mode: optional` asks for client certificates without requiring them,
+  for OAuth clients using RFC 8705; behind a TLS-terminating ingress set
+  `clientCertificates.header` and `.proxies` instead
+  ([OAuth client certificates](../../docs/OPERATIONS.md#oauth-client-certificates-rfc-8705)).
 
 Outbound connections (identity providers, webhooks, SMTP, LDAP, audit sinks,
 SMS and CAPTCHA APIs) have their own, optional section, again one Secret and
@@ -159,6 +163,8 @@ Names: `authorize`, `token`, `par`, `device_authorization`, `device`,
 | `service.type` / `port` | `ClusterIP` / `80` | |
 | `ingress.*` | disabled | class, annotations, hosts, TLS |
 | `mtls.enabled` | `true` | require client certificates; `false` sets `OAUTHZ_MTLS=disabled` |
+| `mtls.mode` | `required` | `optional`: ask for client certificates without requiring them (RFC 8705) |
+| `clientCertificates.header` / `.proxies` | – / `[]` | RFC 8705 behind a TLS-terminating ingress: the forwarded-certificate header and who may set it |
 | `mtls.server.{ca,cert,key}.secretName` / `.key` | – / `ca.crt`, `tls.crt`, `tls.key` | one Secret and file name each, mounted in `/etc/oauthz/tls/server/` |
 | `clients.{ca,cert,key}.secretName` / `.key` | – / `ca.crt`, `tls.crt`, `tls.key` | outbound CA and client certificate, mounted in `/etc/oauthz/tls/client/` |
 | `tls.enabled` / `acme.*` / `existingSecret` | `false` | built-in HTTPS (on with `mtls.enabled`) |

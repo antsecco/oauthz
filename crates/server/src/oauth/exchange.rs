@@ -41,7 +41,14 @@ pub struct Request<'a> {
     pub scope: Option<&'a str>,
 }
 
-pub async fn exchange(s: &AppState, t: &Tenancy, ctx: AuditCtx, app: &AppRecord, r: &Request<'_>, dpop: Option<&str>) -> Result<Value, OAuthError> {
+pub async fn exchange(
+    s: &AppState,
+    t: &Tenancy,
+    ctx: AuditCtx,
+    app: &AppRecord,
+    r: &Request<'_>,
+    bind: super::issue::Binding<'_>,
+) -> Result<Value, OAuthError> {
     // Public clients never get here: `apps::may_use_grant` keeps token
     // exchange to confidential clients.
     if r.actor_token.is_some() != r.actor_token_type.is_some() {
@@ -68,6 +75,9 @@ pub async fn exchange(s: &AppState, t: &Tenancy, ctx: AuditCtx, app: &AppRecord,
     if crate::dpop::bound_jkt(&claims).is_some() {
         return Err(OAuthError::invalid_grant("DPoP-bound tokens cannot be exchanged"));
     }
+    if crate::dpop::bound_x5t(&claims).is_some() {
+        return Err(OAuthError::invalid_grant("certificate-bound tokens cannot be exchanged"));
+    }
     let me = app.app.id.to_string();
     let for_me = |c: &Value| {
         let str_claim = |k: &str| c.get(k).and_then(Value::as_str);
@@ -88,6 +98,9 @@ pub async fn exchange(s: &AppState, t: &Tenancy, ctx: AuditCtx, app: &AppRecord,
             }
             if crate::dpop::bound_jkt(&ac).is_some() {
                 return Err(OAuthError::invalid_grant("DPoP-bound tokens cannot be exchanged"));
+            }
+            if crate::dpop::bound_x5t(&ac).is_some() {
+                return Err(OAuthError::invalid_grant("certificate-bound tokens cannot be exchanged"));
             }
             if !for_me(&ac) {
                 return Err(OAuthError::invalid_grant("the actor token was not issued to or for this client"));
@@ -166,7 +179,8 @@ pub async fn exchange(s: &AppState, t: &Tenancy, ctx: AuditCtx, app: &AppRecord,
             amr: Vec::new(),
             nonce: None,
             refresh_family: None,
-            dpop_jkt: dpop.map(str::to_owned),
+            dpop_jkt: bind.jkt.map(str::to_owned),
+            x5t_s256: bind.x5t.map(str::to_owned),
             audience,
             act,
             not_after,

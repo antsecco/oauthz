@@ -5,6 +5,7 @@
 pub mod error;
 pub mod jwt;
 pub mod keys;
+pub mod mtls;
 pub mod pkce;
 pub mod pq;
 pub mod proof;

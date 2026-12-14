@@ -202,6 +202,8 @@ var appPatchable = []string{
 	"name", "description", "redirect_uris", "post_logout_redirect_uris", "allowed_scopes", "grant_types", "allowed_orgs",
 	"authorization_details_types", "require_consent", "require_dpop", "require_par", "require_signed_request_object",
 	"backchannel_logout_uri", "frontchannel_logout_uri", "resource_uri", "token_endpoint_auth_method", "jwks",
+	"tls_client_auth_subject_dn", "tls_client_auth_san_dns", "tls_client_auth_san_uri", "tls_client_auth_san_ip", "tls_client_auth_san_email",
+	"tls_client_certificate_bound_access_tokens",
 }
 
 var defaultGrants = map[string][]any{
@@ -266,10 +268,10 @@ func (f *fakeAPI) createApp(w http.ResponseWriter, project string, b map[string]
 	}
 	// The server sets every flag only when one of them (or another late field) is given.
 	late := false
-	for _, k := range []string{"require_consent", "require_dpop", "require_par", "require_signed_request_object"} {
+	for _, k := range []string{"require_consent", "require_dpop", "require_par", "require_signed_request_object", "tls_client_certificate_bound_access_tokens"} {
 		late = late || b[k] == true
 	}
-	for _, k := range []string{"require_consent", "require_dpop", "require_par", "require_signed_request_object"} {
+	for _, k := range []string{"require_consent", "require_dpop", "require_par", "require_signed_request_object", "tls_client_certificate_bound_access_tokens"} {
 		if late {
 			a[k] = b[k] == true
 		} else {

@@ -340,7 +340,17 @@ export function AppDetail() {
   );
 }
 
+/** RFC 8705 §2.1.2: the certificate subject fields of `tls_client_auth`. */
+const TLS_SUBJECTS: [string, string][] = [
+  ["tls_client_auth_subject_dn", "Subject DN (RFC 4514)"],
+  ["tls_client_auth_san_dns", "SAN: DNS name"],
+  ["tls_client_auth_san_uri", "SAN: URI"],
+  ["tls_client_auth_san_ip", "SAN: IP address"],
+  ["tls_client_auth_san_email", "SAN: email address"],
+];
+
 function AppForm({ app, onSaved }: { app: any; onSaved: () => void }) {
+  const tlsSubject = TLS_SUBJECTS.find(([k]) => app[k])?.[0] ?? TLS_SUBJECTS[0][0];
   const [f, setF] = useState({
     name: app.name,
     description: app.description ?? "",
@@ -359,6 +369,9 @@ function AppForm({ app, onSaved }: { app: any; onSaved: () => void }) {
     require_signed_request_object: !!app.require_signed_request_object,
     resource_uri: app.resource_uri ?? "",
     detail_types: (app.authorization_details_types ?? []).join(" "),
+    tls_subject: tlsSubject,
+    tls_value: (app[tlsSubject] as string | null) ?? "",
+    cert_bound: !!app.tls_client_certificate_bound_access_tokens,
   });
   const [jwksError, setJwksError] = useState<string | null>(null);
   const [addOrg, setAddOrg] = useState("");
@@ -398,6 +411,11 @@ function AppForm({ app, onSaved }: { app: any; onSaved: () => void }) {
           require_signed_request_object: f.require_signed_request_object,
           resource_uri: f.resource_uri || null,
           authorization_details_types: f.detail_types.split(/[\s,]+/).filter(Boolean),
+          // Exactly one subject with tls_client_auth, none otherwise. A DN
+          // keeps trailing spaces, which RFC 4514 escapes (`CN=a\ `).
+          ...Object.fromEntries(TLS_SUBJECTS.map(([k]) => [k, f.auth_method === "tls_client_auth" && k === f.tls_subject && f.tls_value.trim()
+            ? (k === "tls_client_auth_subject_dn" ? f.tls_value.trimStart() : f.tls_value.trim()) : null])),
+          tls_client_certificate_bound_access_tokens: f.cert_bound,
         }));
         if (ok) { setSaved(true); onSaved(); }
       }}>
@@ -423,6 +441,7 @@ function AppForm({ app, onSaved }: { app: any; onSaved: () => void }) {
         <Field label="Resource indicator (RFC 8707)" hint="Tokens requested with resource set to this URI get it as their audience."><input type="url" value={f.resource_uri} onChange={(e) => setF({ ...f, resource_uri: e.target.value })} /></Field>
         <Field label="Authorization detail types (RFC 9396)" hint="Space separated; types declared under Login & sessions. Empty: no authorization_details."><input value={f.detail_types} onChange={(e) => setF({ ...f, detail_types: e.target.value })} placeholder="payment_initiation" /></Field>
         <Check label="Require DPoP-bound tokens (RFC 9449)" checked={f.require_dpop} onChange={(v) => setF({ ...f, require_dpop: v })} />
+        <Check label="Bind tokens to the client's TLS certificate (RFC 8705)" checked={f.cert_bound} onChange={(v) => setF({ ...f, cert_bound: v })} />
         <Check label="Require pushed authorization requests (RFC 9126)" checked={f.require_par} onChange={(v) => setF({ ...f, require_par: v })} />
         <Check label="Require signed request objects (RFC 9101, signed with a key below)" checked={f.require_signed_request_object} onChange={(v) => setF({ ...f, require_signed_request_object: v })} />
         <div className="grid2">
@@ -434,16 +453,28 @@ function AppForm({ app, onSaved }: { app: any; onSaved: () => void }) {
                   <option value="client_secret_basic">client_secret_basic</option>
                   <option value="client_secret_post">client_secret_post</option>
                   <option value="private_key_jwt">private_key_jwt (signed assertion)</option>
+                  <option value="tls_client_auth">tls_client_auth (CA-issued TLS certificate)</option>
+                  <option value="self_signed_tls_client_auth">self_signed_tls_client_auth (registered TLS certificate)</option>
                 </>
               ) : (
                 <option value="none">none (public client)</option>
               )}
             </select>
           </Field>
-          <Field label="Client public keys (JWK set)" hint={'For private_key_jwt: {"keys": [...]} of public ML-DSA keys ({"kty": "AKP", "alg": "ML-DSA-65", "pub": ..., "kid": ...}); RSA, EC and Ed25519 keys are refused.'}>
+          <Field label="Client public keys (JWK set)" hint={'For private_key_jwt: {"keys": [...]} of public ML-DSA keys ({"kty": "AKP", "alg": "ML-DSA-65", "pub": ..., "kid": ...}); RSA, EC and Ed25519 keys are refused. For self_signed_tls_client_auth: keys with the certificate in x5c.'}>
             <textarea rows={4} value={f.jwks} onChange={(e) => setF({ ...f, jwks: e.target.value })} spellCheck={false} />
           </Field>
         </div>
+        {f.auth_method === "tls_client_auth" ? (
+          <div className="grid2">
+            <Field label="Certificate subject field" hint="The certificate must chain to a trusted CA and carry this value.">
+              <select value={f.tls_subject} onChange={(e) => setF({ ...f, tls_subject: e.target.value })}>
+                {TLS_SUBJECTS.map(([k, label]) => <option key={k} value={k}>{label}</option>)}
+              </select>
+            </Field>
+            <Field label="Certificate subject"><input required value={f.tls_value} onChange={(e) => setF({ ...f, tls_value: e.target.value })} placeholder="CN=client,O=Example" /></Field>
+          </div>
+        ) : null}
         {jwksError ? <div className="alert error">{jwksError}</div> : null}
         <Field label="Restrict sign-in to organizations" hint="Only members of these organizations (or their sub-organizations) can sign in. Empty: anyone in the tenant.">
           <div className="stack" style={{ gap: 6 }}>

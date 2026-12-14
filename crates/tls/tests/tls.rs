@@ -261,6 +261,65 @@ async fn client_certificates_are_verified_under_the_policy() {
     assert!(STRICT.client_config().dangerous().with_custom_certificate_verifier(verifier).with_no_client_auth().crypto_provider().cipher_suites.len() == 2);
 }
 
+/// The client certificates a server under `verifier` saw, after a handshake
+/// with `client`; an error if the handshake failed.
+async fn peer_certificates(verifier: Arc<dyn rustls::server::danger::ClientCertVerifier>, client: ClientConfig, pki: &Pki) -> Result<Option<usize>, String> {
+    let srv = STRICT.server_config().with_client_cert_verifier(verifier).with_single_cert(pki.leaf.clone(), pki.key()).unwrap();
+    let (c, s) = tokio::io::duplex(1 << 16);
+    let acceptor = tokio_rustls::TlsAcceptor::from(Arc::new(srv));
+    let connector = tokio_rustls::TlsConnector::from(Arc::new(client));
+    let name = ServerName::try_from("db.test").unwrap();
+    let (srv, cli) = tokio::join!(acceptor.accept(s), async move {
+        let mut t = connector.connect(name, c).await?;
+        t.write_all(b"x").await?;
+        Ok::<_, std::io::Error>(t)
+    });
+    cli.map_err(|e| e.to_string())?;
+    let srv = srv.map_err(|e| e.to_string())?;
+    Ok(srv.get_ref().1.peer_certificates().map(<[_]>::len))
+}
+
+#[tokio::test]
+async fn optional_client_certificates_need_only_proof_of_possession() {
+    let pki = Pki::new(&["db.test"]);
+    // A certificate no CA here vouches for, and a self-signed one.
+    let caller = Pki::new(&["caller"]);
+    let key = rcgen::KeyPair::generate().unwrap();
+    let own = rcgen::CertificateParams::new(vec!["self".to_owned()]).unwrap().self_signed(&key).unwrap();
+    let own_key = {
+        use oauthz_tls::rustls::pki_types::pem::PemObject as _;
+        PrivateKeyDer::from_pem_slice(key.serialize_pem().as_bytes()).unwrap()
+    };
+    let v = STRICT.optional_client_verifier();
+    assert!(!v.client_auth_mandatory() && v.offer_client_auth() && v.root_hint_subjects().is_empty());
+    assert!(!v.supported_verify_schemes().is_empty());
+    let with = |chain: Vec<CertificateDer<'static>>, key: PrivateKeyDer<'static>| {
+        STRICT.client_config().with_root_certificates(pki.roots()).with_client_auth_cert(chain, key).unwrap()
+    };
+    assert_eq!(peer_certificates(v.clone(), with(caller.leaf.clone(), caller.key()), &pki).await, Ok(Some(1)));
+    assert_eq!(peer_certificates(v.clone(), with(vec![own.der().clone()], own_key), &pki).await, Ok(Some(1)));
+    assert_eq!(peer_certificates(v.clone(), client(&STRICT, &pki), &pki).await, Ok(None));
+    // (A client cannot even be configured with a certificate whose key it
+    // does not hold: rustls checks that the two belong together.)
+    // The policy never negotiates TLS 1.2, but the verifier itself checks
+    // TLS 1.2 signatures as well (a server built without the policy).
+    let srv = ServerConfig::builder_with_provider(Arc::new(aws::default_provider()))
+        .with_protocol_versions(&[&rustls::version::TLS12])
+        .unwrap()
+        .with_client_cert_verifier(v)
+        .with_single_cert(pki.leaf.clone(), pki.key())
+        .unwrap();
+    let tls12 = |chain: Vec<CertificateDer<'static>>, key: PrivateKeyDer<'static>| {
+        ClientConfig::builder_with_provider(Arc::new(aws::default_provider()))
+            .with_protocol_versions(&[&rustls::version::TLS12])
+            .unwrap()
+            .with_root_certificates(pki.roots())
+            .with_client_auth_cert(chain, key)
+            .unwrap()
+    };
+    assert!(handshake(srv, tls12(caller.leaf.clone(), caller.key()), "db.test").await.is_ok());
+}
+
 #[test]
 fn signing_keys_and_public_roots() {
     let pki = Pki::new(&["x"]);

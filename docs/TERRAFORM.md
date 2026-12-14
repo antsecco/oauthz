@@ -115,7 +115,9 @@ Exports `id`.
 | `authorization_details_types` | RAR types the app may request ([API.md](API.md#rich-authorization-requests)) |
 | `require_consent`, `require_dpop`, `require_par`, `require_signed_request_object` | flags, false when left out |
 | `backchannel_logout_uri`, `frontchannel_logout_uri`, `resource_uri` | optional URIs |
-| `token_endpoint_auth_method` | e.g. `private_key_jwt` |
+| `token_endpoint_auth_method` | e.g. `private_key_jwt`, `tls_client_auth` |
+| `tls_client_auth_subject_dn`, `tls_client_auth_san_dns`, `tls_client_auth_san_uri`, `tls_client_auth_san_ip`, `tls_client_auth_san_email` | the certificate subject for `tls_client_auth` (RFC 8705); set one |
+| `tls_client_certificate_bound_access_tokens` | flag: bind the app's tokens to its TLS client certificate |
 | `jwks` | the app's public keys as JSON, e.g. `jsonencode({ keys = [...] })`; compared by meaning, not text |
 
 Exports `id`, `client_id`, `confidential` and, for a confidential app,
