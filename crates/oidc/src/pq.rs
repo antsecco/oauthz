@@ -82,7 +82,7 @@ pub enum JwkError {
 
 /// Members that only private keys carry, for every key type (AKP's `priv`
 /// and the classical ones, so a pasted private key is named as such).
-const PRIVATE_MEMBERS: [&str; 9] = ["priv", "d", "p", "q", "dp", "dq", "qi", "k", "oth"];
+pub(crate) const PRIVATE_MEMBERS: [&str; 9] = ["priv", "d", "p", "q", "dp", "dq", "qi", "k", "oth"];
 
 /// Checks that `jwk` is a public ML-DSA key and returns its parameter set
 /// and raw public key.
