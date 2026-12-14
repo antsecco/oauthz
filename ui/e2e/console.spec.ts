@@ -58,6 +58,54 @@ test("a regular user creates an organization and its first project", async ({ pa
   await expect(page.getByRole("button", { name: "Set project role" })).toBeVisible();
 });
 
+test("a signed-in user chooses their organization and optional project in Workspace", async ({ page, request }) => {
+  const user = await admin(request, "POST", "/api/v1/users", {
+    email: "workspace@example.com",
+    email_verified: true,
+    password: PASSWORD,
+  });
+  expect(user.status).toBe(201);
+  await signIn(page, "workspace@example.com", PASSWORD);
+  await page.getByRole("link", { name: "Workspace", exact: true }).click();
+  await expect(page.getByText("You have no organizations available.")).toBeVisible();
+
+  const org = page.getByRole("combobox", { name: "Organization", exact: true });
+  const project = page.getByRole("combobox", { name: "Project (optional)", exact: true });
+  const create = async (button: string, name: string) => {
+    await page.getByRole("button", { name: button, exact: true }).click();
+    await page.getByLabel("Name", { exact: true }).fill(name);
+    await page.getByRole("button", { name: "Save", exact: true }).click();
+  };
+  const save = async () => {
+    await page.getByRole("button", { name: "Save workspace" }).click();
+    await expect(page.getByRole("status")).toHaveText("Workspace saved.");
+  };
+
+  await create("New organization", "Workspace Studio");
+  await expect(org.locator("option:checked")).toHaveText("Workspace Studio");
+  await save();
+  await page.reload();
+  await expect(org.locator("option:checked")).toHaveText("Workspace Studio");
+  await expect(project.locator("option:checked")).toHaveText("No project");
+  await create("New project", "Workspace Product");
+  await expect(project.locator("option:checked")).toHaveText("Workspace Product");
+  await save();
+  await page.reload();
+  await expect(project.locator("option:checked")).toHaveText("Workspace Product");
+
+  await create("New organization", "Workspace Lab");
+  await expect(org.locator("option:checked")).toHaveText("Workspace Lab");
+  await expect(project.locator("option")).toHaveText(["No project"]);
+  await org.selectOption({ label: "Workspace Studio" });
+  await expect(project.locator("option")).toHaveText(["No project", "Workspace Product"]);
+  await expect(project.locator("option:checked")).toHaveText("No project");
+  await org.selectOption({ label: "No organization" });
+  await save();
+  await page.reload();
+  await expect(org.locator("option:checked")).toHaveText("No organization");
+  await expect(project).toHaveCount(0);
+});
+
 test("the console registers tenant and organization clients without projects", async ({ page, request }) => {
   const org = await admin(request, "POST", "/api/v1/orgs", { slug: "scoped-apps", name: "Scoped apps" });
   expect(org.status).toBe(201);

@@ -55,6 +55,31 @@ user grants with `GET /api/v1/projects/{id}/members`. Use
 or `viewer` to replace that user's direct grant. `DELETE` removes their
 direct grant. Inherited access remains in effect.
 
+## Workspace identity
+
+Use **Workspace** (`/ui/account/workspace`) to choose an organization you
+belong to and, optionally, one of its projects you can access. The picker
+can create an organization or a project using the caller's existing
+permissions. It uses
+`GET /api/v1/orgs?member_only=true` and lists projects within the selected
+organization.
+
+`PUT /api/v1/me/workspace` saves `org_id` and the optional `project_id` on
+the caller's browser session. The cookie and CSRF header are required.
+Send both IDs as null to clear the workspace. `GET /api/v1/me` returns
+`workspace.org_id` and `workspace.project_id` for that session or for a
+user OAuth access token with the `oauthz:api` scope.
+
+When an OAuth authorization uses that browser session, the request host or
+an explicit `org_id` takes precedence. A project carries through only
+when it belongs to the resulting organization. The client must allow that
+organization. Access and ID tokens include the available `org_id` and
+`project_id` claims. UserInfo and introspection return the token's context,
+and refreshing a token keeps its original context. After the user switches
+workspaces, start a new authorization to receive tokens for the new
+workspace. Online validation of an OAuth token fails if the user loses
+access to its organization or project.
+
 ## OAuth client ownership
 
 Register a tenant-owned client with `POST /api/v1/apps` as a tenant admin,

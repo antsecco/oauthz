@@ -5,6 +5,7 @@ import { api, enc } from "../lib/api";
 import { canAdmin, canCreateOrg, displayName, items, useMe } from "../lib/me";
 import { createPasskey, passkeysSupported } from "../lib/webauthn";
 import { Shell } from "../components/Shell";
+import { WorkspacePage } from "./Workspace";
 import { AuditTable } from "../components/AuditTable";
 import { Alert, Badge, Button, Card, Confirm, ErrorText, Field, Id, Modal, PageHead, SecretOnce, Table, Time, useAction, useLoad } from "../components/ui";
 
@@ -39,6 +40,7 @@ export function AccountShell() {
 
 export const accountRoutes: RouteObject[] = [
   { index: true, element: <Profile /> },
+  { path: "workspace", element: <WorkspacePage /> },
   { path: "security", element: <Security /> },
   { path: "sessions", element: <Sessions /> },
   { path: "apps", element: <Apps /> },
