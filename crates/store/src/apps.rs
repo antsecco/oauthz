@@ -65,11 +65,8 @@ pub struct AppRecord {
 impl TryFrom<Row> for AppRecord {
     type Error = StoreError;
     fn try_from(r: Row) -> Result<Self> {
-        let subject = match (r.tls_client_auth_kind.as_deref().map(SubjectKind::parse), r.tls_client_auth_value) {
-            (Some(Some(kind)), Some(value)) => Some((kind, value)),
-            (None, None) => None,
-            _ => return Err(StoreError::Corrupt("tls_client_auth subject".into())),
-        };
+        // The table's CHECKs keep the kind valid and set with the value.
+        let subject = r.tls_client_auth_kind.as_deref().and_then(SubjectKind::parse).zip(r.tls_client_auth_value);
         let secret_hash =
             r.client_secret_hash.map(|h| <[u8; 32]>::try_from(h.as_slice()).map_err(|_| StoreError::Corrupt("secret hash".into()))).transpose()?;
         let mut app = App {

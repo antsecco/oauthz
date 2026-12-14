@@ -5138,6 +5138,76 @@ async fn mtls_requires_a_client_certificate_from_the_ca() {
     assert!(e.contains("OAUTHZ_CLIENT_TLS_KEY_FILE") && e.contains("garbage.key"), "{e}");
 }
 
+/// REQ-MTLS-010: with `OAUTHZ_MTLS=optional` the listener asks for a client
+/// certificate, accepts any (or none), and hands it to OAuth client
+/// authentication (`self_signed_tls_client_auth` here).
+#[tokio::test]
+async fn mtls_optional_listener_passes_client_certificates_to_oauth() {
+    use oauthz_server::tls::CertSource;
+    use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+    let Ctx { app, state, super_token, _guard, .. } = skip_without_db!();
+    let dir = &_guard.dir;
+    let write = |name: &str, names: Vec<String>| {
+        let key = rcgen::KeyPair::generate().unwrap();
+        let cert = rcgen::CertificateParams::new(names).unwrap().self_signed(&key).unwrap();
+        let (c, k) = (dir.join(format!("{name}.crt")), dir.join(format!("{name}.key")));
+        std::fs::write(&c, cert.pem()).unwrap();
+        std::fs::write(&k, key.serialize_pem()).unwrap();
+        (c, k, cert.der().to_vec())
+    };
+    let (server_crt, server_key, _) = write("server", vec![BASE.to_owned()]);
+    let (client_crt, client_key, client_der) = write("client", vec!["client.example".to_owned()]);
+    let (addr, _) = start_tls_with(&state, CertSource::Files { cert: server_crt.clone(), key: server_key }, oauthz_server::tls::ClientCerts::Optional).await;
+
+    let (s, org) = call(&app, Method::POST, BASE, "/api/v1/orgs", Some(&super_token), Some(json!({"slug": "corp", "name": "Corp"}))).await;
+    assert_eq!(s, StatusCode::CREATED);
+    let (_, p) = call(&app, Method::POST, BASE, "/api/v1/projects", Some(&super_token), Some(json!({"org_id": org["id"], "slug": "p", "name": "P"}))).await;
+    use base64::Engine as _;
+    let x5c = base64::engine::general_purpose::STANDARD.encode(&client_der);
+    let (s, a) = call(
+        &app,
+        Method::POST,
+        BASE,
+        &format!("/api/v1/projects/{}/apps", p["id"].as_str().unwrap()),
+        Some(&super_token),
+        Some(json!({"name": "svc", "app_type": "service", "token_endpoint_auth_method": "self_signed_tls_client_auth",
+            "tls_client_certificate_bound_access_tokens": true, "jwks": {"keys": [{"kty": "EC", "x5c": [x5c]}]}})),
+    )
+    .await;
+    assert_eq!(s, StatusCode::CREATED, "{a}");
+    let id = a["client_id"].as_str().unwrap().to_owned();
+
+    let post = |cert: bool| {
+        let files = oauthz_server::config::ClientTlsFiles {
+            ca_file: Some(server_crt.clone()),
+            cert_file: cert.then(|| client_crt.clone()),
+            key_file: cert.then(|| client_key.clone()),
+        };
+        let cfg = oauthz_server::client_tls::ClientTls::load(&files, oauthz_tls::Policy::default()).unwrap().config(None).unwrap();
+        let body = format!("grant_type=client_credentials&client_id={id}");
+        async move {
+            let tcp = tokio::net::TcpStream::connect(addr).await.unwrap();
+            let name = rustls::pki_types::ServerName::try_from(BASE.to_owned()).unwrap();
+            let mut s = tokio_rustls::TlsConnector::from(Arc::new(cfg)).connect(name, tcp).await.unwrap();
+            let req = format!(
+                "POST /oauth/token HTTP/1.1\r\nHost: {BASE}\r\nContent-Type: application/x-www-form-urlencoded\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                body.len()
+            );
+            s.write_all(req.as_bytes()).await.unwrap();
+            let mut buf = Vec::new();
+            let _ = s.read_to_end(&mut buf).await;
+            String::from_utf8_lossy(&buf).to_string()
+        }
+    };
+    let reply = post(true).await;
+    assert!(reply.starts_with("HTTP/1.1 200"), "{reply}");
+    let token = reply.split("\"access_token\":\"").nth(1).and_then(|r| r.split('"').next()).unwrap();
+    assert_eq!(jwt_claims(token)["cnf"]["x5t#S256"], json!(oauthz_oidc::mtls::thumbprint(&client_der)));
+    // Without a certificate the handshake succeeds, and the client cannot authenticate.
+    let reply = post(false).await;
+    assert!(reply.starts_with("HTTP/1.1 401"), "{reply}");
+}
+
 /// A DNS server answering every A query with 127.0.0.1 (for Pebble).
 async fn loopback_dns() -> std::net::SocketAddr {
     let sock = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
