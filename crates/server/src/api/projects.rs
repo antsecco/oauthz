@@ -100,6 +100,13 @@ struct CreateApp {
     #[serde(default)]
     authorization_details_types: Vec<String>,
     description: Option<String>,
+    tls_client_auth_subject_dn: Option<String>,
+    tls_client_auth_san_dns: Option<String>,
+    tls_client_auth_san_uri: Option<String>,
+    tls_client_auth_san_ip: Option<String>,
+    tls_client_auth_san_email: Option<String>,
+    #[serde(default)]
+    tls_client_certificate_bound_access_tokens: bool,
 }
 
 /// Only tenant administrators may let an app request `oauthz:api`: tokens
@@ -142,6 +149,13 @@ async fn create_app(
     if let Some(u) = &req.resource_uri {
         check_resource_uri(&s, u)?;
     }
+    let tls_client_auth = apps::tls_subject([
+        req.tls_client_auth_subject_dn,
+        req.tls_client_auth_san_dns,
+        req.tls_client_auth_san_uri,
+        req.tls_client_auth_san_ip,
+        req.tls_client_auth_san_email,
+    ])?;
     let mut tx = auth.begin(&s).await?;
     let (app, secret) = apps::create(
         &mut tx,
@@ -156,6 +170,7 @@ async fn create_app(
             allowed_orgs: req.allowed_orgs,
             jwks: req.jwks,
             token_endpoint_auth_method: req.token_endpoint_auth_method,
+            tls_client_auth,
         },
     )
     .await?;
@@ -168,6 +183,7 @@ async fn create_app(
         || req.backchannel_logout_uri.is_some()
         || req.frontchannel_logout_uri.is_some()
         || req.description.is_some()
+        || req.tls_client_certificate_bound_access_tokens
     {
         apps::update(
             &mut tx,
@@ -182,6 +198,7 @@ async fn create_app(
                 resource_uri: Some(req.resource_uri),
                 authorization_details_types: Some(req.authorization_details_types),
                 description: Some(req.description),
+                tls_client_certificate_bound_access_tokens: Some(req.tls_client_certificate_bound_access_tokens),
                 ..Default::default()
             },
         )

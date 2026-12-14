@@ -3,6 +3,7 @@
 use oauthz_authz::{ObjectRef, Tuple};
 use oauthz_domain::token::{SecretKind, generate_secret};
 use oauthz_domain::{App, AppType};
+use oauthz_oidc::mtls::{SubjectKind, check_certificate_jwk, check_subject, has_certificate};
 use oauthz_zid::{AppId, OrgId, ProjectId, TenantId};
 use serde_json::json;
 use sqlx::PgPool;
@@ -35,6 +36,9 @@ struct Row {
     resource_uri: Option<String>,
     authorization_details_types: Vec<String>,
     description: Option<String>,
+    tls_client_auth_kind: Option<String>,
+    tls_client_auth_value: Option<String>,
+    tls_client_certificate_bound_access_tokens: bool,
 }
 
 pub fn parse_type(s: &str) -> Result<AppType> {
@@ -61,46 +65,87 @@ pub struct AppRecord {
 impl TryFrom<Row> for AppRecord {
     type Error = StoreError;
     fn try_from(r: Row) -> Result<Self> {
+        let subject = match (r.tls_client_auth_kind.as_deref().map(SubjectKind::parse), r.tls_client_auth_value) {
+            (Some(Some(kind)), Some(value)) => Some((kind, value)),
+            (None, None) => None,
+            _ => return Err(StoreError::Corrupt("tls_client_auth subject".into())),
+        };
         let secret_hash =
             r.client_secret_hash.map(|h| <[u8; 32]>::try_from(h.as_slice()).map_err(|_| StoreError::Corrupt("secret hash".into()))).transpose()?;
-        Ok(AppRecord {
-            app: App {
-                id: id(&r.id)?,
-                tenant_id: id(&r.tenant_id)?,
-                project_id: id(&r.project_id)?,
-                name: r.name,
-                app_type: parse_type(&r.app_type)?,
-                redirect_uris: r.redirect_uris,
-                post_logout_redirect_uris: r.post_logout_redirect_uris,
-                allowed_scopes: r.allowed_scopes,
-                grant_types: r.grant_types,
-                allowed_orgs: r.allowed_orgs.iter().map(|o| id(o)).collect::<Result<_>>()?,
-                require_consent: r.require_consent,
-                backchannel_logout_uri: r.backchannel_logout_uri,
-                frontchannel_logout_uri: r.frontchannel_logout_uri,
-                jwks: r.jwks,
-                token_endpoint_auth_method: r.token_endpoint_auth_method,
-                require_dpop: r.require_dpop,
-                require_par: r.require_par,
-                require_signed_request_object: r.require_signed_request_object,
-                resource_uri: r.resource_uri,
-                authorization_details_types: r.authorization_details_types,
-                description: r.description,
-            },
-            secret_hash,
-        })
+        let mut app = App {
+            id: id(&r.id)?,
+            tenant_id: id(&r.tenant_id)?,
+            project_id: id(&r.project_id)?,
+            name: r.name,
+            app_type: parse_type(&r.app_type)?,
+            redirect_uris: r.redirect_uris,
+            post_logout_redirect_uris: r.post_logout_redirect_uris,
+            allowed_scopes: r.allowed_scopes,
+            grant_types: r.grant_types,
+            allowed_orgs: r.allowed_orgs.iter().map(|o| id(o)).collect::<Result<_>>()?,
+            require_consent: r.require_consent,
+            backchannel_logout_uri: r.backchannel_logout_uri,
+            frontchannel_logout_uri: r.frontchannel_logout_uri,
+            jwks: r.jwks,
+            token_endpoint_auth_method: r.token_endpoint_auth_method,
+            require_dpop: r.require_dpop,
+            require_par: r.require_par,
+            require_signed_request_object: r.require_signed_request_object,
+            resource_uri: r.resource_uri,
+            authorization_details_types: r.authorization_details_types,
+            description: r.description,
+            tls_client_auth_subject_dn: None,
+            tls_client_auth_san_dns: None,
+            tls_client_auth_san_uri: None,
+            tls_client_auth_san_ip: None,
+            tls_client_auth_san_email: None,
+            tls_client_certificate_bound_access_tokens: r.tls_client_certificate_bound_access_tokens,
+        };
+        set_subject(&mut app, subject);
+        Ok(AppRecord { app, secret_hash })
     }
 }
 
 const COLS: &str = "id, tenant_id, project_id, name, app_type, client_secret_hash, redirect_uris, \
                     post_logout_redirect_uris, allowed_scopes, grant_types, allowed_orgs, require_consent, \
                     backchannel_logout_uri, frontchannel_logout_uri, jwks, token_endpoint_auth_method, \
-                    require_dpop, require_par, require_signed_request_object, resource_uri, authorization_details_types, description";
+                    require_dpop, require_par, require_signed_request_object, resource_uri, authorization_details_types, description, \
+                    tls_client_auth_kind, tls_client_auth_value, tls_client_certificate_bound_access_tokens";
 
 pub const DEVICE_CODE: &str = "urn:ietf:params:oauth:grant-type:device_code";
 pub const TOKEN_EXCHANGE: &str = "urn:ietf:params:oauth:grant-type:token-exchange";
 pub const GRANT_TYPES: [&str; 5] = ["authorization_code", "refresh_token", "client_credentials", DEVICE_CODE, TOKEN_EXCHANGE];
-pub const AUTH_METHODS: [&str; 4] = ["client_secret_basic", "client_secret_post", "private_key_jwt", "none"];
+pub const AUTH_METHODS: [&str; 6] = ["client_secret_basic", "client_secret_post", "private_key_jwt", "tls_client_auth", "self_signed_tls_client_auth", "none"];
+
+/// The RFC 8705 subject among the `tls_client_auth_*` values, given in
+/// [`SubjectKind::ALL`] order: at most one may be set.
+pub fn tls_subject(values: [Option<String>; 5]) -> Result<Option<(SubjectKind, String)>> {
+    let mut set = SubjectKind::ALL.into_iter().zip(values).filter_map(|(k, v)| v.map(|v| (k, v)));
+    let first = set.next();
+    if set.next().is_some() {
+        return Err(StoreError::Invalid("set only one of the tls_client_auth_* subject fields".into()));
+    }
+    Ok(first)
+}
+
+/// The app's registered RFC 8705 subject.
+pub fn app_subject(app: &App) -> Result<Option<(SubjectKind, String)>> {
+    tls_subject([
+        app.tls_client_auth_subject_dn.clone(),
+        app.tls_client_auth_san_dns.clone(),
+        app.tls_client_auth_san_uri.clone(),
+        app.tls_client_auth_san_ip.clone(),
+        app.tls_client_auth_san_email.clone(),
+    ])
+}
+
+/// Replaces the app's RFC 8705 subject.
+fn set_subject(app: &mut App, subject: Option<(SubjectKind, String)>) {
+    let mut subject = subject;
+    for (kind, field) in SubjectKind::ALL.into_iter().zip(app.tls_client_auth_fields()) {
+        *field = subject.take_if(|(k, _)| *k == kind).map(|(_, v)| v);
+    }
+}
 
 /// Grant types only confidential clients may use.
 const CONFIDENTIAL_GRANTS: [&str; 2] = ["client_credentials", TOKEN_EXCHANGE];
@@ -123,10 +168,23 @@ fn check_grant_types(confidential: bool, grant_types: &[String]) -> Result<()> {
     Ok(())
 }
 
-/// Client authentication settings: the method must suit the client type,
-/// and `private_key_jwt` needs a JWK set of public ML-DSA keys, each with a
-/// `kid` (classical keys are refused: see `oauthz_oidc::pq`).
-pub fn check_auth(confidential: bool, method: Option<&str>, jwks: Option<&serde_json::Value>) -> Result<()> {
+/// Client authentication settings: the method must suit the client type;
+/// `private_key_jwt` needs a JWK set of public ML-DSA keys, each with a
+/// `kid` (classical keys are refused: see `oauthz_oidc::pq`);
+/// `tls_client_auth` needs the certificate subject, and only it may have
+/// one; `self_signed_tls_client_auth` needs a key with a certificate
+/// (`x5c`) in the set. A key with a certificate is only that: it is never
+/// used to check a signature.
+pub fn check_auth(confidential: bool, method: Option<&str>, jwks: Option<&serde_json::Value>, subject: Option<(SubjectKind, &str)>) -> Result<()> {
+    match (method, subject) {
+        (Some("tls_client_auth"), None) => return Err(StoreError::Invalid("tls_client_auth requires one of the tls_client_auth_* subject fields".into())),
+        (Some("tls_client_auth"), Some((kind, value))) => check_subject(kind, value).map_err(|e| StoreError::Invalid(e.to_string()))?,
+        (_, Some((kind, _))) => return Err(StoreError::Invalid(format!("{} is only for token_endpoint_auth_method tls_client_auth", kind.field()))),
+        _ => {}
+    }
+    if method == Some("self_signed_tls_client_auth") && !jwks.is_some_and(has_certificate) {
+        return Err(StoreError::Invalid("self_signed_tls_client_auth requires jwks with a certificate (x5c)".into()));
+    }
     if let Some(m) = method {
         if !AUTH_METHODS.contains(&m) {
             return Err(StoreError::Invalid(format!("unsupported token_endpoint_auth_method {m:?}")));
@@ -149,6 +207,10 @@ pub fn check_auth(confidential: bool, method: Option<&str>, jwks: Option<&serde_
             return Err(StoreError::Invalid("jwks must hold 1 to 10 keys".into()));
         }
         for k in keys {
+            if k.get("x5c").is_some() {
+                check_certificate_jwk(k).map_err(|e| StoreError::Invalid(format!("jwks: {e}")))?;
+                continue;
+            }
             if k.get("kid").and_then(serde_json::Value::as_str).is_none_or(str::is_empty) {
                 return Err(StoreError::Invalid("every key needs a kid".into()));
             }
@@ -169,6 +231,8 @@ pub struct NewApp {
     pub allowed_orgs: Vec<OrgId>,
     pub jwks: Option<serde_json::Value>,
     pub token_endpoint_auth_method: Option<String>,
+    /// RFC 8705: the certificate subject for `tls_client_auth`.
+    pub tls_client_auth: Option<(SubjectKind, String)>,
 }
 
 /// Creates an app; returns it with the plaintext client secret for
@@ -183,7 +247,8 @@ pub async fn create(tx: &mut AuditedTx, new: NewApp) -> Result<(App, Option<Stri
         _ => vec!["authorization_code".into(), "refresh_token".into()],
     });
     check_grant_types(confidential, &grant_types)?;
-    check_auth(confidential, new.token_endpoint_auth_method.as_deref(), new.jwks.as_ref())?;
+    let subject = new.tls_client_auth.as_ref().map(|(k, v)| (*k, v.as_str()));
+    check_auth(confidential, new.token_endpoint_auth_method.as_deref(), new.jwks.as_ref(), subject)?;
     if grant_types.iter().any(|g| g == "authorization_code") && new.redirect_uris.is_empty() {
         return Err(StoreError::Invalid("authorization_code requires at least one redirect URI".into()));
     }
@@ -193,8 +258,9 @@ pub async fn create(tx: &mut AuditedTx, new: NewApp) -> Result<(App, Option<Stri
     let allowed_orgs: Vec<String> = new.allowed_orgs.iter().map(|o| o.to_string()).collect();
     let row: Row = sqlx::query_as(sqlx::AssertSqlSafe(format!(
         "INSERT INTO apps (id, tenant_id, project_id, name, app_type, client_secret_hash, redirect_uris,
-                           post_logout_redirect_uris, allowed_scopes, grant_types, allowed_orgs, jwks, token_endpoint_auth_method)
-         SELECT $1, $2, p.id, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13 FROM projects p WHERE p.id = $3 AND p.tenant_id = $2
+                           post_logout_redirect_uris, allowed_scopes, grant_types, allowed_orgs, jwks, token_endpoint_auth_method,
+                           tls_client_auth_kind, tls_client_auth_value)
+         SELECT $1, $2, p.id, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15 FROM projects p WHERE p.id = $3 AND p.tenant_id = $2
          RETURNING {COLS}"
     )))
     .bind(aid.to_string())
@@ -210,6 +276,8 @@ pub async fn create(tx: &mut AuditedTx, new: NewApp) -> Result<(App, Option<Stri
     .bind(&allowed_orgs)
     .bind(&new.jwks)
     .bind(&new.token_endpoint_auth_method)
+    .bind(subject.map(|(k, _)| k.as_str()))
+    .bind(subject.map(|(_, v)| v))
     .fetch_optional(tx.conn())
     .await?
     .ok_or(StoreError::NotFound)?;
@@ -301,6 +369,19 @@ pub struct AppPatch {
     #[serde(default, deserialize_with = "crate::double_option")]
     pub resource_uri: Option<Option<String>>,
     pub authorization_details_types: Option<Vec<String>>,
+    /// RFC 8705 subject: any of these present replaces the subject (with
+    /// the one that is not null, if any).
+    #[serde(default, deserialize_with = "crate::double_option")]
+    pub tls_client_auth_subject_dn: Option<Option<String>>,
+    #[serde(default, deserialize_with = "crate::double_option")]
+    pub tls_client_auth_san_dns: Option<Option<String>>,
+    #[serde(default, deserialize_with = "crate::double_option")]
+    pub tls_client_auth_san_uri: Option<Option<String>>,
+    #[serde(default, deserialize_with = "crate::double_option")]
+    pub tls_client_auth_san_ip: Option<Option<String>>,
+    #[serde(default, deserialize_with = "crate::double_option")]
+    pub tls_client_auth_san_email: Option<Option<String>>,
+    pub tls_client_certificate_bound_access_tokens: Option<bool>,
 }
 
 /// The most `authorization_details` types an app may list.
@@ -389,12 +470,21 @@ pub async fn update(tx: &mut AuditedTx, app_id: AppId, p: AppPatch) -> Result<Ap
         check_detail_types(&v)?;
         app.authorization_details_types = v;
     }
+    let subject_patch =
+        [p.tls_client_auth_subject_dn, p.tls_client_auth_san_dns, p.tls_client_auth_san_uri, p.tls_client_auth_san_ip, p.tls_client_auth_san_email];
+    if subject_patch.iter().any(Option::is_some) {
+        set_subject(&mut app, tls_subject(subject_patch.map(Option::flatten))?);
+    }
+    if let Some(v) = p.tls_client_certificate_bound_access_tokens {
+        app.tls_client_certificate_bound_access_tokens = v;
+    }
     let confidential = is_confidential(app.app_type);
     if let Some(v) = p.grant_types {
         check_grant_types(confidential, &v)?;
         app.grant_types = v;
     }
-    check_auth(confidential, app.token_endpoint_auth_method.as_deref(), app.jwks.as_ref())?;
+    let subject = app_subject(&app)?;
+    check_auth(confidential, app.token_endpoint_auth_method.as_deref(), app.jwks.as_ref(), subject.as_ref().map(|(k, v)| (*k, v.as_str())))?;
     if app.require_signed_request_object && app.jwks.is_none() {
         return Err(StoreError::Invalid("require_signed_request_object requires jwks".into()));
     }
@@ -407,7 +497,8 @@ pub async fn update(tx: &mut AuditedTx, app_id: AppId, p: AppPatch) -> Result<Ap
                 allowed_scopes = $7, grant_types = $8, allowed_orgs = $9, require_consent = $10,
                 backchannel_logout_uri = $11, frontchannel_logout_uri = $12, jwks = $13,
                 token_endpoint_auth_method = $14, require_dpop = $15, require_par = $16, resource_uri = $17,
-                require_signed_request_object = $18, authorization_details_types = $19, updated_at = now()
+                require_signed_request_object = $18, authorization_details_types = $19,
+                tls_client_auth_kind = $20, tls_client_auth_value = $21, tls_client_certificate_bound_access_tokens = $22, updated_at = now()
           WHERE id = $1 AND tenant_id = $2",
     )
     .bind(app_id.to_string())
@@ -429,6 +520,9 @@ pub async fn update(tx: &mut AuditedTx, app_id: AppId, p: AppPatch) -> Result<Ap
     .bind(&app.resource_uri)
     .bind(app.require_signed_request_object)
     .bind(&app.authorization_details_types)
+    .bind(subject.as_ref().map(|(k, _)| k.as_str()))
+    .bind(subject.as_ref().map(|(_, v)| v))
+    .bind(app.tls_client_certificate_bound_access_tokens)
     .execute(tx.conn())
     .await
     .map_err(crate::error::conflict_as(|| "another app already uses this resource_uri".into()))?;
@@ -444,6 +538,8 @@ pub async fn update(tx: &mut AuditedTx, app_id: AppId, p: AppPatch) -> Result<Ap
         "require_signed_request_object": app.require_signed_request_object,
         "resource_uri": app.resource_uri,
         "authorization_details_types": app.authorization_details_types,
+        "tls_client_auth": subject.as_ref().map(|(k, v)| json!({"field": k.field(), "value": v})),
+        "tls_client_certificate_bound_access_tokens": app.tls_client_certificate_bound_access_tokens,
     })));
     Ok(app)
 }

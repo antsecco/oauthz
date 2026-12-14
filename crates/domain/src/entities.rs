@@ -244,10 +244,26 @@ pub struct App {
     /// The client's public keys (JWK set) for `private_key_jwt`.
     #[serde(default)]
     pub jwks: Option<serde_json::Value>,
-    /// `client_secret_basic`, `client_secret_post`, `private_key_jwt` or
-    /// `none`; unset means the default for the app type.
+    /// `client_secret_basic`, `client_secret_post`, `private_key_jwt`,
+    /// `tls_client_auth`, `self_signed_tls_client_auth` or `none`; unset
+    /// means the default for the app type.
     #[serde(default)]
     pub token_endpoint_auth_method: Option<String>,
+    /// RFC 8705 `tls_client_auth`: the certificate subject the client must
+    /// present, in exactly one of these fields.
+    #[serde(default)]
+    pub tls_client_auth_subject_dn: Option<String>,
+    #[serde(default)]
+    pub tls_client_auth_san_dns: Option<String>,
+    #[serde(default)]
+    pub tls_client_auth_san_uri: Option<String>,
+    #[serde(default)]
+    pub tls_client_auth_san_ip: Option<String>,
+    #[serde(default)]
+    pub tls_client_auth_san_email: Option<String>,
+    /// Tokens are bound to the client's TLS certificate (RFC 8705 §3).
+    #[serde(default)]
+    pub tls_client_certificate_bound_access_tokens: bool,
     /// Tokens must be bound to a DPoP key (RFC 9449).
     #[serde(default)]
     pub require_dpop: bool,
@@ -269,6 +285,20 @@ pub struct App {
     pub authorization_details_types: Vec<String>,
     #[serde(default)]
     pub description: Option<String>,
+}
+
+impl App {
+    /// The RFC 8705 subject fields, in the order subject DN, SAN DNS, URI,
+    /// IP, email (`oauthz_oidc::mtls::SubjectKind::ALL`).
+    pub fn tls_client_auth_fields(&mut self) -> [&mut Option<String>; 5] {
+        [
+            &mut self.tls_client_auth_subject_dn,
+            &mut self.tls_client_auth_san_dns,
+            &mut self.tls_client_auth_san_uri,
+            &mut self.tls_client_auth_san_ip,
+            &mut self.tls_client_auth_san_email,
+        ]
+    }
 }
 
 #[cfg(test)]
