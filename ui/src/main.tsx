@@ -5,7 +5,7 @@ import { RouterProvider } from "react-router/dom";
 import "./styles.css";
 import { loadBranding } from "./lib/branding";
 import { api, ApiError } from "./lib/api";
-import { canAdmin, type Me, MeContext, useMe } from "./lib/me";
+import { canAdmin, canCreateOrg, type Me, MeContext, useMe } from "./lib/me";
 import { Alert, Loading } from "./components/ui";
 import { ImpersonationBanner, ImpersonationBannerLoader } from "./components/Impersonation";
 import Login from "./login/Login";
@@ -44,10 +44,9 @@ function Home() {
   return <Navigate to={canAdmin(me) ? "/console" : "/account"} replace />;
 }
 
-/** The console is for people who administer something; others get their account. */
 function ConsoleGate() {
   const { me } = useMe();
-  return canAdmin(me) ? <ConsoleShell /> : <Navigate to="/account" replace />;
+  return canAdmin(me) || canCreateOrg(me) ? <ConsoleShell /> : <Navigate to="/account" replace />;
 }
 
 function NotFound() {

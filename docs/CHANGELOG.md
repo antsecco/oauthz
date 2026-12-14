@@ -7,6 +7,34 @@ automatically on start).
 
 ## Unreleased
 
+- Added: a Workspace page to select a working organization and optional project.
+  OAuth sign-ins through the session carry the selected IDs in token claims
+  and validation responses.
+
+- Added: register OAuth clients directly under a tenant or organization,
+  with their own client IDs and redirect URIs. Organization-owned clients
+  default to their owner's organization context.
+
+- Added: signed-in users can create organizations they own and manage direct
+  project roles from the console.
+- Fixed: recently registered users can sign in with their email and password
+  before email verification. When email delivery is configured, sign-in
+  prompts for verification.
+- Changed: first start now requires a configured human platform admin. The
+  bootstrap account receives a random PAT written to the existing one-time
+  PAT file; Helm can read the account email and password from a Kubernetes
+  Secret.
+- Changed: TOTP is the default required MFA factor. Email OTP and magic links
+  default to off, and email sign-in, verification and MFA are unavailable
+  without a configured email provider.
+- Fixed: built-in HTTPS accepts a trusted `X-Forwarded-Host` as the public
+  authority when a gateway connects using an internal service hostname.
+- Changed: CI tests the Rust workspace and builds and smoke-tests each image
+  architecture on a matching native runner, then publishes one
+  multi-architecture image.
+- Removed: the separate Minimal image build and its CI, release tags, and
+  release assets.
+
 - Added: mutual-TLS client authentication and certificate-bound tokens
   (RFC 8705). Apps can authenticate with `tls_client_auth` (a certificate
   from a trusted CA with the registered subject) or

@@ -332,7 +332,7 @@ pub struct Assessment {
 }
 
 /// Methods this user can complete in this tenant (bits).
-async fn available_for_user(s: &AppState, settings: &TenantSettings, user: &User) -> Result<u16, ApiError> {
+async fn available_for_user(s: &AppState, tenant_id: oauthz_zid::TenantId, settings: &TenantSettings, user: &User) -> Result<u16, ApiError> {
     let kinds = credentials::kinds(&s.db, user.id).await?;
     let l = &settings.login;
     let mut bits = 0;
@@ -348,7 +348,7 @@ async fn available_for_user(s: &AppState, settings: &TenantSettings, user: &User
     if l.recovery_codes && kinds.contains(&Kind::RecoveryCodes) {
         bits |= mfa::RECOVERY;
     }
-    if l.email_otp && user.email.is_some() && user.email_verified {
+    if l.email_otp && crate::providers::email(s, tenant_id).await?.is_some() && user.email.is_some() && user.email_verified {
         bits |= mfa::EMAIL;
     }
     if l.sms_otp && user.phone.is_some() && user.phone_verified {
@@ -373,7 +373,8 @@ pub async fn assess(s: &AppState, t: &Tenancy, ctx: &FlowCtx, meta: &RequestMeta
 
     let Some(user) = &ctx.user else {
         // Identify: every enabled first factor.
-        let enabled = [(l.password, mfa::PASSWORD), (l.passkey, mfa::PASSKEY), (l.email_otp, mfa::EMAIL), (l.sms_otp, mfa::SMS)];
+        let email_enabled = l.email_otp && crate::providers::email(s, t.tenant_id).await?.is_some();
+        let enabled = [(l.password, mfa::PASSWORD), (l.passkey, mfa::PASSKEY), (email_enabled, mfa::EMAIL), (l.sms_otp, mfa::SMS)];
         let bits = enabled.into_iter().filter(|(on, _)| *on).fold(0, |b, (_, bit)| b | bit);
         let idps = federation::offered(s, t, ctx.target.org_id(), None).await?;
         return Ok(Assessment { stage: StageName::Identify, methods: methods_of(bits), idps, reasons: vec![], message: None });
@@ -387,7 +388,14 @@ pub async fn assess(s: &AppState, t: &Tenancy, ctx: &FlowCtx, meta: &RequestMeta
             methods: vec![Method::EmailOtp],
             idps: vec![],
             reasons: vec![],
-            message: Some("enter the code we sent to your email address".into()),
+            message: Some(
+                if ctx.flow.state.get("otp").is_some() {
+                    "enter the code we sent to your email address"
+                } else {
+                    "request a code to verify your email address"
+                }
+                .into(),
+            ),
         });
     }
 
@@ -399,7 +407,7 @@ pub async fn assess(s: &AppState, t: &Tenancy, ctx: &FlowCtx, meta: &RequestMeta
 
     let events = ctx.all_events();
     let now = now();
-    let available = available_for_user(s, &ctx.settings, user).await?;
+    let available = available_for_user(s, t.tenant_id, &ctx.settings, user).await?;
     let methods_done = AuthMethod::bits(&events);
 
     // Org requirements: membership and the effective membership policy.
@@ -784,7 +792,15 @@ async fn complete(s: &AppState, t: &Tenancy, ctx: FlowCtx, meta: &RequestMeta, r
                 )
                 .await?;
                 (
-                    Session { id: sid, tenant_id: t.tenant_id, user_id: user.id, auth_events: ctx.flow.events.clone(), expires_at, impersonation_id: None },
+                    Session {
+                        id: sid,
+                        tenant_id: t.tenant_id,
+                        user_id: user.id,
+                        auth_events: ctx.flow.events.clone(),
+                        expires_at,
+                        impersonation_id: None,
+                        workspace: Default::default(),
+                    },
                     Some(token),
                 )
             }
@@ -1096,8 +1112,12 @@ pub async fn refuse_if_locked(s: &AppState, t: &Tenancy, ctx: &FlowCtx, meta: &R
 
 /// Records a completed step on the flow.
 pub async fn step_done(s: &AppState, ctx: &FlowCtx, user: &User, method: AuthMethod, idp: Option<oauthz_zid::IdpId>) -> Result<(), ApiError> {
+    finish_step(s, ctx, user, method, idp, false).await
+}
+
+async fn finish_step(s: &AppState, ctx: &FlowCtx, user: &User, method: AuthMethod, idp: Option<oauthz_zid::IdpId>, verify_email: bool) -> Result<(), ApiError> {
     let ev = AuthEvent { method, idp_id: idp, at: now() };
-    if !store::flow_step_done(&s.db, ctx.flow.id, user.id, &ev).await? {
+    if !store::flow_step_done(&s.db, ctx.flow.id, user.id, &ev, verify_email).await? {
         return Err(ApiError::forbidden("this sign-in belongs to another account"));
     }
     Ok(())

@@ -94,7 +94,7 @@ pub async fn password(State(s): State<AppState>, t: Tenancy, Meta(meta): Meta, h
     // Resolve the account: the flow's user, or the typed login name.
     let (user, phc) = match &ctx.user {
         Some(u) => (Some(u.clone()), tri!(s, reply, id, oauthz_store::users::password_hash(&s.db, u.id).await)),
-        None => match tri!(s, reply, id, oauthz_store::users::find_for_login(&s.db, t.tenant_id, step.username.trim()).await) {
+        None => match tri!(s, reply, id, oauthz_store::users::find_for_password_login(&s.db, t.tenant_id, step.username.trim()).await) {
             Some((u, p)) => (Some(u), p),
             None => (None, None),
         },
@@ -125,7 +125,8 @@ pub async fn password(State(s): State<AppState>, t: Tenancy, Meta(meta): Meta, h
             return reply.error(&s, &id, fail_step(&s, &t, &ctx, &meta, other.as_ref(), "password", reason).await);
         }
     };
-    tri!(s, reply, id, step_done(&s, &ctx, &user, AuthMethod::Password, None).await);
+    let used_email = ctx.user.is_none() && step.username.contains('@');
+    tri!(s, reply, id, super::register::password_step_done(&s, &t, &ctx, &user, used_email).await);
     advance(&s, &t, &id, &headers, &meta, reply, None).await
 }
 
@@ -165,6 +166,8 @@ pub async fn otp_send(State(s): State<AppState>, t: Tenancy, Meta(meta): Meta, h
     let step: OtpSend = tri!(s, reply, id, reply.parse(&body));
     let ctx = tri!(s, reply, id, load(&s, &t, &headers, &id).await);
     let l = &ctx.settings.login;
+    let verify_email = step.channel == Channel::Email && ctx.flow.state.get("verify_email").and_then(Value::as_bool) == Some(true);
+    let email_available = if step.channel == Channel::Email { tri!(s, reply, id, crate::providers::email(&s, t.tenant_id).await).is_some() } else { true };
     tri!(
         s,
         reply,
@@ -172,12 +175,11 @@ pub async fn otp_send(State(s): State<AppState>, t: Tenancy, Meta(meta): Meta, h
         method_enabled(
             &ctx,
             match step.channel {
-                Channel::Email => l.email_otp,
+                Channel::Email => (l.email_otp || verify_email) && email_available,
                 Channel::Sms => l.sms_otp,
             }
         )
     );
-    let verify_email = ctx.flow.state.get("verify_email").and_then(Value::as_bool) == Some(true);
     if ctx.user.is_some() && !verify_email {
         let m = match step.channel {
             Channel::Email => super::Method::EmailOtp,
@@ -185,7 +187,9 @@ pub async fn otp_send(State(s): State<AppState>, t: Tenancy, Meta(meta): Meta, h
         };
         tri!(s, reply, id, offered(&s, &t, &ctx, &meta, m).await);
     }
-    tri!(s, reply, id, captcha(&s, &t, &ctx, step.captcha_token.as_deref(), &meta, "login").await);
+    if !verify_email {
+        tri!(s, reply, id, captcha(&s, &t, &ctx, step.captcha_token.as_deref(), &meta, "login").await);
+    }
 
     let user = match &ctx.user {
         Some(u) => Some(u.clone()),
@@ -266,7 +270,8 @@ async fn verify_otp(
     let (s, t, id) = (s.clone(), t.clone(), id.to_owned());
     let ctx = tri!(s, reply, id, load(&s, &t, headers, &id).await);
     if link {
-        tri!(s, reply, id, method_enabled(&ctx, ctx.settings.login.email_otp && ctx.settings.login.magic_link));
+        let email_available = tri!(s, reply, id, crate::providers::email(&s, t.tenant_id).await).is_some();
+        tri!(s, reply, id, method_enabled(&ctx, ctx.settings.login.email_otp && ctx.settings.login.magic_link && email_available));
     }
     let Some(oid) = ctx.flow.state.get("otp").and_then(Value::as_str).and_then(|o| o.parse::<OtpId>().ok()) else {
         return reply.error(&s, &id, ApiError::bad_request("request a code first"));

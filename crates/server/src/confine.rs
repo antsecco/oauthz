@@ -27,7 +27,7 @@ pub async fn owner_org(s: &AppState, tenant_id: TenantId, object: &ObjectRef) ->
         "org" => "SELECT id FROM orgs WHERE id = $1 AND tenant_id = $2",
         "team" => "SELECT org_id FROM teams WHERE id = $1 AND tenant_id = $2",
         "project" => "SELECT org_id FROM projects WHERE id = $1 AND tenant_id = $2",
-        "app" => "SELECT p.org_id FROM apps a JOIN projects p ON p.id = a.project_id WHERE a.id = $1 AND a.tenant_id = $2",
+        "app" => "SELECT COALESCE(a.org_id, p.org_id) FROM apps a LEFT JOIN projects p ON p.id = a.project_id WHERE a.id = $1 AND a.tenant_id = $2",
         "sa" => "SELECT org_id FROM service_accounts WHERE id = $1 AND tenant_id = $2 AND org_id IS NOT NULL",
         "role" => "SELECT org_id FROM roles WHERE id = $1 AND tenant_id = $2 AND org_id IS NOT NULL",
         _ => return Ok(None),

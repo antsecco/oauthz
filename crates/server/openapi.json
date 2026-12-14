@@ -730,8 +730,28 @@
         "tags": [
           "Projects and apps"
         ],
-        "summary": "Every app the caller can view, across projects (console overview)",
+        "summary": "List visible clients, optionally filtered to direct tenant or organization ownership",
         "parameters": [
+          {
+            "name": "org_id",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "string",
+              "description": "OrgId (a zid)"
+            }
+          },
+          {
+            "name": "scope",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "string",
+              "enum": [
+                "tenant"
+              ]
+            }
+          },
           {
             "$ref": "#/components/parameters/after"
           },
@@ -822,6 +842,12 @@
                           "name": {
                             "type": "string"
                           },
+                          "org_id": {
+                            "type": [
+                              "string",
+                              "null"
+                            ]
+                          },
                           "post_logout_redirect_uris": {
                             "type": [
                               "array",
@@ -832,7 +858,10 @@
                             }
                           },
                           "project_id": {
-                            "type": "string"
+                            "type": [
+                              "string",
+                              "null"
+                            ]
                           },
                           "redirect_uris": {
                             "type": [
@@ -933,6 +962,7 @@
                           "id",
                           "jwks",
                           "name",
+                          "org_id",
                           "post_logout_redirect_uris",
                           "project_id",
                           "redirect_uris",
@@ -962,6 +992,368 @@
                   "required": [
                     "apps",
                     "next"
+                  ]
+                }
+              }
+            }
+          },
+          "default": {
+            "$ref": "#/components/responses/Problem"
+          }
+        }
+      },
+      "post": {
+        "operationId": "projects_create_tenant_app",
+        "tags": [
+          "Projects and apps"
+        ],
+        "summary": "Register an OAuth client directly in this tenant",
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "properties": {
+                  "name": {
+                    "type": "string"
+                  },
+                  "app_type": {
+                    "description": "AppType"
+                  },
+                  "redirect_uris": {
+                    "type": "array",
+                    "items": {
+                      "type": "string"
+                    }
+                  },
+                  "post_logout_redirect_uris": {
+                    "type": "array",
+                    "items": {
+                      "type": "string"
+                    }
+                  },
+                  "allowed_scopes": {
+                    "type": "array",
+                    "items": {
+                      "type": "string"
+                    }
+                  },
+                  "grant_types": {
+                    "type": [
+                      "array",
+                      "null"
+                    ],
+                    "items": {
+                      "type": "string"
+                    }
+                  },
+                  "allowed_orgs": {
+                    "type": "array",
+                    "items": {
+                      "type": "string",
+                      "description": "OrgId (a zid)"
+                    }
+                  },
+                  "require_consent": {
+                    "type": "boolean"
+                  },
+                  "backchannel_logout_uri": {
+                    "type": [
+                      "string",
+                      "null"
+                    ]
+                  },
+                  "frontchannel_logout_uri": {
+                    "type": [
+                      "string",
+                      "null"
+                    ]
+                  },
+                  "jwks": {},
+                  "token_endpoint_auth_method": {
+                    "type": [
+                      "string",
+                      "null"
+                    ]
+                  },
+                  "require_dpop": {
+                    "type": "boolean"
+                  },
+                  "require_par": {
+                    "type": "boolean"
+                  },
+                  "require_signed_request_object": {
+                    "type": "boolean"
+                  },
+                  "resource_uri": {
+                    "type": [
+                      "string",
+                      "null"
+                    ]
+                  },
+                  "authorization_details_types": {
+                    "type": "array",
+                    "items": {
+                      "type": "string"
+                    }
+                  },
+                  "description": {
+                    "type": [
+                      "string",
+                      "null"
+                    ]
+                  },
+                  "tls_client_auth_subject_dn": {
+                    "type": [
+                      "string",
+                      "null"
+                    ]
+                  },
+                  "tls_client_auth_san_dns": {
+                    "type": [
+                      "string",
+                      "null"
+                    ]
+                  },
+                  "tls_client_auth_san_uri": {
+                    "type": [
+                      "string",
+                      "null"
+                    ]
+                  },
+                  "tls_client_auth_san_ip": {
+                    "type": [
+                      "string",
+                      "null"
+                    ]
+                  },
+                  "tls_client_auth_san_email": {
+                    "type": [
+                      "string",
+                      "null"
+                    ]
+                  },
+                  "tls_client_certificate_bound_access_tokens": {
+                    "type": "boolean"
+                  }
+                },
+                "required": [
+                  "name",
+                  "app_type"
+                ]
+              }
+            }
+          }
+        },
+        "responses": {
+          "201": {
+            "description": "Created",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "properties": {
+                    "allowed_orgs": {
+                      "type": [
+                        "array",
+                        "null"
+                      ],
+                      "items": {
+                        "type": "string"
+                      }
+                    },
+                    "allowed_scopes": {
+                      "type": [
+                        "array",
+                        "null"
+                      ],
+                      "items": {
+                        "type": "string"
+                      }
+                    },
+                    "app_type": {
+                      "type": "string"
+                    },
+                    "backchannel_logout_uri": {
+                      "type": [
+                        "string",
+                        "null"
+                      ]
+                    },
+                    "client_id": {
+                      "type": [
+                        "string",
+                        "null"
+                      ]
+                    },
+                    "client_secret": {
+                      "type": [
+                        "string",
+                        "null"
+                      ]
+                    },
+                    "confidential": {
+                      "type": "boolean"
+                    },
+                    "description": {
+                      "type": [
+                        "string",
+                        "null"
+                      ]
+                    },
+                    "frontchannel_logout_uri": {
+                      "type": [
+                        "string",
+                        "null"
+                      ]
+                    },
+                    "grant_types": {
+                      "type": [
+                        "array",
+                        "null"
+                      ],
+                      "items": {
+                        "type": "string"
+                      }
+                    },
+                    "id": {
+                      "type": "string"
+                    },
+                    "jwks": {},
+                    "name": {
+                      "type": "string"
+                    },
+                    "org_id": {
+                      "type": "null"
+                    },
+                    "post_logout_redirect_uris": {
+                      "type": [
+                        "array",
+                        "null"
+                      ],
+                      "items": {
+                        "type": "string"
+                      }
+                    },
+                    "project_id": {
+                      "type": "null"
+                    },
+                    "redirect_uris": {
+                      "type": [
+                        "array",
+                        "null"
+                      ],
+                      "items": {
+                        "type": "string"
+                      }
+                    },
+                    "require_consent": {
+                      "type": [
+                        "boolean",
+                        "null"
+                      ]
+                    },
+                    "require_dpop": {
+                      "type": [
+                        "boolean",
+                        "null"
+                      ]
+                    },
+                    "require_par": {
+                      "type": [
+                        "boolean",
+                        "null"
+                      ]
+                    },
+                    "require_signed_request_object": {
+                      "type": [
+                        "boolean",
+                        "null"
+                      ]
+                    },
+                    "resource_uri": {
+                      "type": [
+                        "string",
+                        "null"
+                      ]
+                    },
+                    "tenant_id": {
+                      "type": [
+                        "string",
+                        "null"
+                      ]
+                    },
+                    "token_endpoint_auth_method": {
+                      "type": [
+                        "string",
+                        "null"
+                      ]
+                    },
+                    "tls_client_auth_subject_dn": {
+                      "type": [
+                        "string",
+                        "null"
+                      ]
+                    },
+                    "tls_client_auth_san_dns": {
+                      "type": [
+                        "string",
+                        "null"
+                      ]
+                    },
+                    "tls_client_auth_san_uri": {
+                      "type": [
+                        "string",
+                        "null"
+                      ]
+                    },
+                    "tls_client_auth_san_ip": {
+                      "type": [
+                        "string",
+                        "null"
+                      ]
+                    },
+                    "tls_client_auth_san_email": {
+                      "type": [
+                        "string",
+                        "null"
+                      ]
+                    },
+                    "tls_client_certificate_bound_access_tokens": {
+                      "type": "boolean"
+                    }
+                  },
+                  "required": [
+                    "allowed_orgs",
+                    "allowed_scopes",
+                    "app_type",
+                    "backchannel_logout_uri",
+                    "client_id",
+                    "confidential",
+                    "description",
+                    "frontchannel_logout_uri",
+                    "grant_types",
+                    "id",
+                    "jwks",
+                    "name",
+                    "org_id",
+                    "post_logout_redirect_uris",
+                    "project_id",
+                    "redirect_uris",
+                    "require_consent",
+                    "require_dpop",
+                    "require_par",
+                    "require_signed_request_object",
+                    "resource_uri",
+                    "tenant_id",
+                    "tls_client_auth_san_dns",
+                    "tls_client_auth_san_email",
+                    "tls_client_auth_san_ip",
+                    "tls_client_auth_san_uri",
+                    "tls_client_auth_subject_dn",
+                    "tls_client_certificate_bound_access_tokens",
+                    "token_endpoint_auth_method"
                   ]
                 }
               }
@@ -1068,6 +1460,12 @@
                     "name": {
                       "type": "string"
                     },
+                    "org_id": {
+                      "type": [
+                        "string",
+                        "null"
+                      ]
+                    },
                     "post_logout_redirect_uris": {
                       "type": [
                         "array",
@@ -1078,7 +1476,10 @@
                       }
                     },
                     "project_id": {
-                      "type": "string"
+                      "type": [
+                        "string",
+                        "null"
+                      ]
                     },
                     "redirect_uris": {
                       "type": [
@@ -1179,6 +1580,7 @@
                     "id",
                     "jwks",
                     "name",
+                    "org_id",
                     "post_logout_redirect_uris",
                     "project_id",
                     "redirect_uris",
@@ -1463,6 +1865,12 @@
                     "name": {
                       "type": "string"
                     },
+                    "org_id": {
+                      "type": [
+                        "string",
+                        "null"
+                      ]
+                    },
                     "post_logout_redirect_uris": {
                       "type": [
                         "array",
@@ -1473,7 +1881,10 @@
                       }
                     },
                     "project_id": {
-                      "type": "string"
+                      "type": [
+                        "string",
+                        "null"
+                      ]
                     },
                     "redirect_uris": {
                       "type": [
@@ -1574,6 +1985,7 @@
                     "id",
                     "jwks",
                     "name",
+                    "org_id",
                     "post_logout_redirect_uris",
                     "project_id",
                     "redirect_uris",
@@ -3381,6 +3793,27 @@
                 "schema": {
                   "type": "object",
                   "properties": {
+                    "workspace": {
+                      "type": "object",
+                      "properties": {
+                        "org_id": {
+                          "type": [
+                            "string",
+                            "null"
+                          ]
+                        },
+                        "project_id": {
+                          "type": [
+                            "string",
+                            "null"
+                          ]
+                        }
+                      },
+                      "required": [
+                        "org_id",
+                        "project_id"
+                      ]
+                    },
                     "impersonation": {
                       "type": [
                         "object",
@@ -5297,6 +5730,49 @@
         }
       }
     },
+    "/api/v1/me/workspace": {
+      "put": {
+        "operationId": "me_set_workspace",
+        "tags": [
+          "Self-service"
+        ],
+        "summary": "Select or clear the working organization and optional project of this browser session",
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "properties": {
+                  "org_id": {
+                    "type": [
+                      "string",
+                      "null"
+                    ],
+                    "description": "OrgId (a zid)"
+                  },
+                  "project_id": {
+                    "type": [
+                      "string",
+                      "null"
+                    ],
+                    "description": "ProjectId (a zid)"
+                  }
+                }
+              }
+            }
+          }
+        },
+        "responses": {
+          "204": {
+            "description": "Done"
+          },
+          "default": {
+            "$ref": "#/components/responses/Problem"
+          }
+        }
+      }
+    },
     "/api/v1/openapi.json": {
       "get": {
         "operationId": "openapi",
@@ -5334,6 +5810,14 @@
             "schema": {
               "type": "string",
               "description": "OrgId (a zid)"
+            }
+          },
+          {
+            "name": "member_only",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "boolean"
             }
           },
           {
@@ -5886,6 +6370,380 @@
         "responses": {
           "204": {
             "description": "Done"
+          },
+          "default": {
+            "$ref": "#/components/responses/Problem"
+          }
+        }
+      }
+    },
+    "/api/v1/orgs/{id}/apps": {
+      "post": {
+        "operationId": "projects_create_org_app",
+        "tags": [
+          "Projects and apps"
+        ],
+        "summary": "Register an OAuth client directly in this organization",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "properties": {
+                  "name": {
+                    "type": "string"
+                  },
+                  "app_type": {
+                    "description": "AppType"
+                  },
+                  "redirect_uris": {
+                    "type": "array",
+                    "items": {
+                      "type": "string"
+                    }
+                  },
+                  "post_logout_redirect_uris": {
+                    "type": "array",
+                    "items": {
+                      "type": "string"
+                    }
+                  },
+                  "allowed_scopes": {
+                    "type": "array",
+                    "items": {
+                      "type": "string"
+                    }
+                  },
+                  "grant_types": {
+                    "type": [
+                      "array",
+                      "null"
+                    ],
+                    "items": {
+                      "type": "string"
+                    }
+                  },
+                  "allowed_orgs": {
+                    "type": "array",
+                    "items": {
+                      "type": "string",
+                      "description": "OrgId (a zid)"
+                    }
+                  },
+                  "require_consent": {
+                    "type": "boolean"
+                  },
+                  "backchannel_logout_uri": {
+                    "type": [
+                      "string",
+                      "null"
+                    ]
+                  },
+                  "frontchannel_logout_uri": {
+                    "type": [
+                      "string",
+                      "null"
+                    ]
+                  },
+                  "jwks": {},
+                  "token_endpoint_auth_method": {
+                    "type": [
+                      "string",
+                      "null"
+                    ]
+                  },
+                  "require_dpop": {
+                    "type": "boolean"
+                  },
+                  "require_par": {
+                    "type": "boolean"
+                  },
+                  "require_signed_request_object": {
+                    "type": "boolean"
+                  },
+                  "resource_uri": {
+                    "type": [
+                      "string",
+                      "null"
+                    ]
+                  },
+                  "authorization_details_types": {
+                    "type": "array",
+                    "items": {
+                      "type": "string"
+                    }
+                  },
+                  "description": {
+                    "type": [
+                      "string",
+                      "null"
+                    ]
+                  },
+                  "tls_client_auth_subject_dn": {
+                    "type": [
+                      "string",
+                      "null"
+                    ]
+                  },
+                  "tls_client_auth_san_dns": {
+                    "type": [
+                      "string",
+                      "null"
+                    ]
+                  },
+                  "tls_client_auth_san_uri": {
+                    "type": [
+                      "string",
+                      "null"
+                    ]
+                  },
+                  "tls_client_auth_san_ip": {
+                    "type": [
+                      "string",
+                      "null"
+                    ]
+                  },
+                  "tls_client_auth_san_email": {
+                    "type": [
+                      "string",
+                      "null"
+                    ]
+                  },
+                  "tls_client_certificate_bound_access_tokens": {
+                    "type": "boolean"
+                  }
+                },
+                "required": [
+                  "name",
+                  "app_type"
+                ]
+              }
+            }
+          }
+        },
+        "responses": {
+          "201": {
+            "description": "Created",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "properties": {
+                    "allowed_orgs": {
+                      "type": [
+                        "array",
+                        "null"
+                      ],
+                      "items": {
+                        "type": "string"
+                      }
+                    },
+                    "allowed_scopes": {
+                      "type": [
+                        "array",
+                        "null"
+                      ],
+                      "items": {
+                        "type": "string"
+                      }
+                    },
+                    "app_type": {
+                      "type": "string"
+                    },
+                    "backchannel_logout_uri": {
+                      "type": [
+                        "string",
+                        "null"
+                      ]
+                    },
+                    "client_id": {
+                      "type": [
+                        "string",
+                        "null"
+                      ]
+                    },
+                    "client_secret": {
+                      "type": [
+                        "string",
+                        "null"
+                      ]
+                    },
+                    "confidential": {
+                      "type": "boolean"
+                    },
+                    "description": {
+                      "type": [
+                        "string",
+                        "null"
+                      ]
+                    },
+                    "frontchannel_logout_uri": {
+                      "type": [
+                        "string",
+                        "null"
+                      ]
+                    },
+                    "grant_types": {
+                      "type": [
+                        "array",
+                        "null"
+                      ],
+                      "items": {
+                        "type": "string"
+                      }
+                    },
+                    "id": {
+                      "type": "string"
+                    },
+                    "jwks": {},
+                    "name": {
+                      "type": "string"
+                    },
+                    "org_id": {
+                      "type": "string"
+                    },
+                    "post_logout_redirect_uris": {
+                      "type": [
+                        "array",
+                        "null"
+                      ],
+                      "items": {
+                        "type": "string"
+                      }
+                    },
+                    "project_id": {
+                      "type": "null"
+                    },
+                    "redirect_uris": {
+                      "type": [
+                        "array",
+                        "null"
+                      ],
+                      "items": {
+                        "type": "string"
+                      }
+                    },
+                    "require_consent": {
+                      "type": [
+                        "boolean",
+                        "null"
+                      ]
+                    },
+                    "require_dpop": {
+                      "type": [
+                        "boolean",
+                        "null"
+                      ]
+                    },
+                    "require_par": {
+                      "type": [
+                        "boolean",
+                        "null"
+                      ]
+                    },
+                    "require_signed_request_object": {
+                      "type": [
+                        "boolean",
+                        "null"
+                      ]
+                    },
+                    "resource_uri": {
+                      "type": [
+                        "string",
+                        "null"
+                      ]
+                    },
+                    "tenant_id": {
+                      "type": [
+                        "string",
+                        "null"
+                      ]
+                    },
+                    "token_endpoint_auth_method": {
+                      "type": [
+                        "string",
+                        "null"
+                      ]
+                    },
+                    "tls_client_auth_subject_dn": {
+                      "type": [
+                        "string",
+                        "null"
+                      ]
+                    },
+                    "tls_client_auth_san_dns": {
+                      "type": [
+                        "string",
+                        "null"
+                      ]
+                    },
+                    "tls_client_auth_san_uri": {
+                      "type": [
+                        "string",
+                        "null"
+                      ]
+                    },
+                    "tls_client_auth_san_ip": {
+                      "type": [
+                        "string",
+                        "null"
+                      ]
+                    },
+                    "tls_client_auth_san_email": {
+                      "type": [
+                        "string",
+                        "null"
+                      ]
+                    },
+                    "tls_client_certificate_bound_access_tokens": {
+                      "type": "boolean"
+                    }
+                  },
+                  "required": [
+                    "allowed_orgs",
+                    "allowed_scopes",
+                    "app_type",
+                    "backchannel_logout_uri",
+                    "client_id",
+                    "confidential",
+                    "description",
+                    "frontchannel_logout_uri",
+                    "grant_types",
+                    "id",
+                    "jwks",
+                    "name",
+                    "org_id",
+                    "post_logout_redirect_uris",
+                    "project_id",
+                    "redirect_uris",
+                    "require_consent",
+                    "require_dpop",
+                    "require_par",
+                    "require_signed_request_object",
+                    "resource_uri",
+                    "tenant_id",
+                    "tls_client_auth_san_dns",
+                    "tls_client_auth_san_email",
+                    "tls_client_auth_san_ip",
+                    "tls_client_auth_san_uri",
+                    "tls_client_auth_subject_dn",
+                    "tls_client_certificate_bound_access_tokens",
+                    "token_endpoint_auth_method"
+                  ]
+                }
+              }
+            }
           },
           "default": {
             "$ref": "#/components/responses/Problem"
@@ -6788,6 +7646,9 @@
                           "name": {
                             "type": "string"
                           },
+                          "org_id": {
+                            "type": "null"
+                          },
                           "post_logout_redirect_uris": {
                             "type": [
                               "array",
@@ -6899,6 +7760,7 @@
                           "id",
                           "jwks",
                           "name",
+                          "org_id",
                           "post_logout_redirect_uris",
                           "project_id",
                           "redirect_uris",
@@ -7176,6 +8038,9 @@
                     "name": {
                       "type": "string"
                     },
+                    "org_id": {
+                      "type": "null"
+                    },
                     "post_logout_redirect_uris": {
                       "type": [
                         "array",
@@ -7287,6 +8152,7 @@
                     "id",
                     "jwks",
                     "name",
+                    "org_id",
                     "post_logout_redirect_uris",
                     "project_id",
                     "redirect_uris",
@@ -7307,6 +8173,165 @@
                 }
               }
             }
+          },
+          "default": {
+            "$ref": "#/components/responses/Problem"
+          }
+        }
+      }
+    },
+    "/api/v1/projects/{id}/members": {
+      "get": {
+        "operationId": "projects_list_project_members",
+        "tags": [
+          "Projects and apps"
+        ],
+        "summary": "List project members",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "$ref": "#/components/parameters/after"
+          },
+          {
+            "$ref": "#/components/parameters/limit"
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "OK",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "properties": {
+                    "members": {
+                      "type": "array",
+                      "items": {
+                        "type": "object",
+                        "properties": {
+                          "roles": {
+                            "type": "array",
+                            "items": {
+                              "type": "string"
+                            }
+                          },
+                          "user_id": {
+                            "type": "string"
+                          }
+                        },
+                        "required": [
+                          "roles",
+                          "user_id"
+                        ]
+                      }
+                    },
+                    "next": {
+                      "type": [
+                        "string",
+                        "null"
+                      ]
+                    }
+                  },
+                  "required": [
+                    "members",
+                    "next"
+                  ]
+                }
+              }
+            }
+          },
+          "default": {
+            "$ref": "#/components/responses/Problem"
+          }
+        }
+      }
+    },
+    "/api/v1/projects/{id}/members/{user}": {
+      "put": {
+        "operationId": "projects_set_project_member",
+        "tags": [
+          "Projects and apps"
+        ],
+        "summary": "Set project member",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "user",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "properties": {
+                  "role": {
+                    "type": "string"
+                  }
+                },
+                "required": [
+                  "role"
+                ]
+              }
+            }
+          }
+        },
+        "responses": {
+          "204": {
+            "description": "Done"
+          },
+          "default": {
+            "$ref": "#/components/responses/Problem"
+          }
+        }
+      },
+      "delete": {
+        "operationId": "projects_remove_project_member",
+        "tags": [
+          "Projects and apps"
+        ],
+        "summary": "Remove project member",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "user",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "204": {
+            "description": "Done"
           },
           "default": {
             "$ref": "#/components/responses/Problem"

@@ -128,9 +128,17 @@ async fn who_may_impersonate_whom() {
     let (s, e) = call(&app, Method::POST, BASE, &format!("/api/v1/users/{alice}/impersonate"), Some(&pat), Some(json!({"reason": "ticket 1"}))).await;
     assert_eq!(s, StatusCode::FORBIDDEN);
     assert!(e["detail"].as_str().unwrap().contains("browser session"), "{e}");
-    // A service account can't be asked whether it may.
-    let (s, c) = w.su(Method::GET, &format!("/api/v1/users/{alice}/impersonation"), None).await;
+    // A service account can't be asked whether it may. The bootstrap
+    // credential is now a human user's PAT, so create an actual service
+    // account for this principal-type check.
+    let (_, bot) = w.su(Method::POST, "/api/v1/service-accounts", Some(json!({"name": "bot"}))).await;
+    let (_, bot_pat) = w.su(Method::POST, &format!("/api/v1/service-accounts/{}/tokens", bot["id"].as_str().unwrap()), Some(json!({"name": "test"}))).await;
+    let (s, c) = call(&app, Method::GET, BASE, &format!("/api/v1/users/{alice}/impersonation"), bot_pat["token"].as_str(), None).await;
     assert_eq!((s, c["allowed"].as_bool()), (StatusCode::OK, Some(false)), "{c}");
+    let (s, e) =
+        call(&app, Method::POST, BASE, &format!("/api/v1/users/{alice}/impersonate"), bot_pat["token"].as_str(), Some(json!({"reason": "ticket 1"}))).await;
+    assert_eq!(s, StatusCode::FORBIDDEN, "{e}");
+    assert!(e["detail"].as_str().unwrap().contains("only people can impersonate"), "{e}");
     // Inactive users and super admins are out of reach; unknown users are not found.
     w.set_state(&bob, "disabled").await;
     let c = w.ui(&sup, Method::GET, &format!("/api/v1/users/{bob}/impersonation"), None).await.json();
@@ -205,6 +213,15 @@ async fn who_may_impersonate_whom() {
     assert_eq!(s, StatusCode::CREATED);
     let acme_id = created["tenant"]["id"].as_str().unwrap().to_owned();
     let acme_admin = created["admin"]["token"].as_str().unwrap().to_owned();
+    sqlx::query(
+        "UPDATE tenants SET settings = settings || jsonb_build_object('login',
+         coalesce(settings->'login', '{}'::jsonb) || '{\"mfa\":\"enrolled\",\"email_otp\":true,\"magic_link\":true}'::jsonb)
+         WHERE id = $1",
+    )
+    .bind(&acme_id)
+    .execute(&state.db)
+    .await
+    .unwrap();
     let acme = "acme.auth.example.com";
     let mk = |name: &'static str| {
         let (app, tok) = (app.clone(), acme_admin.clone());

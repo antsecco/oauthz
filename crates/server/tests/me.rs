@@ -416,3 +416,158 @@ async fn credential_enrolment_refusals() {
     assert_eq!(start["options"]["publicKey"]["user"]["name"], uid.as_str(), "{start}");
     assert_eq!(start["options"]["publicKey"]["user"]["displayName"], uid.as_str(), "{start}");
 }
+
+#[tokio::test]
+async fn active_workspace_is_carried_by_authorization_and_token_validation() {
+    let Ctx { app, super_token, _guard: _g, .. } = skip_without_db!();
+    let su = Some(super_token.as_str());
+    let uid = user(&app, su, "workspace", json!({})).await;
+    let me = Me::sign_in(&app, "workspace", "workspace's long password").await;
+    let other_session = Me::sign_in(&app, "workspace", "workspace's long password").await;
+    let orgs = |name| call(&app, Method::POST, BASE, "/api/v1/orgs", su, Some(json!({"slug": name, "name": name})));
+    let (_, org) = orgs("workplace").await;
+    let (_, other) = orgs("other").await;
+    let (_, private) = orgs("private").await;
+    let (org, other, private) = (org["id"].as_str().unwrap(), other["id"].as_str().unwrap(), private["id"].as_str().unwrap());
+    for id in [org, other] {
+        let (status, body) = call(&app, Method::POST, BASE, &format!("/api/v1/orgs/{id}/members"), su, Some(json!({"principal_id": uid}))).await;
+        assert_eq!(status, StatusCode::NO_CONTENT, "{body}");
+    }
+    let options = |cookie: &str| {
+        let app = app.clone();
+        let cookie = cookie.to_owned();
+        async move { ui_call(&app, BASE, Method::GET, "/api/v1/orgs?member_only=true", &cookie, None).await.json() }
+    };
+    let list = options(&me.cookie).await;
+    let ids = list["orgs"].as_array().unwrap().iter().map(|o| o["id"].as_str().unwrap()).collect::<Vec<_>>();
+    assert!(ids.contains(&org) && ids.contains(&other) && !ids.contains(&private));
+    let path = format!("/api/v1/orgs/{other}");
+    let policy = |settings| call(&app, Method::PATCH, BASE, &path, su, Some(json!({"policy": settings})));
+    assert_eq!(policy(json!({"ip_allowlist": ["10.0.0.0/8"]})).await.0, StatusCode::OK);
+    let list = options(&me.cookie).await;
+    assert_eq!(list["orgs"].as_array().unwrap().len(), 1);
+    assert_eq!(list["orgs"][0]["id"], org);
+    assert_eq!(policy(json!({})).await.0, StatusCode::OK);
+    let (_, project) = call(&app, Method::POST, BASE, "/api/v1/projects", su, Some(json!({"org_id": org, "slug": "product", "name": "Product"}))).await;
+    let project = project["id"].as_str().unwrap();
+    let project_grant = format!("/api/v1/projects/{project}/members/{uid}");
+    let context = json!({"org_id": org, "project_id": project});
+    let no_workspace = json!({"org_id": null, "project_id": null});
+    let select = |body| me.status(Method::PUT, "/workspace", Some(body));
+    assert_eq!(select(json!({"project_id": project})).await, StatusCode::BAD_REQUEST);
+    assert_eq!(select(json!({"org_id": private})).await, StatusCode::FORBIDDEN);
+    assert_eq!(select(json!({"org_id": other, "project_id": project})).await, StatusCode::BAD_REQUEST);
+    assert_eq!(select(context.clone()).await, StatusCode::FORBIDDEN);
+    assert_eq!(call(&app, Method::PUT, BASE, "/api/v1/me/workspace", su, Some(context.clone())).await.0, StatusCode::FORBIDDEN);
+    assert_eq!(call(&app, Method::PUT, BASE, &project_grant, su, Some(json!({"role": "viewer"}))).await.0, StatusCode::NO_CONTENT);
+    assert_eq!(select(context.clone()).await, StatusCode::NO_CONTENT);
+    assert_eq!(me.ok(Method::GET, "", None).await["workspace"], context);
+    assert_eq!(other_session.ok(Method::GET, "", None).await["workspace"], no_workspace);
+
+    let (status, client) = call(
+        &app,
+        Method::POST,
+        BASE,
+        "/api/v1/apps",
+        su,
+        Some(json!({"name": "Browser", "app_type": "web", "redirect_uris": ["https://app.example/cb"],
+            "grant_types": ["authorization_code", "refresh_token", "urn:ietf:params:oauth:grant-type:token-exchange"],
+            "allowed_scopes": ["openid", "oauthz:api", "offline_access"]})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "{client}");
+    let (id, secret) = (client["client_id"].as_str().unwrap(), client["client_secret"].as_str().unwrap());
+    let authorize = |org_override: Option<&str>, grant: &'static str| {
+        let mut params = vec![
+            ("response_type", "code"),
+            ("client_id", id),
+            ("redirect_uri", "https://app.example/cb"),
+            ("scope", grant),
+            ("code_challenge", "E9Melhoa2OwvFrEMTJguCHaoeK1t8URWbuGJSstw-cM"),
+            ("code_challenge_method", "S256"),
+        ];
+        params.extend(org_override.map(|id| ("org_id", id)));
+        let path = format!("/oauth/authorize?{}", enc(&params));
+        let cookie = me.cookie.clone();
+        let app = app.clone();
+        async move { raw(&app, Method::GET, &path, &[("cookie", cookie)], None).await }
+    };
+    let form = |path: &'static str, params: &[(&str, &str)]| {
+        let body = enc(params);
+        let app = app.clone();
+        async move { raw(&app, Method::POST, path, &[("content-type", FORM.into()), basic(id, secret)], Some(body)).await }
+    };
+    let redeem = |code: &str| {
+        form(
+            "/oauth/token",
+            &[
+                ("grant_type", "authorization_code"),
+                ("code", code),
+                ("redirect_uri", "https://app.example/cb"),
+                ("code_verifier", "dBjftJeZ4CVP-mB92K27uhbUJU1p1r_wW1gFWFOEjXk"),
+            ],
+        )
+    };
+    let r = authorize(None, "openid oauthz:api offline_access").await;
+    let flow = query(&r.location(), "flow").expect("offline access needs consent");
+    let binding = r.cookies().into_iter().find(|c| c.starts_with("__Secure-oauthz_flow_")).unwrap();
+    let r = step(&app, &flow, &binding, "consent", json!({"approve": true})).await;
+    let code = query(&url::Url::parse(r.json()["redirect_to"].as_str().unwrap()).unwrap(), "code").unwrap();
+    let tokens = redeem(&code).await.json();
+    let access = tokens["access_token"].as_str().unwrap();
+    let refresh = tokens["refresh_token"].as_str().unwrap();
+    for token in [access, tokens["id_token"].as_str().unwrap()] {
+        let c = jwt_claims(token);
+        assert_eq!(c["org_id"], org);
+        assert_eq!(c["project_id"], project);
+    }
+    assert_eq!(call(&app, Method::GET, BASE, "/api/v1/me", Some(access), None).await.1["workspace"], context);
+    let introspect = |token: &str| form("/oauth/introspect", &[("token", token)]);
+    let userinfo = |token: &str| {
+        let app = app.clone();
+        let authorization = format!("Bearer {token}");
+        async move { raw(&app, Method::GET, "/oauth/userinfo", &[("authorization", authorization)], None).await }
+    };
+    for body in [introspect(access).await.json(), introspect(refresh).await.json(), userinfo(access).await.json()] {
+        assert_eq!(body["org_id"], org, "{body}");
+        assert_eq!(body["project_id"], project);
+    }
+
+    let code = query(&authorize(Some(other), "openid").await.location(), "code").unwrap();
+    let overridden = redeem(&code).await.json();
+    let claims = jwt_claims(overridden["access_token"].as_str().unwrap());
+    assert_eq!(claims["org_id"], other);
+    assert!(claims.get("project_id").is_none());
+
+    assert_eq!(select(json!({"org_id": other})).await, StatusCode::NO_CONTENT);
+    assert_eq!(me.ok(Method::GET, "", None).await["workspace"], json!({"org_id": other, "project_id": null}));
+    let rotate = |refresh: &str| form("/oauth/token", &[("grant_type", "refresh_token"), ("refresh_token", refresh)]);
+    let rotated = rotate(refresh).await.json();
+    let claims = jwt_claims(rotated["access_token"].as_str().unwrap());
+    assert_eq!(claims["project_id"], project);
+    let r = form(
+        "/oauth/token",
+        &[
+            ("grant_type", "urn:ietf:params:oauth:grant-type:token-exchange"),
+            ("subject_token", access),
+            ("subject_token_type", "urn:ietf:params:oauth:token-type:access_token"),
+        ],
+    )
+    .await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.json());
+    assert_eq!(jwt_claims(r.json()["access_token"].as_str().unwrap())["project_id"], project);
+
+    assert_eq!(select(context.clone()).await, StatusCode::NO_CONTENT);
+    let pending_code = query(&authorize(None, "openid").await.location(), "code").unwrap();
+    assert_eq!(call(&app, Method::DELETE, BASE, &project_grant, su, None).await.0, StatusCode::NO_CONTENT);
+    assert_eq!(me.ok(Method::GET, "", None).await["workspace"], no_workspace);
+    assert_eq!(introspect(access).await.json()["active"], false);
+    let rotated_refresh = rotated["refresh_token"].as_str().unwrap();
+    assert_eq!(introspect(rotated_refresh).await.json()["active"], false);
+    assert_eq!(rotate(rotated_refresh).await.json()["error"], "invalid_grant");
+    assert_eq!(redeem(&pending_code).await.json()["error"], "invalid_grant");
+    assert_eq!(query(&authorize(None, "openid").await.location(), "error").as_deref(), Some("access_denied"));
+    assert_eq!(userinfo(access).await.status, StatusCode::UNAUTHORIZED);
+    assert_eq!(select(no_workspace.clone()).await, StatusCode::NO_CONTENT);
+    assert_eq!(me.ok(Method::GET, "", None).await["workspace"], no_workspace);
+}

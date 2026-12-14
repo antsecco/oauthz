@@ -17,6 +17,7 @@ use oauthz_authz::{ObjectRef, SubjectRef};
 use oauthz_domain::Principal;
 use oauthz_domain::token::{SecretKind, parse_secret_kind};
 use oauthz_store::impersonation::{self as imp_store, Impersonation};
+use oauthz_store::oauth::Workspace;
 use oauthz_store::principals::{PatAuth, authenticate_pat};
 use oauthz_store::{Actor, ActorKind, AuditCtx, AuditedTx, RequestMeta};
 use oauthz_zid::{OrgId, Zid};
@@ -108,6 +109,7 @@ pub enum Credential {
     Pat(PatAuth),
     Session {
         session_id: oauthz_zid::SessionId,
+        events: Vec<oauthz_domain::policy::AuthEvent>,
     },
     /// `sid`: the browser session the token was issued from.
     AccessToken {
@@ -125,6 +127,8 @@ pub struct Auth {
     pub principal: Principal,
     /// Org restriction of the credential (org-scoped PAT or org token).
     pub org_scope: Option<OrgId>,
+    /// Current browser workspace or the context issued with an OAuth token.
+    pub workspace: Workspace,
     pub cred: Credential,
     pub audit: AuditCtx,
     /// Set when someone else is acting as `principal` (an impersonation
@@ -160,7 +164,7 @@ impl Auth {
     /// The browser session behind the request, if cookie-authenticated.
     pub fn session_id(&self) -> Option<oauthz_zid::SessionId> {
         match &self.cred {
-            Credential::Session { session_id } => Some(*session_id),
+            Credential::Session { session_id, .. } => Some(*session_id),
             _ => None,
         }
     }
@@ -198,6 +202,14 @@ impl Auth {
         }
         self.require_org_policy(state, object).await?;
         Ok(true)
+    }
+
+    /// Membership and policy determine which organizations can be selected.
+    pub async fn can_enter_org(&self, state: &AppState, org: OrgId) -> Result<bool, ApiError> {
+        match self.can(state, &ObjectRef::from_zid(org), "member").await {
+            Err(e) if e.code == "org_policy_unmet" => Ok(false),
+            result => result,
+        }
     }
 
     /// A user reaching an org-owned object must meet that org's membership
@@ -247,7 +259,7 @@ impl Auth {
             Ok(oauthz_store::oauth::live_session(&mut conn, self.tenancy.tenant_id, sid).await?.map(|s| s.auth_events).unwrap_or_default())
         };
         let (events, step_up_exempt) = match &self.cred {
-            Credential::Session { session_id } => (session_events(Some(*session_id)).await?, false),
+            Credential::Session { session_id, .. } => (session_events(Some(*session_id)).await?, false),
             Credential::AccessToken { sid, .. } => (session_events(sid.as_deref().and_then(|s| s.parse().ok())).await?, false),
             Credential::Pat(p) => (Vec::new(), p.org_id.is_some()),
         };
@@ -327,6 +339,7 @@ impl FromRequestParts<AppState> for Auth {
         let scheme = presented.map(|(s, _)| s);
         let bearer = presented.map(|(_, t)| t);
         let mut impersonation: Option<Impersonation> = None;
+        let mut workspace = Workspace::default();
         let (principal, org_scope, cred) = match bearer {
             Some(_) if scheme == Some(crate::dpop::Scheme::DPoP) && bearer.is_some_and(|t| t.matches('.').count() != 2) => {
                 return Err(ApiError::unauthorized("only access tokens can be DPoP-bound"));
@@ -391,6 +404,7 @@ impl FromRequestParts<AppState> for Auth {
                     .and_then(|s| s.parse::<oauthz_zid::UserId>().ok())
                     .ok_or_else(|| ApiError::unauthorized("access token has no user subject"))?;
                 let org = claims.get("org_id").and_then(serde_json::Value::as_str).and_then(|o| o.parse().ok());
+                workspace = Workspace { org_id: org, project_id: claims.get("project_id").and_then(serde_json::Value::as_str).and_then(|p| p.parse().ok()) };
                 // Tokens issued through an impersonation session carry `act`;
                 // they stop working when the impersonation ends. A delegated
                 // token (RFC 8693) nests the impersonation `act`, if any,
@@ -446,7 +460,10 @@ impl FromRequestParts<AppState> for Auth {
                         .ok_or_else(|| ApiError::new(axum::http::StatusCode::UNAUTHORIZED, "impersonation_ended", "the impersonation has ended"))?;
                     impersonation = Some(i);
                 }
-                (Principal::User(session.user_id), None, Credential::Session { session_id: session.id })
+                if session.workspace.org_id.is_some() && crate::oauth::workspace_allowed(state, &tenancy, session.workspace, session.user_id).await {
+                    workspace = session.workspace;
+                }
+                (Principal::User(session.user_id), None, Credential::Session { session_id: session.id, events: session.auth_events })
             }
         };
         // Users must be active whatever the credential.
@@ -464,7 +481,7 @@ impl FromRequestParts<AppState> for Auth {
         };
         let cred_id: Option<Zid> = match &cred {
             Credential::Pat(p) => Some(p.pat_id.into()),
-            Credential::Session { session_id } => Some((*session_id).into()),
+            Credential::Session { session_id, .. } => Some((*session_id).into()),
             Credential::AccessToken { .. } => None,
         };
         let principal_zid: Zid = match principal {
@@ -473,7 +490,7 @@ impl FromRequestParts<AppState> for Auth {
         };
         let impersonator = impersonation.as_ref().and_then(|i| i.actor_id.parse::<Zid>().ok());
         let audit = AuditCtx { tenant_id: tenancy.tenant_id, actor: Actor { kind, id: Some(principal_zid), cred_id, impersonator }, meta };
-        Ok(Self { tenancy, principal, org_scope, cred, audit, impersonation, policy_checked: Default::default(), checks: Default::default() })
+        Ok(Self { tenancy, principal, org_scope, workspace, cred, audit, impersonation, policy_checked: Default::default(), checks: Default::default() })
     }
 }
 

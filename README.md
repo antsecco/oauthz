@@ -41,14 +41,18 @@ Try it on your machine with Docker Compose (everything on
 ```bash
 git clone https://github.com/antsecco/oauthz && cd oauthz/examples/docker-compose
 export OAUTHZ_MASTER_KEY=$(openssl rand -base64 32)
+export OAUTHZ_BOOTSTRAP_ADMIN_EMAIL=you@example.com
+export OAUTHZ_BOOTSTRAP_ADMIN_PASSWORD='use-a-long-unique-password'
 docker compose -f compose.quickstart.yaml up -d --wait
-docker compose -f compose.quickstart.yaml exec oauthz oauthz bootstrap-token
 ```
 
 Or on Kubernetes:
 
 ```bash
-helm install oauthz oci://ghcr.io/antsecco/charts/oauthz --version 0.1.0-alpha.1 --set mtls.enabled=false --set pqc.mode=loose
+kubectl create secret generic oauthz-bootstrap-admin --from-env-file=admin-secret.env
+helm install oauthz oci://ghcr.io/antsecco/charts/oauthz --version 0.1.0-alpha.1 \
+  --set mtls.enabled=false --set pqc.mode=loose \
+  --set bootstrapAdmin.existingSecret=oauthz-bootstrap-admin
 kubectl exec deploy/oauthz -- oauthz bootstrap-token
 ```
 
@@ -56,14 +60,14 @@ Outside these trials mutual TLS is required: the server refuses to start
 without its CA, certificate and key unless `OAUTHZ_MTLS=disabled`
 ([Mutual TLS](docs/OPERATIONS.md#mutual-tls)).
 
-The printed token is a super-admin token for the management API: use it to
-create your first admin user
-([SELF_HOSTING.md](docs/SELF_HOSTING.md#first-start-your-first-admin)), then
-sign in at `/ui/`.
+The `admin-secret.env` file contains `email=...` and `password=...`. The
+account is created as platform super admin on first start. The random PAT
+belongs to that user; details are in
+[self-hosting](docs/SELF_HOSTING.md#first-start-your-first-admin). Then sign
+in at `/ui/`.
 
 Images: `ghcr.io/antsecco/oauthz:0.1.0-alpha.1` (a release) or `:dev` (the head
-of `main`), for linux/amd64 and linux/arm64; `ghcr.io/antsecco/oauthz-minimal`
-is the same built with [Minimal](https://minimal.dev). Each
+of `main`), for linux/amd64 and linux/arm64. Each
 [release](https://github.com/antsecco/oauthz/releases) carries the chart,
 binaries, SBOMs, provenance and its vulnerability reports.
 

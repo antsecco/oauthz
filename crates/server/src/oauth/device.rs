@@ -81,7 +81,7 @@ async fn start(s: &AppState, t: &Tenancy, headers: &HeaderMap, f: &TokenForm, ce
             Ok(o) if oauthz_store::orgs::get(&s.db, t.tenant_id, o).await.is_ok() => Some(o),
             _ => return Err(OAuthError::invalid_request("unknown org_id")),
         },
-        (None, None) => None,
+        (None, None) => app.app.org_id,
     };
     check_allowed_org(s, t, &app, org_id).await?;
     let device_code = random_token();
@@ -178,6 +178,7 @@ pub async fn device_grant(
                     scopes: row.scopes.clone(),
                     session_id: Some(sid.clone()),
                     org_id: row.org_id.clone(),
+                    project_id: None,
                     auth_time: row.auth_time,
                     amr: row.amr.clone(),
                     nonce: None,

@@ -45,8 +45,11 @@ OAUTHZ_PUBLIC_URL: http://localhost:8080
 # Slug of the default tenant, created on first start.
 OAUTHZ_DEFAULT_TENANT_SLUG: default
 
-# Where the first super admin's token is written on first start (mode 0600).
-# `oauthz bootstrap-token` prints it.
+# First-start platform super-admin account. Set both from a Secret when the
+# database is empty; each also supports its `_FILE` form.
+OAUTHZ_BOOTSTRAP_ADMIN_EMAIL: null
+OAUTHZ_BOOTSTRAP_ADMIN_PASSWORD: null
+# Where the first-start super-admin PAT is written (mode 0600).
 OAUTHZ_BOOTSTRAP_PAT_FILE: ./bootstrap-admin.pat
 
 # Directory of the built hosted UI, served at /ui/. null: ./ui/dist if it

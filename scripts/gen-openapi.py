@@ -127,6 +127,8 @@ def schema(ty: str):
         return {"type": "number"}
     if ty in ("String", "&str", "Url", "url::Url"):
         return {"type": "string"}
+    if ty == "AppListScope":
+        return {"type": "string", "enum": ["tenant"]}
     if ty.endswith("Id") or ty in ("Zid", "oauthz_zid::Zid"):
         return {"type": "string", "description": f"{ty} (a zid)"}
     if ty in ("Value", "serde_json::Value"):

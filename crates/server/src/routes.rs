@@ -77,6 +77,35 @@ async fn discovery(State(s): State<AppState>, t: Tenancy) -> Json<Value> {
         .await
         .map(|v| v.authorization_details_types.into_iter().map(|d| d.kind).collect())
         .unwrap_or_default();
+    let claims = [
+        "sub",
+        "iss",
+        "aud",
+        "exp",
+        "iat",
+        "auth_time",
+        "nonce",
+        "amr",
+        "azp",
+        "sid",
+        "at_hash",
+        "name",
+        "given_name",
+        "family_name",
+        "preferred_username",
+        "picture",
+        "locale",
+        "email",
+        "email_verified",
+        "phone_number",
+        "phone_number_verified",
+        "tenant_id",
+        "org_id",
+        "project_id",
+        "cnf",
+        "act",
+        "authorization_details",
+    ];
     let mut v = json!({
         "issuer": i,
         "authorization_endpoint": u("authorize"),
@@ -109,12 +138,7 @@ async fn discovery(State(s): State<AppState>, t: Tenancy) -> Json<Value> {
         "code_challenge_methods_supported": ["S256"],
         "prompt_values_supported": ["none", "login"],
         "authorization_response_iss_parameter_supported": true,
-        "claims_supported": [
-            "sub", "iss", "aud", "exp", "iat", "auth_time", "nonce", "amr", "azp", "sid", "at_hash",
-            "name", "given_name", "family_name", "preferred_username", "picture", "locale",
-            "email", "email_verified", "phone_number", "phone_number_verified",
-            "tenant_id", "org_id", "cnf", "act", "authorization_details"
-        ],
+        "claims_supported": claims,
         "authorization_details_types_supported": detail_types,
         // Request objects (RFC 9101) by value or pushed; never fetched by
         // reference, which is what request_uri_parameter_supported means.
@@ -123,7 +147,7 @@ async fn discovery(State(s): State<AppState>, t: Tenancy) -> Json<Value> {
         "request_uri_parameter_supported": false,
         "claims_parameter_supported": false
     });
-    // RFC 8705 §3.3 (outside the macro, which is at its recursion limit).
+    // RFC 8705 §3.3.
     v["tls_client_certificate_bound_access_tokens"] = json!(certs);
     Json(v)
 }

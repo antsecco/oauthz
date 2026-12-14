@@ -19,9 +19,14 @@ The defaults give one replica, a bundled Postgres (StatefulSet with an 8Gi
 volume), a generated master key and database password (kept across
 upgrades), and a ClusterIP service. Then:
 
+Before installing against an empty database, create a Kubernetes Secret with
+`email` and `password` keys and set `bootstrapAdmin.existingSecret` to its
+name. oauthz creates that user as the platform and default-tenant admin; its
+random PAT is available once with `oauthz bootstrap-token`.
+
 ```bash
 kubectl rollout status deploy/oauthz
-kubectl exec deploy/oauthz -- oauthz bootstrap-token     # super-admin token
+kubectl exec deploy/oauthz -- oauthz bootstrap-token     # first-start admin PAT
 ```
 
 ## Mutual TLS
@@ -150,6 +155,7 @@ Names: `authorize`, `token`, `par`, `device_authorization`, `device`,
 | `auditSinks` / `auditSinksExistingSecret` | `[]` | stream audit events as JSON Lines (HTTP, TCP, file, stdout) |
 | `extraEnv`, `extraEnvFrom` | `[]` | anything else, e.g. `OTEL_EXPORTER_OTLP_ENDPOINT` |
 | `masterKey.existingSecret` / `value` | generated | kept on upgrade and uninstall |
+| `bootstrapAdmin.existingSecret` | – | Secret with `email` and `password` keys for first-start platform admin |
 | `metrics.enabled` / `token` / `serviceMonitor.enabled` | `true` / generated / `false` | `/metrics` with a bearer token |
 | `postgresql.enabled` | `true` | bundled Postgres; `auth.*`, `persistence.*`, `resources` |
 | `externalDatabase.url` / `existingSecret` | – | when `postgresql.enabled=false` |

@@ -6,7 +6,7 @@ import { Shell, type NavItem } from "../components/Shell";
 import { AuditTable } from "../components/AuditTable";
 import { Card, Copy, ErrorText, PageHead, useLoad } from "../components/ui";
 import { OrgDetail, OrgList } from "./Orgs";
-import { AppDetail, ProjectDetail, ProjectList } from "./Apps";
+import { AppDetail, DirectApps, ProjectDetail, ProjectList } from "./Apps";
 import { UserDetail, UserList } from "./Users";
 import { IdpList, SaDetail, SaList, ScimTokens, TeamDetail } from "./Access";
 import { Actions, AuthzPlayground, Domains, Keys, Providers, SystemTenants, TenantSettings } from "./Tenant";
@@ -27,7 +27,10 @@ export function ConsoleShell() {
         { to: "/console/service-accounts", label: "Service accounts" },
       ],
     },
-    { title: "Applications", items: [{ to: "/console/projects", label: "Projects & apps" }] },
+    { title: "Applications", items: [
+      ...(admin ? [{ to: "/console/apps", label: "Tenant applications", end: true }] : []),
+      { to: "/console/projects", label: "Projects & apps" },
+    ] },
   ];
   if (admin) {
     sections.push({
@@ -69,6 +72,7 @@ export const consoleRoutes: RouteObject[] = [
   { path: "orgs/:id/*", element: <OrgDetail /> },
   { path: "projects", element: <ProjectList /> },
   { path: "projects/:id", element: <ProjectDetail /> },
+  { path: "apps", element: <AdminOnly><DirectApps /></AdminOnly> },
   { path: "apps/:id", element: <AppDetail /> },
   { path: "users", element: <UserList /> },
   { path: "users/:id/*", element: <UserDetail /> },

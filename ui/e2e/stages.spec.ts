@@ -29,6 +29,12 @@ async function setMfa(request: Parameters<typeof admin>[0], mode: "off" | "enrol
   expect((await admin(request, "PUT", "/api/v1/tenant/settings", s.body)).status).toBe(200);
 }
 
+async function setEmailOtp(request: Parameters<typeof admin>[0], enabled: boolean) {
+  const s = await admin(request, "GET", "/api/v1/tenant/settings");
+  s.body.login.email_otp = enabled;
+  expect((await admin(request, "PUT", "/api/v1/tenant/settings", s.body)).status).toBe(200);
+}
+
 async function identify(page: Page, login: string, password: string) {
   await page.goto("/ui/");
   await expect(page).toHaveURL(/\/login/);
@@ -45,8 +51,16 @@ async function signOut(page: Page) {
 }
 
 test.describe("with MFA required", () => {
-  test.beforeAll(async ({ request }) => setMfa(request, "required"));
-  test.afterAll(async ({ request }) => setMfa(request, "off"));
+  let originalEmailOtp = false;
+  test.beforeAll(async ({ request }) => {
+    const settings = await admin(request, "GET", "/api/v1/tenant/settings");
+    originalEmailOtp = settings.body.login.email_otp;
+    await setMfa(request, "required");
+  });
+  test.afterAll(async ({ request }) => {
+    await setMfa(request, "off");
+    await setEmailOtp(request, originalEmailOtp);
+  });
 
   test("a user without a factor enrolls TOTP, saves recovery codes, then steps up with TOTP", async ({ page, request }) => {
     const pw = "totp user's long password";
@@ -87,6 +101,7 @@ test.describe("with MFA required", () => {
   });
 
   test("a user with a verified email steps up with an emailed code", async ({ page, request }) => {
+    await setEmailOtp(request, true);
     const pw = "email user's long password";
     expect((await admin(request, "POST", "/api/v1/users", { username: "email-user", email: "email-user@example.com", email_verified: true, password: pw })).status).toBe(201);
     await identify(page, "email-user", pw);

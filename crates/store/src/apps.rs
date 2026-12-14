@@ -16,7 +16,8 @@ use crate::tuples::write_tuples;
 struct Row {
     id: String,
     tenant_id: String,
-    project_id: String,
+    project_id: Option<String>,
+    org_id: Option<String>,
     name: String,
     app_type: String,
     client_secret_hash: Option<Vec<u8>>,
@@ -72,7 +73,8 @@ impl TryFrom<Row> for AppRecord {
         let mut app = App {
             id: id(&r.id)?,
             tenant_id: id(&r.tenant_id)?,
-            project_id: id(&r.project_id)?,
+            project_id: r.project_id.as_deref().map(id).transpose()?,
+            org_id: r.org_id.as_deref().map(id).transpose()?,
             name: r.name,
             app_type: parse_type(&r.app_type)?,
             redirect_uris: r.redirect_uris,
@@ -103,7 +105,7 @@ impl TryFrom<Row> for AppRecord {
     }
 }
 
-const COLS: &str = "id, tenant_id, project_id, name, app_type, client_secret_hash, redirect_uris, \
+const COLS: &str = "id, tenant_id, project_id, org_id, name, app_type, client_secret_hash, redirect_uris, \
                     post_logout_redirect_uris, allowed_scopes, grant_types, allowed_orgs, require_consent, \
                     backchannel_logout_uri, frontchannel_logout_uri, jwks, token_endpoint_auth_method, \
                     require_dpop, require_par, require_signed_request_object, resource_uri, authorization_details_types, description, \
@@ -217,8 +219,35 @@ pub fn check_auth(confidential: bool, method: Option<&str>, jwks: Option<&serde_
     Ok(())
 }
 
+#[derive(Debug, Clone, Copy)]
+pub enum Owner {
+    Tenant,
+    Org(OrgId),
+    Project(ProjectId),
+}
+
+impl Owner {
+    pub fn of(app: &App) -> Self {
+        if let Some(project) = app.project_id {
+            Self::Project(project)
+        } else if let Some(org) = app.org_id {
+            Self::Org(org)
+        } else {
+            Self::Tenant
+        }
+    }
+
+    pub fn object(self, tenant: TenantId) -> ObjectRef {
+        match self {
+            Self::Tenant => ObjectRef::from_zid(tenant),
+            Self::Org(org) => ObjectRef::from_zid(org),
+            Self::Project(project) => ObjectRef::from_zid(project),
+        }
+    }
+}
+
 pub struct NewApp {
-    pub project_id: ProjectId,
+    pub owner: Owner,
     pub name: String,
     pub app_type: AppType,
     pub redirect_uris: Vec<String>,
@@ -255,14 +284,19 @@ pub async fn create(tx: &mut AuditedTx, new: NewApp) -> Result<(App, Option<Stri
     let allowed_orgs: Vec<String> = new.allowed_orgs.iter().map(|o| o.to_string()).collect();
     let row: Row = sqlx::query_as(sqlx::AssertSqlSafe(format!(
         "INSERT INTO apps (id, tenant_id, project_id, name, app_type, client_secret_hash, redirect_uris,
-                           post_logout_redirect_uris, allowed_scopes, grant_types, allowed_orgs, jwks, token_endpoint_auth_method,
+                           post_logout_redirect_uris, allowed_scopes, grant_types, allowed_orgs, jwks, token_endpoint_auth_method, org_id,
                            tls_client_auth_kind, tls_client_auth_value)
-         SELECT $1, $2, p.id, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15 FROM projects p WHERE p.id = $3 AND p.tenant_id = $2
+         SELECT $1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16
+         WHERE ($3 IS NULL OR EXISTS (SELECT 1 FROM projects WHERE id = $3 AND tenant_id = $2))
+           AND ($14 IS NULL OR EXISTS (SELECT 1 FROM orgs WHERE id = $14 AND tenant_id = $2))
          RETURNING {COLS}"
     )))
     .bind(aid.to_string())
     .bind(tenant_id.to_string())
-    .bind(new.project_id.to_string())
+    .bind(match new.owner {
+        Owner::Project(id) => Some(id.to_string()),
+        _ => None,
+    })
     .bind(&new.name)
     .bind(type_str(new.app_type))
     .bind(secret.as_ref().map(|s| s.hash.to_vec()))
@@ -273,16 +307,21 @@ pub async fn create(tx: &mut AuditedTx, new: NewApp) -> Result<(App, Option<Stri
     .bind(&allowed_orgs)
     .bind(&new.jwks)
     .bind(&new.token_endpoint_auth_method)
+    .bind(match new.owner {
+        Owner::Org(id) => Some(id.to_string()),
+        _ => None,
+    })
     .bind(subject.map(|(k, _)| k.as_str()))
     .bind(subject.map(|(_, v)| v))
     .fetch_optional(tx.conn())
     .await?
     .ok_or(StoreError::NotFound)?;
     let rec = AppRecord::try_from(row)?;
-    let link = Tuple::new(ObjectRef::from_zid(aid), "project", ObjectRef::from_zid(new.project_id));
+    let owner = new.owner.object(tenant_id);
+    let link = Tuple::new(ObjectRef::from_zid(aid), owner.object_type.clone(), owner);
     write_tuples(tx.conn(), &tenant_id.to_string(), &[link], &[]).await?;
-    tx.record(Event::new(EventType::AppCreated).resource(aid).data(json!({
-        "name": new.name, "app_type": type_str(new.app_type), "project_id": new.project_id,
+    tx.record(Event::new(EventType::AppCreated).resource(aid).org_opt(rec.app.org_id).data(json!({
+        "name": new.name, "app_type": type_str(new.app_type), "project_id": rec.app.project_id, "org_id": rec.app.org_id,
         "redirect_uris": new.redirect_uris, "grant_types": grant_types,
     })));
     Ok((rec.app, secret.map(|s| s.plaintext)))
@@ -323,15 +362,25 @@ pub async fn by_resource(pool: &PgPool, tenant_id: TenantId, uri: &str) -> Resul
     row.map(|r| AppRecord::try_from(r).map(|a| a.app)).transpose()
 }
 
-pub async fn list(pool: &PgPool, tenant_id: TenantId, project_id: Option<ProjectId>, page: crate::Keyset<'_>) -> Result<Vec<App>> {
+pub async fn list(pool: &PgPool, tenant_id: TenantId, owner: Option<Owner>, page: crate::Keyset<'_>) -> Result<Vec<App>> {
     sqlx::query_as::<_, Row>(sqlx::AssertSqlSafe(format!(
         "SELECT {COLS} FROM apps WHERE tenant_id = $1 AND ($2::text IS NULL OR project_id = $2) AND ($3::text IS NULL OR id COLLATE \"C\" > $3)
+           AND ($5::text IS NULL OR org_id = $5)
+           AND (NOT $6 OR (project_id IS NULL AND org_id IS NULL))
           ORDER BY id COLLATE \"C\" LIMIT $4"
     )))
     .bind(tenant_id.to_string())
-    .bind(project_id.map(|p| p.to_string()))
+    .bind(match owner {
+        Some(Owner::Project(id)) => Some(id.to_string()),
+        _ => None,
+    })
     .bind(page.after)
     .bind(page.limit)
+    .bind(match owner {
+        Some(Owner::Org(id)) => Some(id.to_string()),
+        _ => None,
+    })
+    .bind(matches!(owner, Some(Owner::Tenant)))
     .fetch_all(pool)
     .await?
     .into_iter()

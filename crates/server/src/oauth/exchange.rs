@@ -105,6 +105,7 @@ pub async fn exchange(
             if !for_me(&ac) {
                 return Err(OAuthError::invalid_grant("the actor token was not issued to or for this client"));
             }
+            super::authorize::check_org_owner(s, t, &app.app, ac.get("org_id").and_then(Value::as_str).and_then(|org| org.parse().ok())).await?;
             if ac.get("act").is_some() {
                 return Err(OAuthError::invalid_grant("the actor token must not itself be delegated or impersonated"));
             }
@@ -173,6 +174,7 @@ pub async fn exchange(
             scopes,
             session_id: str_claim("sid").map(str::to_owned),
             org_id: str_claim("org_id").map(str::to_owned),
+            project_id: str_claim("project_id").map(str::to_owned),
             auth_time: claims.get("auth_time").and_then(Value::as_i64).and_then(|a| time::OffsetDateTime::from_unix_timestamp(a).ok()),
             amr: Vec::new(),
             nonce: None,

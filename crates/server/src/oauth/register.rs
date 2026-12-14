@@ -277,7 +277,7 @@ async fn create(s: &AppState, t: &Tenancy, meta: oauthz_store::RequestMeta, head
     let (app, secret) = apps::create(
         &mut tx,
         NewApp {
-            project_id: token.project_id,
+            owner: apps::Owner::Project(token.project_id),
             name: p.name.clone(),
             app_type: p.app_type,
             redirect_uris: p.redirect_uris.clone(),

@@ -176,3 +176,149 @@ async fn client_secret_basic_and_post_are_enforced() {
     let r = token(true).await;
     assert_eq!((r.status, &r.json()["error"]), (StatusCode::UNAUTHORIZED, &json!("invalid_client")));
 }
+
+#[tokio::test]
+async fn tenant_and_organization_clients_work_without_projects() {
+    let Ctx { app, state, super_token, _guard, .. } = skip_without_db!();
+    let su = Some(super_token.as_str());
+    let (_, mut settings) = call(&app, Method::GET, BASE, "/api/v1/tenant/settings", su, None).await;
+    settings["login"]["mfa"] = json!("off");
+    assert_eq!(call(&app, Method::PUT, BASE, "/api/v1/tenant/settings", su, Some(settings)).await.0, StatusCode::OK);
+    let (_, alpha) = call(&app, Method::POST, BASE, "/api/v1/orgs", su, Some(json!({"slug": "alpha", "name": "Alpha"}))).await;
+    let (_, beta) = call(&app, Method::POST, BASE, "/api/v1/orgs", su, Some(json!({"slug": "beta", "name": "Beta"}))).await;
+    let alpha_id = alpha["id"].as_str().unwrap();
+    let beta_id = beta["id"].as_str().unwrap();
+    let password = "a long enough password";
+    for username in ["alice", "bob"] {
+        let (status, user) = call(&app, Method::POST, BASE, "/api/v1/users", su, Some(json!({"username": username, "password": password}))).await;
+        assert_eq!(status, StatusCode::CREATED, "{user}");
+        if username == "alice" {
+            let members = format!("/api/v1/orgs/{alpha_id}/members");
+            let (status, body) = call(&app, Method::POST, BASE, &members, su, Some(json!({"principal_id": user["id"], "role": "admin"}))).await;
+            assert_eq!(status, StatusCode::NO_CONTENT, "{body}");
+        }
+    }
+    let alice = browser_sign_in(&app, BASE, "alice", password).await;
+    let bob = browser_sign_in(&app, BASE, "bob", password).await;
+
+    let redirect = "https://app.example/callback";
+    let config = json!({"name": "Portal", "app_type": "spa", "redirect_uris": [redirect]});
+    let (status, tenant) = call(&app, Method::POST, BASE, "/api/v1/apps", su, Some(config.clone())).await;
+    assert_eq!(status, StatusCode::CREATED, "{tenant}");
+    assert!(tenant["project_id"].is_null() && tenant["org_id"].is_null());
+    assert!(!tenant["confidential"].as_bool().unwrap());
+    assert!(tenant.get("client_secret").is_none());
+    let tenant_id = tenant["client_id"].as_str().unwrap();
+
+    let r = ui_call(&app, BASE, Method::POST, "/api/v1/apps", &alice, Some(config.clone())).await;
+    assert_eq!(r.status, StatusCode::FORBIDDEN);
+    let r = ui_call(&app, BASE, Method::POST, &format!("/api/v1/orgs/{beta_id}/apps"), &alice, Some(config.clone())).await;
+    assert_eq!(r.status, StatusCode::FORBIDDEN);
+    let r = ui_call(&app, BASE, Method::POST, &format!("/api/v1/orgs/{alpha_id}/apps"), &alice, Some(config)).await;
+    assert_eq!(r.status, StatusCode::CREATED, "{}", r.json());
+    let org = r.json();
+    assert!(org["project_id"].is_null());
+    assert_eq!(org["org_id"], alpha_id);
+    let org_client = org["client_id"].as_str().unwrap();
+    assert_ne!(tenant_id, org_client);
+
+    let (status, list) = call(&app, Method::GET, BASE, "/api/v1/apps?scope=tenant", su, None).await;
+    assert_eq!(status, StatusCode::OK, "{list}");
+    assert_eq!(list["apps"].as_array().unwrap().len(), 1);
+    assert_eq!(list["apps"][0]["client_id"], tenant_id);
+    let r = ui_call(&app, BASE, Method::GET, &format!("/api/v1/apps?org_id={alpha_id}"), &alice, None).await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.json());
+    assert_eq!(r.json()["apps"][0]["client_id"], org_client);
+    let r = ui_call(&app, BASE, Method::PATCH, &format!("/api/v1/apps/{org_client}"), &alice, Some(json!({"name": "Alpha portal"}))).await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.json());
+    let r = ui_call(&app, BASE, Method::GET, &format!("/api/v1/apps/{tenant_id}"), &alice, None).await;
+    assert_eq!(r.status, StatusCode::FORBIDDEN);
+    assert_eq!(call(&app, Method::GET, BASE, &format!("/api/v1/apps?scope=tenant&org_id={alpha_id}"), su, None).await.0, StatusCode::BAD_REQUEST);
+
+    const VERIFIER: &str = "dBjftJeZ4CVP-mB92K27uhbUJU1p1r_wW1gFWFOEjXk";
+    const CHALLENGE: &str = "E9Melhoa2OwvFrEMTJguCHaoeK1t8URWbuGJSstw-cM";
+    let authorization = |id| {
+        format!(
+            "/oauth/authorize?{}",
+            enc(&[
+                ("response_type", "code"),
+                ("client_id", id),
+                ("redirect_uri", redirect),
+                ("scope", "openid"),
+                ("code_challenge", CHALLENGE),
+                ("code_challenge_method", "S256")
+            ]),
+        )
+    };
+    for (id, session, org) in [(tenant_id, &bob, Value::Null), (org_client, &alice, json!(alpha_id))] {
+        let r = raw(&app, Method::GET, &authorization(id), &[("cookie", session.clone())], None).await;
+        let code = query(&r.location(), "code").expect("redirect to the app with a code");
+        let form = enc(&[("grant_type", "authorization_code"), ("client_id", id), ("code", &code), ("redirect_uri", redirect), ("code_verifier", VERIFIER)]);
+        if org.is_string() {
+            use axum::body::{Body, to_bytes};
+            use axum::http::Request;
+            use tower::ServiceExt;
+            let beta_issuer = url::Url::parse(beta["urls"][0].as_str().unwrap()).unwrap();
+            let req = Request::post("/oauth/token")
+                .header("host", beta_issuer.host_str().unwrap())
+                .header("content-type", FORM)
+                .body(Body::from(form.clone()))
+                .unwrap();
+            let response = app.clone().oneshot(req).await.unwrap();
+            let body: Value = serde_json::from_slice(&to_bytes(response.into_body(), 8192).await.unwrap()).unwrap();
+            assert_eq!(body["error"], "access_denied", "{body}");
+        }
+        let r = raw(&app, Method::POST, "/oauth/token", &[("content-type", FORM.into())], Some(form)).await;
+        assert_eq!(r.status, StatusCode::OK, "{}", r.json());
+        let id_token = r.json();
+        let claims = jwt_claims(id_token["id_token"].as_str().unwrap());
+        assert_eq!(claims["aud"], id);
+        assert_eq!(claims["org_id"], org);
+    }
+    let r = raw(&app, Method::GET, &authorization(org_client), &[("cookie", bob)], None).await;
+    assert_eq!(query(&r.location(), "error").as_deref(), Some("access_denied"));
+    let r = raw(&app, Method::GET, &format!("{}&org_id={beta_id}", authorization(org_client)), &[("cookie", alice.clone())], None).await;
+    assert_eq!(query(&r.location(), "error").as_deref(), Some("access_denied"));
+
+    let invalid_redirect = authorization(tenant_id).replace("app.example", "other.example");
+    let r = raw(&app, Method::GET, &invalid_redirect, &[], None).await;
+    assert_eq!(r.status, StatusCode::BAD_REQUEST);
+    assert!(r.headers.get("location").is_none());
+
+    let org_apps = format!("/api/v1/orgs/{alpha_id}/apps");
+    let (status, service) = call(&app, Method::POST, BASE, &org_apps, su, Some(json!({"name": "Worker", "app_type": "service"}))).await;
+    assert_eq!(status, StatusCode::CREATED, "{service}");
+    let credentials = basic(service["client_id"].as_str().unwrap(), service["client_secret"].as_str().unwrap());
+    let r = raw(&app, Method::POST, "/oauth/token", &[credentials, ("content-type", FORM.into())], Some("grant_type=client_credentials".into())).await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.json());
+    let token = r.json();
+    assert_eq!(jwt_claims(token["access_token"].as_str().unwrap())["org_id"], alpha_id);
+
+    let (status, device) = call(
+        &app,
+        Method::POST,
+        BASE,
+        &org_apps,
+        su,
+        Some(json!({
+            "name": "Device", "app_type": "native", "grant_types": ["urn:ietf:params:oauth:grant-type:device_code"],
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "{device}");
+    let id = device["client_id"].as_str().unwrap();
+    let r =
+        raw(&app, Method::POST, "/oauth/device_authorization", &[("content-type", FORM.into())], Some(enc(&[("client_id", id), ("scope", "openid")]))).await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.json());
+    let org: String = sqlx::query_scalar("SELECT org_id FROM device_codes WHERE app_id = $1").bind(id).fetch_one(&state.db).await.unwrap();
+    assert_eq!(org, alpha_id);
+    let r = ui_call(&app, BASE, Method::DELETE, &format!("/api/v1/apps/{id}"), &alice, None).await;
+    assert_eq!(r.status, StatusCode::NO_CONTENT);
+
+    assert_eq!(call(&app, Method::DELETE, BASE, &format!("/api/v1/orgs/{alpha_id}"), su, None).await.0, StatusCode::NO_CONTENT);
+    assert_eq!(call(&app, Method::GET, BASE, &format!("/api/v1/apps/{org_client}"), su, None).await.0, StatusCode::NOT_FOUND);
+    let dangling: bool =
+        sqlx::query_scalar("SELECT EXISTS (SELECT 1 FROM relation_tuples WHERE object_id = $1)").bind(org_client).fetch_one(&state.db).await.unwrap();
+    assert!(!dangling);
+    assert_eq!(call(&app, Method::DELETE, BASE, &format!("/api/v1/apps/{tenant_id}"), su, None).await.0, StatusCode::NO_CONTENT);
+}

@@ -42,6 +42,7 @@ export interface Me {
   orgs?: MeOrg[];
   mfa?: { totp: boolean; passkey: boolean; recovery_codes: boolean; password: boolean };
   session_id?: string | null;
+  workspace?: { org_id: string | null; project_id: string | null };
 }
 
 export interface Impersonation {
@@ -78,4 +79,8 @@ export function displayName(u: { display_name?: string | null; given_name?: stri
 export function canAdmin(me: Me): boolean {
   const p = me.permissions;
   return p.tenant_admin || p.super_admin || p.audit || !!p.impersonate || (me.orgs ?? []).some((o) => o.admin);
+}
+
+export function canCreateOrg(me: Me): boolean {
+  return me.permissions.tenant_admin || (!!me.user && !me.impersonation);
 }

@@ -17,6 +17,7 @@ use oauthz_authn::totp::Totp;
 use oauthz_authz::ObjectRef;
 use oauthz_domain::User;
 use oauthz_store::credentials::{self, Kind, NewCredential};
+use oauthz_store::oauth::{self, Workspace};
 use oauthz_store::users::{self, UserPatch};
 use oauthz_store::{Event, EventType};
 use oauthz_zid::{AppId, CredentialId, OtpId, SessionId};
@@ -35,6 +36,7 @@ pub const RECENT_AUTH_SECS: i64 = 15 * 60;
 pub fn router() -> Router<AppState> {
     Router::new()
         .route("/me", get(me).patch(update))
+        .route("/me/workspace", put(set_workspace))
         .route("/me/password", put(change_password))
         .route("/me/credentials", get(list_credentials))
         .route("/me/credentials/{id}", delete(remove_credential))
@@ -66,7 +68,7 @@ async fn current(s: &AppState, auth: &Auth) -> Result<User, ApiError> {
 pub(crate) async fn require_recent_auth(s: &AppState, auth: &Auth) -> Result<(), ApiError> {
     let stale = || ApiError::new(StatusCode::UNAUTHORIZED, "reauthentication_required", "sign in again to make this change");
     let sid = match &auth.cred {
-        crate::auth::Credential::Session { session_id } => *session_id,
+        crate::auth::Credential::Session { session_id, .. } => *session_id,
         crate::auth::Credential::AccessToken { auth_time, .. } => {
             let now = time::OffsetDateTime::now_utc().unix_timestamp();
             return if auth_time.is_some_and(|t| now - t <= RECENT_AUTH_SECS) { Ok(()) } else { Err(stale()) };
@@ -87,7 +89,7 @@ pub(crate) async fn require_recent_auth(s: &AppState, auth: &Auth) -> Result<(),
 fn credential_json(auth: &Auth) -> Value {
     match &auth.cred {
         crate::auth::Credential::Pat(p) => json!({"type": "pat", "id": p.pat_id, "scopes": p.scopes, "org_id": p.org_id}),
-        crate::auth::Credential::Session { session_id } => json!({"type": "session", "id": session_id}),
+        crate::auth::Credential::Session { session_id, .. } => json!({"type": "session", "id": session_id}),
         crate::auth::Credential::AccessToken { jti, client_id, .. } => {
             json!({"type": "access_token", "jti": jti, "client_id": client_id, "org_id": auth.org_scope})
         }
@@ -141,7 +143,30 @@ async fn me(State(s): State<AppState>, auth: Auth) -> Result<Json<Value>, ApiErr
             "password": kinds.contains(&Kind::Password),
         },
         "session_id": auth.session_id(),
+        "workspace": auth.workspace,
     })))
+}
+
+/// Select or clear the working organization and optional project of this browser session.
+async fn set_workspace(State(s): State<AppState>, auth: Auth, Json(workspace): Json<Workspace>) -> Result<StatusCode, ApiError> {
+    auth.forbid_impersonation("changing the workspace")?;
+    let sid = auth.session_id().ok_or_else(|| ApiError::forbidden("workspace selection requires a browser session"))?;
+    if let Some(org) = workspace.org_id {
+        auth.require(&s, &ObjectRef::from_zid(org), "member").await?;
+        if let Some(project) = workspace.project_id {
+            let p = oauthz_store::projects::get(&s.db, auth.tenancy.tenant_id, project).await?;
+            if p.org_id != org {
+                return Err(ApiError::bad_request("the project must belong to the selected organization"));
+            }
+            auth.require(&s, &ObjectRef::from_zid(project), "can_view").await?;
+        }
+    } else if workspace.project_id.is_some() {
+        return Err(ApiError::bad_request("select an organization before selecting a project"));
+    }
+    let mut tx = auth.begin(&s).await?;
+    oauth::set_workspace(&mut tx, sid, workspace).await?;
+    tx.commit().await?;
+    Ok(StatusCode::NO_CONTENT)
 }
 
 async fn update(State(s): State<AppState>, auth: Auth, Json(p): Json<UserPatch>) -> Result<Json<User>, ApiError> {

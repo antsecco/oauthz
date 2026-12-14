@@ -15,7 +15,7 @@ use oauthz_oidc::{OAuthError, OAuthErrorCode, pkce, scope};
 use oauthz_store::apps::{self, AppRecord, is_confidential};
 use oauthz_store::oauth as store;
 use oauthz_store::{Actor, ActorKind, AuditCtx, AuditedTx, Event, EventType, RequestMeta};
-use oauthz_zid::{AppId, OrgId, SessionId, UserId};
+use oauthz_zid::{AppId, OrgId, ProjectId, SessionId, UserId};
 use serde::Deserialize;
 use serde_json::{Value, json};
 
@@ -311,10 +311,25 @@ async fn active_user(s: &AppState, t: &Tenancy, id: &str) -> Result<Option<oauth
     }
 }
 
-async fn still_member(s: &AppState, t: &Tenancy, org: Option<&str>, user: UserId) -> bool {
-    let Some(org) = org else { return true };
-    let Ok(org_id) = org.parse::<OrgId>() else { return false };
-    s.authz(t.tenant_id).check(&ObjectRef::from_zid(org_id), "member", &ObjectRef::from_zid(user).subject()).await.unwrap_or(false)
+pub(crate) async fn project_allowed(s: &AppState, t: &Tenancy, org: OrgId, project: ProjectId, user: UserId) -> bool {
+    oauthz_store::projects::get(&s.db, t.tenant_id, project).await.is_ok_and(|p| p.org_id == org)
+        && s.authz(t.tenant_id).check(&ObjectRef::from_zid(project), "can_view", &ObjectRef::from_zid(user).subject()).await.unwrap_or(false)
+}
+
+pub(crate) async fn workspace_allowed(s: &AppState, t: &Tenancy, workspace: store::Workspace, user: UserId) -> bool {
+    let Some(org) = workspace.org_id else { return workspace.project_id.is_none() };
+    if !s.authz(t.tenant_id).check(&ObjectRef::from_zid(org), "member", &ObjectRef::from_zid(user).subject()).await.unwrap_or(false) {
+        return false;
+    }
+    match workspace.project_id {
+        Some(project) => project_allowed(s, t, org, project, user).await,
+        None => true,
+    }
+}
+
+async fn grant_workspace_allowed(s: &AppState, t: &Tenancy, org: Option<&str>, project: Option<&str>, user: UserId) -> bool {
+    let (Ok(org_id), Ok(project_id)) = (org.map(str::parse).transpose(), project.map(str::parse).transpose()) else { return false };
+    workspace_allowed(s, t, store::Workspace { org_id, project_id }, user).await
 }
 
 async fn code_grant(s: &AppState, t: &Tenancy, ctx: AuditCtx, app: &AppRecord, f: &TokenForm, bind: super::issue::Binding<'_>) -> Result<Value, OAuthError> {
@@ -341,8 +356,8 @@ async fn code_grant(s: &AppState, t: &Tenancy, ctx: AuditCtx, app: &AppRecord, f
             if store::live_session(tx.conn(), t.tenant_id, sid).await.map_err(db_error)?.is_none() {
                 return Err(OAuthError::invalid_grant("the session has ended"));
             }
-            if !still_member(s, t, row.org_id.as_deref(), user.id).await {
-                return Err(OAuthError::invalid_grant("no longer a member of the organization"));
+            if !grant_workspace_allowed(s, t, row.org_id.as_deref(), row.project_id.as_deref(), user.id).await {
+                return Err(OAuthError::invalid_grant("no longer a member of the organization or no longer able to access the project"));
             }
             let details = super::rar::narrow(f.authorization_details.as_deref(), &row.authorization_details)?;
             let family = uuid::Uuid::new_v4().to_string();
@@ -357,6 +372,7 @@ async fn code_grant(s: &AppState, t: &Tenancy, ctx: AuditCtx, app: &AppRecord, f
                     scopes: row.scopes.clone(),
                     session_id: Some(row.session_id.clone()),
                     org_id: row.org_id.clone(),
+                    project_id: row.project_id.clone(),
                     auth_time: Some(row.auth_time),
                     amr: row.amr.clone(),
                     nonce: row.nonce.clone(),
@@ -430,8 +446,8 @@ async fn refresh_grant(s: &AppState, t: &Tenancy, ctx: AuditCtx, app: &AppRecord
         Some(sid) => store::session_live(tx.conn(), t.tenant_id, sid).await.map_err(db_error)?,
         None => true,
     };
-    let member = match (&row, &user) {
-        (Some(r), Some(u)) => still_member(s, t, r.org_id.as_deref(), u.id).await,
+    let context_allowed = match (&row, &user) {
+        (Some(r), Some(u)) => grant_workspace_allowed(s, t, r.org_id.as_deref(), r.project_id.as_deref(), u.id).await,
         _ => false,
     };
     let facts = RefreshFacts {
@@ -444,7 +460,7 @@ async fn refresh_grant(s: &AppState, t: &Tenancy, ctx: AuditCtx, app: &AppRecord
             (Some(req), Some(r)) => scope::is_subset(req, &r.scopes),
             _ => true,
         },
-        subject_active: user.is_some() && session_live && member,
+        subject_active: user.is_some() && session_live && context_allowed,
     };
     match (redeem_refresh(facts), row, user) {
         (RefreshOutcome::Rotate, Some(row), Some(user)) => {
@@ -461,6 +477,7 @@ async fn refresh_grant(s: &AppState, t: &Tenancy, ctx: AuditCtx, app: &AppRecord
                     scopes: requested.unwrap_or_else(|| row.scopes.clone()),
                     session_id: row.session_id.clone(),
                     org_id: row.org_id.clone(),
+                    project_id: row.project_id.clone(),
                     auth_time: row.auth_time,
                     amr: row.amr.clone(),
                     nonce: None,
@@ -536,7 +553,8 @@ async fn client_credentials(
             user: None,
             scopes,
             session_id: None,
-            org_id: None,
+            org_id: app.app.org_id.map(|org| t.org_id.unwrap_or(org).to_string()),
+            project_id: None,
             auth_time: None,
             amr: Vec::new(),
             nonce: None,
@@ -561,9 +579,16 @@ pub async fn access_token_live(s: &AppState, t: &Tenancy, claims: &Value) -> boo
     if store::is_jti_revoked(&s.db, t.tenant_id, jti).await.unwrap_or(true) {
         return false;
     }
-    match claims.get("sid").and_then(Value::as_str) {
-        Some(sid) => store::session_live(&s.db, t.tenant_id, sid).await.unwrap_or(false),
-        None => true,
+    if let Some(sid) = claims.get("sid").and_then(Value::as_str)
+        && !store::session_live(&s.db, t.tenant_id, sid).await.unwrap_or(false)
+    {
+        return false;
+    }
+    let org = claims.get("org_id").and_then(Value::as_str);
+    let project = claims.get("project_id").and_then(Value::as_str);
+    match claims.get("sub").and_then(Value::as_str).and_then(|sub| sub.parse::<UserId>().ok()) {
+        Some(user) => grant_workspace_allowed(s, t, org, project, user).await,
+        None => project.is_none(),
     }
 }
 
@@ -590,11 +615,21 @@ pub async fn introspect(State(s): State<AppState>, t: Tenancy, Presented(cert): 
         if !live {
             return inactive();
         }
+        drop(c);
+        if r.org_id.is_some() || r.project_id.is_some() {
+            let Ok(uid) = r.subject_id.parse::<UserId>() else { return inactive() };
+            if !grant_workspace_allowed(&s, &t, r.org_id.as_deref(), r.project_id.as_deref(), uid).await {
+                return inactive();
+            }
+        }
         let mut body = json!({
             "active": true, "token_type": "refresh_token", "client_id": r.app_id, "sub": r.subject_id,
             "scope": scope::join(&r.scopes), "exp": r.expires_at.unix_timestamp(), "iss": t.issuer,
             "tenant_id": t.tenant_id, "org_id": r.org_id,
         });
+        if let Some(project) = r.project_id {
+            body["project_id"] = json!(project);
+        }
         if !r.authorization_details.is_empty() {
             body["authorization_details"] = json!(r.authorization_details.0);
         }

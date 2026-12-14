@@ -159,7 +159,20 @@ pub async fn get(pool: &PgPool, tenant_id: TenantId, user_id: UserId) -> Result<
 /// Finds a user by username, or by verified email, and returns it with its
 /// password hash (if it has one).
 pub async fn find_for_login(pool: &PgPool, tenant_id: TenantId, login: &str) -> Result<Option<(User, Option<String>)>> {
-    let filter = if login.contains('@') { "email = $2 AND email_verified" } else { "username = $2" };
+    find_login(pool, tenant_id, login, true).await
+}
+
+/// A password proves control of the account independently of email verification.
+pub async fn find_for_password_login(pool: &PgPool, tenant_id: TenantId, login: &str) -> Result<Option<(User, Option<String>)>> {
+    find_login(pool, tenant_id, login, false).await
+}
+
+async fn find_login(pool: &PgPool, tenant_id: TenantId, login: &str, verified_email_only: bool) -> Result<Option<(User, Option<String>)>> {
+    let filter = match (login.contains('@'), verified_email_only) {
+        (true, true) => "email = $2 AND email_verified",
+        (true, false) => "email = $2",
+        (false, _) => "username = $2",
+    };
     let Some(row) = sqlx::query_as::<_, Row>(sqlx::AssertSqlSafe(format!("SELECT {COLS} FROM users WHERE tenant_id = $1 AND {filter}")))
         .bind(tenant_id.to_string())
         .bind(login)
@@ -169,9 +182,7 @@ pub async fn find_for_login(pool: &PgPool, tenant_id: TenantId, login: &str) -> 
         return Ok(None);
     };
     let user = User::try_from(row)?;
-    let phc: Option<(Value,)> =
-        sqlx::query_as("SELECT data FROM credentials WHERE user_id = $1 AND kind = 'password'").bind(user.id.to_string()).fetch_optional(pool).await?;
-    let phc = phc.and_then(|(d,)| d.get("phc").and_then(Value::as_str).map(str::to_owned));
+    let phc = password_hash(pool, user.id).await?;
     Ok(Some((user, phc)))
 }
 
@@ -398,7 +409,6 @@ pub async fn record_success(conn: &mut sqlx::PgConnection, user_id: UserId) -> R
     Ok(())
 }
 
-/// Finds a user by login name (username or verified email), without the password.
 /// Does any account of the tenant hold this email, verified or not?
 pub async fn email_in_use(pool: &PgPool, tenant_id: TenantId, email: &str) -> Result<bool> {
     let r: Option<(i32,)> = sqlx::query_as("SELECT 1 FROM users WHERE tenant_id = $1 AND lower(email) = lower($2) LIMIT 1")
@@ -409,6 +419,7 @@ pub async fn email_in_use(pool: &PgPool, tenant_id: TenantId, email: &str) -> Re
     Ok(r.is_some())
 }
 
+/// Finds a user by login name (username or verified email), without the password.
 pub async fn find_by_login(pool: &PgPool, tenant_id: TenantId, login: &str) -> Result<Option<User>> {
     Ok(find_for_login(pool, tenant_id, login).await?.map(|(u, _)| u))
 }

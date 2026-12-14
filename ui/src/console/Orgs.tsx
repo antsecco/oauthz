@@ -1,11 +1,11 @@
 import { useMemo, useState } from "react";
 import { Link, NavLink, Route, Routes, useNavigate, useParams } from "react-router";
 import { api, enc, qs } from "../lib/api";
-import { items, useMe } from "../lib/me";
+import { canCreateOrg, items, useMe } from "../lib/me";
 import { AuditTable } from "../components/AuditTable";
 import { Badge, Button, Card, Confirm, ErrorText, Field, Id, Loading, PageHead, Table, Time, useAction, useLoad } from "../components/ui";
 import { BrandingEditor, FormModal, PolicyEditor, PrincipalPicker, slugify } from "./forms";
-import { ProjectsPanel } from "./Apps";
+import { DirectApps, ProjectsPanel } from "./Apps";
 import { IdpPanel, SaPanel, ScimPanel, TeamsPanel } from "./Access";
 import { SetupLinksPanel } from "./SetupLinks";
 import { DomainsPanel } from "./Tenant";
@@ -60,22 +60,23 @@ export function OrgSelect({ value, onChange, allowNone, noneLabel = "None (tenan
   );
 }
 
-function CreateOrg({ parentId, onCreated }: { parentId?: string; onCreated: (o: Org) => void }) {
-  const { me } = useMe();
+export function CreateOrg({ parentId, topLevel, onCreated }: { parentId?: string; topLevel?: boolean; onCreated: (o: Org) => void }) {
+  const { me, reload } = useMe();
   const [f, setF] = useState({ name: "", slug: "", parent_id: parentId ?? "", touched: false });
-  if (!parentId && !me.permissions.tenant_admin && !(me.orgs ?? []).some((o) => o.admin)) return null;
+  if (!parentId && !canCreateOrg(me) && !(me.orgs ?? []).some((o) => o.admin)) return null;
   return (
     <FormModal label={parentId ? "New sub-organization" : "New organization"} title={parentId ? "New sub-organization" : "New organization"} submit={async () => {
       const o = await api.post<Org>("/api/v1/orgs", { name: f.name, slug: f.slug, parent_id: f.parent_id || undefined });
+      reload();
       onCreated(o);
     }}>
       {() => (
         <>
           <Field label="Name"><input value={f.name} autoFocus required onChange={(e) => setF({ ...f, name: e.target.value, slug: f.touched ? f.slug : slugify(e.target.value) })} /></Field>
           <Field label="Slug" hint="Used in the organization's URL. Lowercase letters, digits and dashes."><input value={f.slug} required pattern="[a-z0-9]([a-z0-9\-]*[a-z0-9])?" onChange={(e) => setF({ ...f, slug: e.target.value, touched: true })} /></Field>
-          {!parentId ? (
+          {!parentId && !topLevel ? (
             <Field label="Parent organization">
-              <OrgSelect value={f.parent_id} onChange={(v) => setF({ ...f, parent_id: v })} allowNone noneLabel={me.permissions.tenant_admin ? "None (top level)" : "Select…"} />
+              <OrgSelect value={f.parent_id} onChange={(v) => setF({ ...f, parent_id: v })} allowNone={canCreateOrg(me)} noneLabel="None (top level)" />
             </Field>
           ) : null}
         </>
@@ -116,7 +117,7 @@ export function OrgDetail() {
   const o = org.data;
   const base = `/console/orgs/${enc(id)}`;
   const tabs: [string, string][] = [
-    ["", "Overview"], ["members", "Members"], ["roles", "Roles"], ["teams", "Teams"], ["projects", "Projects"], ["service-accounts", "Service accounts"],
+    ["", "Overview"], ["members", "Members"], ["roles", "Roles"], ["teams", "Teams"], ["projects", "Projects"], ["apps", "Applications"], ["service-accounts", "Service accounts"],
     ["policy", "Access policy"], ["branding", "Branding"], ["domains", "Domains"], ["sso", "SSO"], ["scim", "SCIM"], ["setup-links", "Setup links"], ["audit", "Audit"],
   ];
   return (
@@ -136,6 +137,7 @@ export function OrgDetail() {
         <Route path="roles" element={<RolesPanel orgId={o.id} />} />
         <Route path="teams" element={<TeamsPanel orgId={o.id} />} />
         <Route path="projects" element={<ProjectsPanel orgId={o.id} />} />
+        <Route path="apps" element={<DirectApps orgId={o.id} />} />
         <Route path="service-accounts" element={<SaPanel orgId={o.id} />} />
         <Route path="policy" element={<OrgPolicy org={o} reload={org.reload} />} />
         <Route path="branding" element={<Card title="Branding"><BrandingEditor value={o.branding} onSave={async (branding) => { await api.patch(`/api/v1/orgs/${enc(o.id)}`, { branding }); org.reload(); }} /></Card>} />

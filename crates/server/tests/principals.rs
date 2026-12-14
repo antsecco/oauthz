@@ -68,6 +68,10 @@ async fn service_accounts_and_tokens() {
     su(Method::POST, format!("/api/v1/orgs/{alpha}/members"), Some(json!({"principal_id": bot, "role": "admin"}))).await;
     let (_, t) = su(Method::POST, tokens.clone(), Some(json!({"name": "self"}))).await;
     let own = t["token"].as_str().unwrap().to_owned();
+    let (s, me) = call(&app, Method::GET, BASE, "/api/v1/me", Some(&own), None).await;
+    assert_eq!(s, StatusCode::OK, "{me}");
+    assert_eq!(me["token"]["type"], "pat", "{me}");
+    assert_eq!(me["principal"]["type"], "service_account", "{me}");
     let (s, e) = call(&app, Method::PATCH, BASE, &format!("/api/v1/service-accounts/{bot}"), Some(&own), Some(json!({"disabled": true}))).await;
     assert_eq!(s, StatusCode::BAD_REQUEST, "{e}");
     let (s, e) = call(&app, Method::DELETE, BASE, &format!("/api/v1/service-accounts/{bot}"), Some(&own), None).await;

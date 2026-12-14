@@ -35,6 +35,8 @@ env -i PATH="$PATH" HOME="$HOME" \
   OAUTHZ_LISTEN="127.0.0.1:$port" \
   OAUTHZ_UI_DIR=ui/dist \
   OAUTHZ_BOOTSTRAP_PAT_FILE="$work/bootstrap.pat" \
+  OAUTHZ_BOOTSTRAP_ADMIN_EMAIL="admin@example.com" \
+  OAUTHZ_BOOTSTRAP_ADMIN_PASSWORD="e2e-test-admin-password" \
   OAUTHZ_EMAIL_PROVIDER='{"provider":"log"}' \
   OAUTHZ_SMS_PROVIDER='{"provider":"log"}' \
   OAUTHZ_RATE_LIMIT_PER_MINUTE=10000 \

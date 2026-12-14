@@ -1034,6 +1034,26 @@ async fn consent_and_self_registration() {
 }
 
 #[tokio::test]
+async fn self_registration_completes_without_email_delivery() {
+    let Some(Ctx { app, super_token, _guard: _g, .. }) = setup_with(|config| config.email_provider = None).await else {
+        return;
+    };
+    let (_, mut settings) = call(&app, Method::GET, BASE, "/api/v1/tenant/settings", Some(&super_token), None).await;
+    settings["login"]["registration"] = json!(true);
+    settings["login"]["mfa"] = json!("off");
+    let (status, body) = call(&app, Method::PUT, BASE, "/api/v1/tenant/settings", Some(&super_token), Some(settings)).await;
+    assert!(status.is_success(), "{body}");
+
+    let (flow, cookie) = local_flow(&app, &[]).await;
+    let r = step(&app, &flow, &cookie, "register", json!({"email": "no-mail@example.test", "password": "a long password"})).await;
+    assert_eq!(r.status, StatusCode::OK, "{}", String::from_utf8_lossy(&r.body));
+    assert_eq!(r.json()["status"], "complete", "{}", r.json());
+    let session = session_cookie(&r);
+    let me = raw(&app, Method::GET, "/api/v1/me", &[("cookie", session), ("x-oauthz-csrf", "1".into())], None).await.json();
+    assert_eq!(me["user"]["email_verified"], false, "{me}");
+}
+
+#[tokio::test]
 async fn hardening_headers_cors_rate_limit_and_metrics() {
     let Some(Ctx { app, super_token, _guard: _g, .. }) = setup_with(|c| {
         c.rate_limit_per_minute = 6;
@@ -4926,6 +4946,28 @@ async fn tls_get(addr: std::net::SocketAddr, sni: &str, alpn: &[&[u8]], roots: A
     Ok(TlsReply { status, body, leaf, alpn: negotiated })
 }
 
+/// One HTTP/1.1 GET with a different upstream Host and forwarded public host.
+async fn tls_get_with_forwarded_host(
+    addr: std::net::SocketAddr,
+    sni: &str,
+    roots: Arc<rustls::RootCertStore>,
+    host: &str,
+    forwarded_host: &str,
+    path: &str,
+) -> Result<(u16, String), String> {
+    use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+    let mut s = tls_connect(addr, sni, &[b"http/1.1"], roots).await?;
+    s.write_all(format!("GET {path} HTTP/1.1\r\nHost: {host}\r\nX-Forwarded-Host: {forwarded_host}\r\nConnection: close\r\n\r\n").as_bytes())
+        .await
+        .map_err(|e| e.to_string())?;
+    let mut buf = Vec::new();
+    let _ = s.read_to_end(&mut buf).await;
+    let text = String::from_utf8_lossy(&buf);
+    let status = text.get(9..12).and_then(|c| c.parse().ok()).ok_or_else(|| format!("no HTTP response: {text:?}"))?;
+    let body = text.split_once("\r\n\r\n").map(|(_, b)| b.to_owned()).unwrap_or_default();
+    Ok((status, body))
+}
+
 fn san_dns(der: &[u8]) -> Vec<String> {
     let (_, cert) = x509_parser::parse_x509_certificate(der).unwrap();
     cert.subject_alternative_name()
@@ -4961,11 +5003,14 @@ async fn start_tls_with(
 #[tokio::test]
 async fn builtin_tls_serving_and_refusals() {
     use oauthz_server::tls::CertSource;
-    let Ctx { state, _guard, .. } = skip_without_db!();
+    let Ctx { mut state, _guard, .. } = skip_without_db!();
+    Arc::make_mut(&mut state.config).trust_proxy_headers = true;
     // A fixed certificate, served for every host.
     let key = rcgen::KeyPair::generate().unwrap();
     const ACME: &str = "acme.auth.example.com";
-    let cert = rcgen::CertificateParams::new(vec![BASE.to_owned(), ACME.to_owned(), "127.0.0.1".to_owned()]).unwrap().self_signed(&key).unwrap();
+    const INTERNAL: &str = "oauthz.wizmodo.svc.cluster.local";
+    let cert =
+        rcgen::CertificateParams::new(vec![BASE.to_owned(), ACME.to_owned(), INTERNAL.to_owned(), "127.0.0.1".to_owned()]).unwrap().self_signed(&key).unwrap();
     let (cert_file, key_file) = (_guard.dir.join("tls.pem"), _guard.dir.join("tls-key.pem"));
     // A second tenant, so routing by SNI differs from the default tenant.
     sqlx::query("INSERT INTO tenants (id, slug, name, branding) VALUES ($1, 'acme', 'Acme', '{}')")
@@ -4987,7 +5032,19 @@ async fn builtin_tls_serving_and_refusals() {
     // The Host must name the TLS server name.
     let r = tls_get(addr, BASE, &[b"http/1.1"], roots.clone(), "other.example.org", "/healthz").await.unwrap();
     assert_eq!(r.status, 421);
+    // A trusted gateway may use its internal Host while preserving the
+    // public authority in X-Forwarded-Host.
+    let (status, body) = tls_get_with_forwarded_host(addr, INTERNAL, roots.clone(), INTERNAL, ACME, "/.well-known/openid-configuration").await.unwrap();
+    assert_eq!(status, 200, "{body}");
+    assert!(body.contains(&format!("\"issuer\":\"https://{ACME}\"")), "{body}");
     let r = tls_get(addr, BASE, &[b"http/1.1"], roots.clone(), &format!("{BASE}:443"), "/healthz").await.unwrap();
+    assert_eq!(r.status, 200);
+    // Deployments that do not trust proxy headers keep the TLS Host/SNI check.
+    let mut untrusted_proxy_state = state.clone();
+    Arc::make_mut(&mut untrusted_proxy_state.config).trust_proxy_headers = false;
+    let (untrusted_proxy_addr, _) =
+        start_tls(&untrusted_proxy_state, CertSource::Files { cert: _guard.dir.join("tls.pem"), key: _guard.dir.join("tls-key.pem") }).await;
+    let r = tls_get(untrusted_proxy_addr, BASE, &[b"http/1.1"], roots.clone(), BASE, "/healthz").await.unwrap();
     assert_eq!(r.status, 200);
     // A client connecting by address sends no SNI: the Host alone routes it.
     let r = tls_get(addr, "127.0.0.1", &[b"http/1.1"], roots.clone(), BASE, "/healthz").await.unwrap();

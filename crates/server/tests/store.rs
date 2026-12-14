@@ -170,7 +170,7 @@ async fn corrupt_rows_are_reported() {
     .unwrap();
     let project = oauthz_store::projects::create(&mut tx, org.id, "web", "Web").await.unwrap();
     let new_app = |jwks| oauthz_store::apps::NewApp {
-        project_id: project.id,
+        owner: oauthz_store::apps::Owner::Project(project.id),
         name: "portal".into(),
         app_type: oauthz_domain::AppType::Web,
         redirect_uris: vec!["https://app.example/cb".into()],
