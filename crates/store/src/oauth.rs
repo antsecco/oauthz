@@ -137,17 +137,15 @@ pub async fn add_session_events(conn: &mut PgConnection, sid: SessionId, events:
 /// Set both workspace IDs together on a live session.
 pub async fn set_workspace(tx: &mut crate::AuditedTx, sid: SessionId, workspace: Workspace) -> Result<()> {
     let tenant = tx.ctx().tenant_id;
-    let changed =
-        sqlx::query(sqlx::AssertSqlSafe(format!("UPDATE sessions SET org_id = $3, project_id = $4 WHERE id = $1 AND tenant_id = $2 AND {SESSION_LIVE}")))
-            .bind(sid.to_string())
-            .bind(tenant.to_string())
-            .bind(workspace.org_id.map(|id| id.to_string()))
-            .bind(workspace.project_id.map(|id| id.to_string()))
-            .execute(tx.conn())
-            .await?;
-    if changed.rows_affected() == 0 {
-        return Err(StoreError::NotFound);
-    }
+    let _: (String,) = sqlx::query_as(sqlx::AssertSqlSafe(format!(
+        "UPDATE sessions SET org_id = $3, project_id = $4 WHERE id = $1 AND tenant_id = $2 AND {SESSION_LIVE} RETURNING id"
+    )))
+    .bind(sid.to_string())
+    .bind(tenant.to_string())
+    .bind(workspace.org_id.map(|id| id.to_string()))
+    .bind(workspace.project_id.map(|id| id.to_string()))
+    .fetch_one(tx.conn())
+    .await?;
     tx.record(crate::Event::new(crate::EventType::SessionWorkspaceChanged).resource(sid).org_opt(workspace.org_id).data(serde_json::json!(workspace)));
     Ok(())
 }

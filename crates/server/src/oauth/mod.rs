@@ -72,7 +72,7 @@ pub struct AuthRequest {
     pub nonce: Option<String>,
     pub code_challenge: String,
     pub org_id: Option<String>,
-    pub project_id: Option<String>,
+    pub project_id: Option<oauthz_zid::ProjectId>,
     pub max_age: Option<i64>,
     pub login_hint: Option<String>,
     /// `prompt=consent`: ask even if the scopes were granted before.

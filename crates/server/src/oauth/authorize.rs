@@ -199,7 +199,7 @@ pub async fn authorize(State(s): State<AppState>, t: Tenancy, Meta(meta): Meta, 
         nonce: p.nonce.clone(),
         code_challenge: challenge,
         org_id: org_id.map(|o| o.to_string()),
-        project_id: workspace.project_id.filter(|_| org_id == workspace.org_id).map(|p| p.to_string()),
+        project_id: workspace.project_id.filter(|_| org_id == workspace.org_id),
         max_age,
         login_hint: p.login_hint.clone(),
         force_consent: prompts.contains(&"consent"),
@@ -321,8 +321,7 @@ pub async fn finish(s: &AppState, t: &Tenancy, req: &AuthRequest, session: &Sess
         if !member {
             return Err(Finish::Denied(OAuthError::new(OAuthErrorCode::AccessDenied, "not a member of this organization")));
         }
-        if let Some(project) = &req.project_id {
-            let project = project.parse().map_err(|_| Finish::Denied(OAuthError::invalid_request("bad project")))?;
+        if let Some(project) = req.project_id {
             if !super::token::project_allowed(s, t, org_id, project, user.id).await {
                 return Err(Finish::Denied(OAuthError::new(OAuthErrorCode::AccessDenied, "project is no longer accessible")));
             }
@@ -357,7 +356,7 @@ pub async fn finish(s: &AppState, t: &Tenancy, req: &AuthRequest, session: &Sess
         user_id: user.id.to_string(),
         session_id: session.id.to_string(),
         org_id: req.org_id.clone(),
-        project_id: req.project_id.clone(),
+        project_id: req.project_id.map(|project| project.to_string()),
         redirect_uri: req.redirect_uri.clone(),
         scopes: req.scopes.clone(),
         nonce: req.nonce.clone(),
