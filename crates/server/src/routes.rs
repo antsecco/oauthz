@@ -62,7 +62,13 @@ async fn openapi() -> impl axum::response::IntoResponse {
 async fn discovery(State(s): State<AppState>, t: Tenancy) -> Json<Value> {
     let i = &t.issuer;
     let u = |name: &str| s.config.routes.url(i, name);
-    let methods = ["client_secret_basic", "client_secret_post", "private_key_jwt", "none"];
+    // RFC 8705 only where client certificates can reach the server, and
+    // `tls_client_auth` only with CAs to check them against.
+    let certs = s.config.client_certs_available();
+    let mut methods = vec!["client_secret_basic", "client_secret_post", "private_key_jwt"];
+    methods.extend(certs.then_some("self_signed_tls_client_auth"));
+    methods.extend((certs && s.client_cert_verifier.is_some()).then_some("tls_client_auth"));
+    methods.push("none");
     // Clients sign assertions, DPoP proofs and request objects with ML-DSA
     // only (oauthz_oidc::pq).
     let algs: Vec<&str> = oauthz_oidc::pq::PqAlg::ALL.iter().map(|a| a.as_str()).collect();
@@ -71,7 +77,7 @@ async fn discovery(State(s): State<AppState>, t: Tenancy) -> Json<Value> {
         .await
         .map(|v| v.authorization_details_types.into_iter().map(|d| d.kind).collect())
         .unwrap_or_default();
-    Json(json!({
+    let mut v = json!({
         "issuer": i,
         "authorization_endpoint": u("authorize"),
         "token_endpoint": u("token"),
@@ -116,7 +122,10 @@ async fn discovery(State(s): State<AppState>, t: Tenancy) -> Json<Value> {
         "request_object_signing_alg_values_supported": algs,
         "request_uri_parameter_supported": false,
         "claims_parameter_supported": false
-    }))
+    });
+    // RFC 8705 §3.3 (outside the macro, which is at its recursion limit).
+    v["tls_client_certificate_bound_access_tokens"] = json!(certs);
+    Json(v)
 }
 
 #[derive(Serialize)]

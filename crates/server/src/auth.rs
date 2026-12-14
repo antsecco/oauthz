@@ -365,6 +365,7 @@ impl FromRequestParts<AppState> for Auth {
                         token,
                         method: &parts.method,
                         path: parts.extensions.get::<axum::extract::OriginalUri>().map_or(parts.uri.path(), |u| u.0.path()),
+                        cert: parts.extensions.get::<crate::client_cert::ClientCert>(),
                     },
                     &claims,
                 )

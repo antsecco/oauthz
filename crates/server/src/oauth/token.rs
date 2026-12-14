@@ -1,5 +1,6 @@
 //! Token, introspection (RFC 7662) and revocation (RFC 7009) endpoints.
 
+use crate::client_cert::{ClientCert, Presented};
 use axum::Json;
 use axum::extract::{Form, State};
 use axum::http::{HeaderMap, StatusCode, header};
@@ -90,9 +91,11 @@ fn form_decode(s: &str) -> String {
 }
 
 /// Authenticates the client: `client_secret_basic`, `client_secret_post`,
-/// `private_key_jwt`, or `none` for public clients. Exactly one method may
-/// be used, and it must be the one registered for the client, if any.
-pub async fn authenticate_client(s: &AppState, t: &Tenancy, headers: &HeaderMap, f: &TokenForm) -> Result<AppRecord, OAuthError> {
+/// `private_key_jwt`, `tls_client_auth`, `self_signed_tls_client_auth`, or
+/// `none` for public clients. Exactly one method may be used, and it must
+/// be the one registered for the client, if any. `cert` is the TLS client
+/// certificate of the request.
+pub async fn authenticate_client(s: &AppState, t: &Tenancy, headers: &HeaderMap, f: &TokenForm, cert: Option<&ClientCert>) -> Result<AppRecord, OAuthError> {
     let basic = headers
         .get(header::AUTHORIZATION)
         .and_then(|v| v.to_str().ok())
@@ -160,6 +163,13 @@ pub async fn authenticate_client(s: &AppState, t: &Tenancy, headers: &HeaderMap,
         Some("client_secret_basic") => via_basic,
         Some("client_secret_post") => !via_basic,
         Some("none") => secret.is_none(),
+        // RFC 8705 §2: the TLS certificate is the credential.
+        Some(m @ ("tls_client_auth" | "self_signed_tls_client_auth")) => {
+            return match (secret, cert) {
+                (None, Some(cert)) if certificate_authenticates(s, &app.app, m, cert) => Ok(app),
+                _ => Err(unknown()),
+            };
+        }
         Some(_) => false, // private_key_jwt needs an assertion
     };
     if !method_ok {
@@ -170,6 +180,18 @@ pub async fn authenticate_client(s: &AppState, t: &Tenancy, headers: &HeaderMap,
         (None, None) if !is_confidential(app.app.app_type) => Ok(app),
         _ => Err(unknown()),
     }
+}
+
+/// RFC 8705 §2.1: the certificate chains to a trusted CA and names the
+/// registered subject; §2.2: it is one of the client's registered ones.
+fn certificate_authenticates(s: &AppState, app: &oauthz_domain::App, method: &str, cert: &ClientCert) -> bool {
+    if method == "self_signed_tls_client_auth" {
+        return app.jwks.as_ref().is_some_and(|jwks| oauthz_oidc::mtls::self_signed_matches(cert.leaf(), jwks));
+    }
+    let Some(verifier) = &s.client_cert_verifier else { return false };
+    let Ok(Some((kind, value))) = apps::app_subject(app) else { return false };
+    let now = oauthz_tls::rustls::pki_types::UnixTime::now();
+    verifier.verify_client_cert(cert.leaf(), cert.intermediates(), now).is_ok() && oauthz_oidc::mtls::subject_matches(cert.leaf(), kind, &value)
 }
 
 /// A claim of a JWT read without verifying it (only to find the key).
@@ -188,15 +210,22 @@ fn reply(body: Value) -> Response {
     (StatusCode::OK, [(header::CACHE_CONTROL, "no-store"), (header::PRAGMA, "no-cache")], Json(body)).into_response()
 }
 
-pub async fn token(State(s): State<AppState>, t: Tenancy, Meta(meta): Meta, headers: HeaderMap, Form(f): Form<TokenForm>) -> Response {
-    match token_inner(&s, &t, meta, &headers, &f).await {
+pub async fn token(
+    State(s): State<AppState>,
+    t: Tenancy,
+    Meta(meta): Meta,
+    Presented(cert): Presented,
+    headers: HeaderMap,
+    Form(f): Form<TokenForm>,
+) -> Response {
+    match token_inner(&s, &t, meta, &headers, &f, cert.as_ref()).await {
         Ok(body) => reply(body),
         Err(e) => OAuthReply(e).into_response(),
     }
 }
 
-async fn token_inner(s: &AppState, t: &Tenancy, meta: RequestMeta, headers: &HeaderMap, f: &TokenForm) -> Result<Value, OAuthError> {
-    let app = authenticate_client(s, t, headers, f).await?;
+async fn token_inner(s: &AppState, t: &Tenancy, meta: RequestMeta, headers: &HeaderMap, f: &TokenForm, cert: Option<&ClientCert>) -> Result<Value, OAuthError> {
+    let app = authenticate_client(s, t, headers, f, cert).await?;
     let grant_type = f.grant_type.as_deref().ok_or_else(|| OAuthError::invalid_request("grant_type is required"))?;
     let kind =
         GrantKind::parse(grant_type).ok_or_else(|| OAuthError::new(OAuthErrorCode::UnsupportedGrantType, format!("unsupported grant_type {grant_type}")))?;
@@ -214,12 +243,18 @@ async fn token_inner(s: &AppState, t: &Tenancy, meta: RequestMeta, headers: &Hea
         return Err(super::rar::unsupported());
     }
     let ctx = audit_ctx(t, &app, meta);
-    let dpop = dpop.as_deref();
+    // RFC 8705 §3: the client's certificate binds the tokens it asked to.
+    let x5t = match (app.app.tls_client_certificate_bound_access_tokens, cert) {
+        (true, Some(c)) => Some(c.thumbprint()),
+        (true, None) => return Err(OAuthError::invalid_request("this client's tokens are bound to its TLS client certificate, and none was presented")),
+        (false, _) => None,
+    };
+    let bind = super::issue::Binding { jkt: dpop.as_deref(), x5t };
     match kind {
-        GrantKind::Code => code_grant(s, t, ctx, &app, f, dpop).await,
-        GrantKind::Refresh => refresh_grant(s, t, ctx, &app, f, dpop).await,
-        GrantKind::ClientCredentials => client_credentials(s, t, ctx, &app, f, dpop).await,
-        GrantKind::Device => super::device::device_grant(s, t, ctx, &app, f.device_code.as_deref(), dpop).await,
+        GrantKind::Code => code_grant(s, t, ctx, &app, f, bind).await,
+        GrantKind::Refresh => refresh_grant(s, t, ctx, &app, f, bind).await,
+        GrantKind::ClientCredentials => client_credentials(s, t, ctx, &app, f, bind).await,
+        GrantKind::Device => super::device::device_grant(s, t, ctx, &app, f.device_code.as_deref(), bind).await,
         GrantKind::Exchange => {
             super::exchange::exchange(
                 s,
@@ -236,7 +271,7 @@ async fn token_inner(s: &AppState, t: &Tenancy, meta: RequestMeta, headers: &Hea
                     resource: f.resource.as_deref(),
                     scope: f.scope.as_deref(),
                 },
-                dpop,
+                bind,
             )
             .await
         }
@@ -282,7 +317,7 @@ async fn still_member(s: &AppState, t: &Tenancy, org: Option<&str>, user: UserId
     s.authz(t.tenant_id).check(&ObjectRef::from_zid(org_id), "member", &ObjectRef::from_zid(user).subject()).await.unwrap_or(false)
 }
 
-async fn code_grant(s: &AppState, t: &Tenancy, ctx: AuditCtx, app: &AppRecord, f: &TokenForm, dpop: Option<&str>) -> Result<Value, OAuthError> {
+async fn code_grant(s: &AppState, t: &Tenancy, ctx: AuditCtx, app: &AppRecord, f: &TokenForm, bind: super::issue::Binding<'_>) -> Result<Value, OAuthError> {
     let code = f.code.as_deref().ok_or_else(|| OAuthError::invalid_request("code is required"))?;
     let audience = resource_audience(s, t, f.resource.as_deref()).await?;
     let code_hash = hash(code);
@@ -298,7 +333,7 @@ async fn code_grant(s: &AppState, t: &Tenancy, ctx: AuditCtx, app: &AppRecord, f
     };
     match (redeem_code(facts), row) {
         (CodeOutcome::Issue, Some(row)) => {
-            if row.dpop_jkt.as_deref().is_some_and(|j| dpop != Some(j)) {
+            if row.dpop_jkt.as_deref().is_some_and(|j| bind.jkt != Some(j)) {
                 return Err(OAuthError::new(OAuthErrorCode::InvalidDpopProof, "the authorization code is bound to another DPoP key (dpop_jkt)"));
             }
             let user = active_user(s, t, &row.user_id).await?.ok_or_else(|| OAuthError::invalid_grant("user is no longer active"))?;
@@ -326,7 +361,8 @@ async fn code_grant(s: &AppState, t: &Tenancy, ctx: AuditCtx, app: &AppRecord, f
                     amr: row.amr.clone(),
                     nonce: row.nonce.clone(),
                     refresh_family: Some(family.clone()),
-                    dpop_jkt: dpop.map(str::to_owned),
+                    dpop_jkt: bind.jkt.map(str::to_owned),
+                    x5t_s256: bind.x5t.map(str::to_owned),
                     audience,
                     act: None,
                     not_after: None,
@@ -358,7 +394,7 @@ async fn code_grant(s: &AppState, t: &Tenancy, ctx: AuditCtx, app: &AppRecord, f
     }
 }
 
-async fn refresh_grant(s: &AppState, t: &Tenancy, ctx: AuditCtx, app: &AppRecord, f: &TokenForm, dpop: Option<&str>) -> Result<Value, OAuthError> {
+async fn refresh_grant(s: &AppState, t: &Tenancy, ctx: AuditCtx, app: &AppRecord, f: &TokenForm, bind: super::issue::Binding<'_>) -> Result<Value, OAuthError> {
     let rt = f.refresh_token.as_deref().ok_or_else(|| OAuthError::invalid_request("refresh_token is required"))?;
     if parse_secret_kind(rt) != Some(SecretKind::Rt) {
         return Err(OAuthError::invalid_grant("malformed refresh token"));
@@ -371,9 +407,16 @@ async fn refresh_grant(s: &AppState, t: &Tenancy, ctx: AuditCtx, app: &AppRecord
     // (checked before rotation, so a stolen token cannot burn the family).
     if let Some(bound) = row.as_ref().and_then(|r| r.dpop_jkt.as_deref())
         && row.as_ref().is_some_and(|r| r.app_id == app.app.id.to_string())
-        && dpop != Some(bound)
+        && bind.jkt != Some(bound)
     {
         return Err(OAuthError::new(OAuthErrorCode::InvalidDpopProof, "the refresh token is bound to a different DPoP key"));
+    }
+    // Likewise a certificate-bound one (RFC 8705 §4).
+    if let Some(bound) = row.as_ref().and_then(|r| r.x5t_s256.as_deref())
+        && row.as_ref().is_some_and(|r| r.app_id == app.app.id.to_string())
+        && bind.x5t != Some(bound)
+    {
+        return Err(OAuthError::invalid_grant("the refresh token is bound to a different TLS client certificate"));
     }
     let requested = match &f.scope {
         Some(sc) => Some(scope::parse(sc).map_err(OAuthError::invalid_scope)?),
@@ -422,7 +465,8 @@ async fn refresh_grant(s: &AppState, t: &Tenancy, ctx: AuditCtx, app: &AppRecord
                     amr: row.amr.clone(),
                     nonce: None,
                     refresh_family: Some(row.family_id.clone()),
-                    dpop_jkt: dpop.map(str::to_owned),
+                    dpop_jkt: bind.jkt.map(str::to_owned),
+                    x5t_s256: bind.x5t.map(str::to_owned),
                     audience,
                     act: None,
                     not_after: None,
@@ -458,7 +502,14 @@ pub(super) async fn resource_audience(s: &AppState, t: &Tenancy, resource: Optio
         .ok_or_else(|| OAuthError::new(OAuthErrorCode::InvalidTarget, "resource is not a registered resource indicator of this tenant"))
 }
 
-async fn client_credentials(s: &AppState, t: &Tenancy, ctx: AuditCtx, app: &AppRecord, f: &TokenForm, dpop: Option<&str>) -> Result<Value, OAuthError> {
+async fn client_credentials(
+    s: &AppState,
+    t: &Tenancy,
+    ctx: AuditCtx,
+    app: &AppRecord,
+    f: &TokenForm,
+    bind: super::issue::Binding<'_>,
+) -> Result<Value, OAuthError> {
     // Confidential clients only: apps::may_use_grant.
     let requested = scope::parse(f.scope.as_deref().unwrap_or_default()).map_err(OAuthError::invalid_scope)?;
     // No user, so no OIDC scopes.
@@ -490,7 +541,8 @@ async fn client_credentials(s: &AppState, t: &Tenancy, ctx: AuditCtx, app: &AppR
             amr: Vec::new(),
             nonce: None,
             refresh_family: None,
-            dpop_jkt: dpop.map(str::to_owned),
+            dpop_jkt: bind.jkt.map(str::to_owned),
+            x5t_s256: bind.x5t.map(str::to_owned),
             audience,
             act: None,
             not_after: None,
@@ -515,8 +567,8 @@ pub async fn access_token_live(s: &AppState, t: &Tenancy, claims: &Value) -> boo
     }
 }
 
-pub async fn introspect(State(s): State<AppState>, t: Tenancy, headers: HeaderMap, Form(f): Form<TokenForm>) -> Response {
-    let app = match authenticate_client(&s, &t, &headers, &f).await {
+pub async fn introspect(State(s): State<AppState>, t: Tenancy, Presented(cert): Presented, headers: HeaderMap, Form(f): Form<TokenForm>) -> Response {
+    let app = match authenticate_client(&s, &t, &headers, &f, cert.as_ref()).await {
         Ok(a) => a,
         Err(e) => return OAuthReply(e).into_response(),
     };
@@ -584,8 +636,15 @@ pub async fn introspect(State(s): State<AppState>, t: Tenancy, headers: HeaderMa
     }
 }
 
-pub async fn revoke(State(s): State<AppState>, t: Tenancy, Meta(meta): Meta, headers: HeaderMap, Form(f): Form<TokenForm>) -> Response {
-    let app = match authenticate_client(&s, &t, &headers, &f).await {
+pub async fn revoke(
+    State(s): State<AppState>,
+    t: Tenancy,
+    Meta(meta): Meta,
+    Presented(cert): Presented,
+    headers: HeaderMap,
+    Form(f): Form<TokenForm>,
+) -> Response {
+    let app = match authenticate_client(&s, &t, &headers, &f, cert.as_ref()).await {
         Ok(a) => a,
         Err(e) => return OAuthReply(e).into_response(),
     };

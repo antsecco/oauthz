@@ -62,6 +62,14 @@ pub fn amr(events: &[AuthEvent]) -> Vec<String> {
     out
 }
 
+/// What the issued tokens are bound to: a DPoP key (RFC 9449) and the
+/// client's TLS certificate (RFC 8705), by thumbprint.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct Binding<'a> {
+    pub jkt: Option<&'a str>,
+    pub x5t: Option<&'a str>,
+}
+
 pub struct Grant<'a> {
     pub app: &'a App,
     pub grant_type: &'static str,
@@ -77,6 +85,8 @@ pub struct Grant<'a> {
     pub refresh_family: Option<String>,
     /// RFC 9449: bind the tokens to this DPoP key thumbprint.
     pub dpop_jkt: Option<String>,
+    /// RFC 8705: bind the tokens to this certificate thumbprint.
+    pub x5t_s256: Option<String>,
     /// RFC 8693: audience of an exchanged token (defaults to the client).
     pub audience: Option<String>,
     /// RFC 8693: the actor of a delegated (exchanged) token.
@@ -196,8 +206,11 @@ pub async fn issue(s: &AppState, t: &Tenancy, tx: &mut AuditedTx, g: Grant<'_>) 
     if let Some(a) = &act {
         at.insert("act".into(), a.clone());
     }
-    if let Some(jkt) = &g.dpop_jkt {
-        at.insert("cnf".into(), json!({"jkt": jkt}));
+    let mut cnf = serde_json::Map::new();
+    cnf.extend(g.dpop_jkt.as_ref().map(|jkt| ("jkt".to_owned(), json!(jkt))));
+    cnf.extend(g.x5t_s256.as_ref().map(|x5t| ("x5t#S256".to_owned(), json!(x5t))));
+    if !cnf.is_empty() {
+        at.insert("cnf".into(), Value::Object(cnf));
     }
     if !g.authorization_details.is_empty() {
         at.insert("authorization_details".into(), json!(g.authorization_details));
@@ -266,9 +279,11 @@ pub async fn issue(s: &AppState, t: &Tenancy, tx: &mut AuditedTx, g: Grant<'_>) 
                 used_at: None,
                 revoked_at: None,
                 expires_at: iat + time::Duration::seconds(ttl.refresh_token_ttl_secs),
-                // RFC 9449 §5: confidential clients authenticate on refresh;
-                // public clients' refresh tokens are bound to the key.
+                // RFC 9449 §5, RFC 8705 §4: confidential clients
+                // authenticate on refresh; public clients' refresh tokens
+                // are bound to the key or certificate.
                 dpop_jkt: g.dpop_jkt.clone().filter(|_| !oauthz_store::apps::is_confidential(g.app.app_type)),
+                x5t_s256: g.x5t_s256.clone().filter(|_| !oauthz_store::apps::is_confidential(g.app.app_type)),
                 authorization_details: sqlx::types::Json(g.granted_details.clone()),
             },
         )

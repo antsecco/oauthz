@@ -154,12 +154,25 @@ pub struct Presented<'a> {
     pub method: &'a Method,
     /// The request path (without query), for the proof's `htu`.
     pub path: &'a str,
+    /// The TLS client certificate of the request (RFC 8705).
+    pub cert: Option<&'a crate::client_cert::ClientCert>,
+}
+
+/// The certificate thumbprint a token is bound to (RFC 8705 §3.1).
+pub fn bound_x5t(claims: &Value) -> Option<&str> {
+    claims.get("cnf").and_then(|c| c.get("x5t#S256")).and_then(Value::as_str)
 }
 
 /// Checks that a verified access token was presented as its binding
 /// requires: bound tokens need the `DPoP` scheme and a proof with the same
-/// key; unbound tokens need the `Bearer` scheme.
+/// key; unbound tokens need the `Bearer` scheme. Certificate-bound tokens
+/// also need the same TLS client certificate (RFC 8705 §3).
 pub async fn check_presentation(s: &AppState, t: &Tenancy, headers: &HeaderMap, p: &Presented<'_>, claims: &Value) -> Result<(), &'static str> {
+    if let Some(x5t) = bound_x5t(claims)
+        && p.cert.is_none_or(|c| c.thumbprint() != x5t)
+    {
+        return Err("the access token is bound to a TLS client certificate that this request did not present");
+    }
     match (bound_jkt(claims), p.scheme) {
         (None, Scheme::Bearer) => Ok(()),
         (None, Scheme::DPoP) => Err("the access token is not DPoP-bound; use the Bearer scheme"),
