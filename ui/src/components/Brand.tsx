@@ -29,11 +29,14 @@ export function Mark({ size = 32, title }: { size?: number; title?: string }) {
  * mark when none is configured.
  */
 export function Logo({ b, size, alt = "" }: { b: Branding; size: number; alt?: string }) {
-  if (!b.logo_url) return <Mark size={size} />;
   return (
-    <picture>
-      {b.logo_dark_url ? <source media="(prefers-color-scheme: dark)" srcSet={b.logo_dark_url} /> : null}
-      <img src={b.logo_url} alt={alt} />
-    </picture>
+    <a href={b.logo_link_url ?? "/"} aria-label={alt || b.display_name || "oauthz home"} referrerPolicy="no-referrer">
+      {b.logo_url ? (
+        <picture>
+          {b.logo_dark_url ? <source media="(prefers-color-scheme: dark)" srcSet={b.logo_dark_url} /> : null}
+          <img src={b.logo_url} alt="" />
+        </picture>
+      ) : <Mark size={size} />}
+    </a>
   );
 }

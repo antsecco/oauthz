@@ -28,6 +28,7 @@ curl -s -X PATCH -H "authorization: Bearer $PAT" -H 'content-type: application/j
     "display_name": "Acme",
     "logo_url": "https://cdn.acme.example/logo.svg",
     "logo_dark_url": "https://cdn.acme.example/logo-white.svg",
+    "logo_link_url": "https://acme.example/",
     "favicon_url": "https://cdn.acme.example/favicon.png",
     "theme": {
       "primary_color": "#4f46e5",
@@ -53,6 +54,7 @@ also set a tenant's branding with `PATCH /api/v1/system/tenants/{id}`.
 |---|---|
 | `display_name` | The name shown on the sign-in page. |
 | `logo_url`, `logo_dark_url` | The logo, and the one to use when the user's system is in dark mode. Without a logo, the oauthz mark is shown. |
+| `logo_link_url` | Link target for either logo variant or the default mark. Use an HTTP(S) URL or a path beginning with `/`. Leave it empty to inherit. The built-in target is `/`. |
 | `favicon_url` | The browser tab icon. |
 | `theme` | Colours, font and corner radius; see [Theme](#theme). |
 | `custom_css` | Extra CSS; see [Custom CSS](#custom-css). |

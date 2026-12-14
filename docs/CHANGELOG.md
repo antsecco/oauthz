@@ -7,6 +7,11 @@ automatically on start).
 
 ## Unreleased
 
+- Added the `@oauthz/react` SDK with OIDC sign-in and sign-out buttons, an
+  immediate workspace picker, and a route guard that checks for session revocation.
+- Tenant and organization branding can set a logo link. The link inherits
+  from the parent branding and defaults to `/`.
+
 - Added: a Workspace page to select a working organization and optional project.
   OAuth sign-ins through the session carry the selected IDs in token claims
   and validation responses.

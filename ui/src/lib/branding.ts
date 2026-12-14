@@ -18,6 +18,7 @@ export interface Branding {
   display_name?: string | null;
   logo_url?: string | null;
   logo_dark_url?: string | null;
+  logo_link_url?: string | null;
   favicon_url?: string | null;
   theme?: Theme;
   custom_css?: string | null;

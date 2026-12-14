@@ -1022,6 +1022,12 @@
       "null"
      ]
     },
+    "logo_link_url": {
+     "type": [
+      "string",
+      "null"
+     ]
+    },
     "logo_url": {
      "type": [
       "string",
@@ -1112,6 +1118,7 @@
     "favicon_url",
     "hide_powered_by",
     "logo_dark_url",
+    "logo_link_url",
     "logo_url",
     "privacy_url",
     "support_email",

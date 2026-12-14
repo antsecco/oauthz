@@ -26,6 +26,8 @@ pub struct Branding {
     pub display_name: Option<String>,
     pub logo_url: Option<String>,
     pub logo_dark_url: Option<String>,
+    /// Destination of the displayed logo. Unset values inherit.
+    pub logo_link_url: Option<String>,
     pub favicon_url: Option<String>,
     pub theme: Theme,
     /// Extra CSS appended after the built-in stylesheet.
@@ -109,6 +111,17 @@ impl Branding {
                 }
             }
         }
+        if let Some(u) = &self.logo_link_url {
+            let safe_url = (u.starts_with("https://") || u.starts_with("http://"))
+                && url::Url::parse(u).is_ok_and(|url| url.has_host() && url.username().is_empty() && url.password().is_none());
+            let same_origin_path = u.starts_with('/') && !u.starts_with("//");
+            if u.len() > 2048
+                || !(safe_url || same_origin_path)
+                || u.chars().any(|c| c.is_control() || c.is_whitespace() || matches!(c, '\\' | '"' | '<' | '>'))
+            {
+                return Err("logo_link_url must be an http(s) URL or a same-origin path".into());
+            }
+        }
         if let Some(u) = &self.custom_login_url {
             // Users type their password into this page, so it must be served
             // over TLS (plain http only for local development), and carry no
@@ -180,6 +193,7 @@ impl Branding {
             display_name: over(&self.display_name, &top.display_name),
             logo_url: over(&self.logo_url, &top.logo_url),
             logo_dark_url: over(&self.logo_dark_url, &top.logo_dark_url),
+            logo_link_url: over(&self.logo_link_url, &top.logo_link_url),
             favicon_url: over(&self.favicon_url, &top.favicon_url),
             theme: self.theme.layer(&top.theme),
             custom_css,
@@ -256,6 +270,13 @@ mod tests {
         }
         for bad in ["javascript:alert(1)", "//evil.example/x", "https://x/\"a", "https://x/<", &format!("https://x/{}", "a".repeat(2048))] {
             assert!(url(bad).is_err(), "{bad}");
+        }
+        let logo_link = |u: &str| Branding { logo_link_url: Some(u.into()), ..Default::default() }.validate();
+        for good in ["/", "/store?campaign=1", "https://example.com/#home", "http://localhost:5173"] {
+            assert!(logo_link(good).is_ok(), "{good}");
+        }
+        for bad in ["https://", "https://user@example.com", "//evil.example", r"/\evil.example", "javascript:alert(1)", "data:image/png,x", "/a b"] {
+            assert!(logo_link(bad).is_err(), "{bad}");
         }
         let login = |u: &str| Branding { custom_login_url: Some(u.into()), ..Default::default() }.validate();
         for ok in [

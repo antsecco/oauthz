@@ -181,3 +181,15 @@ after checking the new release's checksums and advisories.
 - Chart and app share the version. A chart-only fix is a new release.
 - A nightly patch release has a new version but the same binary as the release
   it refreshes, so `oauthz version` prints the older one.
+
+## React SDK
+
+Every GitHub release includes an npm-installable
+`oauthz-<version>-react-sdk.tgz` for `@oauthz/react`. Versioned and nightly releases also publish that tarball to npm using the
+release version.
+Prereleases use the `next` npm dist-tag. Stable releases use `latest`.
+
+To enable registry publishing, set the `NPM_TOKEN` repository secret to a
+granular publish token authorized for `@oauthz/react`. Without that secret,
+the workflow attaches the package to GitHub and reports that registry
+publication was skipped.

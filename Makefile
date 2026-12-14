@@ -56,8 +56,9 @@ fmt: ## Format Rust code
 	$(CARGO) fmt --all
 
 .PHONY: sdk-deps
-sdk-deps: ## Install the TypeScript SDK's dependencies (npm ci)
+sdk-deps: ## Install the SDK dependencies (npm ci)
 	cd sdk/typescript && $(NPM) ci --no-audit --no-fund
+	cd sdk/react && $(NPM) ci --no-audit --no-fund
 
 .PHONY: lint
 lint: sdk-deps ## fmt check, clippy, OpenAPI freshness, UI lint (oxlint) and type check
@@ -67,6 +68,7 @@ lint: sdk-deps ## fmt check, clippy, OpenAPI freshness, UI lint (oxlint) and typ
 	python3 scripts/gen-sdk.py --check
 	cd ui && npm run lint && npx tsc --noEmit -p .
 	cd sdk/typescript && npm run lint && npm run typecheck
+	cd sdk/react && $(NPM) run lint
 	cd terraform && test -z "$$(gofmt -l .)" && $(GO) vet ./...
 
 .PHONY: openapi
@@ -75,8 +77,9 @@ openapi: ## Regenerate the OpenAPI document from the router, and the SDK's opera
 	python3 scripts/gen-sdk.py
 
 .PHONY: sdk
-sdk: sdk-deps ## TypeScript SDK: tests (fail below 100% coverage) and build (sdk/typescript/dist)
+sdk: sdk-deps ## Test and build the TypeScript and React SDKs
 	cd sdk/typescript && $(NPM) test && $(NPM) run build
+	cd sdk/react && $(NPM) test
 
 .PHONY: terraform
 terraform: ## Terraform provider: tests (fail below 100% coverage) and build

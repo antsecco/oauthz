@@ -38,6 +38,7 @@ test("the hosted UI renders the tenant's branding", async ({ page, request }) =>
     display_name: "Branded Inc",
     logo_url: logo,
     logo_dark_url: logoDark,
+    logo_link_url: "/app/home",
     favicon_url: "/favicon-branded.ico",
     theme: { primary_color: "#123456", dark: { primary_color: "#abcdef" } },
     custom_css: ".auth-card { outline: 7px solid rgb(1, 2, 3); }",
@@ -49,6 +50,7 @@ test("the hosted UI renders the tenant's branding", async ({ page, request }) =>
     await page.goto("/ui/");
     await expect(page).toHaveURL(/\/login/);
     await expect(page.locator(`img[src="${logo}"]`)).toBeVisible();
+    await expect(page.getByRole("link", { name: "Branded Inc", exact: true })).toHaveAttribute("href", "/app/home");
     await expect(page.locator(".auth-card svg.mark")).toHaveCount(1); // only the "Secured by oauthz" mark
     await expect(page.getByRole("button", { name: "Lost your password?" })).toBeVisible();
     expect(await cssVar(page, "--primary")).toBe("#123456");
@@ -69,6 +71,7 @@ test("without a tenant logo, the hosted UI shows the oauthz mark", async ({ page
   await expect(page).toHaveURL(/\/login/);
   await expect(page.locator(".auth-card .brand svg.mark")).toBeVisible();
   await expect(page.locator(".auth-card .brand img")).toHaveCount(0);
+  await expect(page.locator(".auth-card .brand a")).toHaveAttribute("href", "/");
 });
 
 test("the console shows only what the signed-in person may administer, and the API agrees", async ({ page, request }) => {

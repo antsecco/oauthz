@@ -44,7 +44,18 @@ jobs:
       - run: cargo clippy --workspace --all-targets --locked -- -D warnings
       # The tests run instrumented: both runs add up to one coverage report.
       - name: Tests
-        run: cargo llvm-cov --no-report --workspace --locked
+        run: |
+          set -o pipefail
+          log="$RUNNER_TEMP/oauthz-rust-tests.log"
+          if ! cargo llvm-cov --no-report --workspace --locked 2>&1 | tee "$log"; then
+            # Surface the failing test in the check even when job logs are unavailable.
+            failure=$(tail -n 35 "$log")
+            failure=${failure//%/%25}
+            failure=${failure//$'\r'/%0D}
+            failure=${failure//$'\n'/%0A}
+            printf '::error title=Rust test failure::%s\n' "$failure"
+            exit 1
+          fi
         env:
           OAUTHZ_TEST_DATABASE_URL: postgres://postgres:postgres@localhost:5432/postgres
           OAUTHZ_TEST_REDIS_URL: redis://localhost:6379
@@ -102,7 +113,9 @@ jobs:
         with:
           node-version: 22
           cache: npm
-          cache-dependency-path: sdk/typescript/package-lock.json
+          cache-dependency-path: |
+            sdk/typescript/package-lock.json
+            sdk/react/package-lock.json
       - name: Generated operations match openapi.json
         run: python3 scripts/gen-sdk.py --check
         working-directory: .
@@ -113,6 +126,16 @@ jobs:
         run: npm test
       - run: npm run build
       - run: npm audit --audit-level=high
+
+      - name: Install React SDK dependencies
+        run: npm ci --no-audit --no-fund
+        working-directory: sdk/react
+      - name: Check React SDK
+        run: npm run lint && npm test && npm pack --dry-run
+        working-directory: sdk/react
+      - name: Audit React SDK
+        run: npm audit --audit-level=high
+        working-directory: sdk/react
 
   terraform:
     runs-on: ${{ inputs.runner }}
