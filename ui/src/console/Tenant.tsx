@@ -16,7 +16,7 @@ export function TenantSettings() {
     <>
       <PageHead title="Sign-in & sessions" sub="How people sign in to this tenant, and how long their sessions and tokens last." />
       <ErrorText error={settings.error} />
-      {settings.data ? <SettingsForm value={settings.data} onSaved={settings.reload} /> : <Loading />}
+      {settings.data ? <SettingsForm value={settings.data} onSaved={settings.reload} /> : settings.loading ? <Loading /> : null}
     </>
   );
 }
@@ -29,7 +29,7 @@ export function GeneralSettings() {
     <>
       <PageHead title="General" sub="This tenant's name, API access, data retention and authorization detail types." />
       <ErrorText error={tenant.error ?? settings.error} />
-      {tenant.data ? <TenantName tenant={tenant.data.tenant} reload={tenant.reload} /> : <Loading />}
+      {tenant.data ? <TenantName tenant={tenant.data.tenant} reload={tenant.reload} /> : tenant.loading ? <Loading /> : null}
       {settings.data ? <ApiAccess value={settings.data} onSaved={settings.reload} /> : null}
       {settings.data ? <DetailTypes value={settings.data} onSaved={settings.reload} /> : null}
     </>
@@ -46,7 +46,7 @@ export function TenantBranding() {
         <Card>
           <BrandingEditor tenant value={tenant.data.tenant.branding} onSave={async (branding) => { await api.patch("/api/v1/tenant", { branding }); tenant.reload(); }} />
         </Card>
-      ) : <Loading />}
+      ) : tenant.loading ? <Loading /> : null}
     </>
   );
 }

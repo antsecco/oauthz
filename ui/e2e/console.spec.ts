@@ -486,3 +486,53 @@ test("an app is set up for mutual-TLS client authentication with certificate-bou
   app = await admin(request, "GET", `/api/v1/apps/${encodeURIComponent(id)}`);
   expect(app.body).toMatchObject({ token_endpoint_auth_method: "client_secret_basic", tls_client_auth_san_dns: null });
 });
+
+test("the General page saves CORS origins and audit retention, and a sign-in save keeps them", async ({ page, request }) => {
+  const types = [{ type: "account_information", description: "Read your account details" }];
+  const before = await admin(request, "GET", "/api/v1/tenant/settings");
+  expect((await admin(request, "PUT", "/api/v1/tenant/settings", { ...before.body, authorization_details_types: types })).status).toBe(200);
+  await signIn(page, "e2e-admin", PASSWORD);
+  await page.goto("/ui/console/general");
+  const access = page.locator(".card", { hasText: "API access and retention" });
+  await access.getByLabel("CORS origins").fill("https://one.example\nhttps://two.example");
+  await access.getByLabel("Audit retention (days)").fill("30");
+  await access.getByRole("button", { name: "Save", exact: true }).click();
+  await expect(access.getByText("Saved.")).toBeVisible();
+  await page.reload();
+  await expect(access.getByLabel("CORS origins")).toHaveValue("https://one.example\nhttps://two.example");
+  await expect(access.getByLabel("Audit retention (days)")).toHaveValue("30");
+  let settings = await admin(request, "GET", "/api/v1/tenant/settings");
+  expect(settings.body.cors_origins).toEqual(["https://one.example", "https://two.example"]);
+  expect(settings.body.audit_retention_days).toBe(30);
+
+  // Saving the sign-in page keeps what the General page owns.
+  await page.goto("/ui/console/settings");
+  await page.getByRole("button", { name: "Save settings" }).click();
+  await expect(page.locator(".save-bar").getByText("Saved.")).toBeVisible();
+  settings = await admin(request, "GET", "/api/v1/tenant/settings");
+  expect(settings.body.cors_origins).toEqual(["https://one.example", "https://two.example"]);
+  expect(settings.body.audit_retention_days).toBe(30);
+  expect(settings.body.authorization_details_types).toEqual([expect.objectContaining(types[0])]);
+
+  // An empty retention keeps the audit log forever; no origins clears the list.
+  await page.goto("/ui/console/general");
+  await access.getByLabel("CORS origins").fill("");
+  await access.getByLabel("Audit retention (days)").fill("");
+  await access.getByRole("button", { name: "Save", exact: true }).click();
+  await expect(access.getByText("Saved.")).toBeVisible();
+  settings = await admin(request, "GET", "/api/v1/tenant/settings");
+  expect(settings.body.audit_retention_days ?? null).toBeNull();
+  expect(settings.body.cors_origins ?? []).toEqual([]);
+  expect(settings.body.authorization_details_types).toEqual([expect.objectContaining(types[0])]);
+});
+
+test("tenant pages stop loading and show the error when the tenant cannot be read", async ({ page }) => {
+  await signIn(page, "e2e-admin", PASSWORD);
+  await page.route("**/api/v1/tenant", (route) => route.fulfill({ status: 500, contentType: "application/problem+json", body: JSON.stringify({ title: "Internal Server Error", status: 500, detail: "tenant unavailable" }) }));
+  for (const path of ["general", "branding"]) {
+    await page.goto(`/ui/console/${path}`);
+    await expect(page.getByText("tenant unavailable")).toBeVisible();
+    await expect(page.locator(".spinner, [aria-busy='true']")).toHaveCount(0);
+  }
+});
+
