@@ -347,7 +347,9 @@ OAUTHZ_ROUTES='{"api": "/manage/v1", "login": "/auth"}'   # merged; OAUTHZ_ROUTE
 
 * `gcr.io/distroless/static-debian13:nonroot` with a static oauthz binary: no
   libc, no shell, user 65532.
-* Writable paths: `/var/lib/oauthz` (bootstrap token on first start) and `/tmp`.
+* Writable paths: `/var/lib/oauthz` (bootstrap token on first start) and `/tmp`
+  (only the Unix socket of the relay that carries Postgres over TLS). The chart
+  mounts a small disk-backed `emptyDir` there, not a memory-backed one.
   Run with a read-only root filesystem and all capabilities dropped.
 * `oauthz healthcheck` checks `/readyz` locally (for `HEALTHCHECK` and exec probes).
   Prefer HTTP probes in Kubernetes: `/readyz` checks the database, `/healthz` only the process.
