@@ -423,11 +423,26 @@
          "type": "string"
         }
        },
+       "backchannel_client_notification_endpoint": {
+        "type": [
+         "string",
+         "null"
+        ]
+       },
        "backchannel_logout_uri": {
         "type": [
          "string",
          "null"
         ]
+       },
+       "backchannel_token_delivery_mode": {
+        "type": [
+         "string",
+         "null"
+        ]
+       },
+       "backchannel_user_notification": {
+        "type": "string"
        },
        "client_id": {
         "type": [
@@ -577,7 +592,10 @@
        "allowed_scopes",
        "app_type",
        "authorization_details_types",
+       "backchannel_client_notification_endpoint",
        "backchannel_logout_uri",
+       "backchannel_token_delivery_mode",
+       "backchannel_user_notification",
        "client_id",
        "confidential",
        "description",
@@ -651,11 +669,26 @@
       "type": "string"
      }
     },
+    "backchannel_client_notification_endpoint": {
+     "type": [
+      "string",
+      "null"
+     ]
+    },
     "backchannel_logout_uri": {
      "type": [
       "string",
       "null"
      ]
+    },
+    "backchannel_token_delivery_mode": {
+     "type": [
+      "string",
+      "null"
+     ]
+    },
+    "backchannel_user_notification": {
+     "type": "string"
     },
     "client_id": {
      "type": [
@@ -805,7 +838,10 @@
     "allowed_scopes",
     "app_type",
     "authorization_details_types",
+    "backchannel_client_notification_endpoint",
     "backchannel_logout_uri",
+    "backchannel_token_delivery_mode",
+    "backchannel_user_notification",
     "client_id",
     "confidential",
     "description",
@@ -3453,11 +3489,26 @@
          "type": "string"
         }
        },
+       "backchannel_client_notification_endpoint": {
+        "type": [
+         "string",
+         "null"
+        ]
+       },
        "backchannel_logout_uri": {
         "type": [
          "string",
          "null"
         ]
+       },
+       "backchannel_token_delivery_mode": {
+        "type": [
+         "string",
+         "null"
+        ]
+       },
+       "backchannel_user_notification": {
+        "type": "string"
        },
        "client_id": {
         "type": [
@@ -3601,7 +3652,10 @@
        "allowed_scopes",
        "app_type",
        "authorization_details_types",
+       "backchannel_client_notification_endpoint",
        "backchannel_logout_uri",
+       "backchannel_token_delivery_mode",
+       "backchannel_user_notification",
        "client_id",
        "confidential",
        "description",
@@ -5209,11 +5263,26 @@
       "type": "string"
      }
     },
+    "backchannel_client_notification_endpoint": {
+     "type": [
+      "string",
+      "null"
+     ]
+    },
     "backchannel_logout_uri": {
      "type": [
       "string",
       "null"
      ]
+    },
+    "backchannel_token_delivery_mode": {
+     "type": [
+      "string",
+      "null"
+     ]
+    },
+    "backchannel_user_notification": {
+     "type": "string"
     },
     "client_id": {
      "type": [
@@ -5363,7 +5432,10 @@
     "allowed_scopes",
     "app_type",
     "authorization_details_types",
+    "backchannel_client_notification_endpoint",
     "backchannel_logout_uri",
+    "backchannel_token_delivery_mode",
+    "backchannel_user_notification",
     "client_id",
     "confidential",
     "description",
@@ -6147,11 +6219,26 @@
     "app_type": {
      "type": "string"
     },
+    "backchannel_client_notification_endpoint": {
+     "type": [
+      "string",
+      "null"
+     ]
+    },
     "backchannel_logout_uri": {
      "type": [
       "string",
       "null"
      ]
+    },
+    "backchannel_token_delivery_mode": {
+     "type": [
+      "string",
+      "null"
+     ]
+    },
+    "backchannel_user_notification": {
+     "type": "string"
     },
     "client_id": {
      "type": [
@@ -6300,7 +6387,10 @@
     "allowed_orgs",
     "allowed_scopes",
     "app_type",
+    "backchannel_client_notification_endpoint",
     "backchannel_logout_uri",
+    "backchannel_token_delivery_mode",
+    "backchannel_user_notification",
     "client_id",
     "confidential",
     "description",
@@ -6979,11 +7069,26 @@
     "app_type": {
      "type": "string"
     },
+    "backchannel_client_notification_endpoint": {
+     "type": [
+      "string",
+      "null"
+     ]
+    },
     "backchannel_logout_uri": {
      "type": [
       "string",
       "null"
      ]
+    },
+    "backchannel_token_delivery_mode": {
+     "type": [
+      "string",
+      "null"
+     ]
+    },
+    "backchannel_user_notification": {
+     "type": "string"
     },
     "client_id": {
      "type": [
@@ -7132,7 +7237,10 @@
     "allowed_orgs",
     "allowed_scopes",
     "app_type",
+    "backchannel_client_notification_endpoint",
     "backchannel_logout_uri",
+    "backchannel_token_delivery_mode",
+    "backchannel_user_notification",
     "client_id",
     "confidential",
     "description",
@@ -7312,11 +7420,26 @@
       "type": "string"
      }
     },
+    "backchannel_client_notification_endpoint": {
+     "type": [
+      "string",
+      "null"
+     ]
+    },
     "backchannel_logout_uri": {
      "type": [
       "string",
       "null"
      ]
+    },
+    "backchannel_token_delivery_mode": {
+     "type": [
+      "string",
+      "null"
+     ]
+    },
+    "backchannel_user_notification": {
+     "type": "string"
     },
     "client_id": {
      "type": [
@@ -7466,7 +7589,10 @@
     "allowed_scopes",
     "app_type",
     "authorization_details_types",
+    "backchannel_client_notification_endpoint",
     "backchannel_logout_uri",
+    "backchannel_token_delivery_mode",
+    "backchannel_user_notification",
     "client_id",
     "confidential",
     "description",

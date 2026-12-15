@@ -204,6 +204,7 @@ var appPatchable = []string{
 	"backchannel_logout_uri", "frontchannel_logout_uri", "resource_uri", "token_endpoint_auth_method", "jwks",
 	"tls_client_auth_subject_dn", "tls_client_auth_san_dns", "tls_client_auth_san_uri", "tls_client_auth_san_ip", "tls_client_auth_san_email",
 	"tls_client_certificate_bound_access_tokens",
+	"backchannel_token_delivery_mode", "backchannel_client_notification_endpoint", "backchannel_user_notification",
 }
 
 var defaultGrants = map[string][]any{
@@ -277,6 +278,9 @@ func (f *fakeAPI) createApp(w http.ResponseWriter, project string, b map[string]
 		} else {
 			a[k] = nil
 		}
+	}
+	if a["backchannel_user_notification"] == nil {
+		a["backchannel_user_notification"] = "email"
 	}
 	if confidential {
 		a["client_secret"] = "secret-" + id

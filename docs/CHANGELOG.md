@@ -14,6 +14,15 @@ automatically on start).
 - Tenant and organization branding can set a logo link. The link inherits
   from the parent branding and defaults to `/`.
 
+- Added: client-initiated backchannel authentication (OpenID CIBA Core,
+  poll and ping modes). A confidential app with the
+  `urn:openid:params:grant-type:ciba` grant asks at `/oauth/bc-authorize` to
+  sign in a user it names (`login_hint` or `id_token_hint`), with an optional
+  `binding_message`. The user is told by email, SMS or an Actions webhook
+  (the app's `backchannel_user_notification`) and approves on the new
+  `/ui/ciba` page. Apps set the delivery mode and ping endpoint in the
+  console, the API, dynamic client registration and Terraform.
+
 - Added: a Workspace page to select a working organization and optional project.
   OAuth sign-ins through the session carry the selected IDs in token claims
   and validation responses.

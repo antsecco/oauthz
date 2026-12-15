@@ -15,6 +15,7 @@ import (
 	"github.com/hashicorp/terraform-plugin-framework/resource/schema/boolplanmodifier"
 	"github.com/hashicorp/terraform-plugin-framework/resource/schema/listplanmodifier"
 	"github.com/hashicorp/terraform-plugin-framework/resource/schema/planmodifier"
+	"github.com/hashicorp/terraform-plugin-framework/resource/schema/stringdefault"
 	"github.com/hashicorp/terraform-plugin-framework/resource/schema/stringplanmodifier"
 	"github.com/hashicorp/terraform-plugin-framework/types"
 )
@@ -48,6 +49,9 @@ type appModel struct {
 	TLSSanIP                   types.String `tfsdk:"tls_client_auth_san_ip"`
 	TLSSanEmail                types.String `tfsdk:"tls_client_auth_san_email"`
 	CertBoundTokens            types.Bool   `tfsdk:"tls_client_certificate_bound_access_tokens"`
+	DeliveryMode               types.String `tfsdk:"backchannel_token_delivery_mode"`
+	NotificationEndpoint       types.String `tfsdk:"backchannel_client_notification_endpoint"`
+	UserNotification           types.String `tfsdk:"backchannel_user_notification"`
 	ClientID                   types.String `tfsdk:"client_id"`
 	ClientSecret               types.String `tfsdk:"client_secret"`
 	Confidential               types.Bool   `tfsdk:"confidential"`
@@ -80,6 +84,9 @@ type appJSON struct {
 	TLSSanIP                   *string         `json:"tls_client_auth_san_ip"`
 	TLSSanEmail                *string         `json:"tls_client_auth_san_email"`
 	CertBoundTokens            *bool           `json:"tls_client_certificate_bound_access_tokens"`
+	DeliveryMode               *string         `json:"backchannel_token_delivery_mode"`
+	NotificationEndpoint       *string         `json:"backchannel_client_notification_endpoint"`
+	UserNotification           *string         `json:"backchannel_user_notification"`
 	ClientID                   string          `json:"client_id"`
 	ClientSecret               *string         `json:"client_secret"`
 	Confidential               bool            `json:"confidential"`
@@ -140,7 +147,15 @@ func (r *appResource) Schema(_ context.Context, _ resource.SchemaRequest, resp *
 			"tls_client_auth_san_ip":                     opt("tls_client_auth: an IP address in the certificate's subject alternative names."),
 			"tls_client_auth_san_email":                  opt("tls_client_auth: an email address in the certificate's subject alternative names."),
 			"tls_client_certificate_bound_access_tokens": flag("Bind the app's tokens to its TLS client certificate (RFC 8705)."),
-			"client_id":                                  schema.StringAttribute{Description: "The OAuth client_id.", Computed: true, PlanModifiers: keep},
+			"backchannel_token_delivery_mode":            opt("CIBA token delivery: poll or ping (null: poll)."),
+			"backchannel_client_notification_endpoint":   opt("CIBA ping mode: the URL called once the user decides."),
+			"backchannel_user_notification": schema.StringAttribute{
+				Description: "How a CIBA request reaches the user: email, sms or actions (an Actions target delivers the audited event).",
+				Optional:    true,
+				Computed:    true,
+				Default:     stringdefault.StaticString("email"),
+			},
+			"client_id": schema.StringAttribute{Description: "The OAuth client_id.", Computed: true, PlanModifiers: keep},
 			"client_secret": schema.StringAttribute{
 				Description:   "The client secret of a confidential app, known only to the run that created it (null after import).",
 				Computed:      true,
@@ -181,6 +196,9 @@ func (m *appModel) body(create bool) (map[string]any, error) {
 		"tls_client_auth_san_ip":                     nullable(m.TLSSanIP),
 		"tls_client_auth_san_email":                  nullable(m.TLSSanEmail),
 		"tls_client_certificate_bound_access_tokens": m.CertBoundTokens.ValueBool(),
+		"backchannel_token_delivery_mode":            nullable(m.DeliveryMode),
+		"backchannel_client_notification_endpoint":   nullable(m.NotificationEndpoint),
+		"backchannel_user_notification":              nullable(m.UserNotification),
 	}
 	if create {
 		b["app_type"] = m.AppType.ValueString()
@@ -253,6 +271,9 @@ func (m *appModel) set(a appJSON) {
 	m.TLSSanIP = str(m.TLSSanIP, a.TLSSanIP)
 	m.TLSSanEmail = str(m.TLSSanEmail, a.TLSSanEmail)
 	m.CertBoundTokens = boolean(m.CertBoundTokens, a.CertBoundTokens)
+	m.DeliveryMode = str(m.DeliveryMode, a.DeliveryMode)
+	m.NotificationEndpoint = str(m.NotificationEndpoint, a.NotificationEndpoint)
+	m.UserNotification = str(m.UserNotification, a.UserNotification)
 	m.ClientID = types.StringValue(a.ClientID)
 	m.Confidential = types.BoolValue(a.Confidential)
 	if a.ClientSecret != nil {

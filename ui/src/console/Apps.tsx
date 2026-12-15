@@ -14,14 +14,16 @@ const APP_TYPES: [string, string, string][] = [
 ];
 const DEVICE_GRANT = "urn:ietf:params:oauth:grant-type:device_code";
 const EXCHANGE_GRANT = "urn:ietf:params:oauth:grant-type:token-exchange";
+const CIBA_GRANT = "urn:openid:params:grant-type:ciba";
 const GRANTS: [string, string][] = [
   ["authorization_code", "authorization_code"],
   ["refresh_token", "refresh_token"],
   ["client_credentials", "client_credentials"],
   [DEVICE_GRANT, "device_code"],
   [EXCHANGE_GRANT, "token-exchange"],
+  [CIBA_GRANT, "ciba"],
 ];
-const CONFIDENTIAL_ONLY = ["client_credentials", EXCHANGE_GRANT];
+const CONFIDENTIAL_ONLY = ["client_credentials", EXCHANGE_GRANT, CIBA_GRANT];
 const grantLabel = (g: string) => GRANTS.find(([v]) => v === g)?.[1] ?? g;
 
 export interface ProjectOption {
@@ -372,6 +374,9 @@ function AppForm({ app, onSaved }: { app: any; onSaved: () => void }) {
     tls_subject: tlsSubject,
     tls_value: (app[tlsSubject] as string | null) ?? "",
     cert_bound: !!app.tls_client_certificate_bound_access_tokens,
+    ciba_mode: (app.backchannel_token_delivery_mode as string | null) ?? "poll",
+    ciba_endpoint: app.backchannel_client_notification_endpoint ?? "",
+    ciba_notify: (app.backchannel_user_notification as string | undefined) ?? "email",
   });
   const [jwksError, setJwksError] = useState<string | null>(null);
   const [addOrg, setAddOrg] = useState("");
@@ -416,6 +421,14 @@ function AppForm({ app, onSaved }: { app: any; onSaved: () => void }) {
           ...Object.fromEntries(TLS_SUBJECTS.map(([k]) => [k, f.auth_method === "tls_client_auth" && k === f.tls_subject && f.tls_value.trim()
             ? (k === "tls_client_auth_subject_dn" ? f.tls_value.trimStart() : f.tls_value.trim()) : null])),
           tls_client_certificate_bound_access_tokens: f.cert_bound,
+          // CIBA settings only mean something with the grant; ping needs its endpoint.
+          ...(f.grants.includes(CIBA_GRANT)
+            ? {
+                backchannel_token_delivery_mode: f.ciba_mode,
+                backchannel_client_notification_endpoint: f.ciba_mode === "ping" ? f.ciba_endpoint.trim() || null : null,
+                backchannel_user_notification: f.ciba_notify,
+              }
+            : { backchannel_token_delivery_mode: null, backchannel_client_notification_endpoint: null }),
         }));
         if (ok) { setSaved(true); onSaved(); }
       }}>
@@ -430,6 +443,28 @@ function AppForm({ app, onSaved }: { app: any; onSaved: () => void }) {
             ))}
           </div>
         </Field>
+        {f.grants.includes(CIBA_GRANT) ? (
+          <div className="grid2">
+            <Field label="Backchannel token delivery (CIBA)" hint="poll: the app polls the token endpoint; ping: it is also called back once the user decides.">
+              <select value={f.ciba_mode} onChange={(e) => setF({ ...f, ciba_mode: e.target.value })}>
+                <option value="poll">poll</option>
+                <option value="ping">ping</option>
+              </select>
+            </Field>
+            <Field label="Notify the user by" hint="actions: send nothing; deliver the audited request event through an Actions target instead.">
+              <select value={f.ciba_notify} onChange={(e) => setF({ ...f, ciba_notify: e.target.value })}>
+                <option value="email">email</option>
+                <option value="sms">SMS</option>
+                <option value="actions">Actions webhook</option>
+              </select>
+            </Field>
+            {f.ciba_mode === "ping" ? (
+              <Field label="Client notification endpoint" hint="Called with the auth_req_id and the request's client_notification_token.">
+                <input type="url" required value={f.ciba_endpoint} onChange={(e) => setF({ ...f, ciba_endpoint: e.target.value })} />
+              </Field>
+            ) : null}
+          </div>
+        ) : null}
         <div className="grid2">
           <Field label="Redirect URIs" hint="One per line."><textarea rows={4} value={f.redirect_uris} onChange={(e) => setF({ ...f, redirect_uris: e.target.value })} /></Field>
           <Field label="Post-logout redirect URIs" hint="One per line."><textarea rows={4} value={f.post_logout} onChange={(e) => setF({ ...f, post_logout: e.target.value })} /></Field>

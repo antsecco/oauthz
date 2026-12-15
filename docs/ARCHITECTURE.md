@@ -11,8 +11,8 @@ platform written in Rust (backend) with a React UI.
 ## 1. Goals
 
 - OpenID Connect / OAuth 2.1 provider: authorization code + PKCE, refresh
-  tokens, client credentials, device authorization, token exchange
-  (RFC 8693), introspection, revocation, dynamic client registration,
+  tokens, client credentials, device authorization, backchannel
+  authentication (CIBA), token exchange (RFC 8693), introspection, revocation, dynamic client registration,
   back/front-channel logout, PAR, DPoP.
 - Multi-tenant: many isolated tenants in one deployment.
 - Rich hierarchy: tenants → (nested) organizations → teams, projects.
@@ -295,6 +295,15 @@ Implemented in `crates/authz`. Zanzibar-style:
 - Device grant: `/oauth/device_authorization` issues a device code and a
   short user code; the user approves at `/ui/device` under the same rules as
   an authorization request (account, org restriction, membership, policy).
+- Backchannel authentication (OpenID CIBA, poll and ping modes): a
+  confidential client names a user at `/oauth/bc-authorize` (`login_hint` or
+  `id_token_hint`) and gets an `auth_req_id`. The user hears of it by email,
+  SMS or, through the audited `user.backchannel_authentication_requested`
+  event, an Actions target, and approves at `/ui/ciba` from their own
+  session under the device grant's rules; only that user can open the
+  request. The client polls the token endpoint, or in ping mode is called
+  back with the `auth_req_id` (its callback details are stored sealed).
+  The tokens come from the approving session.
 - Token exchange (RFC 8693) lets a confidential client trade a user access
   token issued to or for it for one with fewer scopes or another app of the
   tenant (or a registered RFC 8707 resource indicator) as audience. The

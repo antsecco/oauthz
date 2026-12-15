@@ -118,6 +118,10 @@ async fn discovery(State(s): State<AppState>, t: Tenancy) -> Json<Value> {
         "end_session_endpoint": u("end_session"),
         "pushed_authorization_request_endpoint": u("par"),
         "device_authorization_endpoint": u("device_authorization"),
+        // CIBA §4.
+        "backchannel_authentication_endpoint": u("backchannel_authentication"),
+        "backchannel_token_delivery_modes_supported": oauthz_store::apps::DELIVERY_MODES,
+        "backchannel_user_code_parameter_supported": false,
         "scopes_supported": ["openid", "profile", "email", "phone", "offline_access", crate::auth::API_SCOPE],
         "backchannel_logout_supported": true,
         "backchannel_logout_session_supported": true,

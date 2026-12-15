@@ -40,6 +40,9 @@ struct Row {
     tls_client_auth_kind: Option<String>,
     tls_client_auth_value: Option<String>,
     tls_client_certificate_bound_access_tokens: bool,
+    backchannel_token_delivery_mode: Option<String>,
+    backchannel_client_notification_endpoint: Option<String>,
+    backchannel_user_notification: String,
 }
 
 pub fn parse_type(s: &str) -> Result<AppType> {
@@ -99,6 +102,9 @@ impl TryFrom<Row> for AppRecord {
             tls_client_auth_san_ip: None,
             tls_client_auth_san_email: None,
             tls_client_certificate_bound_access_tokens: r.tls_client_certificate_bound_access_tokens,
+            backchannel_token_delivery_mode: r.backchannel_token_delivery_mode,
+            backchannel_client_notification_endpoint: r.backchannel_client_notification_endpoint,
+            backchannel_user_notification: r.backchannel_user_notification,
         };
         set_subject(&mut app, subject);
         Ok(AppRecord { app, secret_hash })
@@ -109,11 +115,19 @@ const COLS: &str = "id, tenant_id, project_id, org_id, name, app_type, client_se
                     post_logout_redirect_uris, allowed_scopes, grant_types, allowed_orgs, require_consent, \
                     backchannel_logout_uri, frontchannel_logout_uri, jwks, token_endpoint_auth_method, \
                     require_dpop, require_par, require_signed_request_object, resource_uri, authorization_details_types, description, \
-                    tls_client_auth_kind, tls_client_auth_value, tls_client_certificate_bound_access_tokens";
+                    tls_client_auth_kind, tls_client_auth_value, tls_client_certificate_bound_access_tokens, \
+                    backchannel_token_delivery_mode, backchannel_client_notification_endpoint, backchannel_user_notification";
 
 pub const DEVICE_CODE: &str = "urn:ietf:params:oauth:grant-type:device_code";
 pub const TOKEN_EXCHANGE: &str = "urn:ietf:params:oauth:grant-type:token-exchange";
-pub const GRANT_TYPES: [&str; 5] = ["authorization_code", "refresh_token", "client_credentials", DEVICE_CODE, TOKEN_EXCHANGE];
+/// OpenID Connect CIBA Core 1.0 §10.1.
+pub const CIBA: &str = "urn:openid:params:grant-type:ciba";
+pub const GRANT_TYPES: [&str; 6] = ["authorization_code", "refresh_token", "client_credentials", DEVICE_CODE, TOKEN_EXCHANGE, CIBA];
+/// CIBA token delivery modes offered (push is not: CIBA §5 makes it the
+/// one mode that hands tokens to an endpoint the server calls).
+pub const DELIVERY_MODES: [&str; 2] = ["poll", "ping"];
+/// How a user can hear of a CIBA request.
+pub const USER_NOTIFICATIONS: [&str; 3] = ["email", "sms", "actions"];
 pub const AUTH_METHODS: [&str; 6] = ["client_secret_basic", "client_secret_post", "private_key_jwt", "tls_client_auth", "self_signed_tls_client_auth", "none"];
 
 /// The RFC 8705 subject among the `tls_client_auth_*` values, given in
@@ -146,8 +160,9 @@ fn set_subject(app: &mut App, subject: Option<(SubjectKind, String)>) {
     }
 }
 
-/// Grant types only confidential clients may use.
-const CONFIDENTIAL_GRANTS: [&str; 2] = ["client_credentials", TOKEN_EXCHANGE];
+/// Grant types only confidential clients may use (CIBA §4: the client
+/// authenticates at the backchannel endpoint).
+const CONFIDENTIAL_GRANTS: [&str; 3] = ["client_credentials", TOKEN_EXCHANGE, CIBA];
 
 /// May `app` use `grant`: registered for it, and fit for its kind.
 pub fn may_use_grant(app: &App, grant: &str) -> bool {
@@ -437,6 +452,30 @@ pub struct AppPatch {
     #[serde(default, deserialize_with = "crate::double_option")]
     pub tls_client_auth_san_email: Option<Option<String>>,
     pub tls_client_certificate_bound_access_tokens: Option<bool>,
+    #[serde(default, deserialize_with = "crate::double_option")]
+    pub backchannel_token_delivery_mode: Option<Option<String>>,
+    #[serde(default, deserialize_with = "crate::double_option")]
+    pub backchannel_client_notification_endpoint: Option<Option<String>>,
+    pub backchannel_user_notification: Option<String>,
+}
+
+/// CIBA settings: a known delivery mode and user channel; ping needs the
+/// client's notification endpoint, and only ping may have one.
+fn check_backchannel(app: &App) -> Result<()> {
+    if let Some(m) = &app.backchannel_token_delivery_mode
+        && !DELIVERY_MODES.contains(&m.as_str())
+    {
+        return Err(StoreError::Invalid(format!("unsupported backchannel_token_delivery_mode {m:?} (poll or ping)")));
+    }
+    if !USER_NOTIFICATIONS.contains(&app.backchannel_user_notification.as_str()) {
+        return Err(StoreError::Invalid(format!("unsupported backchannel_user_notification {:?} (email, sms or actions)", app.backchannel_user_notification)));
+    }
+    let ping = app.backchannel_token_delivery_mode.as_deref() == Some("ping");
+    match (ping, app.backchannel_client_notification_endpoint.is_some()) {
+        (true, false) => Err(StoreError::Invalid("ping mode requires backchannel_client_notification_endpoint".into())),
+        (false, true) => Err(StoreError::Invalid("backchannel_client_notification_endpoint is only for ping mode".into())),
+        _ => Ok(()),
+    }
 }
 
 /// The most `authorization_details` types an app may list.
@@ -533,6 +572,16 @@ pub async fn update(tx: &mut AuditedTx, app_id: AppId, p: AppPatch) -> Result<Ap
     if let Some(v) = p.tls_client_certificate_bound_access_tokens {
         app.tls_client_certificate_bound_access_tokens = v;
     }
+    if let Some(v) = p.backchannel_token_delivery_mode {
+        app.backchannel_token_delivery_mode = v;
+    }
+    if let Some(v) = p.backchannel_client_notification_endpoint {
+        app.backchannel_client_notification_endpoint = v;
+    }
+    if let Some(v) = p.backchannel_user_notification {
+        app.backchannel_user_notification = v;
+    }
+    check_backchannel(&app)?;
     let confidential = is_confidential(app.app_type);
     if let Some(v) = p.grant_types {
         check_grant_types(confidential, &v)?;
@@ -553,7 +602,9 @@ pub async fn update(tx: &mut AuditedTx, app_id: AppId, p: AppPatch) -> Result<Ap
                 backchannel_logout_uri = $11, frontchannel_logout_uri = $12, jwks = $13,
                 token_endpoint_auth_method = $14, require_dpop = $15, require_par = $16, resource_uri = $17,
                 require_signed_request_object = $18, authorization_details_types = $19,
-                tls_client_auth_kind = $20, tls_client_auth_value = $21, tls_client_certificate_bound_access_tokens = $22, updated_at = now()
+                tls_client_auth_kind = $20, tls_client_auth_value = $21, tls_client_certificate_bound_access_tokens = $22,
+                backchannel_token_delivery_mode = $23, backchannel_client_notification_endpoint = $24, backchannel_user_notification = $25,
+                updated_at = now()
           WHERE id = $1 AND tenant_id = $2",
     )
     .bind(app_id.to_string())
@@ -578,6 +629,9 @@ pub async fn update(tx: &mut AuditedTx, app_id: AppId, p: AppPatch) -> Result<Ap
     .bind(subject.as_ref().map(|(k, _)| k.as_str()))
     .bind(subject.as_ref().map(|(_, v)| v))
     .bind(app.tls_client_certificate_bound_access_tokens)
+    .bind(&app.backchannel_token_delivery_mode)
+    .bind(&app.backchannel_client_notification_endpoint)
+    .bind(&app.backchannel_user_notification)
     .execute(tx.conn())
     .await
     .map_err(crate::error::conflict_as(|| "another app already uses this resource_uri".into()))?;
@@ -595,6 +649,9 @@ pub async fn update(tx: &mut AuditedTx, app_id: AppId, p: AppPatch) -> Result<Ap
         "authorization_details_types": app.authorization_details_types,
         "tls_client_auth": subject.as_ref().map(|(k, v)| json!({"field": k.field(), "value": v})),
         "tls_client_certificate_bound_access_tokens": app.tls_client_certificate_bound_access_tokens,
+        "backchannel_token_delivery_mode": app.backchannel_token_delivery_mode,
+        "backchannel_client_notification_endpoint": app.backchannel_client_notification_endpoint,
+        "backchannel_user_notification": app.backchannel_user_notification,
     })));
     Ok(app)
 }

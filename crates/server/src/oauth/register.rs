@@ -58,6 +58,11 @@ struct Metadata {
     /// RFC 8705 §3.4.
     #[serde(default)]
     tls_client_certificate_bound_access_tokens: bool,
+    /// CIBA §4.
+    backchannel_token_delivery_mode: Option<String>,
+    backchannel_client_notification_endpoint: Option<String>,
+    #[serde(default)]
+    backchannel_user_code_parameter: bool,
     /// RFC 7592 §2.2: an update repeats the client's id and may repeat its secret.
     client_id: Option<String>,
     client_secret: Option<String>,
@@ -81,6 +86,8 @@ struct Plan {
     authorization_details_types: Vec<String>,
     tls_client_auth: Option<(SubjectKind, String)>,
     bound: bool,
+    delivery_mode: Option<String>,
+    notification_endpoint: Option<String>,
 }
 
 fn metadata_error(d: impl Into<String>) -> OAuthError {
@@ -146,7 +153,14 @@ fn plan(s: &AppState, settings: &oauthz_domain::TenantSettings, m: Metadata) -> 
     for uri in &m.post_logout_redirect_uris {
         oauthz_oidc::redirect::validate_registration(uri, dev_mode(s)).map_err(|e| metadata_error(format!("post_logout_redirect_uris: {e}")))?;
     }
-    for (field, uri) in [("backchannel_logout_uri", &m.backchannel_logout_uri), ("frontchannel_logout_uri", &m.frontchannel_logout_uri)] {
+    if m.backchannel_user_code_parameter {
+        return Err(metadata_error("backchannel_user_code_parameter is not supported"));
+    }
+    for (field, uri) in [
+        ("backchannel_logout_uri", &m.backchannel_logout_uri),
+        ("frontchannel_logout_uri", &m.frontchannel_logout_uri),
+        ("backchannel_client_notification_endpoint", &m.backchannel_client_notification_endpoint),
+    ] {
         if let Some(u) = uri {
             logout_uri_problem(s, field, u).map_err(metadata_error)?;
         }
@@ -182,6 +196,8 @@ fn plan(s: &AppState, settings: &oauthz_domain::TenantSettings, m: Metadata) -> 
         authorization_details_types: m.authorization_details_types,
         tls_client_auth,
         bound: m.tls_client_certificate_bound_access_tokens,
+        delivery_mode: m.backchannel_token_delivery_mode,
+        notification_endpoint: m.backchannel_client_notification_endpoint,
     })
 }
 
@@ -223,6 +239,8 @@ fn render(s: &AppState, t: &Tenancy, app: &App) -> Value {
         ("frontchannel_logout_uri", app.frontchannel_logout_uri.clone().map(Value::from)),
         ("authorization_details_types", (!app.authorization_details_types.is_empty()).then(|| json!(app.authorization_details_types))),
         ("tls_client_certificate_bound_access_tokens", app.tls_client_certificate_bound_access_tokens.then_some(Value::Bool(true))),
+        ("backchannel_token_delivery_mode", app.backchannel_token_delivery_mode.clone().map(Value::from)),
+        ("backchannel_client_notification_endpoint", app.backchannel_client_notification_endpoint.clone().map(Value::from)),
     ] {
         if let Some(val) = val {
             v[k] = val;
@@ -248,6 +266,8 @@ fn logout_patch(p: &Plan) -> AppPatch {
         backchannel_logout_uri: Some(p.backchannel_logout_uri.clone()),
         frontchannel_logout_uri: Some(p.frontchannel_logout_uri.clone()),
         authorization_details_types: Some(p.authorization_details_types.clone()),
+        backchannel_token_delivery_mode: Some(p.delivery_mode.clone()),
+        backchannel_client_notification_endpoint: Some(p.notification_endpoint.clone()),
         ..Default::default()
     }
 }

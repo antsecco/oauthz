@@ -217,7 +217,7 @@ pub struct Decide {
 }
 
 /// The signed-in session of the hosted UI (cookie plus CSRF header).
-async fn browser_session(s: &AppState, t: &Tenancy, headers: &HeaderMap) -> Result<oauthz_store::oauth::Session, ApiError> {
+pub(super) async fn browser_session(s: &AppState, t: &Tenancy, headers: &HeaderMap) -> Result<oauthz_store::oauth::Session, ApiError> {
     if !crate::auth::has_csrf_header(headers) {
         return Err(ApiError::forbidden("cookie-authenticated requests need the X-OAuthz-CSRF header"));
     }
@@ -258,7 +258,7 @@ pub async fn decide(State(s): State<AppState>, t: Tenancy, Meta(meta): Meta, hea
         return Err(ApiError::forbidden("devices cannot be approved while impersonating"));
     }
     if d.approve {
-        check_org(&s, &t, &row, &session, &user, &meta).await?;
+        check_org(&s, &t, row.org_id.as_deref(), &session, &user, &meta).await?;
     }
     let at = auth_time(&session.auth_events).ok_or_else(|| ApiError::unauthorized("sign in again"))?;
     let actor = oauthz_store::Actor { kind: oauthz_store::ActorKind::User, id: Some(user.id.into()), cred_id: None, impersonator: None };
@@ -286,19 +286,21 @@ pub async fn decide(State(s): State<AppState>, t: Tenancy, Meta(meta): Meta, hea
     Ok(StatusCode::NO_CONTENT)
 }
 
-async fn check_org(
+/// Approving a request made in an org's context: the user must be a member
+/// and meet the org's sign-in policy.
+pub(super) async fn check_org(
     s: &AppState,
     t: &Tenancy,
-    row: &store::DeviceCode,
+    org: Option<&str>,
     session: &oauthz_store::oauth::Session,
     user: &oauthz_domain::User,
     meta: &RequestMeta,
 ) -> Result<(), ApiError> {
-    let Some(org) = &row.org_id else { return Ok(()) };
+    let Some(org) = org else { return Ok(()) };
     let org_id: OrgId = org.parse().map_err(|_| ApiError::bad_request("bad org"))?;
     let member = s.authz(t.tenant_id).check(&ObjectRef::from_zid(org_id), "member", &ObjectRef::from_zid(user.id).subject()).await?;
     if !member {
-        return Err(ApiError::forbidden("you are not a member of the organization this device asks for"));
+        return Err(ApiError::forbidden("you are not a member of the organization this request is for"));
     }
     let unmet = effective_policy(s, t, org_id).await?.evaluate(&SessionContext {
         events: &session.auth_events,

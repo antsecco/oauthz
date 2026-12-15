@@ -67,6 +67,8 @@ event_types! {
     ConsentGranted         => "user.consent_granted",      "A user granted an application access";
     ConsentRevoked         => "user.consent_revoked",      "A user revoked an application's access";
     DeviceAuthorizationDecided => "user.device_authorization_decided", "A user approved or denied a device's sign-in request (RFC 8628)";
+    BackchannelAuthenticationRequested => "user.backchannel_authentication_requested", "An application asked a user to approve a sign-in on another device (CIBA); the data holds the approval link, for an Actions execution to deliver";
+    BackchannelAuthenticationDecided => "user.backchannel_authentication_decided", "A user approved or denied an application's backchannel sign-in request (CIBA)";
     UserRegistered         => "user.registered",           "A user signed up";
     MfaReset               => "user.mfa_reset",            "An administrator removed a user's second factors";
     PasswordReset          => "user.password_reset",       "A user reset a forgotten password with an emailed code";

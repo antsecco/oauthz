@@ -65,7 +65,8 @@ fn bucket(path: &str, method: &Method) -> Option<(&'static str, u32)> {
     if path.starts_with("/oauth/device/") {
         return Some(("device", 4));
     }
-    if ["/oauth/token", "/oauth/introspect", "/oauth/revoke", "/oauth/par", "/oauth/device_authorization"].contains(&path) {
+    // A backchannel authentication request also sends the user a message.
+    if ["/oauth/token", "/oauth/introspect", "/oauth/revoke", "/oauth/par", "/oauth/device_authorization", "/oauth/bc-authorize"].contains(&path) {
         return Some(("token", 1));
     }
     if path.starts_with("/api/") || path.starts_with("/scim/") || path.starts_with("/oauth/") || path.starts_with("/login") {
@@ -455,6 +456,7 @@ mod tests {
         assert_eq!(bucket("/login/flows/x/password", &Method::POST).map(|b| b.0), Some("login"));
         assert_eq!(bucket("/oauth/token", &Method::POST).map(|b| b.0), Some("token"));
         assert_eq!(bucket("/oauth/par", &Method::POST).map(|b| b.0), Some("token"));
+        assert_eq!(bucket("/oauth/bc-authorize", &Method::POST).map(|b| b.0), Some("token"));
         assert_eq!(bucket("/oauth/device/decide", &Method::POST).map(|b| b.0), Some("device"));
         assert_eq!(bucket("/api/v1/me", &Method::GET).map(|b| b.0), Some("api"));
         assert_eq!(bucket("/healthz", &Method::GET), None);

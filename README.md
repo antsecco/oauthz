@@ -21,8 +21,8 @@ Postgres.
   links, TOTP, social login, OIDC, SAML 2.0 and LDAP, with per-org policies
   (SSO-only, MFA, re-authentication, email domains, IP allow-lists) enforced
   by step-up.
-- **Standards**: OAuth 2.1 / OIDC with PKCE, PAR, DPoP, device flow, token
-  exchange, back- and front-channel logout; SCIM 2.0.
+- **Standards**: OAuth 2.1 / OIDC with PKCE, PAR, DPoP, device flow, CIBA,
+  token exchange, back- and front-channel logout; SCIM 2.0.
 - **Authorization**: Zanzibar-style ReBAC with custom roles, service accounts,
   personal access tokens and audited impersonation.
 - **Built to operate**: every write audited (hash-chained, streamed as JSON
