@@ -363,7 +363,12 @@ async fn code_grant(s: &AppState, t: &Tenancy, ctx: AuditCtx, app: &AppRecord, f
     let code = f.code.as_deref().ok_or_else(|| OAuthError::invalid_request("code is required"))?;
     let audience = resource_audience(s, t, f.resource.as_deref()).await?;
     let code_hash = hash(code);
-    for _ in 0..REDEEM_ATTEMPTS {
+    // Each attempt either settles the redemption (a body or an error) or
+    // finds that the row changed after it was read and starts over.
+    let mut issued = None;
+    let mut attempts = 0;
+    while issued.is_none() && attempts < REDEEM_ATTEMPTS {
+        attempts += 1;
         let attempt: Result<Option<Value>, OAuthError> = {
             let row = store::code(&s.db, t.tenant_id, &code_hash).await.map_err(db_error)?;
             let facts = CodeFacts {
@@ -444,11 +449,9 @@ async fn code_grant(s: &AppState, t: &Tenancy, ctx: AuditCtx, app: &AppRecord, f
                 _ => Err(OAuthError::invalid_grant("invalid, expired or mismatched authorization code")),
             }
         };
-        if let Some(body) = attempt? {
-            return Ok(body);
-        }
+        issued = attempt?;
     }
-    Err(changed())
+    issued.ok_or_else(changed)
 }
 
 /// `presented` is the thumbprint of the request's certificate, which a
@@ -473,7 +476,12 @@ async fn refresh_grant(
         Some(sc) => Some(scope::parse(sc).map_err(OAuthError::invalid_scope)?),
         None => None,
     };
-    for _ in 0..REDEEM_ATTEMPTS {
+    // Each attempt either settles the redemption (a body or an error) or
+    // finds that the row changed after it was read and starts over.
+    let mut issued = None;
+    let mut attempts = 0;
+    while issued.is_none() && attempts < REDEEM_ATTEMPTS {
+        attempts += 1;
         let attempt: Result<Option<Value>, OAuthError> = {
             let row = store::refresh(&s.db, t.tenant_id, &rt_hash).await.map_err(db_error)?;
             // A DPoP-bound refresh token only works with a proof of the same key
@@ -568,11 +576,9 @@ async fn refresh_grant(
                 _ => Err(OAuthError::invalid_grant("invalid, expired or revoked refresh token")),
             }
         };
-        if let Some(body) = attempt? {
-            return Ok(body);
-        }
+        issued = attempt?;
     }
-    Err(changed())
+    issued.ok_or_else(changed)
 }
 
 /// RFC 8707: a token requested for `resource` names it as its audience.

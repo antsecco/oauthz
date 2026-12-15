@@ -276,7 +276,12 @@ pub async fn ciba_grant(
 ) -> Result<Value, OAuthError> {
     let id = auth_req_id.ok_or_else(|| OAuthError::invalid_request("auth_req_id is required"))?;
     let id_hash = hash(id);
-    for _ in 0..super::token::REDEEM_ATTEMPTS {
+    // Each attempt either settles the redemption (a body or an error) or
+    // finds that the row changed after it was read and starts over.
+    let mut issued = None;
+    let mut attempts = 0;
+    while issued.is_none() && attempts < super::token::REDEEM_ATTEMPTS {
+        attempts += 1;
         let attempt: Result<Option<Value>, OAuthError> = {
             let row = store::get(&s.db, t.tenant_id, &id_hash).await.map_err(server_error)?;
             let Some(row) = row.filter(|r| r.app_id == app.app.id.to_string()) else {
@@ -353,11 +358,9 @@ pub async fn ciba_grant(
                 _ => Err(OAuthError::invalid_grant("the auth_req_id was already used")),
             }
         };
-        if let Some(body) = attempt? {
-            return Ok(body);
-        }
+        issued = attempt?;
     }
-    Err(super::token::changed())
+    issued.ok_or_else(super::token::changed)
 }
 
 // ---------------------------------------------------------------------------

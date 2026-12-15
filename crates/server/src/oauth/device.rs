@@ -130,7 +130,12 @@ pub async fn device_grant(
 ) -> Result<Value, OAuthError> {
     let code = device_code.ok_or_else(|| OAuthError::invalid_request("device_code is required"))?;
     let code_hash = hash(code);
-    for _ in 0..super::token::REDEEM_ATTEMPTS {
+    // Each attempt either settles the redemption (a body or an error) or
+    // finds that the row changed after it was read and starts over.
+    let mut issued = None;
+    let mut attempts = 0;
+    while issued.is_none() && attempts < super::token::REDEEM_ATTEMPTS {
+        attempts += 1;
         let attempt: Result<Option<Value>, OAuthError> = {
             let row = store::get(&s.db, t.tenant_id, &code_hash).await.map_err(server_error)?;
             let Some(row) = row.filter(|r| r.app_id == app.app.id.to_string()) else {
@@ -209,11 +214,9 @@ pub async fn device_grant(
                 _ => Err(OAuthError::invalid_grant("the device code was already used")),
             }
         };
-        if let Some(body) = attempt? {
-            return Ok(body);
-        }
+        issued = attempt?;
     }
-    Err(super::token::changed())
+    issued.ok_or_else(super::token::changed)
 }
 
 // ---------------------------------------------------------------------------
