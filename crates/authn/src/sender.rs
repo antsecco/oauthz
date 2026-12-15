@@ -171,7 +171,8 @@ pub enum SmsProvider {
 async fn post_signed(http: &reqwest::Client, endpoint: &str, key: &str, kind: &str, body: serde_json::Value) -> Result<(), SendError> {
     let bytes = body.to_string().into_bytes();
     let ts = time::OffsetDateTime::now_utc().unix_timestamp();
-    http.post(endpoint)
+    let r = http
+        .post(endpoint)
         .timeout(std::time::Duration::from_secs(15))
         .header("content-type", "application/json")
         .header("oauthz-kind", kind)
@@ -181,6 +182,11 @@ async fn post_signed(http: &reqwest::Client, endpoint: &str, key: &str, kind: &s
         .await
         .and_then(|r| r.error_for_status())
         .map_err(|e| SendError::Provider(e.to_string()))?;
+    // The server's client follows no redirects, so a 3xx means nothing was
+    // delivered: callers (CIBA among them) must not count it as sent.
+    if !r.status().is_success() {
+        return Err(SendError::Provider(format!("provider answered {}", r.status())));
+    }
     Ok(())
 }
 
@@ -304,6 +310,22 @@ mod tests {
         let sig = h.get("oauthz-signature").unwrap().to_str().unwrap();
         let now = time::OffsetDateTime::now_utc().unix_timestamp();
         oauthz_domain::webhook::verify(sig, "k", body.as_bytes(), now, 60).unwrap();
+    }
+
+    #[tokio::test]
+    async fn a_redirecting_or_unreachable_http_provider_has_not_delivered() {
+        let app = Router::new().fallback(post(|| async { axum::response::Redirect::temporary("https://elsewhere.example/hook") }));
+        let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = l.local_addr().unwrap();
+        tokio::spawn(async move { axum::serve(l, app).await.unwrap() });
+        // As the server's client: redirects are not followed.
+        let http = reqwest::Client::builder().redirect(reqwest::redirect::Policy::none()).build().unwrap();
+        let sms = SmsProvider::Http { endpoint: format!("http://{addr}/sms"), signing_key: "k".into() };
+        let e = sms.send(&http, &SmsMessage { to: "+14155550123".into(), text: "x".into() }).await.unwrap_err();
+        assert!(matches!(&e, SendError::Provider(m) if m.contains("307")), "{e:?}");
+        let down = SmsProvider::Http { endpoint: "http://127.0.0.1:9/sms".into(), signing_key: "k".into() };
+        let e = down.send(&http, &SmsMessage { to: "+14155550123".into(), text: "x".into() }).await.unwrap_err();
+        assert!(matches!(e, SendError::Provider(_)), "{e:?}");
     }
 
     type Mails = Arc<Mutex<Vec<String>>>;

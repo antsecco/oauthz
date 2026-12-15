@@ -172,7 +172,7 @@ def query_params(sources, name):
     return params
 
 
-CRUD = {"list": "List {plural}", "create": "Create {one}", "get_one": "Get {one}", "get": "Get {one}", "update": "Update {one}", "remove": "Delete {one}", "delete": "Delete {one}"}
+CRUD = {"list": "List {plural}", "create": "Create {one}", "get_one": "Get {one}", "get": "Get {one}", "update": "Update {one}", "remove": "Delete {one}", "delete": "Delete {one}", "revoke": "Revoke {one}"}
 
 
 NAMED = {
@@ -193,7 +193,6 @@ NAMED = {
     "deliveries": "Recent delivery attempts of a target",
     "verify": "Verify domain ownership (DNS TXT record)",
     "rotate": "Rotate the tenant's signing key",
-    "revoke": "Revoke a SCIM token",
     "list_sa": "List service accounts",
     "create_sa": "Create a service account",
     "get_sa": "Get a service account",
@@ -230,6 +229,13 @@ NAMED = {
 }
 
 
+# Request bodies that need at least one of some fields, which the Rust
+# types (all optional) cannot say: each entry is the alternatives.
+AT_LEAST_ONE = {
+    "post /api/v1/users": ["username", "email"],
+}
+
+
 def summary(doc: str, name: str, path: str) -> str:
     if doc:
         first = re.split(r"(?<=[.:])\s", doc)[0].rstrip(".:")
@@ -260,6 +266,8 @@ def operation(file: pathlib.Path, sources, src, path, method, name):
     if b := re.search(r"Json\((?:mut )?\w+\): Json<([A-Za-z_:<>]+)>", sig):
         bt = b.group(1).split("::")[-1]
         body = schema("Value") if bt == "Value" else object_schema(sources, bt)
+        if alts := AT_LEAST_ONE.get(f"{method} {path}"):
+            body = {**body, "anyOf": [{"required": [f], "properties": {f: {"type": "string"}}} for f in alts]}
         op["requestBody"] = {"required": True, "content": {"application/json": {"schema": body}}}
     ret = sig.split("->", 1)[1] if "->" in sig else ""
     if "StatusCode, Json" in ret or "(StatusCode, Json" in ret:

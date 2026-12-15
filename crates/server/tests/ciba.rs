@@ -260,12 +260,13 @@ async fn ciba_poll_mode() {
     let odd = id(&w.ask(&bank, &[("login_hint", "carol")]).await);
     w.sql("UPDATE backchannel_requests SET status = 'approved' WHERE status = 'pending'").await;
     assert_eq!(err(&w.poll(&bank, &odd).await), "invalid_grant");
-    // A stored session id that does not parse is a server error.
+    // A stored session id that names no session is a session that ended.
     let corrupt = id(&w.ask(&bank, &[("login_hint", "carol")]).await);
     w.sql("ALTER TABLE backchannel_requests DROP CONSTRAINT backchannel_requests_session_id_fkey").await;
     w.sql("UPDATE backchannel_requests SET status = 'approved', session_id = 'not-a-session' WHERE status = 'pending'").await;
     let r = w.poll(&bank, &corrupt).await;
-    assert_eq!((r.0, err(&r)), (StatusCode::INTERNAL_SERVER_ERROR, "server_error".into()), "{}", r.1);
+    assert_eq!((r.0, err(&r)), (StatusCode::BAD_REQUEST, "invalid_grant".into()), "{}", r.1);
+    assert!(r.1["error_description"].as_str().unwrap().contains("session has ended"), "{}", r.1);
 
     // A locked account cannot decide; nor can a session without a sign-in.
     let carol_ui = browser_sign_in(&app, BASE, "carol", PASSWORD).await;
@@ -389,6 +390,89 @@ async fn ciba_organizations() {
     let (s, tokens) = w.poll(&bank, &on_host).await;
     assert_eq!(s, StatusCode::OK, "{tokens}");
     assert_eq!(jwt_claims(tokens["access_token"].as_str().unwrap())["org_id"], alpha.as_str());
+    // The decision is audited for the org.
+    let orgs: Vec<Option<String>> = sqlx::query_scalar("SELECT org_id FROM audit_events WHERE event_type = 'user.backchannel_authentication_decided'")
+        .fetch_all(&w.state.db)
+        .await
+        .unwrap();
+    assert_eq!(orgs, [Some(alpha.clone())]);
+
+    // Approved, then removed from the org: no org-bound tokens (as for
+    // authorization codes, REQ-CMB-09-1).
+    let left = id(&w.post(&org_host, "/oauth/bc-authorize", &bank, &[("login_hint", "bob"), ("scope", "openid")]).await);
+    assert_eq!(w.decide(&bob_ui, &w.link_to("bob@example.com"), true).await.status, StatusCode::NO_CONTENT);
+    let (s, _) = w.api(Method::DELETE, &format!("/api/v1/orgs/{alpha}/members/{bob}"), None).await;
+    assert_eq!(s, StatusCode::NO_CONTENT);
+    let r = w.poll(&bank, &left).await;
+    assert_eq!(err(&r), "invalid_grant");
+    assert!(r.1["error_description"].as_str().unwrap().contains("no longer a member"), "{}", r.1);
+
+    let rejoin = || async {
+        let (s, _) = w.api(Method::POST, &format!("/api/v1/orgs/{alpha}/members"), Some(json!({"principal_id": bob, "role": "member"}))).await;
+        assert_eq!(s, StatusCode::NO_CONTENT);
+    };
+    rejoin().await;
+
+    // Removed while the tokens are minted: none are issued.
+    let removals = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    acting_hook(&app, &w.su, {
+        let (app, tok, path, left) = (app.clone(), w.su.clone(), format!("/api/v1/orgs/{alpha}/members/{bob}"), removals.clone());
+        move || {
+            let (app, tok, path, left) = (app.clone(), tok.clone(), path.clone(), left.clone());
+            async move {
+                if left.swap(0, std::sync::atomic::Ordering::SeqCst) > 0 {
+                    assert_eq!(call(&app, Method::DELETE, BASE, &path, Some(&tok), None).await.0, StatusCode::NO_CONTENT);
+                }
+            }
+        }
+    })
+    .await;
+    let minting = id(&w.post(&org_host, "/oauth/bc-authorize", &bank, &[("login_hint", "bob"), ("scope", "openid")]).await);
+    assert_eq!(w.decide(&bob_ui, &w.link_to("bob@example.com"), true).await.status, StatusCode::NO_CONTENT);
+    removals.store(1, std::sync::atomic::Ordering::SeqCst);
+    let r = w.poll(&bank, &minting).await;
+    assert!(r.1["error_description"].as_str().unwrap().contains("no longer a member"), "{}", r.1);
+    rejoin().await;
+
+    // Expired while waiting for the lock: nothing is issued or consumed.
+    let slow = id(&w.post(&org_host, "/oauth/bc-authorize", &bank, &[("login_hint", "bob"), ("scope", "openid")]).await);
+    assert_eq!(w.decide(&bob_ui, &w.link_to("bob@example.com"), true).await.status, StatusCode::NO_CONTENT);
+    let r = expiring_while_locked(&w.state.db, "backchannel_requests", {
+        let (app, cid, secret) = (app.clone(), bank.id.clone(), bank.secret.clone());
+        async move {
+            let pairs = [("client_id", cid.as_str()), ("client_secret", secret.as_str()), ("grant_type", CIBA), ("auth_req_id", slow.as_str())];
+            raw(&app, Method::POST, "/oauth/token", &[("content-type", FORM.into())], Some(enc(&pairs))).await
+        }
+    })
+    .await;
+    assert_eq!(r.json()["error"], "expired_token", "{}", r.json());
+    let consumed: i64 = sqlx::query_scalar("SELECT count(*) FROM backchannel_requests WHERE status = 'consumed'").fetch_one(&w.state.db).await.unwrap();
+    assert_eq!(consumed, 1, "only the first approval");
+}
+
+/// A request that changes while its tokens are minted is read again
+/// (REQ-OAUTH-CODE-001); one that keeps changing yields nothing and stays
+/// redeemable.
+#[tokio::test]
+async fn ciba_redemption_starts_over_when_the_request_changes() {
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    let Ctx { app, state, super_token, _guard: _g, .. } = skip_without_db!();
+    let w = World { app: app.clone(), state, su: super_token };
+    w.user("alice", true).await;
+    let bank = w.client(json!({"name": "Bank"})).await;
+    let changes = Arc::new(AtomicUsize::new(usize::MAX));
+    let bump = "UPDATE backchannel_requests SET expires_at = expires_at + interval '1 second'";
+    changing_hook(&app, &w.su, w.state.db.clone(), bump, changes.clone()).await;
+    let req = id(&w.ask(&bank, &[("login_hint", "alice")]).await);
+    let alice_ui = browser_sign_in(&app, BASE, "alice", PASSWORD).await;
+    assert_eq!(w.decide(&alice_ui, &w.link_to("alice@example.com"), true).await.status, StatusCode::NO_CONTENT);
+    let r = w.poll(&bank, &req).await;
+    assert!(r.1["error_description"].as_str().unwrap().contains("changed while it was being redeemed"), "{}", r.1);
+    changes.store(1, Ordering::SeqCst);
+    let (s, tokens) = w.poll(&bank, &req).await;
+    assert_eq!(s, StatusCode::OK, "{tokens}");
+    assert_eq!(changes.load(Ordering::SeqCst), 0, "read again once");
 }
 
 #[tokio::test]
@@ -403,9 +487,10 @@ async fn ciba_ping_mode() {
     // The receiver is plain http on loopback, which only dev mode accepts.
     sqlx::query("UPDATE apps SET backchannel_client_notification_endpoint = $1").bind(&hook).execute(&w.state.db).await.unwrap();
     assert_eq!(err(&w.ask(&bank, &[("login_hint", "alice")]).await), "invalid_request", "no notification token");
+    // A bearer token (RFC 6750 b64token) of at most 1024 characters.
     let long = "t".repeat(1025);
-    for t in ["", long.as_str()] {
-        assert_eq!(err(&w.ask(&bank, &[("login_hint", "alice"), ("client_notification_token", t)]).await), "invalid_request");
+    for t in ["", long.as_str(), "has space", "has:colon", "pad=ding", "==", "line\nbreak"] {
+        assert_eq!(err(&w.ask(&bank, &[("login_hint", "alice"), ("client_notification_token", t)]).await), "invalid_request", "{t:?}");
     }
     let alice_ui = browser_sign_in(&app, BASE, "alice", PASSWORD).await;
     let wait = |n: usize| {
@@ -422,12 +507,12 @@ async fn ciba_ping_mode() {
     };
 
     // Approved: the client is told, with its token, and collects the tokens.
-    let approved = id(&w.ask(&bank, &[("login_hint", "alice"), ("client_notification_token", "tok-1")]).await);
+    let approved = id(&w.ask(&bank, &[("login_hint", "alice"), ("client_notification_token", "Tok-1.2_3~4+5/6==")]).await);
     assert_eq!(w.decide(&alice_ui, &w.link_to("alice@example.com"), true).await.status, StatusCode::NO_CONTENT);
     wait(1).await;
     {
         let s = seen.lock().unwrap();
-        assert_eq!(s[0].0.get("authorization").unwrap(), "Bearer tok-1");
+        assert_eq!(s[0].0.get("authorization").unwrap(), "Bearer Tok-1.2_3~4+5/6==");
         assert_eq!(s[0].1, json!({"auth_req_id": approved}));
     }
     assert_eq!(w.poll(&bank, &approved).await.0, StatusCode::OK);
@@ -437,6 +522,42 @@ async fn ciba_ping_mode() {
     wait(2).await;
     assert_eq!(seen.lock().unwrap()[1].1, json!({"auth_req_id": denied}));
     assert_eq!(err(&w.poll(&bank, &denied).await), "access_denied");
+
+    // The token was given for the endpoint registered then: once the client
+    // registers another, it is not sent there.
+    let (moved, moved_seen) = receiver(json!({})).await;
+    id(&w.ask(&bank, &[("login_hint", "alice"), ("client_notification_token", "tok-moved")]).await);
+    sqlx::query("UPDATE apps SET backchannel_client_notification_endpoint = $1").bind(&moved).execute(&w.state.db).await.unwrap();
+    assert_eq!(w.decide(&alice_ui, &w.link_to("alice@example.com"), true).await.status, StatusCode::NO_CONTENT);
+    tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+    assert_eq!((seen.lock().unwrap().len(), moved_seen.lock().unwrap().len()), (2, 0));
+    // A request stored before the endpoint was kept names no endpoint, so
+    // its token goes nowhere, not even to the current one.
+    id(&w.ask(&bank, &[("login_hint", "alice"), ("client_notification_token", "tok-new")]).await);
+    let link = w.link_to("alice@example.com");
+    let legacy = serde_json::to_vec(&json!({"auth_req_id": "legacy", "client_notification_token": "tok-legacy"})).unwrap();
+    sqlx::query("UPDATE backchannel_requests SET ping_sealed = $2 WHERE id = $1")
+        .bind(&link)
+        .bind(w.state.sealer.seal(&oauthz_store::ciba::seal_context(&link), &legacy))
+        .execute(&w.state.db)
+        .await
+        .unwrap();
+    assert_eq!(w.decide(&alice_ui, &link, true).await.status, StatusCode::NO_CONTENT);
+    tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+    assert!(moved_seen.lock().unwrap().is_empty());
+    // An endpoint that redirects has not been told (redirects are not
+    // followed): logged, and the decision stands.
+    let redirecting = {
+        let app = axum::Router::new().fallback(|| async { axum::response::Redirect::temporary("https://elsewhere.example/") });
+        let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = l.local_addr().unwrap();
+        tokio::spawn(async move { axum::serve(l, app).await.unwrap() });
+        format!("http://{addr}/ping")
+    };
+    sqlx::query("UPDATE apps SET backchannel_client_notification_endpoint = $1").bind(&redirecting).execute(&w.state.db).await.unwrap();
+    id(&w.ask(&bank, &[("login_hint", "alice"), ("client_notification_token", "tok-redirected")]).await);
+    assert_eq!(w.decide(&alice_ui, &w.link_to("alice@example.com"), true).await.status, StatusCode::NO_CONTENT);
+    tokio::time::sleep(std::time::Duration::from_millis(300)).await;
 
     // An endpoint that does not answer: the decision stands.
     w.sql("UPDATE apps SET backchannel_client_notification_endpoint = 'http://127.0.0.1:1/x'").await;

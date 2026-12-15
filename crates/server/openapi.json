@@ -8768,7 +8768,7 @@
         "tags": [
           "registration_tokens"
         ],
-        "summary": "Revoke a SCIM token",
+        "summary": "Revoke registration token",
         "parameters": [
           {
             "name": "id",
@@ -10380,7 +10380,7 @@
         "tags": [
           "Organizations"
         ],
-        "summary": "Revoke a SCIM token",
+        "summary": "Revoke setup link",
         "parameters": [
           {
             "name": "id",
@@ -12519,7 +12519,29 @@
                       "null"
                     ]
                   }
-                }
+                },
+                "anyOf": [
+                  {
+                    "required": [
+                      "username"
+                    ],
+                    "properties": {
+                      "username": {
+                        "type": "string"
+                      }
+                    }
+                  },
+                  {
+                    "required": [
+                      "email"
+                    ],
+                    "properties": {
+                      "email": {
+                        "type": "string"
+                      }
+                    }
+                  }
+                ]
               }
             }
           }

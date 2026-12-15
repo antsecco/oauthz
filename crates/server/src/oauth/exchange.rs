@@ -23,7 +23,7 @@ use oauthz_store::{AuditCtx, AuditedTx};
 use oauthz_zid::{AppId, UserId};
 use serde_json::{Value, json};
 
-use super::issue::{Grant, issue};
+use super::issue::{Grant, prepare};
 use super::token::{access_token_live, client_lookup, db_error};
 use crate::state::AppState;
 use crate::tenancy::Tenancy;
@@ -162,11 +162,9 @@ pub async fn exchange(
             Some(Value::Object(a))
         }
     };
-    let mut tx = AuditedTx::begin(&s.db, ctx).await.map_err(db_error)?;
-    let issued = issue(
+    let prepared = prepare(
         s,
         t,
-        &mut tx,
         Grant {
             app: &app.app,
             grant_type: apps::TOKEN_EXCHANGE,
@@ -191,6 +189,8 @@ pub async fn exchange(
         },
     )
     .await?;
+    let mut tx = AuditedTx::begin(&s.db, ctx).await.map_err(db_error)?;
+    let issued = prepared.store(&mut tx, t.tenant_id).await?;
     tx.commit().await.map_err(db_error)?;
     let mut body = issued.body;
     body["issued_token_type"] = json!(ACCESS_TOKEN_TYPE);

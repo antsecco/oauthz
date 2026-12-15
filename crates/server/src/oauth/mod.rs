@@ -198,14 +198,24 @@ pub async fn backchannel_logout(
         let s2 = s.clone();
         tokio::spawn(async move {
             if crate::outbound::check_url(&s2.config, &uri).await.is_err() {
-                tracing::warn!(%uri, "back-channel logout URI refused by outbound policy");
+                tracing::warn!(uri = %redacted_uri(&uri), "back-channel logout URI refused by outbound policy");
                 return;
             }
             let r = s2.http.post(&uri).timeout(std::time::Duration::from_secs(5)).form(&[("logout_token", token)]).send().await;
             if let Err(e) = r.and_then(|r| r.error_for_status()) {
-                tracing::warn!(%uri, error = %e, "back-channel logout delivery failed");
+                tracing::warn!(uri = %redacted_uri(&uri), error = %e.without_url(), "back-channel logout delivery failed");
             }
         });
+    }
+}
+
+/// A client endpoint as it may be logged: its origin alone (scheme, host
+/// and port), since a client may have put a credential in its userinfo,
+/// path or query, or a placeholder when it does not parse.
+pub(crate) fn redacted_uri(uri: &str) -> String {
+    match url::Url::parse(uri) {
+        Ok(u) => u.origin().ascii_serialization(),
+        Err(_) => "<invalid URL>".into(),
     }
 }
 
@@ -233,5 +243,18 @@ pub async fn notify_logouts(
 ) {
     for (sid, tg) in targets {
         backchannel_logout(s, t, user_id, sid, tg).await;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::redacted_uri;
+
+    #[test]
+    fn logged_endpoints_lose_their_credentials() {
+        assert_eq!(redacted_uri("https://client:s3cret@rp.example/ping?x=1"), "https://rp.example");
+        assert_eq!(redacted_uri("https://rp.example:8443/logout?access_token=s3cret"), "https://rp.example:8443");
+        assert_eq!(redacted_uri("https://rp.example/hooks/s3cret"), "https://rp.example");
+        assert_eq!(redacted_uri("not a url"), "<invalid URL>");
     }
 }

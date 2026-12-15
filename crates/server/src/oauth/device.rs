@@ -19,13 +19,13 @@ use oauthz_oidc::{OAuthError, OAuthErrorCode, scope};
 use oauthz_store::apps::{self, AppRecord};
 use oauthz_store::device::{self as store, Decision, NewDeviceCode};
 use oauthz_store::{AuditCtx, AuditedTx, Event, EventType, RequestMeta};
-use oauthz_zid::{AppId, OrgId, SessionId};
+use oauthz_zid::{AppId, OrgId};
 use rand::Rng;
 use serde::Deserialize;
 use serde_json::{Value, json};
 
 use super::authorize::{auth_time, check_allowed_org, current_session, effective_policy};
-use super::issue::{Grant, issue};
+use super::issue::{Grant, prepare};
 use super::token::{OAuthReply, TokenForm, authenticate_client};
 use super::{hash, now, random_token};
 use crate::auth::Meta;
@@ -129,76 +129,100 @@ pub async fn device_grant(
     bind: super::issue::Binding<'_>,
 ) -> Result<Value, OAuthError> {
     let code = device_code.ok_or_else(|| OAuthError::invalid_request("device_code is required"))?;
-    let mut tx = AuditedTx::begin(&s.db, ctx).await.map_err(server_error)?;
-    let row = store::lock(tx.conn(), t.tenant_id, &hash(code)).await.map_err(server_error)?;
-    let Some(row) = row.filter(|r| r.app_id == app.app.id.to_string()) else {
-        return Err(OAuthError::invalid_grant("invalid device code"));
-    };
-    let now = now();
-    if row.expires_at <= now {
-        return Err(OAuthError::new(OAuthErrorCode::ExpiredToken, "the device code has expired"));
-    }
-    match row.status.as_str() {
-        "pending" => {
-            let early = row.last_polled_at.is_some_and(|p| p + time::Duration::seconds(i64::from(row.interval_secs)) > now);
-            // Polls are not audited: record them outside the transaction.
-            drop(tx);
-            let mut c = s.db.acquire().await.map_err(server_error)?;
-            store::polled(&mut c, &row.id, early).await.map_err(server_error)?;
-            Err(if early {
-                OAuthError::new(OAuthErrorCode::SlowDown, "polling too fast; wait longer between requests")
-            } else {
-                OAuthError::new(OAuthErrorCode::AuthorizationPending, "the user has not approved the request yet")
-            })
-        }
-        "denied" => Err(OAuthError::new(OAuthErrorCode::AccessDenied, "the user denied the request")),
-        "approved" => {
-            let (Some(uid), Some(sid)) = (row.user_id.as_deref(), row.session_id.clone()) else {
+    let code_hash = hash(code);
+    // Each attempt either settles the redemption (a body or an error) or
+    // finds that the row changed after it was read and starts over.
+    let mut issued = None;
+    let mut attempts = 0;
+    while issued.is_none() && attempts < super::token::REDEEM_ATTEMPTS {
+        attempts += 1;
+        let attempt: Result<Option<Value>, OAuthError> = {
+            let row = store::get(&s.db, t.tenant_id, &code_hash).await.map_err(server_error)?;
+            let Some(row) = row.filter(|r| r.app_id == app.app.id.to_string()) else {
                 return Err(OAuthError::invalid_grant("invalid device code"));
             };
-            let user = oauthz_store::users::get(&s.db, t.tenant_id, uid.parse().map_err(server_error)?)
-                .await
-                .ok()
-                .filter(|u| u.state == UserState::Active)
-                .ok_or_else(|| OAuthError::invalid_grant("user is no longer active"))?;
-            let session: SessionId = sid.parse().map_err(server_error)?;
-            if oauthz_store::oauth::live_session(tx.conn(), t.tenant_id, session).await.map_err(server_error)?.is_none() {
-                return Err(OAuthError::invalid_grant("the session has ended"));
+            if row.expires_at <= now() {
+                return Err(OAuthError::new(OAuthErrorCode::ExpiredToken, "the device code has expired"));
             }
-            store::consume(tx.conn(), &row.id).await.map_err(server_error)?;
-            let family = row.scopes.iter().any(|x| x == "offline_access").then(|| uuid::Uuid::new_v4().to_string());
-            let issued = issue(
-                s,
-                t,
-                &mut tx,
-                Grant {
-                    app: &app.app,
-                    grant_type: apps::DEVICE_CODE,
-                    user: Some(&user),
-                    scopes: row.scopes.clone(),
-                    session_id: Some(sid.clone()),
-                    org_id: row.org_id.clone(),
-                    project_id: None,
-                    auth_time: row.auth_time,
-                    amr: row.amr.clone(),
-                    nonce: None,
-                    refresh_family: family,
-                    dpop_jkt: bind.jkt.map(str::to_owned),
-                    x5t_s256: bind.x5t.map(str::to_owned),
-                    audience: None,
-                    act: None,
-                    not_after: None,
-                    authorization_details: Vec::new(),
-                    granted_details: Vec::new(),
-                },
-            )
-            .await?;
-            oauthz_store::oauth::note_session_client(tx.conn(), &sid, &row.app_id).await.map_err(server_error)?;
-            tx.commit().await.map_err(server_error)?;
-            Ok(issued.body)
-        }
-        _ => Err(OAuthError::invalid_grant("the device code was already used")),
+            match row.status.as_str() {
+                "pending" => {
+                    // Polls are not audited. The store tells a poll that came too
+                    // early from the row as it updates it, after any concurrent poll.
+                    let mut c = s.db.acquire().await.map_err(server_error)?;
+                    let early = store::polled(&mut c, &row.id).await.map_err(server_error)?;
+                    Err(if early {
+                        OAuthError::new(OAuthErrorCode::SlowDown, "polling too fast; wait longer between requests")
+                    } else {
+                        OAuthError::new(OAuthErrorCode::AuthorizationPending, "the user has not approved the request yet")
+                    })
+                }
+                "denied" => Err(OAuthError::new(OAuthErrorCode::AccessDenied, "the user denied the request")),
+                "approved" => {
+                    let (Some(uid), Some(sid)) = (row.user_id.as_deref(), row.session_id.clone()) else {
+                        return Err(OAuthError::invalid_grant("invalid device code"));
+                    };
+                    let user = oauthz_store::users::get(&s.db, t.tenant_id, uid.parse().map_err(server_error)?)
+                        .await
+                        .ok()
+                        .filter(|u| u.state == UserState::Active)
+                        .ok_or_else(|| OAuthError::invalid_grant("user is no longer active"))?;
+                    if !oauthz_store::oauth::session_live(&s.db, t.tenant_id, &sid).await.map_err(server_error)? {
+                        return Err(OAuthError::invalid_grant("the session has ended"));
+                    }
+                    // As for authorization codes (REQ-CMB-09-1): removed from the
+                    // org since approving, no org-bound tokens.
+                    if !super::token::grant_workspace_allowed(s, t, row.org_id.as_deref(), None, user.id).await {
+                        return Err(OAuthError::invalid_grant("no longer a member of the organization"));
+                    }
+                    let family = row.scopes.iter().any(|x| x == "offline_access").then(|| uuid::Uuid::new_v4().to_string());
+                    let prepared = prepare(
+                        s,
+                        t,
+                        Grant {
+                            app: &app.app,
+                            grant_type: apps::DEVICE_CODE,
+                            user: Some(&user),
+                            scopes: row.scopes.clone(),
+                            session_id: Some(sid.clone()),
+                            org_id: row.org_id.clone(),
+                            project_id: None,
+                            auth_time: row.auth_time,
+                            amr: row.amr.clone(),
+                            nonce: None,
+                            refresh_family: family,
+                            dpop_jkt: bind.jkt.map(str::to_owned),
+                            x5t_s256: bind.x5t.map(str::to_owned),
+                            audience: None,
+                            act: None,
+                            not_after: None,
+                            authorization_details: Vec::new(),
+                            granted_details: Vec::new(),
+                        },
+                    )
+                    .await;
+                    if !super::token::grant_workspace_allowed(s, t, row.org_id.as_deref(), None, user.id).await {
+                        return Err(OAuthError::invalid_grant("no longer a member of the organization"));
+                    }
+                    let mut tx = AuditedTx::begin(&s.db, ctx.clone()).await.map_err(server_error)?;
+                    if store::lock(tx.conn(), t.tenant_id, &code_hash).await.map_err(server_error)?.as_ref() != Some(&row) {
+                        continue;
+                    }
+                    if row.expires_at <= now() {
+                        return Err(OAuthError::new(OAuthErrorCode::ExpiredToken, "the device code has expired"));
+                    }
+                    let prepared = prepared?;
+                    store::consume(tx.conn(), &row.id).await.map_err(server_error)?;
+                    let issued = prepared.store(&mut tx, t.tenant_id).await?;
+                    oauthz_store::oauth::note_session_client(tx.conn(), &sid, &row.app_id).await.map_err(server_error)?;
+                    tx.commit().await.map_err(server_error)?;
+                    Ok(Some(issued.body))
+                }
+                _ => Err(OAuthError::invalid_grant("the device code was already used")),
+            }
+        };
+        issued = attempt?;
     }
+    issued.ok_or_else(super::token::changed)
 }
 
 // ---------------------------------------------------------------------------
