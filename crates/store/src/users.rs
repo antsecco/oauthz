@@ -168,11 +168,14 @@ pub async fn find_for_password_login(pool: &PgPool, tenant_id: TenantId, login: 
 }
 
 async fn find_login(pool: &PgPool, tenant_id: TenantId, login: &str, verified_email_only: bool) -> Result<Option<(User, Option<String>)>> {
+    // `email` is CITEXT, but a bound parameter arrives as TEXT and would turn
+    // the comparison into a case-sensitive one: cast it back.
     let filter = match (login.contains('@'), verified_email_only) {
-        (true, true) => "email = $2 AND email_verified",
-        (true, false) => "email = $2",
+        (true, true) => "email = $2::citext AND email_verified",
+        (true, false) => "email = $2::citext",
         (false, _) => "username = $2",
     };
+    // `filter` is one of the constants above.
     let Some(row) = sqlx::query_as::<_, Row>(sqlx::AssertSqlSafe(format!("SELECT {COLS} FROM users WHERE tenant_id = $1 AND {filter}")))
         .bind(tenant_id.to_string())
         .bind(login)
@@ -411,7 +414,7 @@ pub async fn record_success(conn: &mut sqlx::PgConnection, user_id: UserId) -> R
 
 /// Does any account of the tenant hold this email, verified or not?
 pub async fn email_in_use(pool: &PgPool, tenant_id: TenantId, email: &str) -> Result<bool> {
-    let r: Option<(i32,)> = sqlx::query_as("SELECT 1 FROM users WHERE tenant_id = $1 AND lower(email) = lower($2) LIMIT 1")
+    let r: Option<(i32,)> = sqlx::query_as("SELECT 1 FROM users WHERE tenant_id = $1 AND email = $2::citext LIMIT 1")
         .bind(tenant_id.to_string())
         .bind(email)
         .fetch_optional(pool)

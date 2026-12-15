@@ -12,6 +12,11 @@ automatically on start).
   settings are split into Sign-in & sessions, General and Branding pages, an
   organization's sections sit in a grouped side menu, and forms line their
   fields up on a grid.
+- Security: setup-link, impersonation and system routes are now rate-limited
+  like the rest of the API. Every route draws from a budget by default, except
+  health probes, metrics, `/tls/ask`, the static UI and `/.well-known/` metadata.
+- Signing in with an email address, and linking a provider by email, no longer
+  depend on the address's case: `Bob@Example.com` finds `bob@example.com`.
 - Fixed: the token endpoint no longer holds a database transaction (and the
   lock on a code, refresh token, device code or CIBA request) while it mints
   tokens. Minting reads keys and settings and runs the `pre_access_token` and
