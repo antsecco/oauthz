@@ -2634,6 +2634,20 @@ async fn master_key_rotation_reseals_secrets() {
             .execute(&state.db)
     };
     totp(Some(state.sealer.seal(&format!("totp:{uid}"), b"totp secret"))).await.unwrap();
+    // A ping-mode CIBA request's callback details (replica mode skips the
+    // foreign keys: only the sealed column matters here).
+    {
+        let mut c = state.db.acquire().await.unwrap();
+        sqlx::query("SET session_replication_role = replica").execute(&mut *c).await.unwrap();
+        sqlx::query("INSERT INTO backchannel_requests (id, tenant_id, app_id, auth_req_id_hash, user_id, scopes, ping_sealed, expires_at) VALUES ('bc1', $1, 'a', '\\x01', $2, '{}', $3, now() + interval '5 minutes')")
+            .bind(&tenant)
+            .bind(&uid)
+            .bind(state.sealer.seal(&oauthz_store::ciba::seal_context("bc1"), br#"{"auth_req_id":"r","client_notification_token":"t"}"#))
+            .execute(&mut *c)
+            .await
+            .unwrap();
+        sqlx::query("SET session_replication_role = DEFAULT").execute(&mut *c).await.unwrap();
+    }
 
     // Rotate: new key first, re-seal, then run with the new key alone.
     let new_key = oauthz_domain::crypto::Sealer::generate_key();
@@ -2650,6 +2664,7 @@ async fn master_key_rotation_reseals_secrets() {
         "saml_sp_keys",
         "acme_accounts",
         "totp",
+        "backchannel_requests",
     ] {
         assert!(report.resealed.get(kind).copied().unwrap_or(0) >= 1, "{kind}: {report:?}");
     }
@@ -4371,7 +4386,7 @@ async fn housekeeping_purges_and_applies_retention() {
     let mut c = state.db.acquire().await.unwrap();
     sqlx::query("SET session_replication_role = replica").execute(&mut *c).await.unwrap();
     // (table, insert with $1 = tenant, $2 = key, $3 = expires_at)
-    let tables: [(&str, &str); 14] = [
+    let tables: [(&str, &str); 15] = [
         (
             "authorization_codes",
             "INSERT INTO authorization_codes (code_hash, tenant_id, app_id, user_id, session_id, redirect_uri, scopes, code_challenge, auth_time, expires_at) VALUES (convert_to($2, 'UTF8'), $1, 'a', 'u', 's', 'https://x', '{}', 'c', now(), $3)",
@@ -4399,6 +4414,10 @@ async fn housekeeping_purges_and_applies_retention() {
         (
             "device_codes",
             "INSERT INTO device_codes (id, tenant_id, app_id, device_code_hash, user_code, scopes, expires_at) VALUES ($2, $1, 'a', convert_to($2, 'UTF8'), $2, '{}', $3)",
+        ),
+        (
+            "backchannel_requests",
+            "INSERT INTO backchannel_requests (id, tenant_id, app_id, auth_req_id_hash, user_id, scopes, expires_at) VALUES ($2, $1, 'a', convert_to($2, 'UTF8'), 'u', '{}', $3)",
         ),
         ("invitations", "INSERT INTO invitations (id, tenant_id, user_id, token_hash, expires_at) VALUES ($2, $1, 'u', convert_to($2, 'UTF8'), $3)"),
         ("credentials", "INSERT INTO credentials (id, tenant_id, user_id, kind, data, confirmed, created_at) VALUES ($2, $1, 'u', 'totp', '{}', false, $3)"),

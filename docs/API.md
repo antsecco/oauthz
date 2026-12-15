@@ -8,7 +8,7 @@ issuer.
 
 | Path | |
 |---|---|
-| `/.well-known/openid-configuration`, `/oauth/{authorize,par,token,device_authorization,userinfo,introspect,revoke,logout,jwks,register}` | OIDC provider (per issuer host) |
+| `/.well-known/openid-configuration`, `/oauth/{authorize,par,token,device_authorization,bc-authorize,userinfo,introspect,revoke,logout,jwks,register}` | OIDC provider (per issuer host) |
 | `/login/start`, `/login/flows/{id}/…`, `/login/callback` | browser login flow JSON API (drives the hosted UI or your own) |
 | `/api/v1/…` | management API (PAT, `oauthz:api` access token, or the browser session with `X-OAuthz-CSRF`) |
 | `/scim/v2/…` | SCIM 2.0 |
@@ -121,7 +121,10 @@ ML-DSA keys (`jwks_uri` and software statements are refused),
 `self_signed_tls_client_auth` a key with `x5c` in `jwks` (RFC 8705, with
 `tls_client_certificate_bound_access_tokens`; see
 [OAuth client certificates](OPERATIONS.md#oauth-client-certificates-rfc-8705)), and the
-`oauthz:api` scope cannot be registered. The client type follows from the
+`oauthz:api` scope cannot be registered. CIBA clients may register
+`backchannel_token_delivery_mode` (`poll` or `ping`) and, for ping,
+`backchannel_client_notification_endpoint`; `backchannel_user_code_parameter`
+is not supported. The client type follows from the
 metadata: `token_endpoint_auth_method: none` makes a public client (`native`
 with `application_type: native`, a device client with only the device grant,
 otherwise a single-page app); a client that authenticates is a web app, or a

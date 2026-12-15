@@ -213,6 +213,74 @@ test("a device is signed in by entering its code in the browser", async ({ page,
   expect(user_code).toMatch(/^[B-Z]{4}-[B-Z]{4}$/);
 });
 
+test("an app signs a user in from elsewhere and the user approves it from the emailed link", async ({ page, request }) => {
+  const org = await admin(request, "POST", "/api/v1/orgs", { slug: `bank${Date.now()}`, name: "Banks" });
+  const project = await admin(request, "POST", "/api/v1/projects", { org_id: org.body.id, slug: "bank", name: "Bank" });
+  const app = await admin(request, "POST", `/api/v1/projects/${encodeURIComponent(project.body.id)}/apps`, {
+    name: "Call centre",
+    app_type: "web",
+    grant_types: ["urn:openid:params:grant-type:ciba"],
+  });
+  expect(app.status).toBe(201);
+  const client = { client_id: app.body.client_id, client_secret: app.body.client_secret };
+  const start = await request.post("/oauth/bc-authorize", {
+    form: { ...client, scope: "openid profile", login_hint: "e2e-admin", binding_message: "Code 4711" },
+  });
+  expect(start.status()).toBe(200);
+  const { auth_req_id } = await start.json();
+
+  // The link in the email; not signed in yet, so sign in first.
+  const link = /https?:\/\/\S+\/ui\/ciba\?request=[\w-]+/.exec(lastEmail("e2e-admin@example.com"))?.[0];
+  expect(link).toBeTruthy();
+  await page.goto(new URL(link!).pathname + new URL(link!).search);
+  await expect(page).toHaveURL(/\/login/);
+  await page.getByLabel("Email or username").fill("e2e-admin");
+  await page.getByLabel("Password", { exact: true }).fill(PASSWORD);
+  await page.getByRole("button", { name: "Sign in", exact: true }).click();
+  await expect(page).toHaveURL(/\/ui\/ciba/);
+  await expect(page.getByText("Call centre")).toBeVisible();
+  await expect(page.getByTestId("binding-message")).toHaveText("Code 4711");
+  await page.getByRole("button", { name: "Approve" }).click();
+  await expect(page.getByText("Approved.")).toBeVisible();
+
+  const token = await request.post("/oauth/token", { form: { ...client, grant_type: "urn:openid:params:grant-type:ciba", auth_req_id } });
+  expect(token.status()).toBe(200);
+  expect((await token.json()).id_token).toBeTruthy();
+});
+
+test("an app is set up for backchannel authentication in ping mode from the console", async ({ page, request }) => {
+  const org = await admin(request, "POST", "/api/v1/orgs", { slug: `ping${Date.now()}`, name: "Ping" });
+  const project = await admin(request, "POST", "/api/v1/projects", { org_id: org.body.id, slug: "desk", name: "Desk" });
+  const created = await admin(request, "POST", `/api/v1/projects/${encodeURIComponent(project.body.id)}/apps`, { name: "Help desk", app_type: "web" });
+  const id = created.body.client_id;
+  await signIn(page, "e2e-admin", PASSWORD);
+  await page.goto(`/ui/console/apps/${encodeURIComponent(id)}`);
+  await expect(page.getByLabel("Backchannel token delivery (CIBA)")).toBeHidden();
+  await page.getByLabel("ciba", { exact: true }).check();
+  await page.getByLabel("Backchannel token delivery (CIBA)").selectOption("ping");
+  await page.getByLabel("Notify the user by").selectOption("sms");
+  await page.getByLabel("Client notification endpoint").fill("https://desk.example/ciba");
+  await page.getByRole("button", { name: "Save" }).click();
+  await expect(page.getByText("Saved.")).toBeVisible();
+  let app = await admin(request, "GET", `/api/v1/apps/${encodeURIComponent(id)}`);
+  expect(app.body).toMatchObject({
+    backchannel_token_delivery_mode: "ping",
+    backchannel_client_notification_endpoint: "https://desk.example/ciba",
+    backchannel_user_notification: "sms",
+  });
+  expect(app.body.grant_types).toContain("urn:openid:params:grant-type:ciba");
+
+  // Back to poll: the endpoint goes with it.
+  await page.reload();
+  await expect(page.getByLabel("Client notification endpoint")).toHaveValue("https://desk.example/ciba");
+  await page.getByLabel("Backchannel token delivery (CIBA)").selectOption("poll");
+  await expect(page.getByLabel("Client notification endpoint")).toBeHidden();
+  await page.getByRole("button", { name: "Save" }).click();
+  await expect(page.getByText("Saved.")).toBeVisible();
+  app = await admin(request, "GET", `/api/v1/apps/${encodeURIComponent(id)}`);
+  expect(app.body).toMatchObject({ backchannel_token_delivery_mode: "poll", backchannel_client_notification_endpoint: null });
+});
+
 test("an administrator reads sign-in analytics as a chart and as a table", async ({ page }) => {
   // The failed attempt and this sign-in both land in the audit log the page reads.
   await page.goto("/ui/");

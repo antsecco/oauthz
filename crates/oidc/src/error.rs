@@ -36,6 +36,10 @@ pub enum OAuthErrorCode {
     InvalidClientMetadata,
     /// RFC 9396 §5: `authorization_details` is malformed or not allowed.
     InvalidAuthorizationDetails,
+    /// OpenID Connect CIBA Core 1.0 §13: the hint names no known user.
+    UnknownUserId,
+    /// CIBA §13: the binding message is invalid or unacceptable.
+    InvalidBindingMessage,
 }
 
 impl OAuthErrorCode {

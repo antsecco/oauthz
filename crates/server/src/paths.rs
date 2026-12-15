@@ -43,6 +43,8 @@ pub const ROUTES: &[Route] = &[
     Route { name: "par", internal: "/oauth/par", kind: Kind::Exact, description: "pushed authorization requests" },
     Route { name: "device_authorization", internal: "/oauth/device_authorization", kind: Kind::Exact, description: "device authorization endpoint" },
     Route { name: "device", internal: "/oauth/device", kind: Kind::Prefix, description: "device code lookup and decision (hosted UI)" },
+    Route { name: "backchannel_authentication", internal: "/oauth/bc-authorize", kind: Kind::Exact, description: "CIBA backchannel authentication endpoint" },
+    Route { name: "ciba", internal: "/oauth/ciba", kind: Kind::Prefix, description: "CIBA request lookup and decision (hosted UI)" },
     Route { name: "introspect", internal: "/oauth/introspect", kind: Kind::Exact, description: "token introspection" },
     Route { name: "revoke", internal: "/oauth/revoke", kind: Kind::Exact, description: "token revocation" },
     Route { name: "userinfo", internal: "/oauth/userinfo", kind: Kind::Exact, description: "OIDC userinfo" },
@@ -200,7 +202,8 @@ impl Routes {
     /// The public paths the hosted UI needs, as JSON.
     pub fn for_ui(&self) -> serde_json::Value {
         serde_json::json!({
-            "ui": self.get("ui"), "api": self.get("api"), "login": self.get("login"), "device": self.get("device"), "setup": self.get("setup"),
+            "ui": self.get("ui"), "api": self.get("api"), "login": self.get("login"), "device": self.get("device"), "ciba": self.get("ciba"),
+            "setup": self.get("setup"),
         })
     }
 }

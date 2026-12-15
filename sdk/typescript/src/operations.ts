@@ -178,7 +178,10 @@ export interface Operations {
         allowed_scopes: Array<string> | null;
         app_type: string;
         authorization_details_types: Array<string>;
+        backchannel_client_notification_endpoint: string | null;
         backchannel_logout_uri: string | null;
+        backchannel_token_delivery_mode: string | null;
+        backchannel_user_notification: string;
         client_id: string | null;
         confidential: boolean;
         description: string | null;
@@ -217,7 +220,10 @@ export interface Operations {
         /** AppType */
         app_type: unknown;
         authorization_details_types?: Array<string>;
+        backchannel_client_notification_endpoint?: string | null;
         backchannel_logout_uri?: string | null;
+        backchannel_token_delivery_mode?: string | null;
+        backchannel_user_notification?: string | null;
         description?: string | null;
         frontchannel_logout_uri?: string | null;
         grant_types?: Array<string> | null;
@@ -244,7 +250,10 @@ export interface Operations {
       allowed_orgs: Array<string> | null;
       allowed_scopes: Array<string> | null;
       app_type: string;
+      backchannel_client_notification_endpoint: string | null;
       backchannel_logout_uri: string | null;
+      backchannel_token_delivery_mode: string | null;
+      backchannel_user_notification: string;
       client_id: string | null;
       client_secret?: string | null;
       confidential: boolean;
@@ -284,7 +293,10 @@ export interface Operations {
       allowed_scopes: Array<string> | null;
       app_type: string;
       authorization_details_types: Array<string>;
+      backchannel_client_notification_endpoint: string | null;
       backchannel_logout_uri: string | null;
+      backchannel_token_delivery_mode: string | null;
+      backchannel_user_notification: string;
       client_id: string | null;
       confidential: boolean;
       description: string | null;
@@ -320,7 +332,10 @@ export interface Operations {
         allowed_orgs?: Array<string> | null;
         allowed_scopes?: Array<string> | null;
         authorization_details_types?: Array<string> | null;
+        backchannel_client_notification_endpoint?: string | null;
         backchannel_logout_uri?: string | null;
+        backchannel_token_delivery_mode?: string | null;
+        backchannel_user_notification?: string | null;
         description?: string | null;
         frontchannel_logout_uri?: string | null;
         grant_types?: Array<string> | null;
@@ -348,7 +363,10 @@ export interface Operations {
       allowed_scopes: Array<string> | null;
       app_type: string;
       authorization_details_types: Array<string>;
+      backchannel_client_notification_endpoint: string | null;
       backchannel_logout_uri: string | null;
+      backchannel_token_delivery_mode: string | null;
+      backchannel_user_notification: string;
       client_id: string | null;
       confidential: boolean;
       description: string | null;
@@ -1371,7 +1389,10 @@ export interface Operations {
         /** AppType */
         app_type: unknown;
         authorization_details_types?: Array<string>;
+        backchannel_client_notification_endpoint?: string | null;
         backchannel_logout_uri?: string | null;
+        backchannel_token_delivery_mode?: string | null;
+        backchannel_user_notification?: string | null;
         description?: string | null;
         frontchannel_logout_uri?: string | null;
         grant_types?: Array<string> | null;
@@ -1398,7 +1419,10 @@ export interface Operations {
       allowed_orgs: Array<string> | null;
       allowed_scopes: Array<string> | null;
       app_type: string;
+      backchannel_client_notification_endpoint: string | null;
       backchannel_logout_uri: string | null;
+      backchannel_token_delivery_mode: string | null;
+      backchannel_user_notification: string;
       client_id: string | null;
       client_secret?: string | null;
       confidential: boolean;
@@ -1627,7 +1651,10 @@ export interface Operations {
         allowed_scopes: Array<string> | null;
         app_type: string;
         authorization_details_types: Array<string>;
+        backchannel_client_notification_endpoint: string | null;
         backchannel_logout_uri: string | null;
+        backchannel_token_delivery_mode: string | null;
+        backchannel_user_notification: string;
         client_id: string | null;
         confidential: boolean;
         description: string | null;
@@ -1667,7 +1694,10 @@ export interface Operations {
         /** AppType */
         app_type: unknown;
         authorization_details_types?: Array<string>;
+        backchannel_client_notification_endpoint?: string | null;
         backchannel_logout_uri?: string | null;
+        backchannel_token_delivery_mode?: string | null;
+        backchannel_user_notification?: string | null;
         description?: string | null;
         frontchannel_logout_uri?: string | null;
         grant_types?: Array<string> | null;
@@ -1695,7 +1725,10 @@ export interface Operations {
       allowed_scopes: Array<string> | null;
       app_type: string;
       authorization_details_types: Array<string>;
+      backchannel_client_notification_endpoint: string | null;
       backchannel_logout_uri: string | null;
+      backchannel_token_delivery_mode: string | null;
+      backchannel_user_notification: string;
       client_id: string | null;
       client_secret?: string | null;
       confidential: boolean;

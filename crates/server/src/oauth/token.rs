@@ -84,6 +84,15 @@ pub struct TokenForm {
     /// RFC 9396: details for client_credentials, or a subset of those
     /// granted for authorization_code and refresh_token.
     pub(super) authorization_details: Option<String>,
+    // Backchannel authentication (CIBA §7.1) and its grant (§10.1).
+    pub(super) login_hint: Option<String>,
+    pub(super) id_token_hint: Option<String>,
+    pub(super) login_hint_token: Option<String>,
+    pub(super) binding_message: Option<String>,
+    pub(super) requested_expiry: Option<String>,
+    pub(super) client_notification_token: Option<String>,
+    pub(super) request: Option<String>,
+    pub(super) auth_req_id: Option<String>,
 }
 
 fn form_decode(s: &str) -> String {
@@ -239,7 +248,7 @@ async fn token_inner(s: &AppState, t: &Tenancy, meta: RequestMeta, headers: &Hea
     if app.app.require_dpop && dpop.is_none() {
         return Err(OAuthError::new(OAuthErrorCode::InvalidDpopProof, "this client must send a DPoP proof"));
     }
-    if f.authorization_details.is_some() && matches!(kind, GrantKind::Device | GrantKind::Exchange) {
+    if f.authorization_details.is_some() && matches!(kind, GrantKind::Device | GrantKind::Exchange | GrantKind::Ciba) {
         return Err(super::rar::unsupported());
     }
     let ctx = audit_ctx(t, &app, meta);
@@ -255,6 +264,7 @@ async fn token_inner(s: &AppState, t: &Tenancy, meta: RequestMeta, headers: &Hea
         GrantKind::Refresh => refresh_grant(s, t, ctx, &app, f, bind, cert.map(ClientCert::thumbprint)).await,
         GrantKind::ClientCredentials => client_credentials(s, t, ctx, &app, f, bind).await,
         GrantKind::Device => super::device::device_grant(s, t, ctx, &app, f.device_code.as_deref(), bind).await,
+        GrantKind::Ciba => super::ciba::ciba_grant(s, t, ctx, &app, f.auth_req_id.as_deref(), bind).await,
         GrantKind::Exchange => {
             super::exchange::exchange(
                 s,
@@ -285,6 +295,7 @@ enum GrantKind {
     ClientCredentials,
     Device,
     Exchange,
+    Ciba,
 }
 
 impl GrantKind {
@@ -295,6 +306,7 @@ impl GrantKind {
             "client_credentials" => Self::ClientCredentials,
             apps::DEVICE_CODE => Self::Device,
             apps::TOKEN_EXCHANGE => Self::Exchange,
+            apps::CIBA => Self::Ciba,
             _ => return None,
         })
     }

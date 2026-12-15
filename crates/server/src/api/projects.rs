@@ -151,6 +151,9 @@ struct CreateApp {
     tls_client_auth_san_email: Option<String>,
     #[serde(default)]
     tls_client_certificate_bound_access_tokens: bool,
+    backchannel_token_delivery_mode: Option<String>,
+    backchannel_client_notification_endpoint: Option<String>,
+    backchannel_user_notification: Option<String>,
 }
 
 /// Only tenant administrators may let an app request `oauthz:api`: tokens
@@ -217,6 +220,9 @@ async fn create_owned_app(s: &AppState, auth: &Auth, owner: Owner, req: CreateAp
     if let Some(u) = &req.resource_uri {
         check_resource_uri(s, u)?;
     }
+    if let Some(u) = &req.backchannel_client_notification_endpoint {
+        check_logout_uri(s, "backchannel_client_notification_endpoint", u)?;
+    }
     let tls_client_auth = apps::tls_subject([
         req.tls_client_auth_subject_dn,
         req.tls_client_auth_san_dns,
@@ -252,6 +258,9 @@ async fn create_owned_app(s: &AppState, auth: &Auth, owner: Owner, req: CreateAp
         || req.frontchannel_logout_uri.is_some()
         || req.description.is_some()
         || req.tls_client_certificate_bound_access_tokens
+        || req.backchannel_token_delivery_mode.is_some()
+        || req.backchannel_client_notification_endpoint.is_some()
+        || req.backchannel_user_notification.is_some()
     {
         apps::update(
             &mut tx,
@@ -267,6 +276,9 @@ async fn create_owned_app(s: &AppState, auth: &Auth, owner: Owner, req: CreateAp
                 authorization_details_types: Some(req.authorization_details_types),
                 description: Some(req.description),
                 tls_client_certificate_bound_access_tokens: Some(req.tls_client_certificate_bound_access_tokens),
+                backchannel_token_delivery_mode: Some(req.backchannel_token_delivery_mode),
+                backchannel_client_notification_endpoint: Some(req.backchannel_client_notification_endpoint),
+                backchannel_user_notification: req.backchannel_user_notification,
                 ..Default::default()
             },
         )
@@ -386,6 +398,9 @@ async fn update_app(State(s): State<AppState>, auth: Auth, Path(id): Path<AppId>
     }
     if let Some(Some(u)) = &req.resource_uri {
         check_resource_uri(&s, u)?;
+    }
+    if let Some(Some(u)) = &req.backchannel_client_notification_endpoint {
+        check_logout_uri(&s, "backchannel_client_notification_endpoint", u)?;
     }
     let mut tx = auth.begin(&s).await?;
     let app = apps::update(&mut tx, id, req).await?;

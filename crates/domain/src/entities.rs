@@ -265,6 +265,16 @@ pub struct App {
     /// Tokens are bound to the client's TLS certificate (RFC 8705 §3).
     #[serde(default)]
     pub tls_client_certificate_bound_access_tokens: bool,
+    /// CIBA: `poll` or `ping`; unset means poll.
+    #[serde(default)]
+    pub backchannel_token_delivery_mode: Option<String>,
+    /// CIBA ping mode: where the client is told that a request was decided.
+    #[serde(default)]
+    pub backchannel_client_notification_endpoint: Option<String>,
+    /// CIBA: how the user hears of a request: `email`, `sms` or `actions`
+    /// (the audited event only, for an Actions execution to deliver).
+    #[serde(default = "default_user_notification")]
+    pub backchannel_user_notification: String,
     /// Tokens must be bound to a DPoP key (RFC 9449).
     #[serde(default)]
     pub require_dpop: bool,
@@ -286,6 +296,10 @@ pub struct App {
     pub authorization_details_types: Vec<String>,
     #[serde(default)]
     pub description: Option<String>,
+}
+
+fn default_user_notification() -> String {
+    "email".into()
 }
 
 impl App {

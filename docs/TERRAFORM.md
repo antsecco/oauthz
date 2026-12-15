@@ -118,6 +118,8 @@ Exports `id`.
 | `token_endpoint_auth_method` | e.g. `private_key_jwt`, `tls_client_auth` |
 | `tls_client_auth_subject_dn`, `tls_client_auth_san_dns`, `tls_client_auth_san_uri`, `tls_client_auth_san_ip`, `tls_client_auth_san_email` | the certificate subject for `tls_client_auth` (RFC 8705); set one |
 | `tls_client_certificate_bound_access_tokens` | flag: bind the app's tokens to its TLS client certificate |
+| `backchannel_token_delivery_mode`, `backchannel_client_notification_endpoint` | CIBA: `poll` or `ping`, and ping's callback URL |
+| `backchannel_user_notification` | CIBA: how the user hears of a request, `email` (the default when left out), `sms` or `actions` |
 | `jwks` | the app's public keys as JSON, e.g. `jsonencode({ keys = [...] })`; compared by meaning, not text |
 
 Exports `id`, `client_id`, `confidential` and, for a confidential app,
