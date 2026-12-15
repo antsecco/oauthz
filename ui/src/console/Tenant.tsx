@@ -11,22 +11,42 @@ import { PlatformImpersonateButton } from "../components/Impersonation";
 // Tenant settings
 
 export function TenantSettings() {
+  const settings = useLoad(() => api.get("/api/v1/tenant/settings"));
+  return (
+    <>
+      <PageHead title="Sign-in & sessions" sub="How people sign in to this tenant, and how long their sessions and tokens last." />
+      <ErrorText error={settings.error} />
+      {settings.data ? <SettingsForm value={settings.data} onSaved={settings.reload} /> : settings.loading ? <Loading /> : null}
+    </>
+  );
+}
+
+/** The tenant's name, API access, retention and authorization detail types. */
+export function GeneralSettings() {
   const tenant = useLoad(() => api.get("/api/v1/tenant"));
   const settings = useLoad(() => api.get("/api/v1/tenant/settings"));
   return (
     <>
-      <PageHead title="Login & sessions" sub="Sign-in methods, MFA, registration, sessions and branding for the whole tenant." />
+      <PageHead title="General" sub="This tenant's name, API access, data retention and authorization detail types." />
       <ErrorText error={tenant.error ?? settings.error} />
-      {settings.data ? <SettingsForm value={settings.data} onSaved={settings.reload} /> : <Loading />}
+      {tenant.data ? <TenantName tenant={tenant.data.tenant} reload={tenant.reload} /> : tenant.loading ? <Loading /> : null}
+      {settings.data ? <ApiAccess value={settings.data} onSaved={settings.reload} /> : null}
       {settings.data ? <DetailTypes value={settings.data} onSaved={settings.reload} /> : null}
+    </>
+  );
+}
+
+export function TenantBranding() {
+  const tenant = useLoad(() => api.get("/api/v1/tenant"));
+  return (
+    <>
+      <PageHead title="Branding" sub="The logo, colours and links people see on the sign-in pages. Organizations can override them." />
+      <ErrorText error={tenant.error} />
       {tenant.data ? (
-        <>
-          <TenantName tenant={tenant.data.tenant} reload={tenant.reload} />
-          <Card title="Branding">
-            <BrandingEditor tenant value={tenant.data.tenant.branding} onSave={async (branding) => { await api.patch("/api/v1/tenant", { branding }); tenant.reload(); }} />
-          </Card>
-        </>
-      ) : null}
+        <Card>
+          <BrandingEditor tenant value={tenant.data.tenant.branding} onSave={async (branding) => { await api.patch("/api/v1/tenant", { branding }); tenant.reload(); }} />
+        </Card>
+      ) : tenant.loading ? <Loading /> : null}
     </>
   );
 }
@@ -36,15 +56,45 @@ function TenantName({ tenant, reload }: { tenant: any; reload: () => void }) {
   const a = useAction();
   return (
     <Card title="Tenant">
-      <div className="kv" style={{ marginBottom: 12 }}>
+      <div className="kv" style={{ marginBottom: 16 }}>
         <div>ID</div><div><Id id={tenant.id} /></div>
         <div>Slug</div><div><code>{tenant.slug}</code></div>
       </div>
-      <form className="row" onSubmit={async (e) => { e.preventDefault(); if (await a.run(() => api.patch("/api/v1/tenant", { name }))) reload(); }}>
-        <input style={{ maxWidth: 360 }} value={name} onChange={(e) => setName(e.target.value)} required />
+      <form className="inline-form" onSubmit={async (e) => { e.preventDefault(); if (await a.run(() => api.patch("/api/v1/tenant", { name }))) reload(); }}>
+        <Field label="Name">
+          <input value={name} onChange={(e) => setName(e.target.value)} required />
+        </Field>
         <Button type="submit" kind="primary" busy={a.busy} disabled={name === tenant.name}>Rename</Button>
       </form>
       <ErrorText error={a.error} />
+    </Card>
+  );
+}
+
+function ApiAccess({ value, onSaved }: { value: any; onSaved: () => void }) {
+  const [cors, setCors] = useState((value.cors_origins ?? []).join("\n"));
+  const [retention, setRetention] = useState<number | null>(value.audit_retention_days ?? null);
+  const [saved, setSaved] = useState(false);
+  const a = useAction();
+  return (
+    <Card title="API access and retention">
+      <form className="stack" onSubmit={async (e) => {
+        e.preventDefault();
+        setSaved(false);
+        if (await a.run(() => api.put("/api/v1/tenant/settings", { ...value, cors_origins: lines(cors), audit_retention_days: retention }))) { setSaved(true); onSaved(); }
+      }}>
+        <Field label="CORS origins" hint="Browser origins allowed to call the API with bearer tokens. One per line.">
+          <textarea rows={3} value={cors} onChange={(e) => { setSaved(false); setCors(e.target.value); }} placeholder="https://app.example.com" />
+        </Field>
+        <div className="form-grid">
+          <Field label="Audit retention (days)" hint="Empty: keep forever.">
+            <input type="number" min={1} value={retention ?? ""} onChange={(e) => { setSaved(false); setRetention(e.target.value ? Number(e.target.value) : null); }} />
+          </Field>
+        </div>
+        <ErrorText error={a.error} />
+        {saved ? <Alert kind="success">Saved.</Alert> : null}
+        <div className="row end"><Button type="submit" kind="primary" busy={a.busy}>Save</Button></div>
+      </form>
     </Card>
   );
 }
@@ -108,85 +158,98 @@ function DetailTypes({ value, onSaved }: { value: any; onSaved: () => void }) {
 
 function SettingsForm({ value, onSaved }: { value: any; onSaved: () => void }) {
   const [s, setS] = useState<any>(value);
-  const [cors, setCors] = useState((value.cors_origins ?? []).join("\n"));
   const a = useAction();
   const [saved, setSaved] = useState(false);
   const login = s.login ?? {};
-  const setLogin = (k: string, v: unknown) => { setSaved(false); setS({ ...s, login: { ...login, [k]: v } }); };
+  const set = (next: any) => { setSaved(false); setS(next); };
+  const setLogin = (k: string, v: unknown) => set({ ...s, login: { ...login, [k]: v } });
   return (
-    <Card title="Sign-in">
-      <form className="stack" onSubmit={async (e) => {
-        e.preventDefault();
-        // The detail types are edited in their own card: keep what was saved there.
-        const ok = await a.run(() => api.put("/api/v1/tenant/settings", { ...s, authorization_details_types: value.authorization_details_types, cors_origins: lines(cors) }));
-        if (ok) { setSaved(true); onSaved(); }
-      }}>
-        <Field label="Sign-in methods">
-          <div className="grid2" style={{ gap: 6 }}>
+    <form className="stack" onSubmit={async (e) => {
+      e.preventDefault();
+      // The general page edits the detail types, CORS origins and retention: keep what was saved there.
+      const ok = await a.run(() => api.put("/api/v1/tenant/settings", {
+        ...s, authorization_details_types: value.authorization_details_types, cors_origins: value.cors_origins, audit_retention_days: value.audit_retention_days,
+      }));
+      if (ok) { setSaved(true); onSaved(); }
+    }}>
+      <Card title="Sign-in methods">
+        <div className="stack">
+          <fieldset className="check-grid">
+            <legend className="sr-only">Sign-in methods</legend>
             {METHOD_LABELS.map(([k, l]) => <Check key={k} label={l} checked={!!login[k]} onChange={(v) => setLogin(k, v)} />)}
+          </fieldset>
+          <div className="form-grid">
+            <div className="wide">
+              <Field label="Multi-factor authentication">
+                <select value={login.mfa ?? "enrolled"} onChange={(e) => setLogin("mfa", e.target.value)}>
+                  <option value="off">Off (organizations may still require it)</option>
+                  <option value="enrolled">When enrolled: users with a second factor must use it</option>
+                  <option value="required">Required for everyone (enroll at sign-in)</option>
+                </select>
+              </Field>
+            </div>
+            <Field label="Shared passkey domain" hint="Optional. One host (this tenant's or a verified domain) that passkeys bind to on all of your sign-in domains. Changing it makes existing passkeys unusable.">
+              <input value={s.passkey_rp_id ?? ""} onChange={(e) => set({ ...s, passkey_rp_id: e.target.value.trim() || null })} placeholder="login.example.com" />
+            </Field>
           </div>
-        </Field>
-        <Field label="Multi-factor authentication">
-          <select value={login.mfa ?? "enrolled"} onChange={(e) => setLogin("mfa", e.target.value)}>
-            <option value="off">Off (organizations may still require it)</option>
-            <option value="enrolled">When enrolled: users with a second factor must use it</option>
-            <option value="required">Required for everyone (enroll at sign-in)</option>
-          </select>
-        </Field>
-        <Check label="Allow self-registration on the login page" checked={!!login.registration} onChange={(v) => setLogin("registration", v)} />
-        <Check label="Require a CAPTCHA for password, code and registration (needs a CAPTCHA provider)" checked={!!login.captcha} onChange={(v) => setLogin("captcha", v)} />
-        <div className="grid2">
+          <Check label="Allow self-registration on the login page" checked={!!login.registration} onChange={(v) => setLogin("registration", v)} />
+          <Check label="Require a CAPTCHA for password, code and registration (needs a CAPTCHA provider)" checked={!!login.captcha} onChange={(v) => setLogin("captcha", v)} />
+        </div>
+      </Card>
+      <Card title="Passwords">
+        <div className="stack">
+          <div className="form-grid">
+            <Field label="Minimum password length" hint="8 to 128 characters.">
+              <input type="number" min={8} max={128} value={s.password_min_length ?? 8} onChange={(e) => set({ ...s, password_min_length: Number(e.target.value) })} />
+            </Field>
+          </div>
+          <Check label="Refuse passwords found in known breaches (Have I Been Pwned, k-anonymity)" checked={!!s.password_check_breached} onChange={(v) => set({ ...s, password_check_breached: v })} />
+        </div>
+      </Card>
+      <Card title="Sessions and tokens">
+        <div className="form-grid">
           <Field label="Session lifetime (hours)" hint="5 minutes to 90 days.">
-            <input type="number" min={0.1} max={2160} step="any" value={Math.round((s.session_ttl_secs / 3600) * 100) / 100} onChange={(e) => setS({ ...s, session_ttl_secs: Math.round(Number(e.target.value) * 3600) })} />
+            <input type="number" min={0.1} max={2160} step="any" value={Math.round((s.session_ttl_secs / 3600) * 100) / 100} onChange={(e) => set({ ...s, session_ttl_secs: Math.round(Number(e.target.value) * 3600) })} />
           </Field>
           <Field label="Session idle timeout (minutes)" hint="Sign out after this long without use. Empty: off.">
-            <input type="number" min={5} value={s.session_idle_timeout_secs ? Math.round(s.session_idle_timeout_secs / 60) : ""} onChange={(e) => setS({ ...s, session_idle_timeout_secs: e.target.value ? Math.round(Number(e.target.value) * 60) : null })} />
+            <input type="number" min={5} value={s.session_idle_timeout_secs ? Math.round(s.session_idle_timeout_secs / 60) : ""} onChange={(e) => set({ ...s, session_idle_timeout_secs: e.target.value ? Math.round(Number(e.target.value) * 60) : null })} />
           </Field>
           <Field label="Access token lifetime (minutes)" hint="1 minute to 24 hours.">
-            <input type="number" min={1} max={1440} value={Math.round((s.access_token_ttl_secs ?? 900) / 60)} onChange={(e) => setS({ ...s, access_token_ttl_secs: Math.round(Number(e.target.value) * 60) })} />
+            <input type="number" min={1} max={1440} value={Math.round((s.access_token_ttl_secs ?? 900) / 60)} onChange={(e) => set({ ...s, access_token_ttl_secs: Math.round(Number(e.target.value) * 60) })} />
           </Field>
           <Field label="ID token lifetime (minutes)" hint="1 minute to 24 hours.">
-            <input type="number" min={1} max={1440} value={Math.round((s.id_token_ttl_secs ?? 3600) / 60)} onChange={(e) => setS({ ...s, id_token_ttl_secs: Math.round(Number(e.target.value) * 60) })} />
+            <input type="number" min={1} max={1440} value={Math.round((s.id_token_ttl_secs ?? 3600) / 60)} onChange={(e) => set({ ...s, id_token_ttl_secs: Math.round(Number(e.target.value) * 60) })} />
           </Field>
           <Field label="Refresh token lifetime (days)" hint="Up to 365 days; each refresh issues a new token.">
-            <input type="number" min={0.01} max={365} step="any" value={Math.round(((s.refresh_token_ttl_secs ?? 2592000) / 86400) * 100) / 100} onChange={(e) => setS({ ...s, refresh_token_ttl_secs: Math.round(Number(e.target.value) * 86400) })} />
-          </Field>
-          <Field label="Audit retention (days)" hint="Empty: keep forever.">
-            <input type="number" min={1} value={s.audit_retention_days ?? ""} onChange={(e) => setS({ ...s, audit_retention_days: e.target.value ? Number(e.target.value) : null })} />
+            <input type="number" min={0.01} max={365} step="any" value={Math.round(((s.refresh_token_ttl_secs ?? 2592000) / 86400) * 100) / 100} onChange={(e) => set({ ...s, refresh_token_ttl_secs: Math.round(Number(e.target.value) * 86400) })} />
           </Field>
         </div>
-        <div className="grid2">
-          <Field label="Minimum password length" hint="8 to 128 characters.">
-            <input type="number" min={8} max={128} value={s.password_min_length ?? 8} onChange={(e) => setS({ ...s, password_min_length: Number(e.target.value) })} />
-          </Field>
-          <div style={{ alignSelf: "end" }}>
-            <Check label="Refuse passwords found in known breaches (Have I Been Pwned, k-anonymity)" checked={!!s.password_check_breached} onChange={(v) => setS({ ...s, password_check_breached: v })} />
+      </Card>
+      <Card title="Sign-in risk">
+        <div className="stack">
+          <p className="muted small" style={{ margin: 0 }}>Each sign-in scores 40 for a device the user hasn't used, 30 for a network none of their devices used and 10 per recent failed attempt (up to 30). A user's first device scores nothing.</p>
+          <div className="form-grid">
+            <Field label="Action at the threshold">
+              <select value={s.risk?.action ?? "allow"} onChange={(e) => set({ ...s, risk: { ...s.risk, action: e.target.value } })}>
+                <option value="allow">Allow</option>
+                <option value="mfa">Ask for a second factor</option>
+                <option value="block">Block the sign-in</option>
+              </select>
+            </Field>
+            <Field label="Threshold" hint="1 to 100.">
+              <input type="number" min={1} max={100} value={s.risk?.threshold ?? 60} onChange={(e) => set({ ...s, risk: { ...s.risk, threshold: Number(e.target.value) } })} />
+            </Field>
           </div>
+          <Check label="Email users when they sign in from a new device" checked={!!s.risk?.notify_new_device} onChange={(v) => set({ ...s, risk: { ...s.risk, notify_new_device: v } })} />
         </div>
-        <h3 style={{ margin: "8px 0 0" }}>Sign-in risk</h3>
-        <p className="muted small" style={{ margin: 0 }}>Each sign-in scores 40 for a device the user hasn't used, 30 for a network none of their devices used and 10 per recent failed attempt (up to 30). A user's first device scores nothing.</p>
-        <div className="grid2">
-          <Field label="When the score reaches the threshold">
-            <select value={s.risk?.action ?? "allow"} onChange={(e) => setS({ ...s, risk: { ...s.risk, action: e.target.value } })}>
-              <option value="allow">Allow</option>
-              <option value="mfa">Ask for a second factor</option>
-              <option value="block">Block the sign-in</option>
-            </select>
-          </Field>
-          <Field label="Threshold" hint="1 to 100.">
-            <input type="number" min={1} max={100} value={s.risk?.threshold ?? 60} onChange={(e) => setS({ ...s, risk: { ...s.risk, threshold: Number(e.target.value) } })} />
-          </Field>
-        </div>
-        <Check label="Email users when they sign in from a new device" checked={!!s.risk?.notify_new_device} onChange={(v) => setS({ ...s, risk: { ...s.risk, notify_new_device: v } })} />
-        <Field label="Shared passkey domain" hint="Optional. One host (this tenant's host or a verified domain) that passkeys bind to on all of your sign-in domains, via WebAuthn related origins. Changing it makes existing passkeys unusable.">
-          <input value={s.passkey_rp_id ?? ""} onChange={(e) => setS({ ...s, passkey_rp_id: e.target.value.trim() || null })} placeholder="login.example.com" />
-        </Field>
-        <Field label="CORS origins" hint="Browser origins allowed to call the API with bearer tokens. One per line."><textarea rows={3} value={cors} onChange={(e) => setCors(e.target.value)} placeholder="https://app.example.com" /></Field>
+      </Card>
+      <div className="save-bar">
         <ErrorText error={a.error} />
         {saved ? <Alert kind="success">Saved.</Alert> : null}
-        <div className="row end"><Button type="submit" kind="primary" busy={a.busy}>Save settings</Button></div>
-      </form>
-    </Card>
+        <span className="spacer" />
+        <Button type="submit" kind="primary" busy={a.busy}>Save settings</Button>
+      </div>
+    </form>
   );
 }
 

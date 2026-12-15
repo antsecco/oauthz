@@ -50,7 +50,7 @@ test("a regular user creates an organization and its first project", async ({ pa
   await page.getByLabel("Name", { exact: true }).fill("Self Service");
   await page.getByRole("button", { name: "Save" }).click();
   await expect(page.getByRole("heading", { name: "Self Service" })).toBeVisible();
-  await page.getByRole("link", { name: "Projects", exact: true }).click();
+  await page.getByRole("navigation", { name: "Organization" }).getByRole("link", { name: "Projects", exact: true }).click();
   await page.getByRole("button", { name: "New project" }).click();
   await page.getByLabel("Name", { exact: true }).fill("First Project");
   await page.getByRole("button", { name: "Save" }).click();
@@ -110,7 +110,7 @@ test("the console registers tenant and organization clients without projects", a
   const org = await admin(request, "POST", "/api/v1/orgs", { slug: "scoped-apps", name: "Scoped apps" });
   expect(org.status).toBe(201);
   await signIn(page, "e2e-admin", PASSWORD);
-  await page.getByRole("link", { name: "Tenant applications", exact: true }).click();
+  await page.getByRole("navigation", { name: "Console" }).getByRole("link", { name: "Applications", exact: true }).click();
   const register = async (name: string) => {
     await page.getByRole("button", { name: "New application" }).click();
     await page.getByLabel("Name", { exact: true }).fill(name);
@@ -125,7 +125,7 @@ test("the console registers tenant and organization clients without projects", a
   expect(tenant.body.apps).toEqual([expect.objectContaining({ name: "Tenant browser", project_id: null, org_id: null })]);
 
   await page.goto(`/ui/console/orgs/${encodeURIComponent(org.body.id)}`);
-  await page.getByRole("link", { name: "Applications", exact: true }).click();
+  await page.getByRole("navigation", { name: "Organization" }).getByRole("link", { name: "Applications", exact: true }).click();
   await register("Organization browser");
   const clients = await admin(request, "GET", `/api/v1/apps?org_id=${encodeURIComponent(org.body.id)}`);
   expect(clients.body.apps).toEqual([expect.objectContaining({ name: "Organization browser", project_id: null, org_id: org.body.id })]);
@@ -347,7 +347,7 @@ test("a project editor hands out a registration token and an app registers with 
 
 test("authorization detail types are declared in the console, and consent lists each requested detail", async ({ page, request }) => {
   await signIn(page, "e2e-admin", PASSWORD);
-  await page.goto("/ui/console/settings");
+  await page.goto("/ui/console/general");
   const types = [
     { type: "payment_initiation", description: "Make a payment from your account", actions: ["initiate"], fields: ["instructedAmount", "creditorName"] },
   ];
@@ -486,3 +486,53 @@ test("an app is set up for mutual-TLS client authentication with certificate-bou
   app = await admin(request, "GET", `/api/v1/apps/${encodeURIComponent(id)}`);
   expect(app.body).toMatchObject({ token_endpoint_auth_method: "client_secret_basic", tls_client_auth_san_dns: null });
 });
+
+test("the General page saves CORS origins and audit retention, and a sign-in save keeps them", async ({ page, request }) => {
+  const types = [{ type: "account_information", description: "Read your account details" }];
+  const before = await admin(request, "GET", "/api/v1/tenant/settings");
+  expect((await admin(request, "PUT", "/api/v1/tenant/settings", { ...before.body, authorization_details_types: types })).status).toBe(200);
+  await signIn(page, "e2e-admin", PASSWORD);
+  await page.goto("/ui/console/general");
+  const access = page.locator(".card", { hasText: "API access and retention" });
+  await access.getByLabel("CORS origins").fill("https://one.example\nhttps://two.example");
+  await access.getByLabel("Audit retention (days)").fill("30");
+  await access.getByRole("button", { name: "Save", exact: true }).click();
+  await expect(access.getByText("Saved.")).toBeVisible();
+  await page.reload();
+  await expect(access.getByLabel("CORS origins")).toHaveValue("https://one.example\nhttps://two.example");
+  await expect(access.getByLabel("Audit retention (days)")).toHaveValue("30");
+  let settings = await admin(request, "GET", "/api/v1/tenant/settings");
+  expect(settings.body.cors_origins).toEqual(["https://one.example", "https://two.example"]);
+  expect(settings.body.audit_retention_days).toBe(30);
+
+  // Saving the sign-in page keeps what the General page owns.
+  await page.goto("/ui/console/settings");
+  await page.getByRole("button", { name: "Save settings" }).click();
+  await expect(page.locator(".save-bar").getByText("Saved.")).toBeVisible();
+  settings = await admin(request, "GET", "/api/v1/tenant/settings");
+  expect(settings.body.cors_origins).toEqual(["https://one.example", "https://two.example"]);
+  expect(settings.body.audit_retention_days).toBe(30);
+  expect(settings.body.authorization_details_types).toEqual([expect.objectContaining(types[0])]);
+
+  // An empty retention keeps the audit log forever; no origins clears the list.
+  await page.goto("/ui/console/general");
+  await access.getByLabel("CORS origins").fill("");
+  await access.getByLabel("Audit retention (days)").fill("");
+  await access.getByRole("button", { name: "Save", exact: true }).click();
+  await expect(access.getByText("Saved.")).toBeVisible();
+  settings = await admin(request, "GET", "/api/v1/tenant/settings");
+  expect(settings.body.audit_retention_days ?? null).toBeNull();
+  expect(settings.body.cors_origins ?? []).toEqual([]);
+  expect(settings.body.authorization_details_types).toEqual([expect.objectContaining(types[0])]);
+});
+
+test("tenant pages stop loading and show the error when the tenant cannot be read", async ({ page }) => {
+  await signIn(page, "e2e-admin", PASSWORD);
+  await page.route("**/api/v1/tenant", (route) => route.fulfill({ status: 500, contentType: "application/problem+json", body: JSON.stringify({ title: "Internal Server Error", status: 500, detail: "tenant unavailable" }) }));
+  for (const path of ["general", "branding"]) {
+    await page.goto(`/ui/console/${path}`);
+    await expect(page.getByText("tenant unavailable")).toBeVisible();
+    await expect(page.locator(".spinner, [aria-busy='true']")).toHaveCount(0);
+  }
+});
+

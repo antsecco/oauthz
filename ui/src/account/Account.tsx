@@ -17,21 +17,21 @@ export function AccountShell() {
     <Shell
       sections={[
         {
-          title: "My account",
+          title: "Account",
           items: user
             ? [
-                { to: "/account", label: "Profile", end: true },
-                { to: "/account/security", label: "Security" },
-                { to: "/account/sessions", label: "Devices & sessions" },
-                { to: "/account/apps", label: "Connected apps" },
-                { to: "/account/tokens", label: "Access tokens" },
-                { to: "/account/activity", label: "Activity" },
+                { to: "/account", label: "Profile", icon: "user", end: true },
+                { to: "/account/security", label: "Security", icon: "shield" },
+                { to: "/account/sessions", label: "Devices & sessions", icon: "monitor" },
+                { to: "/account/apps", label: "Connected apps", icon: "apps" },
+                { to: "/account/tokens", label: "Access tokens", icon: "key" },
+                { to: "/account/activity", label: "Activity", icon: "list" },
               ]
-            : [{ to: "/account", label: "Overview", end: true }],
+            : [{ to: "/account", label: "Overview", icon: "home", end: true }],
         },
         ...(admin || canCreateOrg(me) ? [{
           title: "Administration",
-          items: [admin ? { to: "/console", label: "Open console →" } : { to: "/console/orgs", label: "Organizations" }],
+          items: [admin ? { to: "/console", label: "Admin console", icon: "layers" as const } : { to: "/console/orgs", label: "Organizations", icon: "building" as const }],
         }] : []),
       ]}
     />
@@ -117,7 +117,7 @@ function Profile() {
           <div>Member since</div>
           <div><Time at={u.created_at} /></div>
         </div>
-        <p className="muted small" style={{ marginBottom: 0 }}>To change your email address or phone number, contact your administrator.</p>
+        <p className="muted small" style={{ margin: "14px 0 0" }}>To change your email address or phone number, contact your administrator.</p>
       </Card>
       {me.orgs?.length ? (
         <Card title="Organizations" flush>

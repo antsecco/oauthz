@@ -34,7 +34,7 @@ existing account.
 ## 3. Sign in
 
 Open <http://localhost:8080/ui/> and sign in as `you@example.com`. In the
-admin console, go to **Tenant applications → New application** to register
+admin console, go to **Applications → New application** to register
 a client that serves the tenant. To register a client for one organization,
 use that organization's **Applications** tab. Projects can still group
 their own clients.
