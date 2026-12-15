@@ -251,7 +251,12 @@ test("an app signs a user in from elsewhere and the user approves it from the em
 test("an app is set up for backchannel authentication in ping mode from the console", async ({ page, request }) => {
   const org = await admin(request, "POST", "/api/v1/orgs", { slug: `ping${Date.now()}`, name: "Ping" });
   const project = await admin(request, "POST", "/api/v1/projects", { org_id: org.body.id, slug: "desk", name: "Desk" });
-  const created = await admin(request, "POST", `/api/v1/projects/${encodeURIComponent(project.body.id)}/apps`, { name: "Help desk", app_type: "web" });
+  const created = await admin(request, "POST", `/api/v1/projects/${encodeURIComponent(project.body.id)}/apps`, {
+    name: "Help desk",
+    app_type: "web",
+    redirect_uris: ["https://desk.example/cb"],
+  });
+  expect(created.status).toBe(201);
   const id = created.body.client_id;
   await signIn(page, "e2e-admin", PASSWORD);
   await page.goto(`/ui/console/apps/${encodeURIComponent(id)}`);
