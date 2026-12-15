@@ -291,7 +291,11 @@ pub async fn changing_hook(app: &axum::Router, su: &str, db: sqlx::PgPool, sql: 
     let hook = axum::Router::new().fallback(move || {
         let (db, changes) = (db.clone(), changes.clone());
         async move {
-            if changes.fetch_update(Ordering::SeqCst, Ordering::SeqCst, |n| n.checked_sub(1)).is_ok() {
+            // Hooks run one at a time (one token request at a time), so a
+            // plain read and write is enough.
+            let left = changes.load(Ordering::SeqCst);
+            if left > 0 {
+                changes.store(left - 1, Ordering::SeqCst);
                 sqlx::raw_sql(sql).execute(&db).await.unwrap();
             }
             axum::Json(json!({}))
