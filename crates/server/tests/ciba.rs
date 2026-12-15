@@ -260,6 +260,12 @@ async fn ciba_poll_mode() {
     let odd = id(&w.ask(&bank, &[("login_hint", "carol")]).await);
     w.sql("UPDATE backchannel_requests SET status = 'approved' WHERE status = 'pending'").await;
     assert_eq!(err(&w.poll(&bank, &odd).await), "invalid_grant");
+    // A stored session id that does not parse is a server error.
+    let corrupt = id(&w.ask(&bank, &[("login_hint", "carol")]).await);
+    w.sql("ALTER TABLE backchannel_requests DROP CONSTRAINT backchannel_requests_session_id_fkey").await;
+    w.sql("UPDATE backchannel_requests SET status = 'approved', session_id = 'not-a-session' WHERE status = 'pending'").await;
+    let r = w.poll(&bank, &corrupt).await;
+    assert_eq!((r.0, err(&r)), (StatusCode::INTERNAL_SERVER_ERROR, "server_error".into()), "{}", r.1);
 
     // A locked account cannot decide; nor can a session without a sign-in.
     let carol_ui = browser_sign_in(&app, BASE, "carol", PASSWORD).await;

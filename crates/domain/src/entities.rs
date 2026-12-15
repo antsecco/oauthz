@@ -318,7 +318,23 @@ impl App {
 
 #[cfg(test)]
 mod tests {
-    use super::normalize_hostname;
+    use super::{App, normalize_hostname};
+    use oauthz_zid::{AppId, TenantId};
+
+    /// An app serialized before the CIBA settings existed reads back with
+    /// the default notification channel.
+    #[test]
+    fn apps_without_ciba_settings_notify_by_email() {
+        let _ = oauthz_zid::init_region("test1");
+        let old = serde_json::json!({
+            "id": AppId::generate(), "tenant_id": TenantId::generate(), "project_id": null, "org_id": null,
+            "name": "Old", "app_type": "web", "redirect_uris": [], "post_logout_redirect_uris": [],
+            "allowed_scopes": [], "grant_types": [], "allowed_orgs": [],
+        });
+        let app: App = serde_json::from_value(old).unwrap();
+        assert_eq!(app.backchannel_user_notification, "email");
+        assert_eq!(app.backchannel_token_delivery_mode, None);
+    }
 
     #[test]
     fn hostnames() {
