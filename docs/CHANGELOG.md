@@ -9,6 +9,8 @@ automatically on start).
 - Security: setup-link, impersonation and system routes are now rate-limited
   like the rest of the API. Every route draws from a budget by default, except
   health probes, metrics, `/tls/ask`, the static UI and `/.well-known/` metadata.
+- Signing in with an email address, and linking a provider by email, no longer
+  depend on the address's case: `Bob@Example.com` finds `bob@example.com`.
 - The TypeScript SDK's `usersCreate` now requires a `username` or an `email`,
   as the server does, and the OpenAPI document says so. The API reference names
   the setup-link and registration-token revocation endpoints correctly.
