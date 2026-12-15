@@ -25,13 +25,13 @@ use oauthz_oidc::{OAuthError, OAuthErrorCode, scope};
 use oauthz_store::apps::{self, AppRecord};
 use oauthz_store::ciba::{self as store, Decision, NewRequest, Ping};
 use oauthz_store::{AuditCtx, AuditedTx, Event, EventType};
-use oauthz_zid::{AppId, OrgId, SessionId, UserId};
+use oauthz_zid::{AppId, OrgId, UserId};
 use serde::Deserialize;
 use serde_json::{Value, json};
 
 use super::authorize::{auth_time, check_allowed_org, html_escape};
 use super::device::{browser_session, check_org};
-use super::issue::{Grant, issue};
+use super::issue::{Grant, prepare};
 use super::token::{OAuthReply, TokenForm, authenticate_client};
 use super::{hash, now, random_token};
 use crate::auth::Meta;
@@ -155,10 +155,12 @@ async fn start(
     let ping = app.app.backchannel_token_delivery_mode.as_deref() == Some("ping");
     let notification_token = match (ping, f.client_notification_token.as_deref()) {
         (true, None) => return Err(OAuthError::invalid_request("client_notification_token is required in ping mode")),
-        (true, Some(tok)) if tok.is_empty() || tok.len() > MAX_NOTIFICATION_TOKEN => {
-            return Err(OAuthError::invalid_request(format!("client_notification_token must be 1 to {MAX_NOTIFICATION_TOKEN} characters")));
+        (true, Some(tok)) if tok.len() <= MAX_NOTIFICATION_TOKEN && is_b64token(tok) => Some(tok),
+        (true, Some(_)) => {
+            return Err(OAuthError::invalid_request(format!(
+                "client_notification_token must be a bearer token (RFC 6750) of at most {MAX_NOTIFICATION_TOKEN} characters"
+            )));
         }
-        (true, Some(tok)) => Some(tok),
         // Poll mode never calls the client back: the token is not kept.
         (false, _) => None,
     };
@@ -181,15 +183,28 @@ async fn start(
         _ => None,
     };
     let auth_req_id = random_token();
-    let ping_details = notification_token.map(|tok| Ping { auth_req_id: auth_req_id.clone(), client_notification_token: tok.to_owned() });
+    let endpoint = app.app.backchannel_client_notification_endpoint.clone();
+    let ping_details = notification_token.map(|tok| Ping { auth_req_id: auth_req_id.clone(), client_notification_token: tok.to_owned(), endpoint });
     let org = org_id.map(|o| o.to_string());
+    let id = uuid::Uuid::now_v7().to_string();
+    let link = format!("{}?request={id}", s.config.routes.public_url(&t.issuer, "/ui/ciba"));
+    // A request the user never hears of is refused, so the notice goes out
+    // first (no transaction is open while it reads the provider and sends),
+    // then the request is stored with its audit event.
+    if let Some(to) = destination {
+        notify_user(s, t, &app, channel, to, message, &link).await.map_err(|e| {
+            tracing::warn!(error = %e.detail, "backchannel authentication notice not sent");
+            OAuthError::server_error(format!("could not notify the user by {channel}"))
+        })?;
+    }
     let actor = oauthz_store::Actor { kind: oauthz_store::ActorKind::App, id: Some(app.app.id.into()), cred_id: None, impersonator: None };
     let mut tx = AuditedTx::begin(&s.db, AuditCtx { tenant_id: t.tenant_id, actor, meta }).await.map_err(server_error)?;
-    let id = store::create(
+    store::create(
         tx.conn(),
         &s.sealer,
         t.tenant_id,
         &NewRequest {
+            id: &id,
             app_id: &app.app.id.to_string(),
             auth_req_id_hash: &hash(&auth_req_id),
             user_id: user.id,
@@ -203,22 +218,20 @@ async fn start(
     )
     .await
     .map_err(server_error)?;
-    let link = format!("{}?request={id}", s.config.routes.public_url(&t.issuer, "/ui/ciba"));
     // The event carries what a tenant's own channel needs to reach the user
     // (never the auth_req_id, which is the client's).
     tx.record(Event::new(EventType::BackchannelAuthenticationRequested).resource(user.id).org_opt(org_id).data(json!({
         "request_id": id, "client_id": app.app.id, "client_name": app.app.name, "scopes": scopes,
         "binding_message": message, "approval_url": link, "channel": channel, "expires_in": expires_in,
     })));
-    // Notify before committing: a request the user never hears of is refused.
-    if let Some(to) = destination {
-        notify_user(s, t, &app, channel, to, message, &link).await.map_err(|e| {
-            tracing::warn!(error = %e.detail, "backchannel authentication notice not sent");
-            OAuthError::server_error(format!("could not notify the user by {channel}"))
-        })?;
-    }
     tx.commit().await.map_err(server_error)?;
     Ok(json!({"auth_req_id": auth_req_id, "expires_in": expires_in, "interval": POLL_INTERVAL_SECS}))
+}
+
+/// RFC 6750 §2.1 `b64token`: what fits a Bearer authorization header.
+fn is_b64token(tok: &str) -> bool {
+    let body = tok.trim_end_matches('=');
+    !body.is_empty() && body.bytes().all(|b| b.is_ascii_alphanumeric() || b"-._~+/".contains(&b))
 }
 
 fn unreachable(what: &str) -> OAuthError {
@@ -262,74 +275,98 @@ pub async fn ciba_grant(
     bind: super::issue::Binding<'_>,
 ) -> Result<Value, OAuthError> {
     let id = auth_req_id.ok_or_else(|| OAuthError::invalid_request("auth_req_id is required"))?;
-    let mut tx = AuditedTx::begin(&s.db, ctx).await.map_err(server_error)?;
-    let row = store::lock(tx.conn(), t.tenant_id, &hash(id)).await.map_err(server_error)?;
-    let Some(row) = row.filter(|r| r.app_id == app.app.id.to_string()) else {
-        return Err(OAuthError::invalid_grant("invalid auth_req_id"));
-    };
-    let now = now();
-    if row.expires_at <= now {
-        return Err(OAuthError::new(OAuthErrorCode::ExpiredToken, "the authentication request has expired"));
-    }
-    match row.status.as_str() {
-        "pending" => {
-            let early = row.last_polled_at.is_some_and(|p| p + time::Duration::seconds(i64::from(row.interval_secs)) > now);
-            // Polls are not audited: record them outside the transaction.
-            drop(tx);
-            let mut c = s.db.acquire().await.map_err(server_error)?;
-            store::polled(&mut c, &row.id, early).await.map_err(server_error)?;
-            Err(if early {
-                OAuthError::new(OAuthErrorCode::SlowDown, "polling too fast; wait longer between requests")
-            } else {
-                OAuthError::new(OAuthErrorCode::AuthorizationPending, "the user has not approved the request yet")
-            })
-        }
-        "denied" => Err(OAuthError::new(OAuthErrorCode::AccessDenied, "the user denied the request")),
-        "approved" => {
-            let Some(sid) = row.session_id.clone() else { return Err(OAuthError::invalid_grant("invalid auth_req_id")) };
-            let user = oauthz_store::users::get(&s.db, t.tenant_id, row.user_id.parse().map_err(server_error)?)
-                .await
-                .ok()
-                .filter(|u| u.state == UserState::Active)
-                .ok_or_else(|| OAuthError::invalid_grant("user is no longer active"))?;
-            let session: SessionId = sid.parse().map_err(server_error)?;
-            if oauthz_store::oauth::live_session(tx.conn(), t.tenant_id, session).await.map_err(server_error)?.is_none() {
-                return Err(OAuthError::invalid_grant("the session has ended"));
+    let id_hash = hash(id);
+    // Each attempt either settles the redemption (a body or an error) or
+    // finds that the row changed after it was read and starts over.
+    let mut issued = None;
+    let mut attempts = 0;
+    while issued.is_none() && attempts < super::token::REDEEM_ATTEMPTS {
+        attempts += 1;
+        let attempt: Result<Option<Value>, OAuthError> = {
+            let row = store::get(&s.db, t.tenant_id, &id_hash).await.map_err(server_error)?;
+            let Some(row) = row.filter(|r| r.app_id == app.app.id.to_string()) else {
+                return Err(OAuthError::invalid_grant("invalid auth_req_id"));
+            };
+            if row.expires_at <= now() {
+                return Err(OAuthError::new(OAuthErrorCode::ExpiredToken, "the authentication request has expired"));
             }
-            store::consume(tx.conn(), &row.id).await.map_err(server_error)?;
-            let family = row.scopes.iter().any(|x| x == "offline_access").then(|| uuid::Uuid::new_v4().to_string());
-            let issued = issue(
-                s,
-                t,
-                &mut tx,
-                Grant {
-                    app: &app.app,
-                    grant_type: apps::CIBA,
-                    user: Some(&user),
-                    scopes: row.scopes.clone(),
-                    session_id: Some(sid.clone()),
-                    org_id: row.org_id.clone(),
-                    project_id: None,
-                    auth_time: row.auth_time,
-                    amr: row.amr.clone(),
-                    nonce: None,
-                    refresh_family: family,
-                    dpop_jkt: bind.jkt.map(str::to_owned),
-                    x5t_s256: bind.x5t.map(str::to_owned),
-                    audience: None,
-                    act: None,
-                    not_after: None,
-                    authorization_details: Vec::new(),
-                    granted_details: Vec::new(),
-                },
-            )
-            .await?;
-            oauthz_store::oauth::note_session_client(tx.conn(), &sid, &row.app_id).await.map_err(server_error)?;
-            tx.commit().await.map_err(server_error)?;
-            Ok(issued.body)
-        }
-        _ => Err(OAuthError::invalid_grant("the auth_req_id was already used")),
+            match row.status.as_str() {
+                "pending" => {
+                    // Polls are not audited. The store tells a poll that came too
+                    // early from the row as it updates it, after any concurrent poll.
+                    let mut c = s.db.acquire().await.map_err(server_error)?;
+                    let early = store::polled(&mut c, &row.id).await.map_err(server_error)?;
+                    Err(if early {
+                        OAuthError::new(OAuthErrorCode::SlowDown, "polling too fast; wait longer between requests")
+                    } else {
+                        OAuthError::new(OAuthErrorCode::AuthorizationPending, "the user has not approved the request yet")
+                    })
+                }
+                "denied" => Err(OAuthError::new(OAuthErrorCode::AccessDenied, "the user denied the request")),
+                "approved" => {
+                    let Some(sid) = row.session_id.clone() else { return Err(OAuthError::invalid_grant("invalid auth_req_id")) };
+                    let user = oauthz_store::users::get(&s.db, t.tenant_id, row.user_id.parse().map_err(server_error)?)
+                        .await
+                        .ok()
+                        .filter(|u| u.state == UserState::Active)
+                        .ok_or_else(|| OAuthError::invalid_grant("user is no longer active"))?;
+                    if !oauthz_store::oauth::session_live(&s.db, t.tenant_id, &sid).await.map_err(server_error)? {
+                        return Err(OAuthError::invalid_grant("the session has ended"));
+                    }
+                    // As for authorization codes (REQ-CMB-09-1): removed from the
+                    // org since approving, no org-bound tokens.
+                    if !super::token::grant_workspace_allowed(s, t, row.org_id.as_deref(), None, user.id).await {
+                        return Err(OAuthError::invalid_grant("no longer a member of the organization"));
+                    }
+                    let family = row.scopes.iter().any(|x| x == "offline_access").then(|| uuid::Uuid::new_v4().to_string());
+                    let prepared = prepare(
+                        s,
+                        t,
+                        Grant {
+                            app: &app.app,
+                            grant_type: apps::CIBA,
+                            user: Some(&user),
+                            scopes: row.scopes.clone(),
+                            session_id: Some(sid.clone()),
+                            org_id: row.org_id.clone(),
+                            project_id: None,
+                            auth_time: row.auth_time,
+                            amr: row.amr.clone(),
+                            nonce: None,
+                            refresh_family: family,
+                            dpop_jkt: bind.jkt.map(str::to_owned),
+                            x5t_s256: bind.x5t.map(str::to_owned),
+                            audience: None,
+                            act: None,
+                            not_after: None,
+                            authorization_details: Vec::new(),
+                            granted_details: Vec::new(),
+                        },
+                    )
+                    .await;
+                    if !super::token::grant_workspace_allowed(s, t, row.org_id.as_deref(), None, user.id).await {
+                        return Err(OAuthError::invalid_grant("no longer a member of the organization"));
+                    }
+                    let mut tx = AuditedTx::begin(&s.db, ctx.clone()).await.map_err(server_error)?;
+                    if store::lock(tx.conn(), t.tenant_id, &id_hash).await.map_err(server_error)?.as_ref() != Some(&row) {
+                        continue;
+                    }
+                    if row.expires_at <= now() {
+                        return Err(OAuthError::new(OAuthErrorCode::ExpiredToken, "the authentication request has expired"));
+                    }
+                    let prepared = prepared?;
+                    store::consume(tx.conn(), &row.id).await.map_err(server_error)?;
+                    let issued = prepared.store(&mut tx, t.tenant_id).await?;
+                    oauthz_store::oauth::note_session_client(tx.conn(), &sid, &row.app_id).await.map_err(server_error)?;
+                    tx.commit().await.map_err(server_error)?;
+                    Ok(Some(issued.body))
+                }
+                _ => Err(OAuthError::invalid_grant("the auth_req_id was already used")),
+            }
+        };
+        issued = attempt?;
     }
+    issued.ok_or_else(super::token::changed)
 }
 
 // ---------------------------------------------------------------------------
@@ -401,25 +438,34 @@ pub async fn decide(State(s): State<AppState>, t: Tenancy, Meta(meta): Meta, hea
     .await?;
     // Decided by a concurrent request since `pending` read it.
     decided.then_some(()).ok_or_else(not_found)?;
-    tx.record(Event::new(EventType::BackchannelAuthenticationDecided).resource(user.id).data(json!({
-        "request_id": row.id, "client_id": app.app.id, "approved": d.approve, "scopes": row.scopes, "org_id": row.org_id,
-    })));
+    tx.record(Event::new(EventType::BackchannelAuthenticationDecided).resource(user.id).org_opt(row.org_id.as_deref().and_then(|o| o.parse().ok())).data(
+        json!({
+            "request_id": row.id, "client_id": app.app.id, "approved": d.approve, "scopes": row.scopes, "org_id": row.org_id,
+        }),
+    ));
     tx.commit().await?;
-    if let Some(endpoint) = app.app.backchannel_client_notification_endpoint.clone()
-        && let Some(p) = store::ping(&s.sealer, &row)?
-    {
-        ping_client(&s, endpoint, p);
+    if let Some(p) = store::ping(&s.sealer, &row)? {
+        // The client gave its token for the endpoint it had registered then:
+        // send it there only while that is still the app's endpoint, read
+        // again now that the decision is committed.
+        let current = apps::get(&s.db, t.tenant_id, app.app.id).await.ok().and_then(|a| a.app.backchannel_client_notification_endpoint);
+        match p.endpoint.clone() {
+            Some(then) if current.as_ref() == Some(&then) => ping_client(&s, then, p),
+            _ => tracing::warn!(client_id = %app.app.id, "CIBA notification endpoint changed since the request; not pinged"),
+        }
     }
     Ok(StatusCode::NO_CONTENT)
 }
 
 /// CIBA §10.2: tells a ping-mode client that the request was decided (fire
-/// and forget, bounded time, through the outbound policy).
+/// and forget, bounded time, through the outbound policy). The endpoint is
+/// logged without the credentials a client may have put in it.
 fn ping_client(s: &AppState, endpoint: String, p: Ping) {
     let s = s.clone();
     tokio::spawn(async move {
+        let shown = super::redacted_uri(&endpoint);
         if crate::outbound::check_url(&s.config, &endpoint).await.is_err() {
-            tracing::warn!(%endpoint, "CIBA notification endpoint refused by outbound policy");
+            tracing::warn!(endpoint = %shown, "CIBA notification endpoint refused by outbound policy");
             return;
         }
         let r = s
@@ -430,8 +476,11 @@ fn ping_client(s: &AppState, endpoint: String, p: Ping) {
             .json(&json!({"auth_req_id": p.auth_req_id}))
             .send()
             .await;
-        if let Err(e) = r.and_then(|r| r.error_for_status()) {
-            tracing::warn!(%endpoint, error = %e, "CIBA ping notification failed");
+        // Redirects are not followed, so a 3xx did not reach the client.
+        match r {
+            Ok(r) if r.status().is_success() => {}
+            Ok(r) => tracing::warn!(endpoint = %shown, status = %r.status(), "CIBA ping notification failed"),
+            Err(e) => tracing::warn!(endpoint = %shown, error = %e.without_url(), "CIBA ping notification failed"),
         }
     });
 }

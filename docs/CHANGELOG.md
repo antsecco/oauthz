@@ -11,6 +11,27 @@ automatically on start).
   health probes, metrics, `/tls/ask`, the static UI and `/.well-known/` metadata.
 - Signing in with an email address, and linking a provider by email, no longer
   depend on the address's case: `Bob@Example.com` finds `bob@example.com`.
+- Fixed: the token endpoint no longer holds a database transaction (and the
+  lock on a code, refresh token, device code or CIBA request) while it mints
+  tokens. Minting reads keys and settings and runs the `pre_access_token` and
+  `pre_id_token` Actions functions; under load, requests holding one pooled
+  connection while waiting for another could exhaust the pool. A redemption
+  now checks and mints first, checks the user's membership again, then locks
+  the row and stores the result only if it is unchanged and unexpired
+  (starting over, up to three times, if it changed). Device and CIBA polls
+  that race each other still answer `slow_down`.
+  Revocation and CIBA's `/oauth/bc-authorize` (which now notifies the user
+  before storing the request) likewise open no transaction before their
+  reads.
+- Fixed: device and CIBA grants refuse tokens to a user who left the
+  request's organization after approving, as authorization codes already did.
+- Fixed (CIBA): `client_notification_token` must be an RFC 6750 bearer token;
+  a ping goes only to the endpoint registered when the request was made; the
+  decision event names the request's organization; a decision after the
+  request expired is refused; only an endpoint's origin is logged (also for
+  back-channel logout), as its path or query may hold a credential; a non-2xx answer to a
+  ping is logged as a failure; an HTTP email or SMS provider that answers a
+  redirect has not delivered the message.
 - The TypeScript SDK's `usersCreate` now requires a `username` or an `email`,
   as the server does, and the OpenAPI document says so. The API reference names
   the setup-link and registration-token revocation endpoints correctly.
