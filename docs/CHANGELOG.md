@@ -6,6 +6,9 @@ change the configuration, API or database schema (migrations are applied
 automatically on start).
 
 ## Unreleased
+- Security: setup-link, impersonation and system routes are now rate-limited
+  like the rest of the API. Every route draws from a budget by default, except
+  health probes, metrics, `/tls/ask`, the static UI and `/.well-known/` metadata.
 - The React SDK workspace picker supports custom captions and select controls,
   including Ant Design Select.
 

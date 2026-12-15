@@ -69,10 +69,15 @@ fn bucket(path: &str, method: &Method) -> Option<(&'static str, u32)> {
     if ["/oauth/token", "/oauth/introspect", "/oauth/revoke", "/oauth/par", "/oauth/device_authorization", "/oauth/bc-authorize"].contains(&path) {
         return Some(("token", 1));
     }
-    if path.starts_with("/api/") || path.starts_with("/scim/") || path.starts_with("/oauth/") || path.starts_with("/login") {
-        return Some(("api", 1));
-    }
-    None
+    // Probes, metrics, the static UI and public metadata stay unlimited.
+    // `/tls/ask` too: a TLS front end asks it per new hostname, and a limit
+    // there would let a flood of made-up hostnames block real ones.
+    let exempt =
+        matches!(path, "/" | "/healthz" | "/readyz" | "/metrics" | "/tls/ask" | "/ui") || path.starts_with("/ui/") || path.starts_with("/.well-known/");
+    // Everything else (the API, SCIM, OAuth, sign-in, setup links,
+    // impersonation) draws from the general budget, so a route added later
+    // is limited by default.
+    (!exempt).then_some(("api", 1))
 }
 
 /// (bucket, client IP).
@@ -459,8 +464,12 @@ mod tests {
         assert_eq!(bucket("/oauth/bc-authorize", &Method::POST).map(|b| b.0), Some("token"));
         assert_eq!(bucket("/oauth/device/decide", &Method::POST).map(|b| b.0), Some("device"));
         assert_eq!(bucket("/api/v1/me", &Method::GET).map(|b| b.0), Some("api"));
-        assert_eq!(bucket("/healthz", &Method::GET), None);
-        assert_eq!(bucket("/ui/assets/a.js", &Method::GET), None);
+        for limited in ["/setup", "/setup/idp", "/impersonations", "/users/u/impersonate", "/system/impersonators", "/scim/v2/Users", "/login/start"] {
+            assert_eq!(bucket(limited, &Method::GET).map(|b| b.0), Some("api"), "{limited}");
+        }
+        for free in ["/", "/healthz", "/readyz", "/metrics", "/tls/ask", "/ui", "/ui/assets/a.js", "/.well-known/openid-configuration"] {
+            assert_eq!(bucket(free, &Method::GET), None, "{free}");
+        }
     }
 
     /// The local limiter counts per bucket and address, drops stale windows
