@@ -15,11 +15,11 @@ use oauthz_oidc::{OAuthError, OAuthErrorCode, pkce, scope};
 use oauthz_store::apps::{self, AppRecord, is_confidential};
 use oauthz_store::oauth as store;
 use oauthz_store::{Actor, ActorKind, AuditCtx, AuditedTx, Event, EventType, RequestMeta};
-use oauthz_zid::{AppId, OrgId, ProjectId, SessionId, UserId};
+use oauthz_zid::{AppId, OrgId, ProjectId, UserId};
 use serde::Deserialize;
 use serde_json::{Value, json};
 
-use super::issue::{Grant, issue};
+use super::issue::{Grant, prepare};
 use super::{hash, now};
 use crate::auth::Meta;
 use crate::state::AppState;
@@ -339,87 +339,116 @@ pub(crate) async fn workspace_allowed(s: &AppState, t: &Tenancy, workspace: stor
     }
 }
 
-async fn grant_workspace_allowed(s: &AppState, t: &Tenancy, org: Option<&str>, project: Option<&str>, user: UserId) -> bool {
+pub(super) async fn grant_workspace_allowed(s: &AppState, t: &Tenancy, org: Option<&str>, project: Option<&str>, user: UserId) -> bool {
     let (Ok(org_id), Ok(project_id)) = (org.map(str::parse).transpose(), project.map(str::parse).transpose()) else { return false };
     workspace_allowed(s, t, store::Workspace { org_id, project_id }, user).await
+}
+
+/// How often a grant starts over when the code, token or request it read
+/// changed before it could lock it (a concurrent redemption, decision or
+/// revocation): the next read sees the change.
+///
+/// Each attempt reads its row without a lock, checks it and mints the
+/// tokens ([`super::issue::prepare`]: database reads and Actions hooks, so
+/// no transaction may be open), then locks the row and stores its writes
+/// only if the row is unchanged.
+pub(super) const REDEEM_ATTEMPTS: usize = 3;
+
+/// The answer once every attempt found its row changed.
+pub(super) fn changed() -> OAuthError {
+    OAuthError::invalid_grant("the grant changed while it was being redeemed; try again")
 }
 
 async fn code_grant(s: &AppState, t: &Tenancy, ctx: AuditCtx, app: &AppRecord, f: &TokenForm, bind: super::issue::Binding<'_>) -> Result<Value, OAuthError> {
     let code = f.code.as_deref().ok_or_else(|| OAuthError::invalid_request("code is required"))?;
     let audience = resource_audience(s, t, f.resource.as_deref()).await?;
     let code_hash = hash(code);
-    let mut tx = AuditedTx::begin(&s.db, ctx).await.map_err(db_error)?;
-    let row = store::lock_code(tx.conn(), t.tenant_id, &code_hash).await.map_err(db_error)?;
-    let facts = CodeFacts {
-        found: row.is_some(),
-        consumed: row.as_ref().is_some_and(|r| r.consumed_at.is_some()),
-        expired: row.as_ref().is_none_or(|r| r.expires_at <= now()),
-        client_matches: row.as_ref().is_some_and(|r| r.app_id == app.app.id.to_string()),
-        redirect_matches: row.as_ref().is_some_and(|r| f.redirect_uri.as_deref() == Some(r.redirect_uri.as_str())),
-        pkce_ok: row.as_ref().is_some_and(|r| f.code_verifier.as_deref().is_some_and(|v| pkce::verify(v, &r.code_challenge))),
-    };
-    match (redeem_code(facts), row) {
-        (CodeOutcome::Issue, Some(row)) => {
-            if row.dpop_jkt.as_deref().is_some_and(|j| bind.jkt != Some(j)) {
-                return Err(OAuthError::new(OAuthErrorCode::InvalidDpopProof, "the authorization code is bound to another DPoP key (dpop_jkt)"));
+    for _ in 0..REDEEM_ATTEMPTS {
+        let attempt: Result<Option<Value>, OAuthError> = {
+            let row = store::code(&s.db, t.tenant_id, &code_hash).await.map_err(db_error)?;
+            let facts = CodeFacts {
+                found: row.is_some(),
+                consumed: row.as_ref().is_some_and(|r| r.consumed_at.is_some()),
+                expired: row.as_ref().is_none_or(|r| r.expires_at <= now()),
+                client_matches: row.as_ref().is_some_and(|r| r.app_id == app.app.id.to_string()),
+                redirect_matches: row.as_ref().is_some_and(|r| f.redirect_uri.as_deref() == Some(r.redirect_uri.as_str())),
+                pkce_ok: row.as_ref().is_some_and(|r| f.code_verifier.as_deref().is_some_and(|v| pkce::verify(v, &r.code_challenge))),
+            };
+            match (redeem_code(facts), row) {
+                (CodeOutcome::Issue, Some(row)) => {
+                    if row.dpop_jkt.as_deref().is_some_and(|j| bind.jkt != Some(j)) {
+                        return Err(OAuthError::new(OAuthErrorCode::InvalidDpopProof, "the authorization code is bound to another DPoP key (dpop_jkt)"));
+                    }
+                    let user = active_user(s, t, &row.user_id).await?.ok_or_else(|| OAuthError::invalid_grant("user is no longer active"))?;
+                    if !store::session_live(&s.db, t.tenant_id, &row.session_id).await.map_err(db_error)? {
+                        return Err(OAuthError::invalid_grant("the session has ended"));
+                    }
+                    if !grant_workspace_allowed(s, t, row.org_id.as_deref(), row.project_id.as_deref(), user.id).await {
+                        return Err(OAuthError::invalid_grant("no longer a member of the organization or no longer able to access the project"));
+                    }
+                    let details = super::rar::narrow(f.authorization_details.as_deref(), &row.authorization_details)?;
+                    let family = uuid::Uuid::new_v4().to_string();
+                    let prepared = prepare(
+                        s,
+                        t,
+                        Grant {
+                            app: &app.app,
+                            grant_type: "authorization_code",
+                            user: Some(&user),
+                            scopes: row.scopes.clone(),
+                            session_id: Some(row.session_id.clone()),
+                            org_id: row.org_id.clone(),
+                            project_id: row.project_id.clone(),
+                            auth_time: Some(row.auth_time),
+                            amr: row.amr.clone(),
+                            nonce: row.nonce.clone(),
+                            refresh_family: Some(family.clone()),
+                            dpop_jkt: bind.jkt.map(str::to_owned),
+                            x5t_s256: bind.x5t.map(str::to_owned),
+                            audience: audience.clone(),
+                            act: None,
+                            not_after: None,
+                            authorization_details: details,
+                            granted_details: row.authorization_details.0.clone(),
+                        },
+                    )
+                    .await?;
+                    let mut tx = AuditedTx::begin(&s.db, ctx.clone()).await.map_err(db_error)?;
+                    if store::lock_code(tx.conn(), t.tenant_id, &code_hash).await.map_err(db_error)?.as_ref() != Some(&row) {
+                        continue;
+                    }
+                    let issued = prepared.store(&mut tx, t.tenant_id).await?;
+                    store::consume_code(tx.conn(), &code_hash, Some(&family), &issued.access_jti).await.map_err(db_error)?;
+                    store::note_session_client(tx.conn(), &row.session_id, &row.app_id).await.map_err(db_error)?;
+                    tx.commit().await.map_err(db_error)?;
+                    Ok(Some(issued.body))
+                }
+                (CodeOutcome::Replay, Some(row)) => {
+                    // RFC 6749 §4.1.2: revoke what was issued from this code (a
+                    // consumed code always names both).
+                    let (Some(family), Some(jti)) = (&row.family_id, &row.access_jti) else { return Err(db_error("consumed code without its grant")) };
+                    let mut tx = AuditedTx::begin(&s.db, ctx.clone()).await.map_err(db_error)?;
+                    if store::lock_code(tx.conn(), t.tenant_id, &code_hash).await.map_err(db_error)?.as_ref() != Some(&row) {
+                        continue;
+                    }
+                    store::revoke_family(tx.conn(), t.tenant_id, family).await.map_err(db_error)?;
+                    // Long enough to outlive any access token issued from the code.
+                    let exp = now() + time::Duration::seconds(super::MAX_ACCESS_TTL_SECS);
+                    store::revoke_jti(tx.conn(), t.tenant_id, jti, exp).await.map_err(db_error)?;
+                    tx.record(Event::new(EventType::CodeReplayDetected).data(json!({
+                        "client_id": app.app.id, "user_id": row.user_id, "refresh_family": row.family_id, "jti": row.access_jti,
+                    })));
+                    tx.commit().await.map_err(db_error)?;
+                    Err(OAuthError::invalid_grant("authorization code already used"))
+                }
+                _ => Err(OAuthError::invalid_grant("invalid, expired or mismatched authorization code")),
             }
-            let user = active_user(s, t, &row.user_id).await?.ok_or_else(|| OAuthError::invalid_grant("user is no longer active"))?;
-            let sid: SessionId = row.session_id.parse().map_err(db_error)?;
-            if store::live_session(tx.conn(), t.tenant_id, sid).await.map_err(db_error)?.is_none() {
-                return Err(OAuthError::invalid_grant("the session has ended"));
-            }
-            if !grant_workspace_allowed(s, t, row.org_id.as_deref(), row.project_id.as_deref(), user.id).await {
-                return Err(OAuthError::invalid_grant("no longer a member of the organization or no longer able to access the project"));
-            }
-            let details = super::rar::narrow(f.authorization_details.as_deref(), &row.authorization_details)?;
-            let family = uuid::Uuid::new_v4().to_string();
-            let issued = issue(
-                s,
-                t,
-                &mut tx,
-                Grant {
-                    app: &app.app,
-                    grant_type: "authorization_code",
-                    user: Some(&user),
-                    scopes: row.scopes.clone(),
-                    session_id: Some(row.session_id.clone()),
-                    org_id: row.org_id.clone(),
-                    project_id: row.project_id.clone(),
-                    auth_time: Some(row.auth_time),
-                    amr: row.amr.clone(),
-                    nonce: row.nonce.clone(),
-                    refresh_family: Some(family.clone()),
-                    dpop_jkt: bind.jkt.map(str::to_owned),
-                    x5t_s256: bind.x5t.map(str::to_owned),
-                    audience,
-                    act: None,
-                    not_after: None,
-                    authorization_details: details,
-                    granted_details: row.authorization_details.0.clone(),
-                },
-            )
-            .await?;
-            store::consume_code(tx.conn(), &code_hash, Some(&family), &issued.access_jti).await.map_err(db_error)?;
-            store::note_session_client(tx.conn(), &row.session_id, &row.app_id).await.map_err(db_error)?;
-            tx.commit().await.map_err(db_error)?;
-            Ok(issued.body)
+        };
+        if let Some(body) = attempt? {
+            return Ok(body);
         }
-        (CodeOutcome::Replay, Some(row)) => {
-            // RFC 6749 §4.1.2: revoke what was issued from this code (a
-            // consumed code always names both).
-            let (Some(family), Some(jti)) = (&row.family_id, &row.access_jti) else { return Err(db_error("consumed code without its grant")) };
-            store::revoke_family(tx.conn(), t.tenant_id, family).await.map_err(db_error)?;
-            // Long enough to outlive any access token issued from the code.
-            let exp = now() + time::Duration::seconds(super::MAX_ACCESS_TTL_SECS);
-            store::revoke_jti(tx.conn(), t.tenant_id, jti, exp).await.map_err(db_error)?;
-            tx.record(Event::new(EventType::CodeReplayDetected).data(json!({
-                "client_id": app.app.id, "user_id": row.user_id, "refresh_family": row.family_id, "jti": row.access_jti,
-            })));
-            tx.commit().await.map_err(db_error)?;
-            Err(OAuthError::invalid_grant("authorization code already used"))
-        }
-        _ => Err(OAuthError::invalid_grant("invalid, expired or mismatched authorization code")),
     }
+    Err(changed())
 }
 
 /// `presented` is the thumbprint of the request's certificate, which a
@@ -440,95 +469,110 @@ async fn refresh_grant(
     }
     let rt_hash = hash(rt);
     let audience = resource_audience(s, t, f.resource.as_deref()).await?;
-    let mut tx = AuditedTx::begin(&s.db, ctx).await.map_err(db_error)?;
-    let row = store::lock_refresh(tx.conn(), t.tenant_id, &rt_hash).await.map_err(db_error)?;
-    // A DPoP-bound refresh token only works with a proof of the same key
-    // (checked before rotation, so a stolen token cannot burn the family).
-    if let Some(bound) = row.as_ref().and_then(|r| r.dpop_jkt.as_deref())
-        && row.as_ref().is_some_and(|r| r.app_id == app.app.id.to_string())
-        && bind.jkt != Some(bound)
-    {
-        return Err(OAuthError::new(OAuthErrorCode::InvalidDpopProof, "the refresh token is bound to a different DPoP key"));
-    }
-    // Likewise a certificate-bound one (RFC 8705 §4).
-    if let Some(bound) = row.as_ref().and_then(|r| r.x5t_s256.as_deref())
-        && row.as_ref().is_some_and(|r| r.app_id == app.app.id.to_string())
-        && presented != Some(bound)
-    {
-        return Err(OAuthError::invalid_grant("the refresh token is bound to a different TLS client certificate"));
-    }
     let requested = match &f.scope {
         Some(sc) => Some(scope::parse(sc).map_err(OAuthError::invalid_scope)?),
         None => None,
     };
-    let user = match &row {
-        Some(r) => active_user(s, t, &r.subject_id).await?,
-        None => None,
-    };
-    let session_live = match row.as_ref().and_then(|r| r.session_id.as_deref()) {
-        Some(sid) => store::session_live(tx.conn(), t.tenant_id, sid).await.map_err(db_error)?,
-        None => true,
-    };
-    let context_allowed = match (&row, &user) {
-        (Some(r), Some(u)) => grant_workspace_allowed(s, t, r.org_id.as_deref(), r.project_id.as_deref(), u.id).await,
-        _ => false,
-    };
-    let facts = RefreshFacts {
-        found: row.is_some(),
-        used: row.as_ref().is_some_and(|r| r.used_at.is_some()),
-        revoked: row.as_ref().is_some_and(|r| r.revoked_at.is_some()),
-        expired: row.as_ref().is_none_or(|r| r.expires_at <= now()),
-        client_matches: row.as_ref().is_some_and(|r| r.app_id == app.app.id.to_string()),
-        scope_subset: match (&requested, &row) {
-            (Some(req), Some(r)) => scope::is_subset(req, &r.scopes),
-            _ => true,
-        },
-        subject_active: user.is_some() && session_live && context_allowed,
-    };
-    match (redeem_refresh(facts), row, user) {
-        (RefreshOutcome::Rotate, Some(row), Some(user)) => {
-            let details = super::rar::narrow(f.authorization_details.as_deref(), &row.authorization_details)?;
-            store::mark_refresh_used(tx.conn(), &rt_hash).await.map_err(db_error)?;
-            let issued = issue(
-                s,
-                t,
-                &mut tx,
-                Grant {
-                    app: &app.app,
-                    grant_type: "refresh_token",
-                    user: Some(&user),
-                    scopes: requested.unwrap_or_else(|| row.scopes.clone()),
-                    session_id: row.session_id.clone(),
-                    org_id: row.org_id.clone(),
-                    project_id: row.project_id.clone(),
-                    auth_time: row.auth_time,
-                    amr: row.amr.clone(),
-                    nonce: None,
-                    refresh_family: Some(row.family_id.clone()),
-                    dpop_jkt: bind.jkt.map(str::to_owned),
-                    x5t_s256: bind.x5t.map(str::to_owned),
-                    audience,
-                    act: None,
-                    not_after: None,
-                    authorization_details: details,
-                    granted_details: row.authorization_details.0.clone(),
+    for _ in 0..REDEEM_ATTEMPTS {
+        let attempt: Result<Option<Value>, OAuthError> = {
+            let row = store::refresh(&s.db, t.tenant_id, &rt_hash).await.map_err(db_error)?;
+            // A DPoP-bound refresh token only works with a proof of the same key
+            // (checked before rotation, so a stolen token cannot burn the family).
+            if let Some(bound) = row.as_ref().and_then(|r| r.dpop_jkt.as_deref())
+                && row.as_ref().is_some_and(|r| r.app_id == app.app.id.to_string())
+                && bind.jkt != Some(bound)
+            {
+                return Err(OAuthError::new(OAuthErrorCode::InvalidDpopProof, "the refresh token is bound to a different DPoP key"));
+            }
+            // Likewise a certificate-bound one (RFC 8705 §4).
+            if let Some(bound) = row.as_ref().and_then(|r| r.x5t_s256.as_deref())
+                && row.as_ref().is_some_and(|r| r.app_id == app.app.id.to_string())
+                && presented != Some(bound)
+            {
+                return Err(OAuthError::invalid_grant("the refresh token is bound to a different TLS client certificate"));
+            }
+            let user = match &row {
+                Some(r) => active_user(s, t, &r.subject_id).await?,
+                None => None,
+            };
+            let session_live = match row.as_ref().and_then(|r| r.session_id.as_deref()) {
+                Some(sid) => store::session_live(&s.db, t.tenant_id, sid).await.map_err(db_error)?,
+                None => true,
+            };
+            let context_allowed = match (&row, &user) {
+                (Some(r), Some(u)) => grant_workspace_allowed(s, t, r.org_id.as_deref(), r.project_id.as_deref(), u.id).await,
+                _ => false,
+            };
+            let facts = RefreshFacts {
+                found: row.is_some(),
+                used: row.as_ref().is_some_and(|r| r.used_at.is_some()),
+                revoked: row.as_ref().is_some_and(|r| r.revoked_at.is_some()),
+                expired: row.as_ref().is_none_or(|r| r.expires_at <= now()),
+                client_matches: row.as_ref().is_some_and(|r| r.app_id == app.app.id.to_string()),
+                scope_subset: match (&requested, &row) {
+                    (Some(req), Some(r)) => scope::is_subset(req, &r.scopes),
+                    _ => true,
                 },
-            )
-            .await?;
-            tx.commit().await.map_err(db_error)?;
-            Ok(issued.body)
+                subject_active: user.is_some() && session_live && context_allowed,
+            };
+            match (redeem_refresh(facts), row, user) {
+                (RefreshOutcome::Rotate, Some(row), Some(user)) => {
+                    let details = super::rar::narrow(f.authorization_details.as_deref(), &row.authorization_details)?;
+                    let prepared = prepare(
+                        s,
+                        t,
+                        Grant {
+                            app: &app.app,
+                            grant_type: "refresh_token",
+                            user: Some(&user),
+                            scopes: requested.clone().unwrap_or_else(|| row.scopes.clone()),
+                            session_id: row.session_id.clone(),
+                            org_id: row.org_id.clone(),
+                            project_id: row.project_id.clone(),
+                            auth_time: row.auth_time,
+                            amr: row.amr.clone(),
+                            nonce: None,
+                            refresh_family: Some(row.family_id.clone()),
+                            dpop_jkt: bind.jkt.map(str::to_owned),
+                            x5t_s256: bind.x5t.map(str::to_owned),
+                            audience: audience.clone(),
+                            act: None,
+                            not_after: None,
+                            authorization_details: details,
+                            granted_details: row.authorization_details.0.clone(),
+                        },
+                    )
+                    .await?;
+                    let mut tx = AuditedTx::begin(&s.db, ctx.clone()).await.map_err(db_error)?;
+                    if store::lock_refresh(tx.conn(), t.tenant_id, &rt_hash).await.map_err(db_error)?.as_ref() != Some(&row) {
+                        continue;
+                    }
+                    store::mark_refresh_used(tx.conn(), &rt_hash).await.map_err(db_error)?;
+                    let issued = prepared.store(&mut tx, t.tenant_id).await?;
+                    tx.commit().await.map_err(db_error)?;
+                    Ok(Some(issued.body))
+                }
+                (RefreshOutcome::ReuseDetected, Some(row), _) => {
+                    let mut tx = AuditedTx::begin(&s.db, ctx.clone()).await.map_err(db_error)?;
+                    if store::lock_refresh(tx.conn(), t.tenant_id, &rt_hash).await.map_err(db_error)?.as_ref() != Some(&row) {
+                        continue;
+                    }
+                    let n = store::revoke_family(tx.conn(), t.tenant_id, &row.family_id).await.map_err(db_error)?;
+                    tx.record(Event::new(EventType::RefreshReuseDetected).data(json!({
+                        "client_id": app.app.id, "subject": row.subject_id, "refresh_family": row.family_id, "revoked": n,
+                    })));
+                    tx.commit().await.map_err(db_error)?;
+                    Err(OAuthError::invalid_grant("refresh token reuse detected; the grant has been revoked"))
+                }
+                (_, row, _) if row.is_some() && !facts.scope_subset => Err(OAuthError::invalid_scope("scope exceeds the original grant")),
+                _ => Err(OAuthError::invalid_grant("invalid, expired or revoked refresh token")),
+            }
+        };
+        if let Some(body) = attempt? {
+            return Ok(body);
         }
-        (RefreshOutcome::ReuseDetected, Some(row), _) => {
-            let n = store::revoke_family(tx.conn(), t.tenant_id, &row.family_id).await.map_err(db_error)?;
-            tx.record(Event::new(EventType::RefreshReuseDetected).data(json!({
-                "client_id": app.app.id, "subject": row.subject_id, "refresh_family": row.family_id, "revoked": n,
-            })));
-            tx.commit().await.map_err(db_error)?;
-            Err(OAuthError::invalid_grant("refresh token reuse detected; the grant has been revoked"))
-        }
-        (_, row, _) if row.is_some() && !facts.scope_subset => Err(OAuthError::invalid_scope("scope exceeds the original grant")),
-        _ => Err(OAuthError::invalid_grant("invalid, expired or revoked refresh token")),
     }
+    Err(changed())
 }
 
 /// RFC 8707: a token requested for `resource` names it as its audience.
@@ -565,11 +609,9 @@ async fn client_credentials(
         }
         None => Vec::new(),
     };
-    let mut tx = AuditedTx::begin(&s.db, ctx).await.map_err(db_error)?;
-    let issued = issue(
+    let prepared = prepare(
         s,
         t,
-        &mut tx,
         Grant {
             app: &app.app,
             grant_type: "client_credentials",
@@ -592,6 +634,8 @@ async fn client_credentials(
         },
     )
     .await?;
+    let mut tx = AuditedTx::begin(&s.db, ctx).await.map_err(db_error)?;
+    let issued = prepared.store(&mut tx, t.tenant_id).await?;
     tx.commit().await.map_err(db_error)?;
     Ok(issued.body)
 }
@@ -632,13 +676,11 @@ pub async fn introspect(State(s): State<AppState>, t: Tenancy, Presented(cert): 
     };
     if parse_secret_kind(token) == Some(SecretKind::Rt) {
         // Only the client a refresh token was issued to may introspect it.
-        let Ok(mut c) = s.db.acquire().await else { return inactive() };
-        let Ok(Some(r)) = store::lock_refresh(&mut c, t.tenant_id, &hash(token)).await else { return inactive() };
+        let Ok(Some(r)) = store::refresh(&s.db, t.tenant_id, &hash(token)).await else { return inactive() };
         let live = r.used_at.is_none() && r.revoked_at.is_none() && r.expires_at > now() && r.app_id == app.app.id.to_string();
         if !live {
             return inactive();
         }
-        drop(c);
         if r.org_id.is_some() || r.project_id.is_some() {
             let Ok(uid) = r.subject_id.parse::<UserId>() else { return inactive() };
             if !grant_workspace_allowed(&s, &t, r.org_id.as_deref(), r.project_id.as_deref(), uid).await {
@@ -710,8 +752,8 @@ pub async fn revoke(
         return OAuthReply(OAuthError::invalid_request("token is required")).into_response();
     };
     let result: Result<(), OAuthError> = async {
-        let mut tx = AuditedTx::begin(&s.db, audit_ctx(&t, &app, meta)).await.map_err(db_error)?;
         if parse_secret_kind(token) == Some(SecretKind::Rt) {
+            let mut tx = AuditedTx::begin(&s.db, audit_ctx(&t, &app, meta)).await.map_err(db_error)?;
             if let Some(r) = store::lock_refresh(tx.conn(), t.tenant_id, &hash(token)).await.map_err(db_error)?
                 && r.app_id == app.app.id.to_string()
             {
@@ -729,6 +771,8 @@ pub async fn revoke(
             && let (Some(jti), Some(exp)) = (claims.get("jti").and_then(Value::as_str), claims.get("exp").and_then(Value::as_i64))
         {
             let exp = time::OffsetDateTime::from_unix_timestamp(exp).map_err(db_error)?;
+            // Opened once the token is verified: verifying reads keys.
+            let mut tx = AuditedTx::begin(&s.db, audit_ctx(&t, &app, meta)).await.map_err(db_error)?;
             store::revoke_jti(tx.conn(), t.tenant_id, jti, exp).await.map_err(db_error)?;
             tx.record(Event::new(EventType::TokenRevoked).data(json!({"client_id": app.app.id, "token_type": "access_token", "jti": jti})));
             tx.commit().await.map_err(db_error)?;

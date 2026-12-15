@@ -8,7 +8,7 @@ use time::OffsetDateTime;
 
 use crate::error::Result;
 
-#[derive(Debug, Clone, sqlx::FromRow)]
+#[derive(Debug, Clone, PartialEq, sqlx::FromRow)]
 pub struct DeviceCode {
     pub id: String,
     pub app_id: String,
@@ -82,7 +82,7 @@ pub struct Decision<'a> {
 pub async fn decide(conn: &mut PgConnection, tenant_id: TenantId, id: &str, d: &Decision<'_>) -> Result<bool> {
     let r = sqlx::query(
         "UPDATE device_codes SET status = $3, user_id = $4, session_id = $5, auth_time = $6, amr = $7
-          WHERE tenant_id = $1 AND id = $2 AND status = 'pending' AND expires_at > now()",
+          WHERE tenant_id = $1 AND id = $2 AND status = 'pending' AND expires_at > clock_timestamp()",
     )
     .bind(tenant_id.to_string())
     .bind(id)
@@ -96,7 +96,17 @@ pub async fn decide(conn: &mut PgConnection, tenant_id: TenantId, id: &str, d: &
     Ok(r.rows_affected() == 1)
 }
 
-/// Loads and row-locks a device code for polling.
+/// Reads a device code without locking it: polls need no lock, and a
+/// redemption locks it with [`lock`] and goes on only if it is unchanged.
+pub async fn get(pool: &PgPool, tenant_id: TenantId, device_code_hash: &[u8; 32]) -> Result<Option<DeviceCode>> {
+    Ok(sqlx::query_as(sqlx::AssertSqlSafe(format!("SELECT {COLS} FROM device_codes WHERE tenant_id = $1 AND device_code_hash = $2")))
+        .bind(tenant_id.to_string())
+        .bind(device_code_hash.as_slice())
+        .fetch_optional(pool)
+        .await?)
+}
+
+/// Loads and row-locks a device code for redemption.
 pub async fn lock(conn: &mut PgConnection, tenant_id: TenantId, device_code_hash: &[u8; 32]) -> Result<Option<DeviceCode>> {
     Ok(sqlx::query_as(sqlx::AssertSqlSafe(format!("SELECT {COLS} FROM device_codes WHERE tenant_id = $1 AND device_code_hash = $2 FOR UPDATE")))
         .bind(tenant_id.to_string())

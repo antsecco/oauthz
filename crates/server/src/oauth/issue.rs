@@ -108,6 +108,32 @@ pub struct Issued {
     pub access_jti: String,
 }
 
+/// Tokens minted for a grant and not yet stored. [`prepare`] does every read
+/// and outbound call (signing key, settings, org checks, Actions hooks)
+/// without a transaction, so a grant never holds a pooled connection (and
+/// the row lock on its code) while it waits for another one or for a hook;
+/// [`Prepared::store`] then writes the refresh token and the audit event in
+/// the grant's transaction.
+pub struct Prepared {
+    issued: Issued,
+    refresh: Option<([u8; 32], Refresh)>,
+    impersonator: Option<oauthz_zid::Zid>,
+    event: oauthz_store::Event,
+}
+
+impl Prepared {
+    pub async fn store(self, tx: &mut AuditedTx, tenant_id: oauthz_zid::TenantId) -> Result<Issued, OAuthError> {
+        if let Some((hash, r)) = &self.refresh {
+            store::insert_refresh(tx.conn(), tenant_id, hash, r).await.map_err(server_error)?;
+        }
+        if let Some(actor) = self.impersonator {
+            tx.ctx_mut().actor.impersonator = Some(actor);
+        }
+        tx.record(self.event);
+        Ok(self.issued)
+    }
+}
+
 fn server_error(e: impl std::fmt::Display) -> OAuthError {
     tracing::error!(error = %e, "token issuance failed");
     OAuthError::server_error("internal error")
@@ -162,7 +188,7 @@ pub fn user_claims(user: &User, scopes: &[String]) -> Map<String, Value> {
     c
 }
 
-pub async fn issue(s: &AppState, t: &Tenancy, tx: &mut AuditedTx, g: Grant<'_>) -> Result<Issued, OAuthError> {
+pub async fn prepare(s: &AppState, t: &Tenancy, g: Grant<'_>) -> Result<Prepared, OAuthError> {
     if g.app.org_id.is_some() {
         let org = g.org_id.as_deref().and_then(|id| id.parse().ok());
         super::authorize::check_org_owner(s, t, g.app, org).await?;
@@ -273,15 +299,14 @@ pub async fn issue(s: &AppState, t: &Tenancy, tx: &mut AuditedTx, g: Grant<'_>) 
     }
 
     // Refresh token (rotating).
+    let mut refresh = None;
     if let (Some(family), Some(user)) = (&g.refresh_family, g.user)
         && g.app.grant_types.iter().any(|x| x == "refresh_token")
     {
         let rt = generate_secret(SecretKind::Rt);
-        store::insert_refresh(
-            tx.conn(),
-            t.tenant_id,
-            &rt.hash,
-            &Refresh {
+        refresh = Some((
+            rt.hash,
+            Refresh {
                 family_id: family.clone(),
                 app_id: client_id.clone(),
                 subject_type: "user".into(),
@@ -302,26 +327,22 @@ pub async fn issue(s: &AppState, t: &Tenancy, tx: &mut AuditedTx, g: Grant<'_>) 
                 x5t_s256: g.x5t_s256.clone().filter(|_| !oauthz_store::apps::is_confidential(g.app.app_type)),
                 authorization_details: sqlx::types::Json(g.granted_details.clone()),
             },
-        )
-        .await
-        .map_err(server_error)?;
+        ));
         body["refresh_token"] = json!(rt.plaintext);
     }
 
     let imp = act.as_ref().and_then(crate::impersonation::impersonation_act);
-    if let Some(actor) = imp.and_then(|a| a.get("sub")).and_then(Value::as_str).and_then(|a| a.parse().ok()) {
-        tx.ctx_mut().actor.impersonator = Some(actor);
-    }
+    let impersonator = imp.and_then(|a| a.get("sub")).and_then(Value::as_str).and_then(|a| a.parse().ok());
     // A delegated token (token exchange with an actor token) names its actor.
     let delegate = act.as_ref().filter(|a| a.get("impersonation_id").is_none()).and_then(|a| a.get("sub").cloned());
-    tx.record(oauthz_store::Event::new(oauthz_store::EventType::TokenIssued).org_opt(g.org_id.as_deref().and_then(|o| o.parse().ok())).data(json!({
+    let event = oauthz_store::Event::new(oauthz_store::EventType::TokenIssued).org_opt(g.org_id.as_deref().and_then(|o| o.parse().ok())).data(json!({
         "client_id": client_id, "grant_type": g.grant_type, "subject": sub, "scopes": g.scopes,
         "jti": jti, "refresh_family": g.refresh_family, "session_id": g.session_id,
         "impersonator_id": imp.and_then(|a| a.get("sub").cloned()),
         "actor": delegate, "audience": g.audience,
         "authorization_details_types": g.authorization_details.iter().filter_map(|d| d.get("type")).collect::<Vec<_>>(),
-    })));
-    Ok(Issued { body, access_jti: jti })
+    }));
+    Ok(Prepared { issued: Issued { body, access_jti: jti }, refresh, impersonator, event })
 }
 
 #[cfg(test)]

@@ -282,3 +282,43 @@ pub fn jwt_claims(token: &str) -> Value {
     let p = token.split('.').nth(1).unwrap();
     serde_json::from_slice(&base64::engine::general_purpose::URL_SAFE_NO_PAD.decode(p).unwrap()).unwrap()
 }
+
+/// Registers an Actions `pre_access_token` function that runs `sql` against
+/// the test database each time it is called, while `changes` is above zero
+/// (it counts down): a row that changes while a grant mints its tokens.
+pub async fn changing_hook(app: &axum::Router, su: &str, db: sqlx::PgPool, sql: &'static str, changes: Arc<std::sync::atomic::AtomicUsize>) {
+    use std::sync::atomic::Ordering;
+    let hook = axum::Router::new().fallback(move || {
+        let (db, changes) = (db.clone(), changes.clone());
+        async move {
+            if changes.fetch_update(Ordering::SeqCst, Ordering::SeqCst, |n| n.checked_sub(1)).is_ok() {
+                sqlx::raw_sql(sql).execute(&db).await.unwrap();
+            }
+            axum::Json(json!({}))
+        }
+    });
+    let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = l.local_addr().unwrap();
+    tokio::spawn(async move { axum::serve(l, hook).await.unwrap() });
+    let target = json!({"name": "changer", "target_type": "call", "endpoint": format!("http://{addr}/hook"), "interrupt_on_error": true});
+    let (s, t) = call(app, Method::POST, BASE, "/api/v1/actions/targets", Some(su), Some(target)).await;
+    assert_eq!(s, StatusCode::CREATED, "{t}");
+    let exec = json!({"condition": "function:pre_access_token", "target_ids": [t["id"]]});
+    let (s, b) = call(app, Method::PUT, BASE, "/api/v1/actions/executions", Some(su), Some(exec)).await;
+    assert!(s.is_success(), "{b}");
+}
+
+/// Waits until a request of this test is blocked on a row lock.
+pub async fn until_waiting_on_a_lock(db: &sqlx::PgPool) {
+    for _ in 0..500 {
+        let (n,): (i64,) = sqlx::query_as("SELECT count(*) FROM pg_stat_activity WHERE datname = current_database() AND wait_event_type = 'Lock'")
+            .fetch_one(db)
+            .await
+            .unwrap();
+        if n > 0 {
+            return;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+    }
+    panic!("no request waited on a lock");
+}

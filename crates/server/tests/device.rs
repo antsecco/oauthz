@@ -219,6 +219,32 @@ async fn device_grant_edges() {
     assert_eq!(err(r.clone()), "invalid_grant");
     assert!(r.1["error_description"].as_str().unwrap().contains("no longer active"), "{}", r.1);
 
+    // An approval for an org its user has since left yields no tokens
+    // (as for authorization codes, REQ-CMB-09-1).
+    let (_, left) = start(tv.clone(), vec![("org_id", alpha.clone())], BASE).await;
+    let alice2 = browser_sign_in(&app, BASE, "alice", &pw("alice")).await;
+    assert_eq!(decide(alice2, code(&left, "user_code"), true).await.status, StatusCode::NO_CONTENT);
+    let (s, _) = su(Method::DELETE, format!("/api/v1/orgs/{alpha}/members/{}", ids["alice"]), None).await;
+    assert_eq!(s, StatusCode::NO_CONTENT);
+    let r = poll(tv.clone(), code(&left, "device_code")).await;
+    assert!(r.1["error_description"].as_str().unwrap().contains("no longer a member"), "{}", r.1);
+    let (s, _) = su(Method::POST, format!("/api/v1/orgs/{alpha}/members"), Some(json!({"principal_id": ids["alice"], "role": "member"}))).await;
+    assert_eq!(s, StatusCode::NO_CONTENT);
+
+    // A code that changes at every attempt to redeem it (REQ-OAUTH-CODE-001):
+    // nothing is issued or consumed.
+    let changes = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(usize::MAX));
+    changing_hook(&app, &super_token, state.db.clone(), "UPDATE device_codes SET expires_at = expires_at + interval '1 second'", changes.clone()).await;
+    let (_, busy) = start(tv.clone(), vec![], BASE).await;
+    let bob2 = browser_sign_in(&app, BASE, "bob", &pw("bob")).await;
+    assert_eq!(decide(bob2, code(&busy, "user_code"), true).await.status, StatusCode::NO_CONTENT);
+    let r = poll(tv.clone(), code(&busy, "device_code")).await;
+    assert!(r.1["error_description"].as_str().unwrap().contains("changed while it was being redeemed"), "{}", r.1);
+    changes.store(0, std::sync::atomic::Ordering::SeqCst);
+    let r = poll(tv.clone(), code(&busy, "device_code")).await;
+    assert!(r.1["access_token"].is_string(), "{}", r.1);
+    su(Method::PUT, "/api/v1/actions/executions".into(), Some(json!({"condition": "function:pre_access_token", "target_ids": []}))).await;
+
     // Storage failures: no insert succeeds, then every user code is taken.
     sqlx::query("ALTER TABLE device_codes ADD CONSTRAINT no_rows CHECK (false) NOT VALID").execute(&state.db).await.unwrap();
     let r = start(tv.clone(), vec![], BASE).await;

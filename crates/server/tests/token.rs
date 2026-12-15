@@ -445,3 +445,74 @@ async fn token_exchange_refusals() {
     .await;
     assert_eq!(oauth_error(&r), (StatusCode::BAD_REQUEST, "unauthorized_client".into()), "{}", r.json());
 }
+
+/// Grants mint tokens without holding a lock (REQ-OAUTH-CODE-001): a code or
+/// refresh token that changed meanwhile is read again, up to three times.
+#[tokio::test]
+async fn redemptions_start_over_when_their_row_changes() {
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    let Ctx { app, state, super_token, _guard: _g, .. } = skip_without_db!();
+    let w = World::new(&app, &super_token).await;
+    w.member("alice").await;
+    let codes = Arc::new(AtomicUsize::new(0));
+    let bump = "UPDATE authorization_codes SET expires_at = expires_at + interval '1 second'; \
+                UPDATE refresh_tokens SET expires_at = expires_at + interval '1 second'";
+    changing_hook(&app, &super_token, state.db.clone(), bump, codes.clone()).await;
+
+    // Changed once: the second attempt issues.
+    let (code, _) = w.code("alice").await;
+    codes.store(1, Ordering::SeqCst);
+    let t = w.redeem(&code).await.json();
+    let rt = t["refresh_token"].as_str().unwrap_or_else(|| panic!("{t}")).to_owned();
+    assert_eq!(codes.load(Ordering::SeqCst), 0);
+    // Changed at every attempt: nothing is issued or consumed.
+    let (code, _) = w.code("alice").await;
+    codes.store(usize::MAX, Ordering::SeqCst);
+    let r = w.redeem(&code).await;
+    codes.store(0, Ordering::SeqCst);
+    assert_eq!(oauth_error(&r), (StatusCode::BAD_REQUEST, "invalid_grant".into()));
+    assert!(r.json()["error_description"].as_str().unwrap().contains("changed while it was being redeemed"), "{}", r.json());
+    assert!(w.redeem(&code).await.json()["access_token"].is_string(), "the code is still good");
+    // Likewise for a refresh token.
+    codes.store(usize::MAX, Ordering::SeqCst);
+    let r = w.token(&w.web, &[("grant_type", "refresh_token"), ("refresh_token", &rt)]).await;
+    codes.store(1, Ordering::SeqCst);
+    assert!(r.json()["error_description"].as_str().unwrap().contains("changed while it was being redeemed"), "{}", r.json());
+    let t = w.token(&w.web, &[("grant_type", "refresh_token"), ("refresh_token", &rt)]).await.json();
+    let rotated = t["refresh_token"].as_str().unwrap_or_else(|| panic!("{t}")).to_owned();
+
+    // A replayed code or a reused refresh token that changes while the
+    // request waits for its lock is read again, then revokes the grant.
+    let replay = |pairs: Vec<(&'static str, String)>| {
+        let (app, web) = (app.clone(), w.web.clone());
+        tokio::spawn(async move {
+            let pairs: Vec<(&str, &str)> = pairs.iter().map(|(k, v)| (*k, v.as_str())).collect();
+            raw(&app, Method::POST, "/oauth/token", &[("content-type", FORM.into()), basic(&web.0, &web.1)], Some(enc(&pairs))).await
+        })
+    };
+    for (table, pairs, says) in [
+        (
+            "authorization_codes",
+            vec![
+                ("grant_type", "authorization_code".to_owned()),
+                ("code", code.clone()),
+                ("redirect_uri", "https://app.example/cb".into()),
+                ("code_verifier", VERIFIER.into()),
+            ],
+            "already used",
+        ),
+        ("refresh_tokens", vec![("grant_type", "refresh_token".to_owned()), ("refresh_token", rt.clone())], "reuse detected"),
+    ] {
+        let mut tx = state.db.begin().await.unwrap();
+        sqlx::query(sqlx::AssertSqlSafe(format!("SELECT 1 FROM {table} FOR UPDATE"))).execute(&mut *tx).await.unwrap();
+        let pending = replay(pairs);
+        until_waiting_on_a_lock(&state.db).await;
+        sqlx::query(sqlx::AssertSqlSafe(format!("UPDATE {table} SET expires_at = expires_at + interval '1 second'"))).execute(&mut *tx).await.unwrap();
+        tx.commit().await.unwrap();
+        let r = pending.await.unwrap();
+        assert!(r.json()["error_description"].as_str().unwrap().contains(says), "{}", r.json());
+    }
+    let r = w.token(&w.web, &[("grant_type", "refresh_token"), ("refresh_token", &rotated)]).await;
+    assert_eq!(oauth_error(&r), (StatusCode::BAD_REQUEST, "invalid_grant".into()), "the family was revoked");
+}

@@ -10,7 +10,7 @@ use time::OffsetDateTime;
 
 use crate::error::Result;
 
-#[derive(Debug, Clone, sqlx::FromRow)]
+#[derive(Debug, Clone, PartialEq, sqlx::FromRow)]
 pub struct Request {
     pub id: String,
     pub app_id: String,
@@ -36,12 +36,18 @@ pub fn seal_context(id: &str) -> String {
     format!("backchannel_request:{id}")
 }
 
-/// What a ping callback needs (CIBA §10.2): the request's handle and the
-/// client's bearer token for its notification endpoint.
+/// What a ping callback needs (CIBA §10.2): the request's handle, the
+/// client's bearer token for its notification endpoint, and that endpoint
+/// as it was when the request was made.
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 pub struct Ping {
     pub auth_req_id: String,
     pub client_notification_token: String,
+    /// The token was given for this endpoint: if the client has registered
+    /// another since, it is not sent there. Absent in requests stored
+    /// before it was kept.
+    #[serde(default)]
+    pub endpoint: Option<String>,
 }
 
 /// Opens a request's sealed ping details.
@@ -52,6 +58,10 @@ pub fn ping(sealer: &Sealer, r: &Request) -> Result<Option<Ping>> {
 }
 
 pub struct NewRequest<'a> {
+    /// Chosen by the caller, which sends the approval link (naming it)
+    /// before it stores the request. Only the user the request names may
+    /// open it, so the id needs no secrecy.
+    pub id: &'a str,
     pub app_id: &'a str,
     pub auth_req_id_hash: &'a [u8; 32],
     pub user_id: UserId,
@@ -64,17 +74,15 @@ pub struct NewRequest<'a> {
     pub expires_at: OffsetDateTime,
 }
 
-/// Stores a request; returns its id (the approval link names it).
-pub async fn create(conn: &mut PgConnection, sealer: &Sealer, tenant_id: TenantId, r: &NewRequest<'_>) -> Result<String> {
-    // Only the user the request names may open it, so the id needs no secrecy.
-    let id = uuid::Uuid::now_v7().to_string();
-    let sealed = r.ping.map(|p| sealer.seal(&seal_context(&id), &serde_json::to_vec(p).unwrap_or_default()));
+/// Stores a request.
+pub async fn create(conn: &mut PgConnection, sealer: &Sealer, tenant_id: TenantId, r: &NewRequest<'_>) -> Result<()> {
+    let sealed = r.ping.map(|p| sealer.seal(&seal_context(r.id), &serde_json::to_vec(p).unwrap_or_default()));
     sqlx::query(
         "INSERT INTO backchannel_requests (id, tenant_id, app_id, auth_req_id_hash, user_id, scopes, org_id, binding_message,
                                            ping_sealed, interval_secs, expires_at)
          VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11)",
     )
-    .bind(&id)
+    .bind(r.id)
     .bind(tenant_id.to_string())
     .bind(r.app_id)
     .bind(r.auth_req_id_hash.as_slice())
@@ -87,7 +95,7 @@ pub async fn create(conn: &mut PgConnection, sealer: &Sealer, tenant_id: TenantI
     .bind(r.expires_at)
     .execute(conn)
     .await?;
-    Ok(id)
+    Ok(())
 }
 
 /// A pending, unexpired request addressed to `user_id`.
@@ -111,10 +119,13 @@ pub struct Decision<'a> {
     pub amr: &'a [String],
 }
 
+/// Expiry is checked against the clock (`clock_timestamp()`), not the
+/// transaction's start (`now()`): the update may wait for the token
+/// endpoint's lock on the row.
 pub async fn decide(conn: &mut PgConnection, tenant_id: TenantId, id: &str, user_id: UserId, d: &Decision<'_>) -> Result<bool> {
     let r = sqlx::query(
         "UPDATE backchannel_requests SET status = $4, session_id = $5, auth_time = $6, amr = $7
-          WHERE tenant_id = $1 AND id = $2 AND user_id = $3 AND status = 'pending' AND expires_at > now()",
+          WHERE tenant_id = $1 AND id = $2 AND user_id = $3 AND status = 'pending' AND expires_at > clock_timestamp()",
     )
     .bind(tenant_id.to_string())
     .bind(id)
@@ -128,7 +139,18 @@ pub async fn decide(conn: &mut PgConnection, tenant_id: TenantId, id: &str, user
     Ok(r.rows_affected() == 1)
 }
 
-/// Loads and row-locks a request for the token endpoint.
+/// Reads a request by its `auth_req_id` without locking it: polls need no
+/// lock, and a redemption locks it with [`lock`] and goes on only if it is
+/// unchanged.
+pub async fn get(pool: &PgPool, tenant_id: TenantId, auth_req_id_hash: &[u8; 32]) -> Result<Option<Request>> {
+    Ok(sqlx::query_as(sqlx::AssertSqlSafe(format!("SELECT {COLS} FROM backchannel_requests WHERE tenant_id = $1 AND auth_req_id_hash = $2")))
+        .bind(tenant_id.to_string())
+        .bind(auth_req_id_hash.as_slice())
+        .fetch_optional(pool)
+        .await?)
+}
+
+/// Loads and row-locks a request for redemption.
 pub async fn lock(conn: &mut PgConnection, tenant_id: TenantId, auth_req_id_hash: &[u8; 32]) -> Result<Option<Request>> {
     Ok(sqlx::query_as(sqlx::AssertSqlSafe(format!("SELECT {COLS} FROM backchannel_requests WHERE tenant_id = $1 AND auth_req_id_hash = $2 FOR UPDATE")))
         .bind(tenant_id.to_string())
