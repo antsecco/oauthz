@@ -9,6 +9,9 @@ automatically on start).
 - Security: setup-link, impersonation and system routes are now rate-limited
   like the rest of the API. Every route draws from a budget by default, except
   health probes, metrics, `/tls/ask`, the static UI and `/.well-known/` metadata.
+- The TypeScript SDK's `usersCreate` now requires a `username` or an `email`,
+  as the server does, and the OpenAPI document says so. The API reference names
+  the setup-link and registration-token revocation endpoints correctly.
 - The React SDK workspace picker supports custom captions and select controls,
   including Ant Design Select.
 
