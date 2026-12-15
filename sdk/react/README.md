@@ -66,3 +66,37 @@ function App({ isAccountPage }: { isAccountPage: boolean }) {
 - `RequireLogin` discovers the UserInfo endpoint from the issuer, or takes
   an explicit `userInfoUrl`. If the issuer is on a different origin, allow
   the app's origin in oauthz CORS settings for the UserInfo request.
+
+## Workspace picker with Ant Design
+
+Set `labels` to customize the captions and empty options. Pass
+`renderSelect` to render your own controls. The picker renders the captions
+and supplies each control's ID, current value, options, disabled state,
+and change handler.
+
+```tsx
+import { Select } from "antd";
+import { WorkspacePicker } from "@oauthz/react";
+
+<WorkspacePicker
+  labels={{
+    organization: "Company",
+    project: "Team",
+    noOrganization: "No company",
+    noProject: "No team",
+  }}
+  renderSelect={({ id, value, options, disabled, onChange }) => (
+    <Select<string>
+      id={id}
+      value={value}
+      options={options}
+      disabled={disabled}
+      onChange={onChange}
+    />
+  )}
+/>
+```
+
+The renderer receives `kind` (`"organization"` or `"project"`) if the
+two controls need different props. An empty string or `undefined` clears
+the selection. When omitted, `renderSelect` uses a native select.

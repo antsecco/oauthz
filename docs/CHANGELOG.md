@@ -6,6 +6,8 @@ change the configuration, API or database schema (migrations are applied
 automatically on start).
 
 ## Unreleased
+- The React SDK workspace picker supports custom captions and select controls,
+  including Ant Design Select.
 
 - Added the `@oauthz/react` SDK with OIDC sign-in and sign-out buttons, an
   immediate workspace picker, and a route guard that checks for session revocation.
