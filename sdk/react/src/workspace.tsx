@@ -1,4 +1,5 @@
-import { useEffect, useState } from "react";
+import { useEffect, useId, useState } from "react";
+import type { ReactNode } from "react";
 import { useAuth } from "react-oidc-context";
 import type { AuthContextProps } from "react-oidc-context";
 import { returnLocation } from "./session.js";
@@ -13,10 +14,30 @@ interface Option {
   name: string;
 }
 
+export interface WorkspacePickerLabels {
+  organization?: string;
+  project?: string;
+  noOrganization?: string;
+  noProject?: string;
+}
+
+export interface WorkspaceSelectProps {
+  /** Forward to the control so the visible caption labels it. */
+  id: string;
+  kind: "organization" | "project";
+  value: string;
+  options: { value: string; label: string }[];
+  disabled: boolean;
+  /** Pass an empty string or undefined to clear the selection. */
+  onChange: (value: string | undefined) => void;
+}
+
 export interface WorkspacePickerProps {
   /** Management API URL or path when mounted somewhere other than /api/v1. The browser session is same-origin. */
   apiBase?: string;
   className?: string;
+  labels?: WorkspacePickerLabels;
+  renderSelect?: (props: WorkspaceSelectProps) => ReactNode;
   signinArgs?: Parameters<AuthContextProps["signinRedirect"]>[0];
 }
 
@@ -52,8 +73,15 @@ async function options(apiBase: string, path: string, key: "orgs" | "projects", 
   return all;
 }
 
+function nativeSelect({ id, value, options, disabled, onChange }: WorkspaceSelectProps) {
+  return <select id={id} value={value} disabled={disabled} onChange={(event) => onChange(event.target.value)}>
+    {options.map((option) => <option key={option.value} value={option.value}>{option.label}</option>)}
+  </select>;
+}
+
 /** Apply a workspace as soon as either selector changes, then get new OIDC tokens. */
-export function WorkspacePicker({ apiBase = "/api/v1", className, signinArgs }: WorkspacePickerProps) {
+export function WorkspacePicker({ apiBase = "/api/v1", className, labels, renderSelect = nativeSelect, signinArgs }: WorkspacePickerProps) {
+  const id = useId();
   const { isAuthenticated, user, activeNavigator, signinRedirect } = useAuth();
   const sid = isAuthenticated ? user?.profile.sid : undefined;
   const [selection, setSelection] = useState<{ sid: string; workspace: Workspace; orgs: Option[] }>();
@@ -111,24 +139,26 @@ export function WorkspacePicker({ apiBase = "/api/v1", className, signinArgs }: 
 
   if (!isAuthenticated) return null;
   const projectOptions = projects?.orgId === orgId ? projects?.items : undefined;
+  const disabled = busy || !!activeNavigator;
+  function field(kind: WorkspaceSelectProps["kind"], caption: string, empty: string, value: string | null | undefined,
+    items: Option[] | undefined, onChange: (value: string | null) => void) {
+    const controlId = `${id}-${kind}`;
+    const unavailable = disabled || !items;
+    const options = [{ value: "", label: empty }, ...(items ?? []).map(({ id, name }) => ({ value: id, label: name }))];
+    return <label htmlFor={controlId}>
+      {caption}
+      {renderSelect({
+        id: controlId, kind, value: value ?? "", options, disabled: unavailable,
+        onChange: (next) => { if (!unavailable) onChange(next || null); },
+      })}
+    </label>;
+  }
   return <div className={className}>
     {workspace ? <>
-      <label>
-        Organization
-        <select value={orgId ?? ""} disabled={busy || !!activeNavigator}
-          onChange={(e) => { void select({ org_id: e.target.value || null, project_id: null }); }}>
-          <option value="">No organization</option>
-          {selection?.orgs.map((org) => <option key={org.id} value={org.id}>{org.name}</option>)}
-        </select>
-      </label>
-      {orgId ? <label>
-        Project (optional)
-        <select value={workspace.project_id ?? ""} disabled={busy || !!activeNavigator || !projectOptions}
-          onChange={(e) => { void select({ org_id: orgId, project_id: e.target.value || null }); }}>
-          <option value="">No project</option>
-          {projectOptions?.map((project) => <option key={project.id} value={project.id}>{project.name}</option>)}
-        </select>
-      </label> : null}
+      {field("organization", labels?.organization ?? "Organization", labels?.noOrganization ?? "No organization", orgId,
+        selection?.orgs, (org) => { void select({ org_id: org, project_id: null }); })}
+      {orgId ? field("project", labels?.project ?? "Project (optional)", labels?.noProject ?? "No project", workspace.project_id,
+        projectOptions, (project) => { void select({ org_id: orgId, project_id: project }); }) : null}
     </> : null}
     {!sid ? <div role="alert">This OIDC session has no session identifier.</div> : null}
     {error ? <div role="alert">{error}</div> : null}

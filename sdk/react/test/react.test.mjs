@@ -147,3 +147,45 @@ test("the picker refuses to change the workspace of another browser session", as
   assert.match((await screen.findByRole("alert")).textContent, /same oauthz session/);
   assert.equal(screen.queryByRole("combobox"), null);
 });
+
+test("custom workspace controls receive captions, options and a working change callback", async () => {
+  const writes = [];
+  let redirected = 0;
+  globalThis.fetch = async (input, init) => {
+    const url = new URL(input);
+    switch (url.pathname) {
+      case "/api/v1/me":
+        return Response.json({ session_id: "session", workspace: { org_id: "org-a", project_id: "project-a" } });
+      case "/api/v1/orgs":
+        return Response.json({ orgs: [{ id: "org-a", name: "First org" }], next: null });
+      case "/api/v1/projects":
+        assert.equal(url.searchParams.get("org_id"), "org-a");
+        return Response.json({ projects: [{ id: "project-a", name: "First project" }], next: null });
+      case "/api/v1/me/workspace":
+        writes.push(JSON.parse(init.body));
+        return new Response(null, { status: 204 });
+      default:
+        throw new Error(`Unexpected request to ${url}`);
+    }
+  };
+  render(wrap(auth({ ...session, signinRedirect: async () => { redirected++; } }), h(WorkspacePicker, {
+    labels: { organization: "Company", project: "Team", noOrganization: "All companies", noProject: "All teams" },
+    renderSelect: ({ id, kind, value, options, disabled, onChange }) => h("select", {
+      id, value, disabled,
+      "data-kind": kind,
+      onChange: (event) => onChange(event.target.value || undefined),
+    }, options.map((option) => h("option", { key: option.value, value: option.value }, option.label))),
+  })));
+  const company = await screen.findByRole("combobox", { name: "Company" });
+  assert.equal(company.dataset.kind, "organization");
+  assert.equal(company.value, "org-a");
+  assert.ok(screen.getByRole("option", { name: "All companies" }));
+  await screen.findByRole("option", { name: "First project" });
+  const team = screen.getByRole("combobox", { name: "Team" });
+  assert.equal(team.dataset.kind, "project");
+  assert.equal(team.value, "project-a");
+  assert.ok(screen.getByRole("option", { name: "All teams" }));
+  fireEvent.change(team, { target: { value: "" } });
+  await waitFor(() => assert.equal(redirected, 1));
+  assert.deepEqual(writes, [{ org_id: "org-a", project_id: null }]);
+});
