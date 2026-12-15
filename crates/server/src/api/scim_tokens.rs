@@ -60,6 +60,7 @@ async fn list(State(s): State<AppState>, auth: Auth, Query(q): Query<ListQuery>)
     })))
 }
 
+/// Revoke a SCIM token.
 async fn revoke(State(s): State<AppState>, auth: Auth, Path(id): Path<ScimTokenId>) -> Result<StatusCode, ApiError> {
     let t = scim::get(&s.db, auth.tenancy.tenant_id, id).await?;
     require(&s, &auth, t.org_id).await?;

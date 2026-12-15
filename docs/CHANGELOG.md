@@ -6,6 +6,9 @@ change the configuration, API or database schema (migrations are applied
 automatically on start).
 
 ## Unreleased
+- The TypeScript SDK's `usersCreate` now requires a `username` or an `email`,
+  as the server does, and the OpenAPI document says so. The API reference names
+  the setup-link and registration-token revocation endpoints correctly.
 - The React SDK workspace picker supports custom captions and select controls,
   including Ant Design Select.
 
