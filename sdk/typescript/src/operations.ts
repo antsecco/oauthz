@@ -1843,7 +1843,7 @@ export interface Operations {
       uses: number;
     };
   };
-  /** Revoke a SCIM token (DELETE /api/v1/registration-tokens/{id}) */
+  /** Revoke registration token (DELETE /api/v1/registration-tokens/{id}) */
   registrationTokensRevoke: {
     args: {
       id: string;
@@ -2205,7 +2205,7 @@ export interface Operations {
     required: true;
     response: void;
   };
-  /** Revoke a SCIM token (DELETE /api/v1/setup-links/{id}) */
+  /** Revoke setup link (DELETE /api/v1/setup-links/{id}) */
   setupLinksRevoke: {
     args: {
       id: string;
@@ -2710,6 +2710,17 @@ export interface Operations {
       body: {
         display_name?: string | null;
         email?: string | null;
+        email_verified?: boolean;
+        family_name?: string | null;
+        given_name?: string | null;
+        locale?: string | null;
+        metadata?: unknown;
+        password?: string | null;
+        phone?: string | null;
+        username: string;
+      } | {
+        display_name?: string | null;
+        email: string;
         email_verified?: boolean;
         family_name?: string | null;
         given_name?: string | null;

@@ -48,6 +48,16 @@ def ts(schema, spec, indent: str = "") -> str:
         return schema["$ref"].rsplit("/", 1)[-1]
     if "enum" in schema:
         return " | ".join(json.dumps(v) for v in schema["enum"])
+    props = schema.get("properties")
+    if props and "anyOf" in schema:
+        # An object that needs at least one of some fields: one variant per
+        # field, with that field required and not null.
+        base = set(schema.get("required", []))
+        variants = []
+        for alt in schema["anyOf"]:
+            merged = {**props, **alt.get("properties", {})}
+            variants.append(obj(merged, base | set(alt.get("required", [])), spec, indent))
+        return " | ".join(variants)
     for combo, sep in (("oneOf", " | "), ("anyOf", " | "), ("allOf", " & ")):
         if combo in schema:
             return sep.join(f"({ts(s, spec, indent)})" for s in schema[combo])
