@@ -18,6 +18,8 @@ export async function typed(client: Oauthz) {
   await client.api.projectsUpdateApp({ id, body: { description: null } });
   // User creation takes the user's names.
   await client.api.usersCreate({ body: { username: "alice", email: "alice@example.com" } });
+  await client.api.usersCreate({ body: { username: "bob" } });
+  await client.api.usersCreate({ body: { email: "carol@example.com" } });
   // Settings read can be edited and written back.
   const settings = await client.api.tenantGetSettings();
   await client.api.tenantPutSettings({ body: { ...settings, password_min_length: 12 } });
@@ -36,6 +38,10 @@ export async function typed(client: Oauthz) {
   const name2 = Math.random() > 0.5 ? ("orgsList" as const) : ("orgsCreate" as const);
   // @ts-expect-error one of the names needs arguments, so they cannot be left out
   await client.call(name2);
+  // @ts-expect-error a user needs a username or an email
+  await client.api.usersCreate({ body: { display_name: "Nobody" } });
+  // @ts-expect-error the one name given cannot be null
+  await client.api.usersCreate({ body: { username: null } });
   // @ts-expect-error unknown operation
   await client.call("orgsExplode");
   // @ts-expect-error orgsGetOne does not return a page

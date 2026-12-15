@@ -154,6 +154,14 @@ async fn self_service_creation_requires_a_tenant_wide_browser_session() {
     sqlx::query("UPDATE sessions SET auth_events = $2 WHERE id = $1").bind(me["session_id"].as_str()).bind(json!(events)).execute(&state.db).await.unwrap();
     let r = ui_call(&app, BASE, Method::POST, path, &session, Some(body.clone())).await;
     assert_eq!(r.status, StatusCode::FORBIDDEN);
+    assert!(r.json()["detail"].as_str().unwrap_or_default().contains("tenant-wide method"), "{}", r.json());
+    // When the provider cannot be looked up, creation fails closed.
+    sqlx::query("ALTER TABLE identity_providers RENAME TO identity_providers_gone").execute(&state.db).await.unwrap();
+    let r = ui_call(&app, BASE, Method::POST, path, &session, Some(body.clone())).await;
+    sqlx::query("ALTER TABLE identity_providers_gone RENAME TO identity_providers").execute(&state.db).await.unwrap();
+    assert_eq!(r.status, StatusCode::INTERNAL_SERVER_ERROR, "{}", r.json());
+    let (_, orgs) = call(&app, Method::GET, BASE, path, Some(&super_token), None).await;
+    assert!(!orgs.to_string().contains("self-service"), "{orgs}");
     sqlx::query("UPDATE identity_providers SET org_id = NULL WHERE id = $1").bind(idp.to_string()).execute(&state.db).await.unwrap();
     let r = ui_call(&app, BASE, Method::POST, path, &session, Some(body)).await;
     assert_eq!(r.status, StatusCode::CREATED, "{}", r.json());

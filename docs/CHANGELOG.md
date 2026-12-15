@@ -24,7 +24,9 @@ automatically on start).
   without credentials (also for back-channel logout); a non-2xx answer to a
   ping is logged as a failure; an HTTP email or SMS provider that answers a
   redirect has not delivered the message.
-
+- The TypeScript SDK's `usersCreate` now requires a `username` or an `email`,
+  as the server does, and the OpenAPI document says so. The API reference names
+  the setup-link and registration-token revocation endpoints correctly.
 - The React SDK workspace picker supports custom captions and select controls,
   including Ant Design Select.
 
