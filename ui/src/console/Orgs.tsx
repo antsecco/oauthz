@@ -116,9 +116,12 @@ export function OrgDetail() {
   if (!org.data) return <Loading />;
   const o = org.data;
   const base = `/console/orgs/${enc(id)}`;
-  const tabs: [string, string][] = [
-    ["", "Overview"], ["members", "Members"], ["roles", "Roles"], ["teams", "Teams"], ["projects", "Projects"], ["apps", "Applications"], ["service-accounts", "Service accounts"],
-    ["policy", "Access policy"], ["branding", "Branding"], ["domains", "Domains"], ["sso", "SSO"], ["scim", "SCIM"], ["setup-links", "Setup links"], ["audit", "Audit"],
+  const groups: [string, [string, string][]][] = [
+    ["General", [["", "Overview"], ["policy", "Access policy"], ["branding", "Branding"], ["domains", "Domains"]]],
+    ["People", [["members", "Members"], ["teams", "Teams"], ["roles", "Roles"], ["service-accounts", "Service accounts"]]],
+    ["Applications", [["projects", "Projects"], ["apps", "Applications"]]],
+    ["Single sign-on", [["sso", "SSO"], ["scim", "SCIM"], ["setup-links", "Setup links"]]],
+    ["Activity", [["audit", "Audit"]]],
   ];
   return (
     <>
@@ -128,9 +131,16 @@ export function OrgDetail() {
         sub={<code>{o.slug}</code>}
         actions={<CreateOrg parentId={o.id} onCreated={(c) => nav(`/console/orgs/${enc(c.id)}`)} />}
       />
-      <div className="tabs">
-        {tabs.map(([p, l]) => <NavLink key={p} to={p ? `${base}/${p}` : base} end>{l}</NavLink>)}
-      </div>
+      <div className="subnav-layout">
+        <nav className="subnav" aria-label="Organization">
+          {groups.map(([title, links]) => (
+            <div className="subnav-group" key={title}>
+              <div className="section">{title}</div>
+              {links.map(([p, l]) => <NavLink key={p} to={p ? `${base}/${p}` : base} end>{l}</NavLink>)}
+            </div>
+          ))}
+        </nav>
+        <div className="subnav-body">
       <Routes>
         <Route index element={<OrgOverview org={o} reload={org.reload} />} />
         <Route path="members" element={<Members orgId={o.id} />} />
@@ -147,6 +157,8 @@ export function OrgDetail() {
         <Route path="setup-links" element={<SetupLinksPanel orgId={o.id} />} />
         <Route path="audit" element={<AuditTable path="/api/v1/audit" fixed={{ org_id: o.id }} filters />} />
       </Routes>
+        </div>
+      </div>
     </>
   );
 }

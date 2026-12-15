@@ -2,14 +2,14 @@ import type { RouteObject } from "react-router";
 import { Link, Navigate } from "react-router";
 import { api } from "../lib/api";
 import { items, useMe } from "../lib/me";
-import { Shell, type NavItem } from "../components/Shell";
+import { Shell, type NavSection } from "../components/Shell";
 import { AuditTable } from "../components/AuditTable";
 import { Card, Copy, ErrorText, PageHead, useLoad } from "../components/ui";
 import { OrgDetail, OrgList } from "./Orgs";
 import { AppDetail, DirectApps, ProjectDetail, ProjectList } from "./Apps";
 import { UserDetail, UserList } from "./Users";
 import { IdpList, SaDetail, SaList, ScimTokens, TeamDetail } from "./Access";
-import { Actions, AuthzPlayground, Domains, Keys, Providers, SystemTenants, TenantSettings } from "./Tenant";
+import { Actions, AuthzPlayground, Domains, GeneralSettings, Keys, Providers, SystemTenants, TenantBranding, TenantSettings } from "./Tenant";
 import { ImpersonationsPage, RolesPage } from "./Roles";
 import { AnalyticsPage } from "./Analytics";
 
@@ -17,48 +17,65 @@ export function ConsoleShell() {
   const { me } = useMe();
   const p = me.permissions;
   const admin = p.tenant_admin;
-  const sections: { title?: string; items: NavItem[] }[] = [
-    { items: [{ to: "/console", label: "Overview", end: true }] },
+  const only = <T,>(ok: unknown, list: T[]): T[] => (ok ? list : []);
+  const sections: NavSection[] = [
+    { items: [{ to: "/console", label: "Overview", icon: "home", end: true }] },
     {
-      title: "Directory",
+      title: "Identity",
       items: [
-        { to: "/console/orgs", label: "Organizations" },
-        ...(admin || p.impersonate_tenant ? [{ to: "/console/users", label: "Users" }] : []),
-        { to: "/console/service-accounts", label: "Service accounts" },
+        ...only(admin || p.impersonate_tenant, [{ to: "/console/users", label: "Users", icon: "users" as const }]),
+        { to: "/console/orgs", label: "Organizations", icon: "building" },
+        { to: "/console/service-accounts", label: "Service accounts", icon: "bot" },
       ],
     },
-    { title: "Applications", items: [
-      ...(admin ? [{ to: "/console/apps", label: "Tenant applications", end: true }] : []),
-      { to: "/console/projects", label: "Projects & apps" },
-    ] },
-  ];
-  if (admin) {
-    sections.push({
-      title: "Sign-in",
+    {
+      title: "Applications",
       items: [
-        { to: "/console/settings", label: "Login & sessions" },
-        { to: "/console/idps", label: "Identity providers" },
-        { to: "/console/providers", label: "Email, SMS & CAPTCHA" },
-        { to: "/console/domains", label: "Custom domains" },
-        { to: "/console/keys", label: "Signing keys" },
+        ...only(admin, [{ to: "/console/apps", label: "Applications", icon: "apps" as const, end: true }]),
+        { to: "/console/projects", label: "Projects", icon: "folder" },
       ],
-    });
-    sections.push({
+    },
+    {
+      title: "Authentication",
+      items: only(admin, [
+        { to: "/console/settings", label: "Sign-in & sessions", icon: "login" as const },
+        { to: "/console/idps", label: "Identity providers", icon: "link" as const },
+        { to: "/console/branding", label: "Branding", icon: "palette" as const },
+        { to: "/console/providers", label: "Email, SMS & CAPTCHA", icon: "mail" as const },
+      ]),
+    },
+    {
+      title: "Access control",
+      items: [
+        ...only(admin, [{ to: "/console/roles", label: "Roles", icon: "shield" as const }, { to: "/console/authz", label: "Permissions (ReBAC)", icon: "lock" as const }]),
+        ...only(p.audit || admin, [{ to: "/console/impersonations", label: "Impersonations", icon: "eye" as const }]),
+      ],
+    },
+    {
       title: "Integrations",
-      items: [
-        { to: "/console/scim", label: "SCIM provisioning" },
-        { to: "/console/actions", label: "Actions & webhooks" },
-        { to: "/console/roles", label: "Roles" },
-        { to: "/console/authz", label: "Permissions (ReBAC)" },
-      ],
-    });
-  }
-  if (p.audit || admin) {
-    sections.push({ title: "Security", items: [{ to: "/console/audit", label: "Audit log" }, { to: "/console/analytics", label: "Sign-in analytics" }, { to: "/console/impersonations", label: "Impersonations" }] });
-  }
-  if (p.super_admin || p.platform_impersonate) sections.push({ title: "System", items: [{ to: "/console/system", label: "Tenants" }] });
-  sections.push({ title: "You", items: [{ to: "/account", label: "My account" }] });
-  return <Shell sections={sections} />;
+      items: only(admin, [
+        { to: "/console/scim", label: "SCIM provisioning", icon: "sync" as const },
+        { to: "/console/actions", label: "Actions & webhooks", icon: "zap" as const },
+      ]),
+    },
+    {
+      title: "Monitoring",
+      items: only(p.audit || admin, [
+        { to: "/console/audit", label: "Audit log", icon: "list" as const },
+        { to: "/console/analytics", label: "Sign-in analytics", icon: "chart" as const },
+      ]),
+    },
+    {
+      title: "Tenant",
+      items: only(admin, [
+        { to: "/console/general", label: "General", icon: "gear" as const },
+        { to: "/console/domains", label: "Custom domains", icon: "globe" as const },
+        { to: "/console/keys", label: "Signing keys", icon: "key" as const },
+      ]),
+    },
+    { title: "Platform", items: only(p.super_admin || p.platform_impersonate, [{ to: "/console/system", label: "Tenants", icon: "server" as const }]) },
+  ];
+  return <Shell sections={sections} label="Console" />;
 }
 
 function AdminOnly({ children }: { children: React.ReactNode }) {
@@ -82,6 +99,8 @@ export const consoleRoutes: RouteObject[] = [
   { path: "idps", element: <AdminOnly><IdpList /></AdminOnly> },
   { path: "scim", element: <AdminOnly><ScimTokens /></AdminOnly> },
   { path: "settings", element: <AdminOnly><TenantSettings /></AdminOnly> },
+  { path: "general", element: <AdminOnly><GeneralSettings /></AdminOnly> },
+  { path: "branding", element: <AdminOnly><TenantBranding /></AdminOnly> },
   { path: "providers", element: <AdminOnly><Providers /></AdminOnly> },
   { path: "domains", element: <AdminOnly><Domains /></AdminOnly> },
   { path: "keys", element: <AdminOnly><Keys /></AdminOnly> },

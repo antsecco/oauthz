@@ -50,7 +50,7 @@ test("a regular user creates an organization and its first project", async ({ pa
   await page.getByLabel("Name", { exact: true }).fill("Self Service");
   await page.getByRole("button", { name: "Save" }).click();
   await expect(page.getByRole("heading", { name: "Self Service" })).toBeVisible();
-  await page.getByRole("link", { name: "Projects", exact: true }).click();
+  await page.getByRole("navigation", { name: "Organization" }).getByRole("link", { name: "Projects", exact: true }).click();
   await page.getByRole("button", { name: "New project" }).click();
   await page.getByLabel("Name", { exact: true }).fill("First Project");
   await page.getByRole("button", { name: "Save" }).click();
@@ -110,7 +110,7 @@ test("the console registers tenant and organization clients without projects", a
   const org = await admin(request, "POST", "/api/v1/orgs", { slug: "scoped-apps", name: "Scoped apps" });
   expect(org.status).toBe(201);
   await signIn(page, "e2e-admin", PASSWORD);
-  await page.getByRole("link", { name: "Tenant applications", exact: true }).click();
+  await page.getByRole("navigation", { name: "Console" }).getByRole("link", { name: "Applications", exact: true }).click();
   const register = async (name: string) => {
     await page.getByRole("button", { name: "New application" }).click();
     await page.getByLabel("Name", { exact: true }).fill(name);
@@ -125,7 +125,7 @@ test("the console registers tenant and organization clients without projects", a
   expect(tenant.body.apps).toEqual([expect.objectContaining({ name: "Tenant browser", project_id: null, org_id: null })]);
 
   await page.goto(`/ui/console/orgs/${encodeURIComponent(org.body.id)}`);
-  await page.getByRole("link", { name: "Applications", exact: true }).click();
+  await page.getByRole("navigation", { name: "Organization" }).getByRole("link", { name: "Applications", exact: true }).click();
   await register("Organization browser");
   const clients = await admin(request, "GET", `/api/v1/apps?org_id=${encodeURIComponent(org.body.id)}`);
   expect(clients.body.apps).toEqual([expect.objectContaining({ name: "Organization browser", project_id: null, org_id: org.body.id })]);
@@ -347,7 +347,7 @@ test("a project editor hands out a registration token and an app registers with 
 
 test("authorization detail types are declared in the console, and consent lists each requested detail", async ({ page, request }) => {
   await signIn(page, "e2e-admin", PASSWORD);
-  await page.goto("/ui/console/settings");
+  await page.goto("/ui/console/general");
   const types = [
     { type: "payment_initiation", description: "Make a payment from your account", actions: ["initiate"], fields: ["instructedAmount", "creditorName"] },
   ];

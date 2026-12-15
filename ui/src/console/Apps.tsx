@@ -75,7 +75,7 @@ export function ProjectsPanel({ orgId }: { orgId?: string }) {
 export function ProjectList() {
   return (
     <>
-      <PageHead title="Projects & apps" sub="Manage projects and the OAuth clients registered in them." />
+      <PageHead title="Projects" sub="Projects group the OAuth clients of an organization." />
       <ProjectsPanel />
     </>
   );
@@ -95,7 +95,7 @@ export function DirectApps({ orgId }: { orgId?: string }) {
     : null;
   return (
     <>
-      {!orgId ? <PageHead title="Tenant applications" actions={create} /> : null}
+      {!orgId ? <PageHead title="Applications" sub="Clients that belong to the whole tenant. Organization and project clients live under their organization." actions={create} /> : null}
       <ErrorText error={apps.error} />
       <Card flush title={orgId ? "Organization applications" : undefined} actions={orgId ? create : undefined}>
         <Table rows={apps.data} rowKey={(app) => app.id} empty="No applications yet." cols={[
@@ -298,7 +298,7 @@ export function AppDetail() {
   const x = app.data;
   const issuer = window.location.origin;
   const parent = x.project_id ? `/console/projects/${enc(x.project_id)}` : x.org_id ? `/console/orgs/${enc(x.org_id)}/apps` : "/console/apps";
-  const parentLabel = x.project_id ? "Project" : x.org_id ? "Organization applications" : "Tenant applications";
+  const parentLabel = x.project_id ? "Project" : x.org_id ? "Organization applications" : "Applications";
   return (
     <>
       <PageHead crumbs={<>{x.project_id ? <><Link to="/console/projects">Projects</Link> / </> : null}<Link to={parent}>{parentLabel}</Link></>} title={x.name} sub={<Badge>{x.app_type}</Badge>} />
@@ -474,7 +474,7 @@ function AppForm({ app, onSaved }: { app: any; onSaved: () => void }) {
         <Field label="Front-channel logout URI" hint="Loaded in a hidden frame of the sign-out page, with iss and sid."><input type="url" value={f.frontchannel} onChange={(e) => setF({ ...f, frontchannel: e.target.value })} /></Field>
         <Check label="Ask users for consent before the first sign-in" checked={f.require_consent} onChange={(v) => setF({ ...f, require_consent: v })} />
         <Field label="Resource indicator (RFC 8707)" hint="Tokens requested with resource set to this URI get it as their audience."><input type="url" value={f.resource_uri} onChange={(e) => setF({ ...f, resource_uri: e.target.value })} /></Field>
-        <Field label="Authorization detail types (RFC 9396)" hint="Space separated; types declared under Login & sessions. Empty: no authorization_details."><input value={f.detail_types} onChange={(e) => setF({ ...f, detail_types: e.target.value })} placeholder="payment_initiation" /></Field>
+        <Field label="Authorization detail types (RFC 9396)" hint="Space separated; types declared under Tenant → General. Empty: no authorization_details."><input value={f.detail_types} onChange={(e) => setF({ ...f, detail_types: e.target.value })} placeholder="payment_initiation" /></Field>
         <Check label="Require DPoP-bound tokens (RFC 9449)" checked={f.require_dpop} onChange={(v) => setF({ ...f, require_dpop: v })} />
         <Check label="Bind tokens to the client's TLS certificate (RFC 8705)" checked={f.cert_bound} onChange={(v) => setF({ ...f, cert_bound: v })} />
         <Check label="Require pushed authorization requests (RFC 9126)" checked={f.require_par} onChange={(v) => setF({ ...f, require_par: v })} />

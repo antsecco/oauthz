@@ -169,7 +169,7 @@ the actor's credential.
 Clients can ask for fine-grained permissions with `authorization_details`
 (RFC 9396) instead of, or beside, scopes: a JSON array of objects, each with
 a `type`. A tenant administrator first declares the types (tenant settings,
-`authorization_details_types`, or the console's Login & sessions page):
+`authorization_details_types`, or the console's Tenant → General page):
 
 ```json
 [{"type": "payment_initiation", "description": "Make a payment from your account",

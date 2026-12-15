@@ -6,6 +6,12 @@ change the configuration, API or database schema (migrations are applied
 automatically on start).
 
 ## Unreleased
+- The hosted console has a new layout: the sidebar groups its pages (Identity,
+  Applications, Authentication, Access control, Integrations, Monitoring,
+  Tenant) with icons, and shows the signed-in person at its foot. Tenant
+  settings are split into Sign-in & sessions, General and Branding pages, an
+  organization's sections sit in a grouped side menu, and forms line their
+  fields up on a grid.
 - The React SDK workspace picker supports custom captions and select controls,
   including Ant Design Select.
 
