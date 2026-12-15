@@ -667,6 +667,23 @@ async fn linking_policy() {
     let by_email = create_idp(&app, su, oidc("By email", json!({"link_by_email": true}))).await;
     err_has(sign_in(&app, &m, &by_email, "e1", json!({"email_verified": true})).await, "no account is linked");
     assert_eq!(sign_in(&app, &m, &by_email, "e1", json!({"email": "bob@example.com", "email_verified": true})).await, None);
+    // Addresses match without regard to case, for linking and for sign-in,
+    // and two accounts cannot hold one address in different cases.
+    let by_email_upper = create_idp(&app, su, oidc("By email upper", json!({"link_by_email": true}))).await;
+    assert_eq!(sign_in(&app, &m, &by_email_upper, "e2", json!({"email": "BOB@Example.com", "email_verified": true})).await, None);
+    let (flow, fc) = local_flow(&app, &[]).await;
+    let r = step(&app, &flow, &fc, "password", json!({"username": "BOB@EXAMPLE.COM", "password": "bob's long password"})).await;
+    assert!(r.status.is_success(), "{}", String::from_utf8_lossy(&r.body));
+    let (s, b) = call(
+        &app,
+        Method::POST,
+        BASE,
+        "/api/v1/users",
+        su,
+        Some(json!({"username": "bob2", "email": "Bob@example.com", "email_verified": true, "password": "bob two's long password"})),
+    )
+    .await;
+    assert_eq!(s, StatusCode::CONFLICT, "{b}");
 
     // A step-up after the password: the provider links to that user, and
     // an account already linked to someone else is refused.

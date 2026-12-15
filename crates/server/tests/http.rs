@@ -1130,6 +1130,16 @@ async fn hardening_headers_cors_rate_limit_and_metrics() {
     // Another client is unaffected (unless the minute rolled over, which only helps).
     let r = raw(&app, Method::GET, "/api/v1/context", &[("x-forwarded-for", "198.51.100.10".into())], None).await;
     assert_ne!(r.status, StatusCode::TOO_MANY_REQUESTS);
+    // Routes outside /api, /oauth and /login (setup links here) are limited
+    // too, from the same budget; probes are not.
+    let ip = || vec![("x-forwarded-for", "198.51.100.12".to_owned()), ("authorization", "Bearer not-a-setup-link".to_owned())];
+    let mut statuses = Vec::new();
+    for _ in 0..7 {
+        statuses.push(raw(&app, Method::GET, "/setup", &ip(), None).await.status);
+    }
+    assert_eq!(statuses[..6], [StatusCode::UNAUTHORIZED; 6], "{statuses:?}");
+    assert_eq!(statuses[6], StatusCode::TOO_MANY_REQUESTS, "{statuses:?}");
+    assert_eq!(raw(&app, Method::GET, "/healthz", &ip(), None).await.status, StatusCode::OK);
     // Oversized bodies are refused before parsing.
     let big = "x".repeat(2 << 20);
     let r = raw(
