@@ -391,7 +391,7 @@ pub async fn complete_flow(conn: &mut PgConnection, fid: FlowId) -> Result<bool>
 // Authorization codes
 // ---------------------------------------------------------------------------
 
-#[derive(Debug, Clone, sqlx::FromRow)]
+#[derive(Debug, Clone, PartialEq, sqlx::FromRow)]
 pub struct Code {
     pub app_id: String,
     pub user_id: String,
@@ -441,17 +441,27 @@ pub async fn insert_code(conn: &mut PgConnection, tenant_id: TenantId, hash: &[u
     Ok(())
 }
 
+const CODE_COLS: &str = "app_id, user_id, session_id, org_id, redirect_uri, scopes, nonce, code_challenge, dpop_jkt, auth_time, amr, \
+                         expires_at, consumed_at, family_id, access_jti, authorization_details, project_id";
+
+/// Reads a code without locking it: the token endpoint does its slow work
+/// on this copy, then locks the code with [`lock_code`] and goes on only if
+/// it is unchanged.
+pub async fn code(pool: &PgPool, tenant_id: TenantId, hash: &[u8; 32]) -> Result<Option<Code>> {
+    Ok(sqlx::query_as(sqlx::AssertSqlSafe(format!("SELECT {CODE_COLS} FROM authorization_codes WHERE code_hash = $1 AND tenant_id = $2")))
+        .bind(hash.as_slice())
+        .bind(tenant_id.to_string())
+        .fetch_optional(pool)
+        .await?)
+}
+
 /// Loads and row-locks a code (concurrent redemptions serialize here).
 pub async fn lock_code(conn: &mut PgConnection, tenant_id: TenantId, hash: &[u8; 32]) -> Result<Option<Code>> {
-    Ok(sqlx::query_as(
-        "SELECT app_id, user_id, session_id, org_id, redirect_uri, scopes, nonce, code_challenge, dpop_jkt, auth_time, amr,
-                expires_at, consumed_at, family_id, access_jti, authorization_details, project_id
-           FROM authorization_codes WHERE code_hash = $1 AND tenant_id = $2 FOR UPDATE",
-    )
-    .bind(hash.as_slice())
-    .bind(tenant_id.to_string())
-    .fetch_optional(conn)
-    .await?)
+    Ok(sqlx::query_as(sqlx::AssertSqlSafe(format!("SELECT {CODE_COLS} FROM authorization_codes WHERE code_hash = $1 AND tenant_id = $2 FOR UPDATE")))
+        .bind(hash.as_slice())
+        .bind(tenant_id.to_string())
+        .fetch_optional(conn)
+        .await?)
 }
 
 pub async fn consume_code(conn: &mut PgConnection, hash: &[u8; 32], family_id: Option<&str>, access_jti: &str) -> Result<()> {
@@ -468,7 +478,7 @@ pub async fn consume_code(conn: &mut PgConnection, hash: &[u8; 32], family_id: O
 // Refresh tokens
 // ---------------------------------------------------------------------------
 
-#[derive(Debug, Clone, sqlx::FromRow)]
+#[derive(Debug, Clone, PartialEq, sqlx::FromRow)]
 pub struct Refresh {
     pub family_id: String,
     pub app_id: String,
@@ -519,16 +529,24 @@ pub async fn insert_refresh(conn: &mut PgConnection, tenant_id: TenantId, hash: 
     Ok(())
 }
 
+const REFRESH_COLS: &str = "family_id, app_id, subject_type, subject_id, session_id, org_id, scopes, auth_time, amr, used_at, \
+                            revoked_at, expires_at, dpop_jkt, x5t_s256, authorization_details, project_id";
+
+/// Reads a refresh token without locking it (see [`code`]).
+pub async fn refresh(pool: &PgPool, tenant_id: TenantId, hash: &[u8; 32]) -> Result<Option<Refresh>> {
+    Ok(sqlx::query_as(sqlx::AssertSqlSafe(format!("SELECT {REFRESH_COLS} FROM refresh_tokens WHERE token_hash = $1 AND tenant_id = $2")))
+        .bind(hash.as_slice())
+        .bind(tenant_id.to_string())
+        .fetch_optional(pool)
+        .await?)
+}
+
 pub async fn lock_refresh(conn: &mut PgConnection, tenant_id: TenantId, hash: &[u8; 32]) -> Result<Option<Refresh>> {
-    Ok(sqlx::query_as(
-        "SELECT family_id, app_id, subject_type, subject_id, session_id, org_id, scopes, auth_time, amr, used_at,
-                revoked_at, expires_at, dpop_jkt, x5t_s256, authorization_details, project_id
-           FROM refresh_tokens WHERE token_hash = $1 AND tenant_id = $2 FOR UPDATE",
-    )
-    .bind(hash.as_slice())
-    .bind(tenant_id.to_string())
-    .fetch_optional(conn)
-    .await?)
+    Ok(sqlx::query_as(sqlx::AssertSqlSafe(format!("SELECT {REFRESH_COLS} FROM refresh_tokens WHERE token_hash = $1 AND tenant_id = $2 FOR UPDATE")))
+        .bind(hash.as_slice())
+        .bind(tenant_id.to_string())
+        .fetch_optional(conn)
+        .await?)
 }
 
 pub async fn mark_refresh_used(conn: &mut PgConnection, hash: &[u8; 32]) -> Result<()> {
