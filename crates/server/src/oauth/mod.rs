@@ -209,16 +209,12 @@ pub async fn backchannel_logout(
     }
 }
 
-/// A client endpoint as it may be logged: without the userinfo a client may
-/// have put in it (its password is a credential), or a placeholder when it
-/// does not parse.
+/// A client endpoint as it may be logged: its origin alone (scheme, host
+/// and port), since a client may have put a credential in its userinfo,
+/// path or query, or a placeholder when it does not parse.
 pub(crate) fn redacted_uri(uri: &str) -> String {
     match url::Url::parse(uri) {
-        Ok(mut u) => {
-            let _ = u.set_username("");
-            let _ = u.set_password(None);
-            u.to_string()
-        }
+        Ok(u) => u.origin().ascii_serialization(),
         Err(_) => "<invalid URL>".into(),
     }
 }
@@ -256,8 +252,9 @@ mod tests {
 
     #[test]
     fn logged_endpoints_lose_their_credentials() {
-        assert_eq!(redacted_uri("https://client:s3cret@rp.example/ping?x=1"), "https://rp.example/ping?x=1");
-        assert_eq!(redacted_uri("https://rp.example/logout"), "https://rp.example/logout");
+        assert_eq!(redacted_uri("https://client:s3cret@rp.example/ping?x=1"), "https://rp.example");
+        assert_eq!(redacted_uri("https://rp.example:8443/logout?access_token=s3cret"), "https://rp.example:8443");
+        assert_eq!(redacted_uri("https://rp.example/hooks/s3cret"), "https://rp.example");
         assert_eq!(redacted_uri("not a url"), "<invalid URL>");
     }
 }

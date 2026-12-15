@@ -516,3 +516,72 @@ async fn redemptions_start_over_when_their_row_changes() {
     let r = w.token(&w.web, &[("grant_type", "refresh_token"), ("refresh_token", &rotated)]).await;
     assert_eq!(oauth_error(&r), (StatusCode::BAD_REQUEST, "invalid_grant".into()), "the family was revoked");
 }
+
+/// Minting takes a while and the row is locked only after it
+/// (REQ-OAUTH-CODE-001): membership is checked again once the tokens are
+/// minted, and expiry once the lock is held.
+#[tokio::test]
+async fn redemptions_check_membership_after_minting_and_expiry_under_the_lock() {
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    let Ctx { app, state, super_token, _guard: _g, .. } = skip_without_db!();
+    let w = World::new(&app, &super_token).await;
+    let alice = w.member("alice").await;
+    let (code, _) = w.code("alice").await;
+    let rt = w.redeem(&code).await.json()["refresh_token"].as_str().unwrap().to_owned();
+
+    // Removed from the org while the hook runs.
+    let removals = Arc::new(AtomicUsize::new(0));
+    let (hook_app, su, path) = (app.clone(), super_token.clone(), format!("/api/v1/orgs/{}/members/{alice}", w.org));
+    let left = removals.clone();
+    acting_hook(&app, &super_token, move || {
+        let (app, su, path, left) = (hook_app.clone(), su.clone(), path.clone(), left.clone());
+        async move {
+            if left.load(Ordering::SeqCst) > 0 {
+                left.fetch_sub(1, Ordering::SeqCst);
+                let (s, b) = call(&app, Method::DELETE, BASE, &path, Some(&su), None).await;
+                assert_eq!(s, StatusCode::NO_CONTENT, "{b}");
+            }
+        }
+    })
+    .await;
+    let rejoin = || async {
+        assert_eq!(w.api(Method::POST, &format!("/api/v1/orgs/{}/members", w.org), Some(json!({"principal_id": alice}))).await.0, StatusCode::NO_CONTENT)
+    };
+    let (code, _) = w.code("alice").await;
+    removals.store(1, Ordering::SeqCst);
+    let r = w.redeem(&code).await;
+    assert_eq!(oauth_error(&r), (StatusCode::BAD_REQUEST, "invalid_grant".into()));
+    assert!(r.json()["error_description"].as_str().unwrap().contains("no longer a member"), "{}", r.json());
+    rejoin().await;
+    removals.store(1, Ordering::SeqCst);
+    let r = w.token(&w.web, &[("grant_type", "refresh_token"), ("refresh_token", &rt)]).await;
+    assert_eq!(oauth_error(&r), (StatusCode::BAD_REQUEST, "invalid_grant".into()), "{}", r.json());
+    rejoin().await;
+
+    // Expired while waiting for the lock: nothing is issued or consumed.
+    let (code, _) = w.code("alice").await;
+    let r = expiring_while_locked(&state.db, "authorization_codes", {
+        let (app, web) = (app.clone(), w.web.clone());
+        async move {
+            let pairs =
+                [("grant_type", "authorization_code"), ("code", code.as_str()), ("redirect_uri", "https://app.example/cb"), ("code_verifier", VERIFIER)];
+            raw(&app, Method::POST, "/oauth/token", &[("content-type", FORM.into()), basic(&web.0, &web.1)], Some(enc(&pairs))).await
+        }
+    })
+    .await;
+    assert_eq!(oauth_error(&r), (StatusCode::BAD_REQUEST, "invalid_grant".into()), "{}", r.json());
+    let (consumed,): (i64,) = sqlx::query_as("SELECT count(*) FROM authorization_codes WHERE consumed_at IS NOT NULL").fetch_one(&state.db).await.unwrap();
+    assert_eq!(consumed, 1, "only the first code");
+    let r = expiring_while_locked(&state.db, "refresh_tokens", {
+        let (app, web, rt) = (app.clone(), w.web.clone(), rt.clone());
+        async move {
+            let pairs = [("grant_type", "refresh_token"), ("refresh_token", rt.as_str())];
+            raw(&app, Method::POST, "/oauth/token", &[("content-type", FORM.into()), basic(&web.0, &web.1)], Some(enc(&pairs))).await
+        }
+    })
+    .await;
+    assert_eq!(oauth_error(&r), (StatusCode::BAD_REQUEST, "invalid_grant".into()), "{}", r.json());
+    let (used,): (i64,) = sqlx::query_as("SELECT count(*) FROM refresh_tokens WHERE used_at IS NOT NULL").fetch_one(&state.db).await.unwrap();
+    assert_eq!(used, 0);
+}

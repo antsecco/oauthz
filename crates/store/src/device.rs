@@ -80,6 +80,10 @@ pub struct Decision<'a> {
 }
 
 pub async fn decide(conn: &mut PgConnection, tenant_id: TenantId, id: &str, d: &Decision<'_>) -> Result<bool> {
+    // Lock first, so the expiry below is checked once any wait for the row
+    // is over (an update that waited on a lock holder that then rolled back
+    // would not check its condition again).
+    sqlx::query("SELECT 1 FROM device_codes WHERE tenant_id = $1 AND id = $2 FOR UPDATE").bind(tenant_id.to_string()).bind(id).execute(&mut *conn).await?;
     let r = sqlx::query(
         "UPDATE device_codes SET status = $3, user_id = $4, session_id = $5, auth_time = $6, amr = $7
           WHERE tenant_id = $1 AND id = $2 AND status = 'pending' AND expires_at > clock_timestamp()",
@@ -115,15 +119,23 @@ pub async fn lock(conn: &mut PgConnection, tenant_id: TenantId, device_code_hash
         .await?)
 }
 
-/// Records a poll; `slow_down` also widens the interval by 5 seconds
-/// (RFC 8628 §3.5).
-pub async fn polled(conn: &mut PgConnection, id: &str, slow_down: bool) -> Result<()> {
-    sqlx::query("UPDATE device_codes SET last_polled_at = now(), interval_secs = interval_secs + CASE WHEN $2 THEN 5 ELSE 0 END WHERE id = $1")
-        .bind(id)
-        .bind(slow_down)
-        .execute(conn)
-        .await?;
-    Ok(())
+/// Records a poll and says whether it came too early, which also widens
+/// the interval by 5 seconds (RFC 8628 §3.5; CIBA §11 likewise). The row is
+/// locked and read again first, so a concurrent poll's update counts. A
+/// request decided meanwhile is not touched (`false`: the next poll sees the
+/// decision).
+pub async fn polled(conn: &mut PgConnection, id: &str) -> Result<bool> {
+    let early: Option<bool> = sqlx::query_scalar(
+        "WITH r AS (SELECT id, last_polled_at + make_interval(secs => interval_secs) > clock_timestamp() AS early
+                      FROM device_codes WHERE id = $1 AND status = 'pending' FOR UPDATE)
+         UPDATE device_codes t SET last_polled_at = clock_timestamp(), interval_secs = t.interval_secs + CASE WHEN r.early THEN 5 ELSE 0 END
+           FROM r WHERE t.id = r.id
+         RETURNING COALESCE(r.early, false)",
+    )
+    .bind(id)
+    .fetch_optional(conn)
+    .await?;
+    Ok(early.unwrap_or(false))
 }
 
 pub async fn consume(conn: &mut PgConnection, id: &str) -> Result<()> {

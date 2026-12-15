@@ -287,16 +287,15 @@ pub async fn ciba_grant(
             let Some(row) = row.filter(|r| r.app_id == app.app.id.to_string()) else {
                 return Err(OAuthError::invalid_grant("invalid auth_req_id"));
             };
-            let now = now();
-            if row.expires_at <= now {
+            if row.expires_at <= now() {
                 return Err(OAuthError::new(OAuthErrorCode::ExpiredToken, "the authentication request has expired"));
             }
             match row.status.as_str() {
                 "pending" => {
-                    // Polls are not audited, and need no lock.
-                    let early = row.last_polled_at.is_some_and(|p| p + time::Duration::seconds(i64::from(row.interval_secs)) > now);
+                    // Polls are not audited. The store tells a poll that came too
+                    // early from the row as it updates it, after any concurrent poll.
                     let mut c = s.db.acquire().await.map_err(server_error)?;
-                    store::polled(&mut c, &row.id, early).await.map_err(server_error)?;
+                    let early = store::polled(&mut c, &row.id).await.map_err(server_error)?;
                     Err(if early {
                         OAuthError::new(OAuthErrorCode::SlowDown, "polling too fast; wait longer between requests")
                     } else {
@@ -344,11 +343,18 @@ pub async fn ciba_grant(
                             granted_details: Vec::new(),
                         },
                     )
-                    .await?;
+                    .await;
+                    if !super::token::grant_workspace_allowed(s, t, row.org_id.as_deref(), None, user.id).await {
+                        return Err(OAuthError::invalid_grant("no longer a member of the organization"));
+                    }
                     let mut tx = AuditedTx::begin(&s.db, ctx.clone()).await.map_err(server_error)?;
                     if store::lock(tx.conn(), t.tenant_id, &id_hash).await.map_err(server_error)?.as_ref() != Some(&row) {
                         continue;
                     }
+                    if row.expires_at <= now() {
+                        return Err(OAuthError::new(OAuthErrorCode::ExpiredToken, "the authentication request has expired"));
+                    }
+                    let prepared = prepared?;
                     store::consume(tx.conn(), &row.id).await.map_err(server_error)?;
                     let issued = prepared.store(&mut tx, t.tenant_id).await?;
                     oauthz_store::oauth::note_session_client(tx.conn(), &sid, &row.app_id).await.map_err(server_error)?;
@@ -438,14 +444,14 @@ pub async fn decide(State(s): State<AppState>, t: Tenancy, Meta(meta): Meta, hea
         }),
     ));
     tx.commit().await?;
-    if let Some(current) = app.app.backchannel_client_notification_endpoint.clone()
-        && let Some(p) = store::ping(&s.sealer, &row)?
-    {
-        // The client gave its token for the endpoint it had registered then.
-        if p.endpoint.as_ref().is_some_and(|then| *then != current) {
-            tracing::warn!(client_id = %app.app.id, "CIBA notification endpoint changed since the request; not pinged");
-        } else {
-            ping_client(&s, current, p);
+    if let Some(p) = store::ping(&s.sealer, &row)? {
+        // The client gave its token for the endpoint it had registered then:
+        // send it there only while that is still the app's endpoint, read
+        // again now that the decision is committed.
+        let current = apps::get(&s.db, t.tenant_id, app.app.id).await.ok().and_then(|a| a.app.backchannel_client_notification_endpoint);
+        match p.endpoint.clone() {
+            Some(then) if current.as_ref() == Some(&then) => ping_client(&s, then, p),
+            _ => tracing::warn!(client_id = %app.app.id, "CIBA notification endpoint changed since the request; not pinged"),
         }
     }
     Ok(StatusCode::NO_CONTENT)

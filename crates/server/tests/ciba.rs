@@ -406,6 +406,48 @@ async fn ciba_organizations() {
     let r = w.poll(&bank, &left).await;
     assert_eq!(err(&r), "invalid_grant");
     assert!(r.1["error_description"].as_str().unwrap().contains("no longer a member"), "{}", r.1);
+
+    let rejoin = || async {
+        let (s, _) = w.api(Method::POST, &format!("/api/v1/orgs/{alpha}/members"), Some(json!({"principal_id": bob, "role": "member"}))).await;
+        assert_eq!(s, StatusCode::NO_CONTENT);
+    };
+    rejoin().await;
+
+    // Removed while the tokens are minted: none are issued.
+    let removals = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    acting_hook(&app, &w.su, {
+        let (app, tok, path, left) = (app.clone(), w.su.clone(), format!("/api/v1/orgs/{alpha}/members/{bob}"), removals.clone());
+        move || {
+            let (app, tok, path, left) = (app.clone(), tok.clone(), path.clone(), left.clone());
+            async move {
+                if left.swap(0, std::sync::atomic::Ordering::SeqCst) > 0 {
+                    assert_eq!(call(&app, Method::DELETE, BASE, &path, Some(&tok), None).await.0, StatusCode::NO_CONTENT);
+                }
+            }
+        }
+    })
+    .await;
+    let minting = id(&w.post(&org_host, "/oauth/bc-authorize", &bank, &[("login_hint", "bob"), ("scope", "openid")]).await);
+    assert_eq!(w.decide(&bob_ui, &w.link_to("bob@example.com"), true).await.status, StatusCode::NO_CONTENT);
+    removals.store(1, std::sync::atomic::Ordering::SeqCst);
+    let r = w.poll(&bank, &minting).await;
+    assert!(r.1["error_description"].as_str().unwrap().contains("no longer a member"), "{}", r.1);
+    rejoin().await;
+
+    // Expired while waiting for the lock: nothing is issued or consumed.
+    let slow = id(&w.post(&org_host, "/oauth/bc-authorize", &bank, &[("login_hint", "bob"), ("scope", "openid")]).await);
+    assert_eq!(w.decide(&bob_ui, &w.link_to("bob@example.com"), true).await.status, StatusCode::NO_CONTENT);
+    let r = expiring_while_locked(&w.state.db, "backchannel_requests", {
+        let (app, cid, secret) = (app.clone(), bank.id.clone(), bank.secret.clone());
+        async move {
+            let pairs = [("client_id", cid.as_str()), ("client_secret", secret.as_str()), ("grant_type", CIBA), ("auth_req_id", slow.as_str())];
+            raw(&app, Method::POST, "/oauth/token", &[("content-type", FORM.into())], Some(enc(&pairs))).await
+        }
+    })
+    .await;
+    assert_eq!(r.json()["error"], "expired_token", "{}", r.json());
+    let consumed: i64 = sqlx::query_scalar("SELECT count(*) FROM backchannel_requests WHERE status = 'consumed'").fetch_one(&w.state.db).await.unwrap();
+    assert_eq!(consumed, 1, "only the first approval");
 }
 
 /// A request that changes while its tokens are minted is read again
@@ -489,7 +531,8 @@ async fn ciba_ping_mode() {
     assert_eq!(w.decide(&alice_ui, &w.link_to("alice@example.com"), true).await.status, StatusCode::NO_CONTENT);
     tokio::time::sleep(std::time::Duration::from_millis(300)).await;
     assert_eq!((seen.lock().unwrap().len(), moved_seen.lock().unwrap().len()), (2, 0));
-    // A request stored before the endpoint was kept goes to the current one.
+    // A request stored before the endpoint was kept names no endpoint, so
+    // its token goes nowhere, not even to the current one.
     id(&w.ask(&bank, &[("login_hint", "alice"), ("client_notification_token", "tok-new")]).await);
     let link = w.link_to("alice@example.com");
     let legacy = serde_json::to_vec(&json!({"auth_req_id": "legacy", "client_notification_token": "tok-legacy"})).unwrap();
@@ -500,13 +543,8 @@ async fn ciba_ping_mode() {
         .await
         .unwrap();
     assert_eq!(w.decide(&alice_ui, &link, true).await.status, StatusCode::NO_CONTENT);
-    for _ in 0..200 {
-        if !moved_seen.lock().unwrap().is_empty() {
-            break;
-        }
-        tokio::time::sleep(std::time::Duration::from_millis(25)).await;
-    }
-    assert_eq!(moved_seen.lock().unwrap()[0].0.get("authorization").unwrap(), "Bearer tok-legacy");
+    tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+    assert!(moved_seen.lock().unwrap().is_empty());
     // An endpoint that redirects has not been told (redirects are not
     // followed): logged, and the decision stands.
     let redirecting = {

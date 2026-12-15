@@ -351,7 +351,10 @@ pub(super) async fn grant_workspace_allowed(s: &AppState, t: &Tenancy, org: Opti
 /// Each attempt reads its row without a lock, checks it and mints the
 /// tokens ([`super::issue::prepare`]: database reads and Actions hooks, so
 /// no transaction may be open), then locks the row and stores its writes
-/// only if the row is unchanged.
+/// only if the row is unchanged. Minting can take a while, so the org and
+/// project membership is checked again after it, and the expiry once the
+/// lock is held; a failure to mint counts only once the row is found
+/// unchanged (a concurrent redemption makes this one a replay).
 pub(super) const REDEEM_ATTEMPTS: usize = 3;
 
 /// The answer once every attempt found its row changed.
@@ -417,12 +420,18 @@ async fn code_grant(s: &AppState, t: &Tenancy, ctx: AuditCtx, app: &AppRecord, f
                             granted_details: row.authorization_details.0.clone(),
                         },
                     )
-                    .await?;
+                    .await;
+                    if !grant_workspace_allowed(s, t, row.org_id.as_deref(), row.project_id.as_deref(), user.id).await {
+                        return Err(OAuthError::invalid_grant("no longer a member of the organization or no longer able to access the project"));
+                    }
                     let mut tx = AuditedTx::begin(&s.db, ctx.clone()).await.map_err(db_error)?;
                     if store::lock_code(tx.conn(), t.tenant_id, &code_hash).await.map_err(db_error)?.as_ref() != Some(&row) {
                         continue;
                     }
-                    let issued = prepared.store(&mut tx, t.tenant_id).await?;
+                    if row.expires_at <= now() {
+                        return Err(OAuthError::invalid_grant("invalid, expired or mismatched authorization code"));
+                    }
+                    let issued = prepared?.store(&mut tx, t.tenant_id).await?;
                     store::consume_code(tx.conn(), &code_hash, Some(&family), &issued.access_jti).await.map_err(db_error)?;
                     store::note_session_client(tx.conn(), &row.session_id, &row.app_id).await.map_err(db_error)?;
                     tx.commit().await.map_err(db_error)?;
@@ -550,11 +559,18 @@ async fn refresh_grant(
                             granted_details: row.authorization_details.0.clone(),
                         },
                     )
-                    .await?;
+                    .await;
+                    if !grant_workspace_allowed(s, t, row.org_id.as_deref(), row.project_id.as_deref(), user.id).await {
+                        return Err(OAuthError::invalid_grant("invalid, expired or revoked refresh token"));
+                    }
                     let mut tx = AuditedTx::begin(&s.db, ctx.clone()).await.map_err(db_error)?;
                     if store::lock_refresh(tx.conn(), t.tenant_id, &rt_hash).await.map_err(db_error)?.as_ref() != Some(&row) {
                         continue;
                     }
+                    if row.expires_at <= now() {
+                        return Err(OAuthError::invalid_grant("invalid, expired or revoked refresh token"));
+                    }
+                    let prepared = prepared?;
                     store::mark_refresh_used(tx.conn(), &rt_hash).await.map_err(db_error)?;
                     let issued = prepared.store(&mut tx, t.tenant_id).await?;
                     tx.commit().await.map_err(db_error)?;

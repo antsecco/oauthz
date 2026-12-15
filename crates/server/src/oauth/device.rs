@@ -141,16 +141,15 @@ pub async fn device_grant(
             let Some(row) = row.filter(|r| r.app_id == app.app.id.to_string()) else {
                 return Err(OAuthError::invalid_grant("invalid device code"));
             };
-            let now = now();
-            if row.expires_at <= now {
+            if row.expires_at <= now() {
                 return Err(OAuthError::new(OAuthErrorCode::ExpiredToken, "the device code has expired"));
             }
             match row.status.as_str() {
                 "pending" => {
-                    // Polls are not audited, and need no lock.
-                    let early = row.last_polled_at.is_some_and(|p| p + time::Duration::seconds(i64::from(row.interval_secs)) > now);
+                    // Polls are not audited. The store tells a poll that came too
+                    // early from the row as it updates it, after any concurrent poll.
                     let mut c = s.db.acquire().await.map_err(server_error)?;
-                    store::polled(&mut c, &row.id, early).await.map_err(server_error)?;
+                    let early = store::polled(&mut c, &row.id).await.map_err(server_error)?;
                     Err(if early {
                         OAuthError::new(OAuthErrorCode::SlowDown, "polling too fast; wait longer between requests")
                     } else {
@@ -200,11 +199,18 @@ pub async fn device_grant(
                             granted_details: Vec::new(),
                         },
                     )
-                    .await?;
+                    .await;
+                    if !super::token::grant_workspace_allowed(s, t, row.org_id.as_deref(), None, user.id).await {
+                        return Err(OAuthError::invalid_grant("no longer a member of the organization"));
+                    }
                     let mut tx = AuditedTx::begin(&s.db, ctx.clone()).await.map_err(server_error)?;
                     if store::lock(tx.conn(), t.tenant_id, &code_hash).await.map_err(server_error)?.as_ref() != Some(&row) {
                         continue;
                     }
+                    if row.expires_at <= now() {
+                        return Err(OAuthError::new(OAuthErrorCode::ExpiredToken, "the device code has expired"));
+                    }
+                    let prepared = prepared?;
                     store::consume(tx.conn(), &row.id).await.map_err(server_error)?;
                     let issued = prepared.store(&mut tx, t.tenant_id).await?;
                     oauthz_store::oauth::note_session_client(tx.conn(), &sid, &row.app_id).await.map_err(server_error)?;

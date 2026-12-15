@@ -43,9 +43,9 @@ pub fn seal_context(id: &str) -> String {
 pub struct Ping {
     pub auth_req_id: String,
     pub client_notification_token: String,
-    /// The token was given for this endpoint: if the client has registered
-    /// another since, it is not sent there. Absent in requests stored
-    /// before it was kept.
+    /// The token was given for this endpoint: it is sent nowhere else. A
+    /// request stored before the endpoint was kept has none, and is not
+    /// pinged.
     #[serde(default)]
     pub endpoint: Option<String>,
 }
@@ -120,9 +120,17 @@ pub struct Decision<'a> {
 }
 
 /// Expiry is checked against the clock (`clock_timestamp()`), not the
-/// transaction's start (`now()`): the update may wait for the token
-/// endpoint's lock on the row.
+/// transaction's start (`now()`), once the row is locked: the lock may wait
+/// for the token endpoint's.
 pub async fn decide(conn: &mut PgConnection, tenant_id: TenantId, id: &str, user_id: UserId, d: &Decision<'_>) -> Result<bool> {
+    // Lock first, so the expiry below is checked once any wait for the row
+    // is over (an update that waited on a lock holder that then rolled back
+    // would not check its condition again).
+    sqlx::query("SELECT 1 FROM backchannel_requests WHERE tenant_id = $1 AND id = $2 FOR UPDATE")
+        .bind(tenant_id.to_string())
+        .bind(id)
+        .execute(&mut *conn)
+        .await?;
     let r = sqlx::query(
         "UPDATE backchannel_requests SET status = $4, session_id = $5, auth_time = $6, amr = $7
           WHERE tenant_id = $1 AND id = $2 AND user_id = $3 AND status = 'pending' AND expires_at > clock_timestamp()",
@@ -159,15 +167,23 @@ pub async fn lock(conn: &mut PgConnection, tenant_id: TenantId, auth_req_id_hash
         .await?)
 }
 
-/// Records a poll; `slow_down` also widens the interval by 5 seconds
-/// (CIBA §11, as RFC 8628 §3.5).
-pub async fn polled(conn: &mut PgConnection, id: &str, slow_down: bool) -> Result<()> {
-    sqlx::query("UPDATE backchannel_requests SET last_polled_at = now(), interval_secs = interval_secs + CASE WHEN $2 THEN 5 ELSE 0 END WHERE id = $1")
-        .bind(id)
-        .bind(slow_down)
-        .execute(conn)
-        .await?;
-    Ok(())
+/// Records a poll and says whether it came too early, which also widens
+/// the interval by 5 seconds (RFC 8628 §3.5; CIBA §11 likewise). The row is
+/// locked and read again first, so a concurrent poll's update counts. A
+/// request decided meanwhile is not touched (`false`: the next poll sees the
+/// decision).
+pub async fn polled(conn: &mut PgConnection, id: &str) -> Result<bool> {
+    let early: Option<bool> = sqlx::query_scalar(
+        "WITH r AS (SELECT id, last_polled_at + make_interval(secs => interval_secs) > clock_timestamp() AS early
+                      FROM backchannel_requests WHERE id = $1 AND status = 'pending' FOR UPDATE)
+         UPDATE backchannel_requests t SET last_polled_at = clock_timestamp(), interval_secs = t.interval_secs + CASE WHEN r.early THEN 5 ELSE 0 END
+           FROM r WHERE t.id = r.id
+         RETURNING COALESCE(r.early, false)",
+    )
+    .bind(id)
+    .fetch_optional(conn)
+    .await?;
+    Ok(early.unwrap_or(false))
 }
 
 pub async fn consume(conn: &mut PgConnection, id: &str) -> Result<()> {
