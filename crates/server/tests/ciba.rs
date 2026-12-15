@@ -333,7 +333,9 @@ async fn ciba_poll_mode() {
     w.sql("ALTER TABLE backchannel_requests DROP CONSTRAINT backchannel_requests_app_id_fkey").await;
     w.sql(&format!("UPDATE backchannel_requests SET app_id = 'not-an-app' WHERE id = '{gone}'")).await;
     assert_eq!(w.lookup(&alice3, &gone).await.status, StatusCode::NOT_FOUND);
-    w.sql(&format!("UPDATE backchannel_requests SET app_id = 'zid:test1:app:gone' WHERE id = '{gone}'")).await;
+    // A well-formed id of an app that does not exist.
+    let missing = oauthz_zid::AppId::generate();
+    w.sql(&format!("UPDATE backchannel_requests SET app_id = '{missing}' WHERE id = '{gone}'")).await;
     assert_eq!(w.lookup(&alice3, &gone).await.status, StatusCode::NOT_FOUND);
     w.sql("CREATE FUNCTION skip_row() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN RETURN NULL; END $$").await;
     w.sql("CREATE TRIGGER skip_row BEFORE UPDATE ON backchannel_requests FOR EACH ROW EXECUTE FUNCTION skip_row()").await;
