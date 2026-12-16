@@ -6,6 +6,8 @@ change the configuration, API or database schema (migrations are applied
 automatically on start).
 
 ## Unreleased
+- Helm chart: `/tmp` is now a disk-backed `emptyDir` instead of a
+  memory-backed one, so it no longer counts against the pod's memory.
 - The hosted console has a new layout: the sidebar groups its pages (Identity,
   Applications, Authentication, Access control, Integrations, Monitoring,
   Tenant) with icons, and shows the signed-in person at its foot. Tenant

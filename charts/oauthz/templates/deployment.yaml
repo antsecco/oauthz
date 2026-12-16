@@ -157,8 +157,10 @@ spec:
       volumes:
         - name: state
           emptyDir: {}
+        # Holds only the Postgres TLS relay's socket. On the node's disk, not
+        # tmpfs: a memory-backed volume counts against the pod's memory.
         - name: tmp
-          emptyDir: { medium: Memory, sizeLimit: 16Mi }
+          emptyDir: { sizeLimit: 16Mi }
         {{- if include "oauthz.tlsServerVolume" . }}
         # Each file from its own Secret and key, at a fixed path.
         - name: tls-server

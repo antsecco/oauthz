@@ -76,8 +76,9 @@ spec:
         # The bootstrap PAT for the configured human admin is written here.
         - name: state
           emptyDir: {}
+        # Holds only the Postgres TLS relay's socket; on disk, not in memory.
         - name: tmp
-          emptyDir: { medium: Memory, sizeLimit: 16Mi }
+          emptyDir: { sizeLimit: 16Mi }
 ---
 apiVersion: v1
 kind: Service
